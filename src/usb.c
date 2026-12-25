@@ -158,6 +158,54 @@ bool usb_cdc_t6040_usb2(void)
     return usb_atc0_phy_is_t6040();
 }
 
+/* Select the T8142/T8152 explicit USB2 CDC handoff by USB0's PHY, controller, and HPM0
+ * port association in the ADT rather than by board ID: usb_cdc_poll() routes
+ * /arm-io/nub-spmi-a0/hpm0, so all three nodes must agree on a non-zero port-number and
+ * external USB-C port-type (2), T8142 reuses the live USB0 gadget, and usb_t8152_init()
+ * still validates every T8152 register window, PMGR2 power layout, and USB2 PHY tunable
+ * before touching hardware. */
+static bool usb_atc0_usb2_capable(const char *phy_compat, const char *drd_compat)
+{
+    if (!adt)
+        return false;
+    int phy = adt_path_offset(adt, "/arm-io/atc-phy0");
+    int drd = adt_path_offset(adt, "/arm-io/usb-drd0");
+    int hpm = adt_path_offset(adt, "/arm-io/nub-spmi-a0/hpm0");
+    u32 phy_port, drd_port, hpm_port, port_type;
+    if (phy < 0 || drd < 0 || hpm < 0 || !adt_is_compatible(adt, phy, phy_compat) ||
+        !adt_is_compatible(adt, drd, drd_compat) ||
+        adt_get_property(adt, drd, "usb-device-disable") ||
+        ADT_GETPROP(adt, phy, "port-number", &phy_port) < 0 ||
+        ADT_GETPROP(adt, drd, "port-number", &drd_port) < 0 ||
+        ADT_GETPROP(adt, hpm, "port-number", &hpm_port) < 0 || !phy_port || phy_port != drd_port ||
+        phy_port != hpm_port || ADT_GETPROP(adt, phy, "port-type", &port_type) < 0 ||
+        port_type != 2)
+        return false;
+    return true;
+}
+
+bool usb_cdc_t8142_usb2(void)
+{
+    static int capable = -1;
+    if (!adt)
+        return false;
+    /* Queried on every proxy poll; the firmware ADT is fixed. */
+    if (capable < 0)
+        capable = chip_id == T8142 && usb_atc0_usb2_capable("atc-phy,t8142", "usb-drd,t8142");
+    return capable;
+}
+
+bool usb_cdc_t8152_usb2(void)
+{
+    static int capable = -1;
+    if (!adt)
+        return false;
+    /* Queried on every proxy poll; the firmware ADT is fixed. */
+    if (capable < 0)
+        capable = chip_id == T8152 && usb_atc0_usb2_capable("atc-phy,t8152", "usb-drd,t8152");
+    return capable;
+}
+
 /* The T6050 ATC PHY has a different PIPE clock field. Never run the older automatic gadget
  * initialization on it, including when the explicit setup is refused. The T6040 keeps the generic
  * gadget and proxy on boots without the inherited debug carrier; only the explicit USB2 CDC handoff
@@ -1046,12 +1094,13 @@ int usb_cdc_poll32(u64 addr, u32 mask, u32 target, u32 timeout_us)
 int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
 {
     if (chip_id == T8142) {
-        /* Normal J813 startup already initialized USB0. Do not reinitialize
+        /* Normal T8142 startup already initialized USB0. Do not reinitialize
          * its live controller or DART during the carrier transition. */
-        return !force_swapped && board_id == 0x24 && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
+        return !force_swapped && usb_cdc_t8142_usb2() && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
     }
     bool t6040 = usb_cdc_t6040_usb2();
-    if (chip_id == T8152 || usb_cdc_deferred_usb2() || t6040) {
+    bool t8152 = usb_cdc_t8152_usb2();
+    if (t8152 || usb_cdc_deferred_usb2() || t6040) {
         /* On the T6040 a live generic gadget owns USB0 when there was no debug carrier to keep:
          * refuse the explicit handoff and leave that gadget running. */
         if (force_swapped || iodev_get_opaque(IODEV_USB0))
@@ -1062,7 +1111,7 @@ int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
         dwc3_dev_t *dwc;
         if (t6040)
             dwc = usb_t6040_init(set_step);
-        else if (!usb_cdc_deferred_usb2())
+        else if (t8152)
             dwc = usb_t8152_init(set_step);
         else
             dwc = usb_t6050_init(set_step);

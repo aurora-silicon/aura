@@ -435,6 +435,11 @@ static bool rtkit_alloc_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr, size_
     assert(!"a placed buffer is not allocated");
     return false;
 }
+static bool rtkit_free_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr)
+{
+    (void)rtk; (void)bfr;
+    return true;
+}
 static bool asc_send(void *asc, const struct asc_message *msg) { (void)asc; (void)msg; return true; }
 '''
 

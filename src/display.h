@@ -18,17 +18,19 @@ typedef enum _dcp_shutdown_mode {
 extern bool display_is_external;
 
 int display_init(void);
+int display_init_last_stage(void);
 int display_start_dcp(void);
 int display_configure(const char *config);
 int display_configure_second(const char *config);
-bool display_second_attempted(void);
 int display_dcp_handoff_state(void);
+int display_dcpext0_handoff_state(void);
 u32 display_live_endpoints(const char *adt_path);
 bool display_set_afk_live(const char *val);
 char *display_afk_var(void);
 int display_shutdown(dcp_shutdown_mode mode);
 const display_config_t *display_get_config(void);
-/* The ADT path of the DCP this stage's last completed modeset scanned out on, or NULL */
+/* The ADT path of the DCP scanning out this stage's framebuffer (this stage's last completed
+ * modeset, or a live DCP inherited from an earlier stage), or NULL. */
 const char *display_scanout_dcp(void);
 bool display_dart_tables_inherited(void);
 bool display_needs_live_receiver(void);

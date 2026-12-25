@@ -58,8 +58,22 @@ void *_reset_stack SMP_SHARED;
 void *_reset_stack_el1 SMP_SHARED;
 
 #define DUMMY_STACK_SIZE 0x1000
-u8 dummy_stack[DUMMY_STACK_SIZE];     // Highest EL
-u8 dummy_stack_el1[DUMMY_STACK_SIZE]; // EL1 stack if EL3 exists
+#if defined(ESP_STAGE2) && defined(PACK_LOGS)
+/* cpu_reset loads these tops directly into SP if the per-CPU lookup misses.
+ * Packed images have a different layout. Do not rely on incidental padding. */
+#define RESET_STACK_ALIGN ALIGNED(16)
+#else
+#define RESET_STACK_ALIGN
+#endif
+u8 dummy_stack[DUMMY_STACK_SIZE] RESET_STACK_ALIGN;     // Highest EL
+u8 dummy_stack_el1[DUMMY_STACK_SIZE] RESET_STACK_ALIGN; // EL1 stack if EL3 exists
+
+#if defined(ESP_STAGE2) && defined(PACK_LOGS)
+_Static_assert(__alignof__(dummy_stack) >= 16 && sizeof(dummy_stack) % 16 == 0,
+               "unaligned reset stack top");
+_Static_assert(__alignof__(dummy_stack_el1) >= 16 && sizeof(dummy_stack_el1) % 16 == 0,
+               "unaligned EL1 reset stack top");
+#endif
 
 #ifdef SMP_HEAP_STACKS
 /*
@@ -89,8 +103,10 @@ static int smp_alloc_stacks(void)
     return 0;
 }
 #else
-u8 secondary_stacks[SECONDARY_STACKS][SECONDARY_STACK_SIZE] ALIGNED(0x4000);
-u8 secondary_stacks_el3[MAX_EL3_CPUS][SECONDARY_STACK_SIZE] ALIGNED(0x4000);
+/* Not cleared at the start, see .bss.secondary_stacks in the linker scripts */
+#define STACK_BSS __attribute__((section(".bss.secondary_stacks")))
+u8 secondary_stacks[SECONDARY_STACKS][SECONDARY_STACK_SIZE] STACK_BSS ALIGNED(0x4000);
+u8 secondary_stacks_el3[MAX_EL3_CPUS][SECONDARY_STACK_SIZE] STACK_BSS ALIGNED(0x4000);
 
 static int smp_alloc_stacks(void)
 {
@@ -113,6 +129,7 @@ struct cpu_info {
     u8 core;
     u32 reg;
     u64 impl_reg;
+    u32 start_mask;
 };
 
 static bool smp_initialized = false;
@@ -179,7 +196,7 @@ static u8 *cpu_stack(int index)
     return secondary_stacks[stack_slot[index]];
 }
 
-/* In cpu-id order, so T8152's slots are its cpu-ids, as its cpu_reset assumes (start.S). */
+/* In cpu-id order. Not for T8152: smp_init_t8152() sets the slots its cpu_reset assumes. */
 static void smp_assign_stacks(void)
 {
     int slot = 0;
@@ -869,10 +886,112 @@ void smp_secondary_prep_el3(void)
     return;
 }
 
+/*
+ * A pmgr1,t6031 describes physical banks in "clusters": first bit in the high
+ * half, number of cores in the low half. Every die has its own start registers
+ * with the same banks. Fused cores leave holes, so use the bank and core from
+ * reg, never CPU order.
+ */
+static bool smp_decode_cpu_banks(int pmgr, int cpus, u32 dies)
+{
+    u32 count, len;
+    const u32 *clusters = adt_getprop(adt, pmgr, "clusters", &len);
+    if (!clusters || !len || len % sizeof(*clusters))
+        return false;
+    u32 banks = len / sizeof(*clusters);
+    if (banks > FIELD_GET(CPU_REG_CLUSTER, CPU_REG_CLUSTER) + 1)
+        return false;
+    /* Whether a multi-die count covers one die or all of them is not known */
+    if (dies == 1 && (ADT_GETPROP(adt, cpus, "cpu-cluster-count", &count) < 0 || count != banks))
+        return false;
+
+    u32 next = 0;
+    for (u32 i = 0; i < banks; i++) {
+        u32 first = clusters[i] >> 16, cores = clusters[i] & 0xffff;
+        if (first != next || !cores || cores > 32 - next)
+            return false;
+        next += cores;
+    }
+
+    u32 used[FIELD_GET(CPU_REG_DIE, CPU_REG_DIE) + 1] = {0};
+    for (int i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (cpu->cluster >= banks)
+            return false;
+        u32 bank = clusters[cpu->cluster];
+        if (cpu->core >= (bank & 0xffff))
+            return false;
+        cpu->start_mask = BIT((bank >> 16) + cpu->core);
+        if (used[cpu->die] & cpu->start_mask)
+            return false;
+        used[cpu->die] |= cpu->start_mask;
+    }
+    return true;
+}
+
+static bool smp_init_cpu_start_bits(int arm_io, int pmgr, int cpus)
+{
+    /* The controller selects the layout even if the parent binding is absent. */
+    bool banked = adt_is_compatible_at(adt, pmgr, "pmgr1,t6031", 0);
+    bool check_dies = banked || adt_is_compatible_at(adt, arm_io, "arm-io,t6031", 0);
+
+    /* J575D shares the bus and omits die-count. Check the CPU dies even then. */
+    u32 dies = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+
+        u32 die = FIELD_GET(CPU_REG_DIE, cpu->reg);
+        u32 len;
+        const u32 *id = adt_getprop(adt, cpu_nodes[i], "die-id", &len);
+        if (check_dies) {
+            /* Compare all 32 bits with the four-bit field before caching the die. */
+            if (id && (len != sizeof(*id) || *id != die))
+                return false;
+            dies |= BIT(die);
+        }
+        /* T6050 Ultra encodes die 1 at bit 12 of reg. Prefer its explicit die-id. */
+        cpu->die = id && len == sizeof(*id) ? *id : die;
+    }
+    if (!check_dies)
+        return true;
+    if (!dies || (dies & (dies + 1)))
+        return false;
+    if (adt_getprop(adt, arm_io, "die-count", NULL)) {
+        u32 count;
+        if (ADT_GETPROP(adt, arm_io, "die-count", &count) < 0 ||
+            count > FIELD_GET(CPU_REG_DIE, CPU_REG_DIE) + 1 || dies != MASK(count))
+            return false;
+    }
+    /* A fallback compatible cannot establish the layout. The old stride aliases P cores. */
+    if (banked && smp_decode_cpu_banks(pmgr, cpus, dies))
+        return true;
+    if (dies == 1)
+        return false;
+
+    /* Better some cores with the wrong bit, as before, than only the boot core */
+    printf("SMP: the PMGR clusters do not describe the banks of each die, using the old packing\n");
+    for (int i = 0; i < MAX_CPUS; i++)
+        cpu_info[i].start_mask = 0;
+    return true;
+}
+
 static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
 {
-    /* T8142 has six E cores followed by four P cores, not four-core banks. */
-    if (chip_id == T8142)
+    if (cpu->start_mask)
+        return cpu->start_mask;
+
+    /*
+     * T8132 and T8142 have six E cores followed by four P cores, not four-core
+     * banks, and their global PMGR start/stop mask uses the dense ADT CPU index
+     * (docs/t8142-smp.md for T8142). With six E cores in cluster 0 and four P
+     * cores in cluster 1, 4 * cluster + core aliases P0/P1 onto E4/E5 and never
+     * reaches bits 8 and 9.
+     */
+    if (chip_id == T8132 || chip_id == T8142)
         return BIT(index);
 
     /* T6050 has three six-core clusters; XNU's stop bits are 6 * cluster + core (MEAS). */
@@ -962,7 +1081,7 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     write32(start_base + 0x4, cpu_start_bit(index, cpu));
 
     // Actually start the core
-    write32(start_base + 0x8 + 4 * cpu->cluster, 1 << cpu->core);
+    write32(start_base + 0x8 + 4 * cpu->cluster, 1u << cpu->core);
 
     for (i = 0; i < 2000; i++) {
         sysop("dmb ld");
@@ -1117,9 +1236,12 @@ static int smp_init_t8152(void)
         };
     }
     int boot_cpu = t8152_cpu_index(mrs(MPIDR_EL1));
-    if (present != 0xfff || boot_cpu < 0)
+    /* iBoot leaves out the cores a smaller part does not have. The others keep their numbers. */
+    if (boot_cpu < 0 || !(present & BIT(boot_cpu)))
         return -1;
-    smp_assign_stacks();
+    /* cpu_reset picks the stack by cpu-id (start.S), also when a lower one is absent. */
+    for (int i = 0; i < 12; i++)
+        stack_slot[i] = i;
 
     boot_cpu_idx = boot_cpu;
     boot_cpu_mpidr = mrs(MPIDR_EL1);
@@ -1129,7 +1251,7 @@ static int smp_init_t8152(void)
     cpu_start_base = base + 0x4000;
     wfe_mode = true;
     smp_initialized = true;
-    printf("SMP: T8152, 12 CPUs, boot CPU %d, WFE/SEV dispatch\n", boot_cpu_idx);
+    printf("SMP: T8152, CPUs 0x%lx, boot CPU %d, WFE/SEV dispatch\n", present, boot_cpu_idx);
     return 0;
 }
 
@@ -1150,7 +1272,8 @@ int smp_init(void)
     u64 pmgr_reg;
     u64 cpu_start_off;
 
-    if (pmgr_adt_path_offset_trace(adt, pmgr_path) < 0) {
+    int pmgr = pmgr_adt_path_offset_trace(adt, pmgr_path);
+    if (pmgr < 0) {
         printf("Error getting %s node\n", pmgr_name);
         return -1;
     }
@@ -1165,8 +1288,8 @@ int smp_init(void)
         return -1;
     }
 
-    int node = adt_path_offset(adt, "/cpus");
-    if (node < 0) {
+    int cpus_node = adt_path_offset(adt, "/cpus");
+    if (cpus_node < 0) {
         printf("Error getting /cpus node\n");
         return -1;
     }
@@ -1224,6 +1347,7 @@ int smp_init(void)
             return -1;
     }
 
+    int node = cpus_node;
     ADT_FOREACH_CHILD(adt, node)
     {
         u32 cpu_id;
@@ -1311,12 +1435,6 @@ int smp_init(void)
         cpu_info[i].core = FIELD_GET(CPU_REG_CORE, reg);
         cpu_info[i].cluster = FIELD_GET(CPU_REG_CLUSTER, reg);
         cpu_info[i].reg = reg;
-        /* T6050 Ultra's reg puts the die at bit 12 (die 1 = 0x1000); use die-id where given. */
-        u32 die_id;
-        if (ADT_GETPROP(adt, cpu_node, "die-id", &die_id) == sizeof(die_id))
-            cpu_info[i].die = die_id;
-        else
-            cpu_info[i].die = FIELD_GET(CPU_REG_DIE, reg);
         cpu_info[i].impl_reg = cpu_impl_reg[0];
 
         /* Publish a permanent stack before the first reset, including late entries. */
@@ -1325,6 +1443,12 @@ int smp_init(void)
             smp_reset_stacks[i].mpidr = (reg & 0xFFFFFF) | (cpu_info[i].cluster ? BIT(16) : 0);
             smp_reset_stacks[i].stack = secondary_stack_top(i);
         }
+    }
+
+    /* Both start and stop require smp_initialized. Reject the entire map before either. */
+    if (!smp_init_cpu_start_bits(arm_io_node, pmgr, cpus_node)) {
+        printf("SMP: invalid PMGR CPU start bits\n");
+        return -1;
     }
 
     if (chip_id == T8142)
@@ -1350,9 +1474,9 @@ static void smp_start_t8152(void)
     mmu_publish_secondary();
 
     for (int i = 0; i < 12; i++) {
-        if (i == boot_cpu_idx || spin_table[i].flag)
-            continue;
         const struct cpu_info *cpu = &cpu_info[i];
+        if (i == boot_cpu_idx || !cpu->valid || spin_table[i].flag)
+            continue;
         u64 rvbar = read64(cpu->impl_reg);
         if ((rvbar & RVBAR_LOCK) && (rvbar & RVBAR_ADDR) != (u64)_vectors_start &&
             smp_prepare_rvbar_t8152(cpu)) {
@@ -1369,6 +1493,15 @@ static void smp_start_t8152(void)
         sysop("dsb sy");
         sysop("sev");
         unsigned int waited;
+#ifdef ESP_STAGE2
+        for (waited = 0; waited < 100000; waited++) {
+            sysop("dmb sy");
+            if (spin_table[i].flag)
+                break;
+            udelay(10);
+        }
+        if (waited == 100000) {
+#else
         for (waited = 0; waited < 1000; waited++) {
             sysop("dmb sy");
             if (spin_table[i].flag)
@@ -1376,6 +1509,7 @@ static void smp_start_t8152(void)
             udelay(1000);
         }
         if (waited == 1000) {
+#endif
             smp_start_fail_mask |= BIT(i);
             break;
         }
@@ -1537,6 +1671,8 @@ int smp_wait_timed(int cpu, u64 *retval, u32 timeout_ms)
         }
     }
 
+    /* Read the result after seeing the call complete, not before. */
+    sysop("dmb sy");
     *retval = target->retval;
     return 0;
 }

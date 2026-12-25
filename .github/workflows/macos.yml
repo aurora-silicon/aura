@@ -75,8 +75,8 @@ jobs:
           pip install -r requirements.txt
           pip install pytest==9.1.1
 
-      - name: Install Clang w/ brew
-        run: brew install llvm lld
+      - name: Install LLVM, LLD, GNU make and dtc
+        run: brew install llvm lld make dtc
 
       - name: Test PMP boot data fixups
         run: sh tests/run-pmp-boot-data.sh
@@ -97,4 +97,7 @@ jobs:
         run: sh tests/run-kboot-legacy.sh
 
       - name: Run pytest
-        run: pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py
+        run: |
+          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          make --version
+          pytest tests/python tests/test_t8122_gpu_reader.py tests/test_t8122_gpu_resources.py

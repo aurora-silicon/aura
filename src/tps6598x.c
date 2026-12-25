@@ -108,7 +108,11 @@ static int tps6598x_spmi_select_reg(tps6598x_dev_t *dev, const u8 reg)
     if (spmi_reg0_write(dev->spmi, dev->addr, reg) < 0)
         return -1;
 
+#ifdef ESP_STAGE2
+    for (unsigned attempt = 0; attempt < 20000; attempt++) {
+#else
     for (unsigned attempt = 0; attempt < 1000; attempt++) {
+#endif
         if (tps6598x_command_expired(dev))
             return TPS6598X_COMMAND_TIMEOUT;
         if (spmi_ext_read(dev->spmi, dev->addr, TPS_SPMI_REG_SELECT, &val, 1) < 0)
@@ -117,7 +121,11 @@ static int tps6598x_spmi_select_reg(tps6598x_dev_t *dev, const u8 reg)
             return 0;
         if (val != (reg | TPS_SPMI_REG_SELECT_TRIG)) // Selection in progress
             return -1;
+#ifdef ESP_STAGE2
+        udelay(50);
+#else
         mdelay(1);
+#endif
     }
     printf("tps6598x: timed out selecting SPMI register 0x%x\n", reg);
     return -1;
@@ -326,6 +334,25 @@ int tps6598x_read_status(tps6598x_dev_t *dev, u32 *status, u32 *data_status)
         return -1;
     memcpy(data_status, buf, 4);
     return 0;
+}
+
+int tps6598x_power_state(tps6598x_dev_t *dev, u8 *state)
+{
+    return tps6598x_read_reg(dev, TPS_REG_POWER_STATE, state, 1) == 1 ? 0 : -1;
+}
+
+int tps6598x_read_mode(tps6598x_dev_t *dev, u8 mode[4])
+{
+    return tps6598x_read_reg(dev, TPS_REG_MODE, mode, 4) == 4 ? 0 : -1;
+}
+
+int tps6598x_command_busy(tps6598x_dev_t *dev)
+{
+    u32 cmd;
+
+    if (tps6598x_read_reg(dev, TPS_REG_CMD1, (u8 *)&cmd, sizeof(cmd)) != sizeof(cmd))
+        return -1;
+    return cmd && cmd != TPS_CMD_INVALID;
 }
 
 int tps6598x_powerup(tps6598x_dev_t *dev)

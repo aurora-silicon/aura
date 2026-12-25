@@ -98,7 +98,7 @@ _Static_assert(sizeof(u64) == 8 && sizeof(s64) == 8, "target LP64 integer sizes"
 #define FB_DEPTH_MASK 0xff
 #define FB_DEPTH_FLAG_RETINA 0x10000
 static u32 chip_id = T8103;
-typedef struct { void *dart_disp, *dart_dcp, *iovad_dcp, *dptx_ep; } dcp_dev_t;
+typedef struct { void *dart_disp, *dart_dcp, *iovad_dcp, *dptx_ep; bool dp2hdmi; } dcp_dev_t;
 typedef void afk_epic_ep_t;
 typedef struct dcp_iboot_if dcp_iboot_if_t;
 '''
@@ -177,8 +177,10 @@ static unsigned delays;
 static int display_start_dcp(void) { return 0; }
 static int dcp_connect_dptx(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
 static int dcp_dptx_hpd(void *dptx, u32 port, bool hpd) { (void)dptx; (void)port; (void)hpd; assert(!"no DPTX on the internal panel"); return -1; }
+static int dcp_dptx_sink_irq(void *dptx, u32 port) { (void)dptx; (void)port; assert(!"no DPTX on the internal panel"); return -1; }
 static bool dcp_dptx_needs_ap_hpd(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return false; }
-static int dcp_hdmi_hpd_level(dcp_dev_t *d) { (void)d; assert(!"no DPTX on the internal panel"); return -1; }
+static bool display_second;
+static int dcp_hdmi_hpd_level(dcp_dev_t *d, bool needed) { (void)d; (void)needed; assert(!"no DPTX on the internal panel"); return -1; }
 static u64 current_tick;
 static int dcp_work(dcp_dev_t *d) {
     (void)d;
@@ -200,6 +202,7 @@ static u64 top_of_memory_alloc(size_t s) { (void)s; assert(0); return 0; }
 static u64 iova_alloc(void *d, size_t s) { (void)d; (void)s; assert(0); return 0; }
 static void iova_free(void *d, u64 a, size_t s) { (void)d; (void)a; (void)s; assert(0); }
 static bool display_unmap_fb(uintptr_t iova, size_t s) { (void)iova; (void)s; assert(0); return false; }
+static bool display_fb_has_room(uintptr_t iova, size_t o, size_t s) { (void)iova; (void)o; (void)s; assert(0); return false; }
 static void mmu_map_framebuffer(u64 a, u64 s) { (void)a; (void)s; assert(0); }
 static int adt_path_offset(void *a, const char *p) { (void)a; (void)p; assert(0); return -1; }
 static int adt_setprop(void *a, int n, const char *p, void *v, size_t s) { (void)a; (void)n; (void)p; (void)v; (void)s; assert(0); return -1; }
@@ -280,11 +283,11 @@ int main(int argc, char **argv)
         /* Every status query fails: no modeset, as before. */
         setup(8, -1, -1);
         ret = display_configure(NULL);
-        assert(ret == 0 && hpd_calls == 20 && !timing_requested);
+        assert(ret == 0 && hpd_calls == DISPLAY_STATUS_RETRIES(0) && !timing_requested);
     } else if (!strcmp(c, "not-connected")) {
         setup(8, 0, 0);
         ret = display_configure(NULL);
-        assert(ret == 0 && hpd_calls == 20 && !timing_requested);
+        assert(ret == 0 && hpd_calls == DISPLAY_STATUS_RETRIES(0) && !timing_requested);
     } else if (!strcmp(c, "malformed-setter-reply")) {
         /* A partial setter reply stays an error and never reaches the modeset. */
         setup(4, 1, 1);
@@ -295,7 +298,7 @@ int main(int argc, char **argv)
         setup(8, 1, 1);
         hpd_empty = 1;
         ret = display_configure(NULL);
-        assert(ret == 0 && hpd_calls == 20 && !timing_requested);
+        assert(ret == 0 && hpd_calls == DISPLAY_STATUS_RETRIES(0) && !timing_requested);
     } else if (!strcmp(c, "direct-empty-power-observed")) {
         /* Runtime observation: J293 AFKEPV1 SET_POWER answered with zero bytes. */
         direct = true; direct_bytes = 0; direct_len = 0; direct_error = 0;

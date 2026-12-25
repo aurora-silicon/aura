@@ -38,46 +38,70 @@ static const char *adt_getprop(void *a, int node, const char *name, u32 *len)
 }
 #define panic(...) assert(!"panic")
 static void mmu_init(void) {}
-static void wdt_disable(void) {}
+static void watchdog_init(void) {}
 static int smp_init(void) { return 0; }
 static void debugport_powerup(void) {}
 static int pmgr_init(void) { return 0; }
-static void j873_usb_prep(void) {}
-static void j873_n1_power(void) {}
-static void j873_sdreader_power(void) {}
-static void j873_pcie_prep(void) {}
+static void t8152_usb_prep(void) {}
+static void t8152_n1_power(void) {}
+static void t8152_sdreader_power(void) {}
+static void t8152_pcie_prep(void) {}
 static void debugport_check(void) {}
-static void j873_usb_wake_hpms(void) {}
 static void mdelay(int ms) {}
 
 /* The boot under test */
 static bool proxy_arg, allowed, unrequested_allowed, payload_ok;
 static int payloads, proxies, reboots;
+static bool trial, host;
+static unsigned waited;
+static bool shown; /* the log is on the screen */
+static void fb_set_active(bool on) { shown = on; }
+static bool aura_trial_enabled(void) { return trial; }
+static bool aura_debug_enabled(void) { return false; }
+static bool wdt_boot_watchdog_armed(void) { return !trial; }
+static bool wdt_host_was_attached(void) { return false; }
+static int wdt_arm_boot(void) { assert(0); return -1; }
+static int wdt_arm_trial(void) { assert(0); return -1; }
+static bool uartproxy_wait_host(unsigned ms) { waited = ms; return host; }
+#define WDT_BOOT_SECONDS 178
+#define WDT_TRIAL_SECONDS 178
+static unsigned wdt_boot_watchdog_seconds(void) { return trial ? 0 : WDT_BOOT_SECONDS; }
 static jmp_buf out;
 static bool aura_proxy_enabled(void) { return proxy_arg; }
+static const char *stage1_config_target(void) { return NULL; }
+static bool secboot_enforcing(void) { return false; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
-static int uartproxy_run(void *start) { proxies++; longjmp(out, 1); }
-static void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
+static int uartproxy_run(void *start) { assert(shown); proxies++; longjmp(out, 1); }
+static _Noreturn void flush_and_reboot(void) { assert(shown); reboots++; longjmp(out, 1); }
 '''
 
 
-def j873g_source():
-    start = MAIN.index("static void j873g_debugport_check(void)")
-    return MAIN[start:MAIN.index("void aura_main(void)", start)]
+def t8152_source():
+    failure = MAIN.index("static void stage1_explain_failure(")
+    start = MAIN.index("static void t8152_debugport_check(void)")
+    return (MAIN[failure:MAIN.index("void run_actions(void)", failure)] +
+            MAIN[start:MAIN.index("void aura_main(void)", start)])
 
 
 def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):
-    harness = J873G_STUBS + j873g_source() + r'''
+    header = (ROOT / "src/proxy_fallback.h").read_text()
+    window = next(line for line in header.splitlines()
+                  if line.startswith("#define PROXY_FALLBACK_HOST_MS"))
+    fallback = (ROOT / "src/proxy_fallback.c").read_text()
+    fallback = fallback[fallback.index("bool proxy_fallback("):]
+    stubs = J873G_STUBS + "#define ESP_STAGE2 1\n" + window + "\n"
+    harness = stubs + fallback + t8152_source() + r'''
 static void boot(bool arg, bool may, bool ok)
 {
     proxy_arg = arg;
     allowed = unrequested_allowed = may;
     payload_ok = ok;
-    payloads = proxies = reboots = 0;
+    payloads = proxies = reboots = waited = 0;
+    shown = false;
     if (!setjmp(out))
-        j873g_run_proxy();
+        t8152_run_proxy();
 }
 
 int main(void)
@@ -85,6 +109,8 @@ int main(void)
     /* Enforcing (or secure): aura-proxy does not skip the payloads ... */
     boot(true, false, true);
     assert(payloads == 1 && !proxies && !reboots);
+    /* The log comes to the screen only on a failure (checked in the stubs above). */
+    assert(!shown);
     /* ... and a payload that fails reboots instead of falling back to the proxy. */
     boot(true, false, false);
     assert(payloads == 1 && !proxies && reboots == 1);
@@ -98,10 +124,83 @@ int main(void)
     assert(payloads == 1 && proxies == 1 && !reboots);
     boot(false, true, true);
     assert(payloads == 1 && !proxies && !reboots);
+    /* An unattended failed trial reboots at the host deadline, before WD2 fires. */
+    trial = true;
+    boot(false, true, false);
+    assert(payloads == 1 && !proxies && reboots == 1 && waited == PROXY_FALLBACK_HOST_MS);
+    host = true;
+    boot(false, true, false);
+    assert(payloads == 1 && proxies == 1 && !reboots && waited == PROXY_FALLBACK_HOST_MS);
+    /* No fallback window on a requested proxy, a secure refusal or a successful trial. */
+    boot(true, true, false);
+    assert(!payloads && proxies == 1 && !reboots && !waited);
+    boot(false, false, false);
+    assert(payloads == 1 && !proxies && reboots == 1 && !waited);
+    boot(false, true, true);
+    assert(payloads == 1 && !proxies && !reboots && !waited);
     return 0;
 }
 '''
     build_and_run(tmp_path, "j873g-proxy-policy", harness)
+
+
+
+def test_t8152_stage1_lights_a_display_only_without_a_next_stage(tmp_path):
+    stubs = J873G_STUBS + r'''
+#define STAGE1 1
+#define USE_FB 1
+static int inits, last_inits;
+static int display_init(void) { inits++; return 0; }
+static int display_init_last_stage(void) { assert(!proxies && !reboots); last_inits++; return 0; }
+/* The console: a cut line, then the reason. It is repeated once the display is up. */
+static const char console[] = "of a cut line\nChainload failed: FileNotFound\nNo valid payload found\n";
+static char repeated[128];
+static size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    assert(!last_inits && sizeof(console) - 1 <= max_len);
+    memcpy(dst, console, sizeof(console) - 1);
+    return sizeof(console) - 1;
+}
+static void iodev_console_write(const void *buf, size_t length)
+{
+    assert(last_inits == 1 && length < sizeof(repeated));
+    memcpy(repeated, buf, length);
+    repeated[length] = 0;
+}
+static void fb_init(bool clear) { (void)clear; }
+static void fb_display_logo(void) {}
+static bool proxy_fallback(const char *why) { (void)why; return false; }
+'''
+    harness = stubs + t8152_source() + r'''
+static void boot(bool arg, bool may, bool ok)
+{
+    proxy_arg = arg;
+    allowed = unrequested_allowed = may;
+    payload_ok = ok;
+    payloads = proxies = reboots = inits = last_inits = repeated[0] = 0;
+    if (!setjmp(out))
+        t8152_run_proxy();
+    assert(inits == 1);
+}
+
+int main(void)
+{
+    (void)trial; (void)host; (void)waited;
+    /* The next stage runs: the displays are its own. */
+    boot(false, true, true);
+    assert(payloads == 1 && !last_inits && !repeated[0]);
+    /* None does, or a proxy was asked for: a display shows why, before the proxy or the reboot. */
+    boot(false, true, false);
+    assert(last_inits == 1 && proxies == 1);
+    assert(!strcmp(repeated, "Chainload failed: FileNotFound\nNo valid payload found\n"));
+    boot(false, false, false);
+    assert(last_inits == 1 && reboots == 1);
+    boot(true, true, true);
+    assert(!payloads && last_inits == 1 && proxies == 1);
+    return 0;
+}
+'''
+    build_and_run(tmp_path, "t8152-stage1-display", harness)
 
 
 STAGE1_STUBS = r'''
@@ -173,7 +272,7 @@ static int payload_run(void) { payloads++; return -1; }
 
 def stage1_source():
     start = MAIN.index("/* Stage 1 runs at most one proxy window per boot")
-    return MAIN[start:MAIN.index("static void j873g_debugport_check(void)", start)]
+    return MAIN[start:MAIN.index("static void t8152_debugport_check(void)", start)]
 
 
 def test_release_stage1_gives_no_host_an_unrequested_proxy(tmp_path):
@@ -233,3 +332,76 @@ int main(void)
         input=harness, text=True, check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+def test_a_failed_stage1_says_what_to_do(tmp_path):
+    start = MAIN.index("/* Stage 1 runs at most one proxy window per boot")
+    source = MAIN[start:MAIN.index("void aura_main(void)", start)]
+    harness = STAGE1_STUBS + r'''
+#define STAGE1 1
+#define USE_FB 1
+static unsigned board_id = 0x24;
+static bool nvme_previous_boot_ok;
+static bool nvme_shutdown(void) { return true; }
+static void mmu_init(void) {}
+static void watchdog_init(void) {}
+static int smp_init(void) { return 0; }
+static int pmgr_init(void) { return 0; }
+static void debugport_powerup(void) {}
+static void debugport_check(void) {}
+static void fb_init(bool clear) { (void)clear; }
+static void fb_display_logo(void) {}
+static int display_init(void) { return 0; }
+static int display_init_last_stage(void) { printf("(display on)\n"); return 0; }
+static size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    return snprintf(dst, max_len, "of a cut line\nChainload failed: FileNotFound\n");
+}
+static void iodev_console_write(const void *buf, size_t len) { fwrite(buf, 1, len, stdout); }
+''' + source + r'''
+int main(int argc, char **argv)
+{
+    lab = argc > 2;
+    if (!setjmp(out)) {
+        if (!strcmp(argv[1], "t8152"))
+            t8152_run_proxy();
+        else
+            run_actions();
+    }
+    assert(payloads == 1 && reboots == !lab && proxies == lab);
+    return 0;
+}
+'''
+    binary = tmp_path / "stage1-failure-text"
+    subprocess.run(
+        host_cc() + ["-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                     "-Wno-unused-variable", "-I", str(ROOT / "src"), "-DSTAGE1_PROXY_HOST_TEST",
+                     "-x", "c", "-", "-o", str(binary)],
+        input=harness, text=True, check=True,
+    )
+
+    def text(*args):
+        out = subprocess.run([str(binary), *args], capture_output=True, text=True, check=True)
+        return out.stdout.split("No valid payload found\n")[1]
+
+    def explained(file):
+        return f'''
+Stage 1: could not start the configured Stage 2 from the EFI partition.
+  Check that {file} exists on its EFI partition.
+  Hold the power button to shut down, then hold it again to choose another system.
+'''
+
+    retry = "  Without a host, this Mac restarts by itself within 178 s to try again.\n"
+    reboot = '''
+No next stage could be started, and this build gives no USB host a proxy.
+  Rebooting in 10 s. To stop, hold the power button and choose another
+  system; then reinstall Stage 2.
+'''
+    assert text("other") == explained("the file this Stage 1 names") + reboot
+    assert text("other", "lab") == (explained("the file this Stage 1 names") + retry +
+                                    "Running proxy...\n")
+    # The M6 names the file, below the display's own log and the repeated reason.
+    lit = "(display on)\n\nBefore the display came up:\nChainload failed: FileNotFound\n"
+    assert text("t8152") == lit + explained("aurora/stage2.bin") + reboot
+    assert text("t8152", "lab") == (lit + explained("aurora/stage2.bin") + retry +
+                                    "Running proxy...\n")

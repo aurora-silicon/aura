@@ -145,6 +145,10 @@ def test_max_probe_requires_exact_opt_in(tmp_path):
     function = definition(source, "dt_set_gpu_t6031")
     start = source.index("static bool g15_optin(")
     optin = source[start:source.index("\n}", start) + 2]
+    for name in ("static bool g15c_display_handed_over(", "static bool g15c_gpu_wanted(",
+                 "static bool g15c_new_firmware(", "static int g15c_gpu_off("):
+        start = source.index(name)
+        optin += "\n" + source[start:source.index("\n}", start) + 2]
     run_c(tmp_path, "max-intent", r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -163,6 +167,12 @@ static bool t6031_board(void *dt) { return board; }
 static void g15_disable(void *dt) { disabled++; }
 static const struct fw_version_info *dt_t6031_gpu_image(void *dt)
 { reads++; return image; }
+static const struct fw_version_info *dt_t6031_gpu_image_named(void *dt, const char *name)
+{ assert(!dt); return image; }
+static struct { unsigned num[4]; } os_firmware = {{14}};
+static int kept_off;
+static __attribute__((unused)) int dt_keep_gpu_off_g15c_27(void *d) { kept_off++; return 0; }
+static bool kboot_config_lost(void) { return false; }
 static void t6031_gpu_probe(void *dt) { probes++; }
 static int dt_set_gpu_g15(void *dt, const void *soc) { setups++; return 0; }
 static int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *fw)
@@ -203,6 +213,18 @@ int main(void)
     board = 0;
     assert(!dt_set_gpu_t6031(dt));
     assert(reads == 3 && probes == 3 && setups == 2 && handoffs == 1);
+    /* Off on 27.x: the firmware's memory is kept from Linux. 14.x is as it was. */
+    assert(!kept_off);
+    os_firmware.num[0] = 27;
+    assert(!dt_set_gpu_t6031(dt) && kept_off == 1);
+    board = 1;
+    image = NULL;
+    assert(!dt_set_gpu_t6031(dt) && kept_off == 2);
+    /* So does a version that is not in the table (0) */
+    os_firmware.num[0] = 0;
+    reads--;
+    assert(!dt_set_gpu_t6031(dt) && kept_off == 3);
+    assert(reads == 4 && probes == 3 && setups == 2 && handoffs == 1);
     return 0;
 }
 ''')

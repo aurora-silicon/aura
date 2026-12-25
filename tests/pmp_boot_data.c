@@ -15,6 +15,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(s)  (sizeof(s) / sizeof((s)[0]))
 #define min(a, b)      (((a) < (b)) ? (a) : (b))
 #define T6000          0x6000
+#define T6001          0x6001
+#define T6002          0x6002
 #define T8112          0x8112
 #define T8122          0x8122
 #define T6041          0x6041
@@ -641,9 +643,9 @@ int main(void)
 {
     (void)dt_fill_pmp; /* Also keep the helper used in the old-code control. */
     char tree[TREE_SIZE];
-    u32 chips[] = {T6000, T8112};
+    u32 chips[] = {T6000, T6001, T6002, T8112};
     const char *statuses[] = {"disabled", "okay"};
-    for (unsigned c = 0; c < 2; c++) {
+    for (unsigned c = 0; c < ARRAY_SIZE(chips); c++) {
         for (unsigned alias = 0; alias < 2; alias++) {
             for (unsigned s = 0; s < 2; s++) {
                 int pmp = setup(tree, chips[c], alias, statuses[s]);
@@ -724,6 +726,6 @@ int main(void)
     assert(!dt_set_pmp() && !adt_reads);
     t6050_cases();
     t6050_sram_keep_cases();
-    puts("PMP boot data: T6000/T8112 aliases, status, byte order, missing/malformed ADT, FDT "
+    puts("PMP boot data: T6000/T6001/T6002/T8112 aliases, status, byte order, missing/malformed ADT, FDT "
          "capacity, other-SoC regression, T6050 pmp0 pairing by window and SRAM keep property handoff PASS");
 }

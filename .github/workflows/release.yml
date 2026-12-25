@@ -10,10 +10,11 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     paths:
       - .github/workflows/release.yml
       - tools/package_release.py
+      - tools/emit_stage1_request.py
 permissions:
   contents: read
 # A newer push to main supersedes the run for the older main head. PR heads, tags and manual
@@ -25,26 +26,41 @@ concurrency:
 
 jobs:
   binaries:
-    runs-on: ubuntu-latest
+    # GNU binutils 2.43+ is required for AArch64 -z pack-relative-relocs (matching build.yml and
+    # stage1-size.yml); Ubuntu 24.04's ld 2.42 ignores it and overflows the Stage 2 DCP limit.
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/aura' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'namespace-profile-default' || 'ubuntu-latest' }}
+    container: debian:trixie
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu gcc libc6-dev make python3 git rustup ca-certificates
+          rustup default stable
+          rustup target add aarch64-unknown-none-softfloat
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
-      - name: Install build tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y gcc-aarch64-linux-gnu
-          rustup target add aarch64-unknown-none-softfloat
       - name: Select build version
         env:
           REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
           REF_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
-          # A tag names its release: v<VERSION> is labelled VERSION. v<VERSION>.<n> is a
-          # maintenance release that keeps VERSION, because the distributions' Stage 2 updaters
+          # A tag names its release: v<VERSION> is labelled VERSION. In a maintenance release
+          # v<VERSION>.<n>, Stage 1 keeps VERSION, because the distributions' Stage 2 updaters
           # parse the Stage 1 version as <x.y.z>b<N> with an optional -g<commit>: it is labelled
-          # VERSION-g<commit>, as a source build of that commit is. Any other tag is refused.
+          # VERSION-g<commit>, as a source build of that commit is. Its Stage 2 is labelled
+          # VERSION.<n>, as the distributions build it, so their updaters order it above the
+          # Stage 2 it replaces and can ship the release's aura.bin unchanged. Any other tag is
+          # refused.
           sha=${SOURCE_SHA:-$(git rev-parse HEAD)}
           if [ "$REF_TYPE" = tag ]; then
             version=$(cat VERSION)
@@ -52,27 +68,42 @@ jobs:
             n=${name#"$version".}
             if [ "$REF_NAME" = "v$version" ]; then
               label=$version
+              stage2=$label
             elif [ "$REF_NAME" = "v$version.$n" ] && [ -n "$n" ] && [ -z "${n//[0-9]/}" ]; then
               label="$version-g${sha:0:8}"
+              stage2="$version.$n"
             else
               echo "tag $REF_NAME is neither v$version nor v$version.<n>" >&2
               exit 1
             fi
           else
             label="dev-${sha:0:12}"
+            stage2=$label
           fi
           echo "AURA_VERSION_TAG=$label" >> "$GITHUB_ENV"
+          echo "AURA_STAGE2_VERSION_TAG=$stage2" >> "$GITHUB_ENV"
       - name: Build and package both stages
         run: |
           for stage in stage1 stage2; do
-            esp=0
-            if [ "$stage" = stage2 ]; then esp=1; fi
+            esp=0 label=$AURA_VERSION_TAG
+            if [ "$stage" = stage2 ]; then esp=1 label=$AURA_STAGE2_VERSION_TAG; fi
             make clean
-            make -j2 ARCH=aarch64-linux-gnu- RELEASE=1 CHAINLOADING=1 ESP_STAGE2="$esp"
-            python3 tools/package_release.py --version "$AURA_VERSION_TAG" --variant "$stage" --compiler aarch64-linux-gnu-gcc
+            AURA_VERSION_TAG="$label" make -j2 ARCH=aarch64-linux-gnu- RELEASE=1 CHAINLOADING=1 ESP_STAGE2="$esp"
+            python3 tools/package_release.py --version "$label" --variant "$stage" --compiler aarch64-linux-gnu-gcc
           done
           cd dist
           sha256sum --check SHA256SUMS
+      - name: Emit Stage 1 release metadata request
+        if: ${{ (inputs.tag != '' || github.ref_type == 'tag') && (inputs.tag || github.ref_name) == format('v{0}', env.AURA_VERSION_TAG) }}
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 tools/emit_stage1_request.py \
+            --dist dist \
+            --tag "$RELEASE_TAG" \
+            --version "$AURA_VERSION_TAG" \
+            --repo "${{ github.repository }}" \
+            --output "dist/stage1-release-request-${AURA_VERSION_TAG}.json"
       - uses: actions/upload-artifact@v7
         with:
           name: aura-release

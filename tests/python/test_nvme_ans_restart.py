@@ -116,6 +116,8 @@ static rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *a, void *d, void *i,
 static void rtkit_stop(rtkit_dev_t *r) { event('S'); running = false; }
 static void rtkit_free(rtkit_dev_t *r) { event('F'); }
 static bool rtkit_idle(rtkit_dev_t *r) { return true; }
+static bool rtkit_idle_late(rtkit_dev_t *r) { return true; }
+static bool rtkit_idle_wait(rtkit_dev_t *r, u32 timeout_usec) { return true; }
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { return false; }
 static bool rtkit_can_recv(rtkit_dev_t *r) { return false; }
 static bool rtkit_no_hello(const rtkit_dev_t *r) { return no_hello; }
@@ -357,6 +359,8 @@ def test_run_actions_proxy_fallback_single_deadline(tmp_path):
     main_src = (ROOT / "src/main.c").read_text()
     fallback_src = (ROOT / "src/proxy_fallback.c").read_text()
     wdt_src = (ROOT / "src/wdt.c").read_text()
+    explain_fn = _extract_fn(main_src, "static void stage1_explain_failure(const char *file)")
+    reboot_fn = _extract_fn(main_src, "static void reboot_without_next_stage(void)")
     run_actions_fn = _extract_fn(main_src, "void run_actions(void)")
     fallback_fn = _extract_fn(fallback_src, "bool proxy_fallback(const char *why)")
     wdt_parts = ["static bool wdt_boot_armed;", "static unsigned wdt_boot_seconds;",
@@ -438,7 +442,7 @@ static int wdt_arm(unsigned seconds)
 }
 __attribute__((noreturn)) static void flush_and_reboot(void) { assert(!"reboot"); }
 static void uartproxy_run(void *x) { (void)x; longjmp(done_jmp, 1); }
-''' + "\n".join(wdt_parts) + "\n" + fallback_fn + "\n" + run_actions_fn + r'''
+''' + "\n".join(wdt_parts) + "\n" + fallback_fn + "\n" + explain_fn + "\n" + reboot_fn + "\n" + run_actions_fn + r'''
 int main(int argc, char **argv)
 {
     opt_nvme_failed = atoi(argv[1]);

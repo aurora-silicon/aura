@@ -81,6 +81,12 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
+ifeq ($(ESP_STAGE2),1)
+PACK_LOGS ?= 1
+endif
+ifeq ($(PACK_LOGS),1)
+CFG += PACK_LOGS
+endif
 ifeq ($(RELEASE),1)
 CFG += RELEASE
 endif
@@ -233,6 +239,9 @@ ifneq ($(SPTM_VIRT),1)
 STAGE1_BUILD := 1
 CFG += STAGE1
 endif
+endif
+ifneq ($(STAGE1_BUILD),1)
+CARGO_FLAGS += --features esp_log
 endif
 endif
 
@@ -388,9 +397,9 @@ OBJECTS += \
 	fdt_disable.o \
 	gxf.o gxf_asm.o \
 	isp.o \
-	j873.o \
+	bringup_t8152.o \
 	mitigations.o \
-	j813_n1.o pcie_fdt.o pcie_t6050.o \
+	pcie_t8142.o pcie_fdt.o pcie_t6050.o \
 	sep.o \
 	sio.o \
 	$(KBOOT_OBJECTS) \
@@ -398,6 +407,9 @@ OBJECTS += \
 	$(MINILZLIB_OBJECTS) $(LIBFDT_OBJECTS)
 endif
 
+ifeq ($(ESP_STAGE2),1)
+OBJECTS += sep_csr.o sep_xarm.o
+endif
 ifeq ($(SPTM_VIRT),1)
 OBJECTS += nv2.o nv2_asm.o sptm_virt.o sptm_virt_cl4.o sptm_virt_gl.o sptm_virt_s2.o sptm_virt_s2r.o sptm_virt_s2r_soc.o sptm_virt_gpu.o sptm_virt_sep.o s2r_dcp_pkt.o
 endif
@@ -458,12 +470,6 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)mkdir -p "$(dir $@)"
 	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
 
-$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
-	$(QUIET)echo "  CC FP $@"
-	$(QUIET)mkdir -p $(DEPDIR)
-	$(QUIET)mkdir -p "$(dir $@)"
-	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
-
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.
 build/sptm_virt.o: CFLAGS += -Oz
@@ -472,6 +478,47 @@ build/sptm_virt_%.o: CFLAGS += -Oz
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz
 build/kboot_%.o: BASE_CFLAGS += -Oz
+
+ifeq ($(PACK_LOGS),1)
+ifneq ($(ESP_STAGE2),1)
+$(error PACK_LOGS needs ESP_STAGE2=1)
+endif
+build/sptm_virt.i: CFLAGS += -Oz
+build/sptm_virt_%.i: CFLAGS += -Oz
+build/kboot.i: CFLAGS += -Oz
+build/kboot_%.i: CFLAGS += -Oz
+build/kboot_%.i: BASE_CFLAGS += -Oz
+# Use one dictionary for the selected C sources. The decoder and its caller
+# in utils.c must be compiled after the dictionary has been generated.
+pack_objects := $(filter-out build/utils.o,$(sort \
+    $(foreach o,$(BUILD_OBJS) $(BUILD_FP_OBJS),$(if $(wildcard $(o:build/%.o=src/%.c)),$(o)))))
+pack_inputs := $(pack_objects:.o=.i)
+pack_flags = $(if $(filter $(@:.i=.o),$(BUILD_FP_OBJS)),$(BASE_CFLAGS),$(CFLAGS))
+
+# Check the format and arguments before replacing any literals. Keep the
+# object dependency on build_cfg.h when the next build turns packing off.
+$(pack_inputs): build/%.i: src/%.c build-tag build-cfg Makefile src/../build/build_cfg.h
+	$(QUIET)mkdir -p $(@D) $(DEPDIR)
+	$(QUIET)$(CC) $(pack_flags) -Werror=format -fsyntax-only $<
+	$(QUIET)$(CC) $(pack_flags) -E -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+	$(QUIET)echo "$(@:.i=.o): src/../build/build_cfg.h" >> $(DEPDIR)/$(*F).d
+
+build/log_table.h $(pack_inputs:.i=.packed.i) &: $(pack_inputs) tools/pack_logs.py
+	$(QUIET)python3 tools/pack_logs.py build/log_table.h $(pack_inputs)
+
+build/utils.o: build/log_table.h src/log_print.h src/log_decode.h
+build/utils.o: private CFLAGS += -include src/log_print.h
+$(pack_objects): build/%.o: build/%.packed.i build/log_table.h
+	$(QUIET)$(CC) $(pack_flags) $(if $(filter 1,$(USE_CLANG)),-Qunused-arguments) \
+		-c -x cpp-output $< -o $@
+else
+$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
+	$(QUIET)echo "  CC FP $@"
+	$(QUIET)mkdir -p $(DEPDIR)
+	$(QUIET)mkdir -p "$(dir $@)"
+	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+
+endif
 
 build/%.o: src/%.c build-tag build-cfg
 	$(QUIET)echo "  CC    $@"

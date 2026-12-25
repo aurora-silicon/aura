@@ -250,7 +250,7 @@ def test_driver_without_flag_has_no_accounting():
 def window_harness(tmp_path, extra=""):
     source = (ROOT / "src/main.c").read_text()
     start = source.index("/* Stage 1 runs at most one proxy window per boot")
-    end = source.index("void run_actions(void)")
+    end = source.index("static void stage1_explain_failure(")
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>

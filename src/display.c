@@ -17,13 +17,21 @@
 #include "utils.h"
 #include "xnuboot.h"
 
+#ifndef NO_DISPLAY
+#include "dcp/atc_phy.h"
+#endif
 #include "dcp/atc_phy_t8103.h"
 #include "dcp/dptx_phy.h"
 
 #ifndef NO_DISPLAY
 
+#ifdef ESP_STAGE2
+#define DISPLAY_STATUS_DELAY         20
+#define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 500 : 100)
+#else
 #define DISPLAY_STATUS_DELAY         100
 #define DISPLAY_STATUS_RETRIES(dptx) ((dptx) ? 100 : 20)
+#endif
 
 #define COMPARE(a, b)                                                                              \
     if ((a) > (b)) {                                                                               \
@@ -97,29 +105,43 @@ static struct {
 } display_other;
 struct boot_video display_second_video;
 
-/* T8152: the internal DCP's RTKit at the hand-off, for apple,dcp-rtkit-running: -1 aura
- * never started it, 1 running, 0 quiesced after a failed start. Only the internal DCP's
- * own state, not the second display's while that one is swapped in. */
-static int display_dcp_state = -1;
+/* T8152: the RTKit of the internal DCP and of DCPEXT0 at the hand-off: -1 aura never
+ * started it, 1 running, 0 quiesced after a failed start. HDMI uses DCPEXT0 both as the
+ * second display and in place of a USB-C display that failed. */
+static int display_dcp_state = -1, display_dcpext0_state = -1;
 
-static bool display_internal_active(void)
+/* The state of the DCP that the current configuration uses. */
+static int *display_active_state(void)
 {
-    return chip_id == T8152 && !strcmp(t8152_config->dcp, "/arm-io/dcp");
+    if (chip_id != T8152)
+        return NULL;
+    if (!strcmp(t8152_config->dcp, "/arm-io/dcp"))
+        return &display_dcp_state;
+    if (!strcmp(t8152_config->dcp, "/arm-io/dcpext0"))
+        return &display_dcpext0_state;
+    return NULL;
 }
 
 int display_dcp_handoff_state(void)
 {
     return display_dcp_state;
 }
+
+int display_dcpext0_handoff_state(void)
+{
+    return display_dcpext0_state;
+}
 /* Framebuffer size display_start_dcp maps instead of /vram (the first
  * display's memory) when bringing up the second display. */
 static u64 display_fb_override_size;
+/* display_configure() runs for the second display, with the first one lit. */
+static bool display_second;
 /* "max" mode config: the largest of the sink's own modes, without the
  * boot-console preference for modes up to 1920x1200 or for ones that fit the
  * current framebuffer. */
 static bool display_mode_max;
-/* fb_dva came from iova_alloc() (a T8152 framebuffer that grew) and goes back
- * to the allocator when it is replaced. */
+/* fb_dva came from iova_alloc() (a framebuffer that did not fit at its old DVA)
+ * and goes back to the allocator when it is replaced. */
 static bool fb_dva_allocated;
 
 #define USE_DCPEXT 1
@@ -246,8 +268,11 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
         if (want && want->valid) {
             COMPARE(modes[i].width == want->width && modes[i].height == want->height,
                     best->width == want->width && best->height == want->height);
-            COMPARE(-abs((long)modes[i].fps - (long)want->fps),
-                    -abs((long)best->fps - (long)want->fps));
+            /* Without a wanted rate, the rules below choose it. */
+            if (want->fps) {
+                COMPARE(-abs((long)modes[i].fps - (long)want->fps),
+                        -abs((long)best->fps - (long)want->fps));
+            }
         } else if (!display_mode_max) {
             COMPARE(display_mode_fb_size(&modes[i]) <= fb_size,
                     display_mode_fb_size(best) <= fb_size);
@@ -323,6 +348,17 @@ static bool display_unmap_fb(uintptr_t iova, size_t size)
     if (!dart_unmap_checked(dcp->dart_disp, iova, size))
         return false;
     return dart_unmap_checked(dcp->dart_dcp, iova, size);
+}
+
+/* Whether the pages from old_size up to size are free behind a framebuffer mapping,
+ * on both DARTs. The firmware has mappings of its own there. */
+static bool display_fb_has_room(uintptr_t iova, size_t old_size, size_t size)
+{
+    for (size_t offset = old_size; offset < size; offset += SZ_16K)
+        if (dart_translate_silent(dcp->dart_disp, iova + offset) ||
+            dart_translate_silent(dcp->dart_dcp, iova + offset))
+            return false;
+    return true;
 }
 
 static uintptr_t display_map_fb(uintptr_t iova, u64 paddr, u64 size)
@@ -455,7 +491,16 @@ static void display_note_scanout(void)
 
 const char *display_scanout_dcp(void)
 {
-    return display_scanout;
+    if (display_scanout)
+        return display_scanout;
+
+    const char *alias = NULL;
+    if (display_inherited_live_rtkit_state(&alias) && alias) {
+        const display_config_t *conf = display_get_config();
+        if (conf && !strcmp(alias, conf->dcp_alias))
+            return conf->dcp;
+    }
+    return NULL;
 }
 
 /*
@@ -486,13 +531,14 @@ static bool display_t6030_hands_off(const char *what)
     return true;
 }
 
-/* Stop a DCP that did not come up, and record the internal DCP's state. */
+/* Stop a DCP that did not come up, and record its state. */
 static void display_stop_failed_dcp(void)
 {
     bool stopped = !dcp_shutdown(dcp, false);
+    int *state = display_active_state();
 
-    if (display_internal_active())
-        display_dcp_state = !stopped;
+    if (state)
+        *state = !stopped;
 }
 
 bool display_inherited_live_heap(u64 *start)
@@ -534,21 +580,23 @@ int display_start_dcp(void)
     display_is_dptx = !!disp_cfg->dptx_phy[0];
     display_external_lit = false;
 
+    int *state = display_active_state();
+
     display_afk_restart(disp_cfg->dcp);
     dcp = dcp_init(disp_cfg);
     if (!dcp) {
         /* dcp_init() leaves a DCP it booted quiesced, or running if that failed. */
-        if (display_internal_active()) {
+        if (state) {
             if (dcp_left_running())
-                display_dcp_state = 1;
+                *state = 1;
             else if (dcp_init_left_quiesced())
-                display_dcp_state = 0;
+                *state = 0;
         }
         printf("display: failed to initialize DCP\n");
         return -1;
     }
-    if (display_internal_active())
-        display_dcp_state = 1;
+    if (state)
+        *state = 1;
 
     // determine frame buffer PA and size from "/vram"
     u64 pa, size;
@@ -683,6 +731,24 @@ static int display_service_dcp(u32 usec)
     return 0;
 }
 
+/* Service the firmware until it reports a sink with modes: false if there is none after 8 s. */
+static bool display_wait_sink(void)
+{
+    int timing_cnt = 0, color_cnt = 0;
+    u64 start = get_ticks(), deadline = timeout_calculate(8000000);
+
+    do {
+        /* Not more often: a query's round trip interrupts the link training. */
+        if (display_service_dcp(100000) < 0)
+            return false;
+        if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) == 1 && timing_cnt && color_cnt) {
+            printf("display: sink after %ld ms\n", ticks_to_msecs(get_ticks() - start));
+            return true;
+        }
+    } while (get_ticks() < deadline);
+    return false;
+}
+
 int display_configure(const char *config)
 {
     dcp_timing_mode_t want;
@@ -714,7 +780,7 @@ int display_configure(const char *config)
              * the connector's 5 V was on before this stage), the firmware will not find a
              * display however long it is asked, so tell it the truth and skip the status wait.
              * A pin that cannot tell yet keeps the old report (HPD asserted) and the wait. */
-            int level = dcp_hdmi_hpd_level(dcp);
+            int level = dcp_hdmi_hpd_level(dcp, !display_second);
 
             if (dcp_dptx_hpd(dcp->dptx_ep, 0, level != 0))
                 printf("display: telling the dptx-port about HPD failed\n");
@@ -762,6 +828,12 @@ int display_configure(const char *config)
             printf("display: failed to service DCP during status wait\n");
             return 0;
         }
+        /* The M6's HDMI converter needs the firmware's help while it trains an FRL link
+         * (HDMI 2.1), and its requests do not show on the HPD line. Without them every training
+         * fails, and the modes come only after 6 s, for TMDS. */
+        if (chip_id == T8152 && display_is_dptx && dcp->dp2hdmi &&
+            !(retries % (100 / DISPLAY_STATUS_DELAY)))
+            dcp_dptx_sink_irq(dcp->dptx_ep, 0);
 #else
         if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
             mdelay(DISPLAY_STATUS_DELAY);
@@ -870,11 +942,14 @@ int display_configure(const char *config)
             return -1;
         }
 
-        if (chip_id == T8152) {
-            /* The DCP already scans out the new framebuffer at tmp_dva; a
-             * second swap after moving it back to fb_dva times out here.
-             * tmp_dva becomes the framebuffer DVA, so it is no longer
-             * temporary: the cleanup below must not unmap or free it. */
+        if (fb_dva_allocated || !display_fb_has_room(fb_dva, fb_size, size)) {
+            /* The larger framebuffer does not fit at the old DVA. On a J873g
+             * there are 19936 KiB, and 3840x2160 needs 32400. The DCP already
+             * scans out from tmp_dva, so that becomes the framebuffer DVA. It
+             * is no longer temporary: the cleanup below must not unmap or free
+             * it. A DVA from iova_alloc() does not grow past its allocation. */
+            printf("display: no room for the framebuffer at %lx, staying at %lx\n", fb_dva,
+                   tmp_dva);
             if (fb_dva_allocated)
                 iova_free(dcp->iovad_dcp, fb_dva, fb_size);
             fb_dva = tmp_dva;
@@ -977,17 +1052,21 @@ int display_configure(const char *config)
     return 1;
 }
 
-static int display_init_t8152_hdmi(void)
+static int display_init_t8152_hdmi(const display_config_t *cfg)
 {
-    printf("display: trying HDMI (dptx-phy)\n");
-    t8152_config = &display_config_j873_hdmi;
+    printf("display: trying HDMI (dptx-phy via %s)\n", cfg->dcp);
+    t8152_config = cfg;
 
-    int ret = display_configure(NULL);
+    /* The sink's largest mode, as with a USB-C monitor. The default prefers modes up to 1920x1200,
+     * and of its own a 4K TV may list only 640x480 there. */
+    int ret = display_configure("max");
+    if (ret < 0 && dcp)
+        ret = display_configure(NULL);
 
     if (ret <= 0) {
         printf("display: HDMI initialization failed\n");
-        if (dcp)
-            display_shutdown(DCP_QUIESCED);
+        if (dcp && display_shutdown(DCP_QUIESCED) < 0)
+            return -1;
         dcp = NULL;
         iboot = NULL;
         t8152_config = &display_config_m1;
@@ -1014,12 +1093,6 @@ static void display_swap_state(void)
     SWAP(t8152_config, display_other.cfg);
     SWAP(cur_boot_args.video, display_other.video);
 #undef SWAP
-}
-
-/* Whether aura ever started DCPEXT0 for the second display, successfully or not. */
-bool display_second_attempted(void)
-{
-    return display_other.cfg;
 }
 
 /*
@@ -1094,11 +1167,27 @@ char *display_afk_var(void)
     return display_afk_line;
 }
 
+/* Second display (HDMI on DCPEXT0 alongside USB-C on DCP) applies to external-display
+ * T8152 systems whose ADT exposes the DCPEXT0 + DP-to-HDMI converter route. */
+static bool display_t8152_has_second_route(void)
+{
+    const display_config_t *cfg = &display_config_j873_hdmi_ext;
+    if (chip_id != T8152 || !adt)
+        return false;
+    int disp = adt_path_offset(adt, "/arm-io/disp0");
+    int phy = adt_path_offset(adt, cfg->dptx_phy);
+    return disp >= 0 && adt_getprop(adt, disp, "external", NULL) &&
+           adt_path_offset(adt, cfg->dcp) >= 0 && adt_path_offset(adt, cfg->dcp_dart) >= 0 &&
+           adt_path_offset(adt, cfg->disp_dart) >= 0 &&
+           adt_path_offset(adt, cfg->dp2hdmi_gpio) >= 0 && phy >= 0 &&
+           adt_is_compatible(adt, phy, "dptx-phy,t8152");
+}
+
 /* Configure the second display: bring it up on first use with its own
  * framebuffer, or modeset it later (the loader calls this by symbol). */
 int display_configure_second(const char *config)
 {
-    if (chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP")) {
+    if (!display_t8152_has_second_route()) {
         printf("display: no second display on this machine\n");
         return -1;
     }
@@ -1121,7 +1210,9 @@ int display_configure_second(const char *config)
         display_fb_override_size = size;
     }
     display_swap_state();
+    display_second = true;
     int ret = display_configure(config);
+    display_second = false;
     display_fb_override_size = 0;
     if (ret > 0) {
         display_second_video = cur_boot_args.video;
@@ -1144,6 +1235,11 @@ int display_configure_second(const char *config)
     return ret;
 }
 
+#ifdef STAGE1
+/* No next stage started, so this one has to show why (display_init_last_stage()). */
+static bool display_last_stage;
+#endif
+
 static int display_init_t8152(void)
 {
     /* A real firmware framebuffer already has a working transport. Adopt it
@@ -1160,12 +1256,22 @@ static int display_init_t8152(void)
     return 0;
 #endif
 
-    /* This read-only probe checks J873g's ADT, ACE3 connection, lane mode and
-     * routing before any PHY writes. Other ports and USB4 docks stay untouched. */
-    dptx_phy_t *phy = dptx_phy_init("/arm-io/atc-phy3", 0);
+#ifdef STAGE1
+    /* The ESP stage brings the displays up. Of those lit here it could adopt only the first, so a
+     * second one would get no boot menu, and it would not know that DCPEXT0 runs. */
+    if (!display_last_stage) {
+        printf("display: left to the next stage\n");
+        return 0;
+    }
+#endif
+
+    /* Probe J873g's rear USB-C ports (ATC3, ATC1, ATC0) before any PHY writes.
+     * USB4/Thunderbolt docks stay untouched. */
+    const char *usbc_port = atc_phy_find_port();
+    dptx_phy_t *phy = usbc_port ? dptx_phy_init(usbc_port, 0) : NULL;
     if (!phy) {
         printf("display: No supported USB-C display connected\n");
-        return display_init_t8152_hdmi();
+        return display_init_t8152_hdmi(&display_config_j873_hdmi);
     }
 
     if (display_start_dcp() < 0) {
@@ -1185,36 +1291,29 @@ static int display_init_t8152(void)
     if (dcp_connect_dptx(dcp) || dcp_dptx_hpd(dcp->dptx_ep, 0, true))
         goto fail;
 
-    /* Service firmware continuously while the qualified direct-DP route
-     * trains. Host round trips and idle delays interrupt this exchange. */
-    if (display_service_dcp(8000000) < 0)
-        goto fail;
-    int timing_cnt = 0, color_cnt = 0;
-    if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) != 1 || !timing_cnt || !color_cnt)
-        goto fail;
-    if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
+    /* Service firmware continuously while the USB-C DP route trains. Idle delays
+     * interrupt this exchange. */
+    if (!display_wait_sink() || dcp_ib_set_power(iboot, true) < 0 || !display_wait_sink())
         goto fail;
 
-    /* Start with the mode qualified for this route. Subsequent modesets use
-     * the common display path and retain the normal framebuffer console. */
-    if (display_configure("1280x720@60") > 0) {
-        printf("display: trying HDMI as second display (DCPEXT0)\n");
-        if (display_configure_second("max") <= 0)
-            printf("display: no second display\n");
+    /* One display is enough for the boot menu: the OS lights HDMI beside it. A TV in standby
+     * would keep this one waiting for 6.5 s. display2= still asks for both. */
+    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0)
         return 1;
-    }
 
 fail:
-    printf("display: USB-C initialization failed\n");
+    printf("display: USB-C initialization failed, trying HDMI\n");
     if (dcp->dptx_ep)
         dcp_dptx_disconnect(dcp->dptx_ep, 0);
-    /* Stop a failed route, but leave successful scanout running when the
-     * normal next-stage shutdown quiesces DCP. */
+    /* Stop the failed USB-C route on /arm-io/dcp before releasing the PHY and
+     * falling back to built-in HDMI on /arm-io/dcpext0. If any endpoint stays
+     * live, retain dcp and phy so display_live_endpoints() still reports it. */
+    if (display_shutdown(DCP_QUIESCED) < 0)
+        return -1;
     dcp->phy = NULL;
-    display_shutdown(DCP_QUIESCED);
     dptx_phy_shutdown(phy);
     dcp = NULL;
-    return -1;
+    return display_init_t8152_hdmi(&display_config_j873_hdmi_ext);
 }
 
 /*
@@ -1400,23 +1499,31 @@ int display_init(void)
     }
 }
 
+#ifdef STAGE1
+/* T8152: the display bring-up that display_init() leaves to the next stage, when none started. */
+int display_init_last_stage(void)
+{
+    display_last_stage = true;
+    return display_init();
+}
+#endif
+
 /*
- * Hand one T8152 display controller over as iBoot would: display powered off, AFK endpoints
- * stopped, RTKit running. The next owner, an aura stage or Linux, starts its own session on the
- * running core. A session handed on live fails there: the firmware asks the new owner for a
- * buffer it never mapped and crashes before any endpoint can be stopped (aura#419). A stage
- * that only adopted the display has nothing to hand over here (iboot is NULL); the stage that
- * started the session ran this at its own boundary.
+ * Hand one T8152 display controller over with its AFK endpoints stopped and RTKit running, while
+ * leaving the display pipe lit so U-Boot and GRUB keep showing the framebuffer. The next owner,
+ * an aura stage or Linux, starts its own session on the running core; Linux powers the pipe off
+ * before attaching its scanout DART (aurora-silicon/linux#6685). A session handed on with live
+ * endpoints fails there: the firmware asks the new owner for a buffer it never mapped and crashes
+ * before any endpoint can be stopped (aura#419). A stage that only adopted the display has
+ * nothing to hand over here (iboot is NULL); the stage that started the session ran this at its
+ * own boundary.
  */
 static int display_handoff_one_t8152(const char *what)
 {
     if (!iboot)
         return 0;
-    /* The next owner starts a new iBoot session, which drops the surface: a pipe still
-     * running then fetches from a null base and the DCP takes an NMI. Power it off first. */
-    if (dcp_ib_set_power(iboot, false) < 0)
-        printf("display: failed to power off the %s display for the hand-off\n", what);
-    /* An endpoint that does not stop stays registered and is reported as live. */
+    /* Keep the display lit across U-Boot/GRUB while stopping the iBoot and AFK endpoints.
+     * An endpoint that does not stop stays registered and is reported as live. */
     dcp_ib_shutdown(iboot);
     iboot = NULL;
     printf("display: stopping the %s DCP's endpoints, RTKit stays on\n", what);
@@ -1585,6 +1692,8 @@ int display_shutdown(dcp_shutdown_mode mode)
 {
     if (chip_id == T8152 && mode == DCP_HANDOFF)
         return display_handoff_t8152();
+    if (chip_id == T8152 && mode == DCP_QUIESCED)
+        return display_handoff_one_t8152("failed");
 
     /* Linux owns the live J700/J713 controllers, and T8152's outside DCP_HANDOFF. Keep the
      * inherited ASC session and scanout intact at both the Stage 1 and Linux boundaries. */
@@ -1680,9 +1789,9 @@ int display_configure_second(const char *config)
     return 0;
 }
 
-bool display_second_attempted(void)
+int display_dcpext0_handoff_state(void)
 {
-    return false;
+    return -1;
 }
 
 int display_dcp_handoff_state(void)

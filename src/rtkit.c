@@ -127,6 +127,8 @@ struct rtkit_dev {
     bool iop_wait_silent;
     /* An IOP power report came during the current boot attempt. */
     bool iop_power_reported;
+    /* The last IOP power state asked was sent, and the wait for its acknowledgement timed out. */
+    bool iop_power_late;
     /* Messages read from the mailbox, of any kind. */
     u32 rx_count;
     /* Started warm: the firmware keeps the buffers an earlier owner gave it. */
@@ -240,9 +242,15 @@ out_free_rtk:
 
 void rtkit_free(rtkit_dev_t *rtk)
 {
+    if (!rtk)
+        return;
+
     /* A buffer the IOMMU may still reach is kept, and so is its owner. */
-    if (!rtkit_free_buffer(rtk, &rtk->syslog_bfr) || !rtkit_free_buffer(rtk, &rtk->crashlog_bfr) ||
-        !rtkit_free_buffer(rtk, &rtk->ioreport_bfr) || !rtkit_free_buffer(rtk, &rtk->oslog_bfr))
+    bool ok = rtkit_free_buffer(rtk, &rtk->syslog_bfr);
+    ok &= rtkit_free_buffer(rtk, &rtk->crashlog_bfr);
+    ok &= rtkit_free_buffer(rtk, &rtk->ioreport_bfr);
+    ok &= rtkit_free_buffer(rtk, &rtk->oslog_bfr);
+    if (!ok)
         return;
     free(rtk->name);
     free(rtk);
@@ -267,7 +275,10 @@ bool rtkit_has_owned_buffers(const rtkit_dev_t *rtk)
 
 bool rtkit_map(rtkit_dev_t *rtk, void *phys, size_t sz, u64 *dva)
 {
-    sz = ALIGN_UP(sz, 16384);
+    if (!sz || sz > (size_t)-1 - (SZ_16K - 1))
+        return false;
+
+    sz = ALIGN_UP(sz, SZ_16K);
 
     if (rtk->sart) {
         if (!sart_add_allowed_region(rtk->sart, phys, sz)) {
@@ -313,7 +324,8 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
         return true;
     } else if (rtk->dart) {
         dva &= ~rtk->dva_base;
-        if (!dart_unmap_checked(rtk->dart, dva & rtkit_iova_mask(rtk), sz))
+        /* The address as rtkit_map() mapped it: a flush needs all of it. */
+        if (!dart_unmap_checked(rtk->dart, dva, sz))
             return false;
         iova_free(rtk->dart_iovad, dva, sz);
         return true;
@@ -376,8 +388,13 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
     size_t sz = n_4kpages << 12;
     u64 addr = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg->msg);
 
-    if (rtk->phys_window_size && (bfr->bfr || !sz))
-        return false;
+    if (bfr->bfr || !sz) {
+        if (rtk->phys_window_size)
+            return false;
+        rtkit_printf("ignoring %s buffer request (ep 0x%x, size 0x%zx)\n",
+                     bfr->bfr ? "duplicate" : "zero-size", msg->ep, sz);
+        return true;
+    }
 
     if (rtk->sram) {
         if (!addr || (rtk->phys_window_size &&
@@ -422,6 +439,7 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
 
     if (!asc_send(rtk->asc, &reply)) {
         rtkit_printf("unable to send buffer reply\n");
+        rtkit_free_buffer(rtk, bfr);
         return false;
     }
 
@@ -851,7 +869,7 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     max_ver = FIELD_GET(MGMT_MSG_HELLO_MAXVER, msg.msg0);
     want_ver = min(RTKIT_MAX_VERSION, max_ver);
 
-    if (min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION) {
+    if (min_ver > max_ver || min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION) {
         rtkit_printf("supported versions [%d,%d] must overlap versions [%d,%d]\n",
                      RTKIT_MIN_VERSION, RTKIT_MAX_VERSION, min_ver, max_ver);
         return false;
@@ -877,7 +895,12 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     bool has_syslog = false;
     bool has_oslog = false;
     bool got_epmap = false;
+    unsigned int epmap_msgs = 0;
     while (!got_epmap) {
+        if (++epmap_msgs > ARRAY_SIZE(rtk->epmap)) {
+            rtkit_printf("too many endpoint map messages without DONE\n");
+            return false;
+        }
         if (!asc_recv_timeout(rtk->asc, &msg, USEC_PER_SEC)) {
             rtkit_printf("couldn't receive message while waiting for endpoint map\n");
             return false;
@@ -1206,11 +1229,41 @@ static bool rtkit_quiesce_ap_power(rtkit_dev_t *rtk, enum rtkit_power_state stat
     return true;
 }
 
+/* Wait for the IOP to acknowledge a power state already asked of it (0: the default wait). */
+static bool rtkit_wait_iop_power(rtkit_dev_t *rtk, enum rtkit_power_state target, u32 timeout_usec)
+{
+    if (!timeout_usec)
+        timeout_usec = rtk->timeout_usec ? rtk->timeout_usec : RTKIT_IOP_POWER_TIMEOUT;
+    u64 timeout = timeout_calculate(timeout_usec);
+    rtk->iop_power_late = false;
+    while (rtk->iop_power != target) {
+        if (timeout_expired(timeout)) {
+            rtkit_printf("IOP power transition timed out\n");
+            rtk->iop_power_late = true;
+            return false;
+        }
+        struct rtkit_message rtk_msg;
+        int ret = rtkit_recv(rtk, &rtk_msg);
+
+        if (ret > 0) {
+            rtkit_printf("unexpected message to non-system endpoint 0x%02x during shutdown: %lx\n",
+                         rtk_msg.ep, rtk_msg.msg);
+            continue;
+        } else if (ret < 0) {
+            rtkit_printf("IOP died during shutdown\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap,
-                                     enum rtkit_power_state target)
+                                     enum rtkit_power_state target, u32 timeout_usec)
 {
     struct asc_message msg;
 
+    rtk->iop_power_late = false;
     if (rtk->crashed)
         return false;
 
@@ -1230,39 +1283,22 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
      * about 0.55 s on the M2 and leaves the whole handshake as close as 0.77 s to a one second
      * limit. Allow it the same five seconds as an NVMe normal shutdown.
      */
-    u64 timeout =
-        timeout_calculate(rtk->timeout_usec ? rtk->timeout_usec : RTKIT_IOP_POWER_TIMEOUT);
-    while (rtk->iop_power != target) {
-        if (timeout_expired(timeout)) {
-            rtkit_printf("IOP power transition timed out\n");
-            return false;
-        }
-        struct rtkit_message rtk_msg;
-        int ret = rtkit_recv(rtk, &rtk_msg);
+    return rtkit_wait_iop_power(rtk, target, timeout_usec);
+}
 
-        if (ret > 0) {
-            rtkit_printf("unexpected message to non-system endpoint 0x%02x during shutdown: %lx\n",
-                         rtk_msg.ep, rtk_msg.msg);
-            continue;
-        } else if (ret < 0) {
-            rtkit_printf("IOP died during shutdown\n");
-            return false;
-        }
-    }
-
-    return true;
+bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, timeout_usec);
 }
 
 bool rtkit_quiesce(rtkit_dev_t *rtk)
 {
-    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED);
+    return rtkit_quiesce_timed(rtk, 0);
 }
 
-/* As macOS before a sleep: AP and IOP power IDLE, then the CPU stopped in its idle loop. */
-bool rtkit_idle(rtkit_dev_t *rtk)
+/* An IDLE the IOP acknowledged: the CPU stopped in its idle loop. */
+static bool rtkit_idle_stop(rtkit_dev_t *rtk)
 {
-    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_IDLE, RTKIT_POWER_IDLE))
-        return false;
     /* macOS turns the receive side off once the IOP acknowledged (T6050 cp9d). */
     asc_i2a_enable(rtk->asc, false);
 
@@ -1276,9 +1312,46 @@ bool rtkit_idle(rtkit_dev_t *rtk)
     return true;
 }
 
+/*
+ * As macOS before a sleep: AP and IOP power IDLE, then the CPU stopped in its idle loop. The IOP's
+ * acknowledgement is waited for timeout_usec (0: the default five seconds).
+ */
+bool rtkit_idle_timed(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_IDLE, RTKIT_POWER_IDLE, timeout_usec))
+        return false;
+    return rtkit_idle_stop(rtk);
+}
+
+bool rtkit_idle(rtkit_dev_t *rtk)
+{
+    return rtkit_idle_timed(rtk, 0);
+}
+
+/*
+ * Whether rtkit_idle_timed() sent IDLE and only the wait for its acknowledgement ran out. False
+ * when IDLE was never sent (the AP transition failed, or the mailbox refused it), the IOP crashed
+ * or died, or IDLE was acknowledged and the CPU then didn't stop.
+ */
+bool rtkit_idle_late(rtkit_dev_t *rtk)
+{
+    return !rtk->crashed && rtk->iop_power_late;
+}
+
+/*
+ * After rtkit_idle_late(): wait up to timeout_usec more for the IDLE already asked, without asking
+ * again, then stop the CPU as an acknowledged idle does. Any other failed idle isn't waited for.
+ */
+bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    if (!rtkit_idle_late(rtk) || !rtkit_wait_iop_power(rtk, RTKIT_POWER_IDLE, timeout_usec))
+        return false;
+    return rtkit_idle_stop(rtk);
+}
+
 bool rtkit_sleep(rtkit_dev_t *rtk)
 {
-    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_SLEEP))
+    if (!rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_SLEEP, 0))
         return false;
 
     asc_cpu_stop(rtk->asc);

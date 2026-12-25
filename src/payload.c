@@ -23,6 +23,9 @@
 
 #ifndef STAGE1
 #include "boot_storage.h"
+#ifdef ESP_STAGE2
+#include "bringup_t8152.h"
+#endif
 #include "cpufreq.h"
 #include "kboot.h"
 #include "mitigations.h"
@@ -71,6 +74,10 @@ static char expect_compatible[256];
 static struct kernel_header *kernel = NULL;
 static void *fdt = NULL;
 static int fdt_rank;
+static enum secboot_verdict fdt_verdict = SECBOOT_MEASURED;
+static enum secboot_verdict kernel_verdict = SECBOOT_MEASURED;
+static enum secboot_verdict stream_verdict = SECBOOT_MEASURED;
+static unsigned int decompress_depth = 0;
 static char *boot_spec = NULL;
 #endif
 static char *chainload_spec = NULL;
@@ -103,14 +110,28 @@ static size_t payload_record(const u8 *p, const u8 *tag, size_t tag_len)
 }
 
 #ifndef STAGE1
-static void finalize_uncompression(void *dest, size_t dest_len)
+static enum secboot_verdict payload_source_verdict(const void *p, size_t len)
+{
+    if (decompress_depth)
+        return stream_verdict;
+    return secboot_payload_verdict(p, len);
+}
+
+static void finalize_uncompression(void *dest, size_t dest_len, enum secboot_verdict verdict)
 {
     // Actually reserve the space. malloc is safe after this, but...
     assert(dest == heapblock_alloc_aligned(dest_len, KERNEL_ALIGN));
 
+    enum secboot_verdict prev_verdict = stream_verdict;
+    stream_verdict = verdict;
+    decompress_depth++;
+
     void *end = ((u8 *)dest) + dest_len;
     void *next = load_one_payload(dest, dest_len);
     assert(!next || next >= dest);
+
+    decompress_depth--;
+    stream_verdict = prev_verdict;
 
     // If the payload needs padding, we need to reserve more, so it better have not used
     // malloc either.
@@ -120,8 +141,19 @@ static void finalize_uncompression(void *dest, size_t dest_len)
     }
 }
 
+/* True when scanning an unbounded inline stream (avail == 0) or when avail >= need bytes. */
+static bool payload_has_bytes(size_t avail, size_t need)
+{
+    return !avail || avail >= need;
+}
+
 static void *decompress_gz(void *p, size_t size)
 {
+    if (size > UINT32_MAX) {
+        printf("Compressed payload too large (0x%lx bytes)\n", (unsigned long)size);
+        return NULL;
+    }
+
     unsigned int source_len = size, dest_len = 1 << 30; // 1 GiB should be enough hopefully
 
     // Start at the end of the heap area, no allocation yet. The following code must not use
@@ -138,13 +170,18 @@ static void *decompress_gz(void *p, size_t size)
 
     printf("%d bytes uncompressed to %d bytes\n", source_len, dest_len);
 
-    finalize_uncompression(dest, dest_len);
+    finalize_uncompression(dest, dest_len, payload_source_verdict(p, source_len));
 
     return ((u8 *)p) + source_len;
 }
 
 static void *decompress_xz(void *p, size_t size)
 {
+    if (size > UINT32_MAX) {
+        printf("Compressed payload too large (0x%lx bytes)\n", (unsigned long)size);
+        return NULL;
+    }
+
     uint32_t source_len = size, dest_len = 1 << 30; // 1 GiB should be enough hopefully
 
     // Start at the end of the heap area, no allocation yet. The following code must not use
@@ -161,7 +198,7 @@ static void *decompress_xz(void *p, size_t size)
 
     printf("%d bytes uncompressed to %d bytes\n", source_len, dest_len);
 
-    finalize_uncompression(dest, dest_len);
+    finalize_uncompression(dest, dest_len, payload_source_verdict(p, source_len));
 
     return ((u8 *)p) + source_len;
 }
@@ -180,7 +217,8 @@ static void *load_fdt(void *p, size_t size)
      * gives the tree's size, the header must agree with it too. An inline tree that fails ends
      * the scan: nothing says where whatever follows it starts.
      */
-    if (fdt_check_header(p) || (size && size != fdt_totalsize(p))) {
+    if ((size && size < sizeof(struct fdt_header)) || fdt_check_header(p) ||
+        (size && size != fdt_totalsize(p))) {
         printf("Ignoring an invalid devicetree at %p\n", p);
         if (!size)
             payload_scan_stopped();
@@ -199,6 +237,7 @@ static void *load_fdt(void *p, size_t size)
             printf("Found a devicetree for %s at %p\n", expect_compatible, p);
             fdt = p;
             fdt_rank = rank;
+            fdt_verdict = payload_source_verdict(p, fdt_totalsize(p));
         }
     }
     return ((u8 *)p) + fdt_totalsize(p);
@@ -212,6 +251,9 @@ static void *load_cpio(void *p, size_t size)
         return NULL;
     }
 
+#ifdef ESP_STAGE2
+    secboot_measure("initramfs", p, size, payload_source_verdict(p, size));
+#endif
     kboot_set_initrd(p, size);
     return ((u8 *)p) + size;
 }
@@ -220,10 +262,25 @@ static size_t kernel_payload_size;
 
 static void *load_kernel(void *p, size_t size)
 {
-    kernel = p;
-    kernel_payload_size = size ? size : kernel->image_size;
+    struct kernel_header *hdr = p;
 
-    assert(size <= kernel->image_size);
+    if (size && size < sizeof(*hdr)) {
+        printf("Ignoring a truncated kernel at %p (size=0x%lx)\n", p, (unsigned long)size);
+        return NULL;
+    }
+
+    if (hdr->image_size < sizeof(*hdr) || (size && size > hdr->image_size) ||
+        hdr->image_size > (u64)(UINTPTR_MAX - (uintptr_t)p)) {
+        printf("Ignoring an invalid kernel at %p (size=0x%lx, image_size=0x%lx)\n", p,
+               (unsigned long)size, (unsigned long)hdr->image_size);
+        if (!size)
+            payload_scan_stopped();
+        return NULL;
+    }
+
+    kernel = hdr;
+    kernel_payload_size = size ? size : kernel->image_size;
+    kernel_verdict = payload_source_verdict(p, kernel_payload_size);
 
     // If this is an in-line kernel, it's probably not aligned, so we need to make a copy
     if (((u64)kernel) & (KERNEL_ALIGN - 1)) {
@@ -301,6 +358,7 @@ static const char *const config_names[] = {
 };
 
 /* The start of a line of a variable m1n1 knows */
+#ifdef STAGE1
 static bool config_line(const char *s)
 {
     for (size_t i = 0; i < ARRAY_SIZE(config_names); i++)
@@ -332,6 +390,50 @@ static bool check_var(u8 **p)
     char *end = memchr(val, '\n', strnlen(val, MAX_VAR_SIZE + 1));
     if (!end)
         return config_unreadable(*p);
+#else
+static bool config_line(const char *s, size_t max_len)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(config_names); i++) {
+        size_t len = strlen(config_names[i]);
+        if ((!max_len || max_len >= len) && !strncmp(s, config_names[i], len))
+            return true;
+    }
+    return false;
+}
+
+/* check_var() cannot read this line: lost if it is one of m1n1's */
+static bool config_unreadable(u8 *p, size_t size)
+{
+    if (config_line((char *)p, size))
+        config_lost = true;
+    return false;
+}
+
+static bool check_var(u8 **p, size_t size)
+{
+    size_t name_lim = MAX_VAR_NAME + 1;
+    if (size && size < name_lim)
+        name_lim = size;
+    char *val = memchr(*p, '=', strnlen((char *)*p, name_lim));
+    if (!val)
+        return config_unreadable(*p, size);
+    /* A line without '=' took the lines after it into this name */
+    for (char *nl = memchr(*p, '\n', val - (char *)*p); nl; nl = memchr(nl + 1, '\n', val - nl - 1))
+        if (config_line(nl + 1, size ? size - (size_t)((nl + 1) - (char *)*p) : 0))
+            config_lost = true;
+
+    val++;
+
+    size_t val_lim = MAX_VAR_SIZE + 1;
+    if (size) {
+        size_t rem = size - (size_t)(val - (char *)*p);
+        if (rem < val_lim)
+            val_lim = rem;
+    }
+    char *end = memchr(val, '\n', strnlen(val, val_lim));
+    if (!end)
+        return config_unreadable(*p, size);
+#endif
 
     *end = 0;
     printf("Found variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
@@ -399,6 +501,10 @@ static bool check_var(u8 **p)
     return true;
 }
 
+#ifndef STAGE1
+static void *load_sized_payload(u8 *p, size_t size);
+#endif
+
 static void *load_one_payload(void *start, size_t size)
 {
     u8 *p = start;
@@ -411,52 +517,64 @@ static void *load_one_payload(void *start, size_t size)
         return NULL;
 
 #ifndef STAGE1
-    if (!memcmp(p, gz_magic, sizeof gz_magic)) {
+    if (payload_has_bytes(size, sizeof gz_magic) && !memcmp(p, gz_magic, sizeof gz_magic)) {
         printf("Found a gzip compressed payload at %p\n", p);
         return decompress_gz(p, size);
-    } else if (!memcmp(p, xz_magic, sizeof xz_magic)) {
+    } else if (payload_has_bytes(size, sizeof xz_magic) && !memcmp(p, xz_magic, sizeof xz_magic)) {
         printf("Found an XZ compressed payload at %p\n", p);
         return decompress_xz(p, size);
-    } else if (!memcmp(p, fdt_magic, sizeof fdt_magic)) {
+    } else if (payload_has_bytes(size, sizeof fdt_magic) &&
+               !memcmp(p, fdt_magic, sizeof fdt_magic)) {
         return load_fdt(p, size);
-    } else if (!memcmp(p, cpio_magic, sizeof cpio_magic)) {
+    } else if (payload_has_bytes(size, sizeof cpio_magic) &&
+               !memcmp(p, cpio_magic, sizeof cpio_magic)) {
         printf("Found a cpio initramfs at %p\n", p);
         return load_cpio(p, size);
-    } else if (!memcmp(p + 0x38, kernel_magic, sizeof kernel_magic)) {
+    } else if (payload_has_bytes(size, sizeof(struct kernel_header)) &&
+               !memcmp(p + 0x38, kernel_magic, sizeof kernel_magic)) {
         printf("Found a kernel at %p\n", p);
         return load_kernel(p, size);
+    } else if (size) {
+        return load_sized_payload(p, size);
     } else
 #endif
         if ((hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
-        u32 size;
-        memcpy(&size, p + hdr, 4);
+        u32 sig_size;
+        memcpy(&sig_size, p + hdr, 4);
+#ifndef STAGE1
+        if (sig_size < hdr + 4) {
+            printf("Invalid signature record size 0x%x at %p\n", sig_size, p);
+            payload_scan_stopped();
+            return NULL;
+        }
+#endif
 
-        printf("Found a signature at %p, skipping 0x%x bytes\n", p, size);
+        printf("Found a signature at %p, skipping 0x%x bytes\n", p, sig_size);
         /*
          * An image trailer (secboot.c) ends the signed image. A Stage 1 older than the trailer
          * leaves it in place and appends its lines (ESP, NVMe hand-over, trial) after the footer:
          * an ESP Stage 2 goes on with those. Stage 1 keeps stopping there.
          */
-        if (!memcmp(p + size + 8, "AURSIGT1", 8)) {
+        if (!memcmp(p + sig_size + 8, "AURSIGT1", 8)) {
 #ifdef ESP_STAGE2
             /*
              * aurora-secboot looks for this text before it signs a Stage 2 that a Stage 1 older
              * than the trailer loads: keep it word for word.
              */
             printf("Found an image trailer, reading the loader lines after it\n");
-            return p + size + 16;
+            return p + sig_size + 16;
 #else
             return NULL;
 #endif
         }
-        return p + size;
+        return p + sig_size;
     } else if ((hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
 #ifndef STAGE1
-        u32 size;
-        memcpy(&size, p + hdr, 4);
-        printf("Found an initramfs payload at %p, 0x%x bytes\n", p, size);
+        u32 initrd_size;
+        memcpy(&initrd_size, p + hdr, 4);
+        printf("Found an initramfs payload at %p, 0x%x bytes\n", p, initrd_size);
         p += hdr + 4;
-        return load_cpio(p, size);
+        return load_cpio(p, initrd_size);
 #else
         printf("Stage 1: ignoring initramfs payload at %p\n", p);
         payload_scan_stopped();
@@ -472,7 +590,11 @@ static void *load_one_payload(void *start, size_t size)
         /* Before check_var(): an end whose bytes also read as a line is still the end */
         printf("No more payloads at %p\n", p);
         return NULL;
+#ifdef STAGE1
     } else if (check_var(&p)) {
+#else
+    } else if (check_var(&p, 0)) {
+#endif
         return p;
     } else {
         payload_scan_stopped();
@@ -480,6 +602,72 @@ static void *load_one_payload(void *start, size_t size)
         return NULL;
     }
 }
+
+#ifndef STAGE1
+static void *load_sized_payload(u8 *p, size_t size)
+{
+    size_t hdr;
+
+    if (size >= PAYLOAD_PREFIX_LEN + sizeof sig_magic + 4 &&
+        (hdr = payload_record(p, sig_magic, sizeof sig_magic))) {
+        u32 sig_size;
+        memcpy(&sig_size, p + hdr, 4);
+        if (sig_size < hdr + 4 || sig_size > size) {
+            printf("Invalid signature record size 0x%x at %p\n", sig_size, p);
+            payload_scan_stopped();
+            return NULL;
+        }
+        printf("Found a signature at %p, skipping 0x%x bytes\n", p, sig_size);
+        if (size - sig_size >= 16 && !memcmp(p + sig_size + 8, "AURSIGT1", 8)) {
+#ifdef ESP_STAGE2
+            printf("Found an image trailer, reading the loader lines after it\n");
+            return p + sig_size + 16;
+#else
+            return NULL;
+#endif
+        }
+        return p + sig_size;
+    } else if (size >= PAYLOAD_PREFIX_LEN + sizeof initramfs_magic + 4 &&
+               (hdr = payload_record(p, initramfs_magic, sizeof initramfs_magic))) {
+        u32 initrd_size;
+        memcpy(&initrd_size, p + hdr, 4);
+        if (initrd_size > size - (hdr + 4)) {
+            printf("Ignoring truncated initramfs payload at %p (0x%x > 0x%lx)\n", p, initrd_size,
+                   (unsigned long)(size - (hdr + 4)));
+            return NULL;
+        }
+        printf("Found an initramfs payload at %p, 0x%x bytes\n", p, initrd_size);
+        p += hdr + 4;
+        return load_cpio(p, initrd_size);
+    } else if (size >= PAYLOAD_PREFIX_LEN + sizeof custom_logo_magic &&
+               (hdr = payload_record(p, custom_logo_magic, sizeof custom_logo_magic))) {
+        if (size < hdr + CUSTOM_LOGO_SIZE) {
+            printf("Ignoring truncated custom logo payload at %p\n", p);
+            return NULL;
+        }
+        printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
+               hdr + CUSTOM_LOGO_SIZE);
+        return p + hdr + CUSTOM_LOGO_SIZE;
+    } else if ((size >= sizeof empty && !memcmp(p, empty, sizeof empty)) ||
+               (size >= 0x05 + sizeof img4_magic &&
+                !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) || // SEPFW after aura
+               (size >= sizeof prelink_info_magic &&
+                !memcmp(p, prelink_info_magic, sizeof prelink_info_magic))) {
+        /* Before check_var(): an end whose bytes also read as a line is still the end */
+        printf("No more payloads at %p\n", p);
+        return NULL;
+    } else if (check_var(&p, size)) {
+        return p;
+    } else {
+        payload_scan_stopped();
+        if (size >= 4)
+            printf("Unknown payload at %p (magic: %02x%02x%02x%02x)\n", p, p[0], p[1], p[2], p[3]);
+        else
+            printf("Unknown payload at %p (%lu bytes)\n", p, (unsigned long)size);
+        return NULL;
+    }
+}
+#endif
 
 /* The scan ends at data it cannot step over, an unknown payload or an invalid inline devicetree */
 static void payload_scan_stopped(void)
@@ -546,6 +734,22 @@ bool payload_logo(void **custom_128, void **custom_256)
 
     return false;
 }
+
+#ifdef ESP_STAGE2
+const char *payload_esp(void)
+{
+    /* LEGACY-ASAHI(2027-02-28): kboot_set_chosen() reads both names as one property. */
+    static const char *const lines[] = {"chosen.aurora,efi-system-partition=",
+                                        "chosen.asahi,efi-system-partition="};
+
+    /* As there, the last line counts. */
+    for (size_t i = chosen_cnt; i-- > 0;)
+        for (size_t j = 0; j < ARRAY_SIZE(lines); j++)
+            if (!strncmp(chosen[i], lines[j], strlen(lines[j])))
+                return chosen[i] + strlen(lines[j]);
+    return NULL;
+}
+#endif
 
 int payload_run(void)
 {
@@ -691,10 +895,14 @@ int payload_run(void)
             printf("SMP: refusing payload handoff with missing CPUs\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("after_smp_start_secondaries");
         if (mitigations_perform()) {
             printf("Mitigations: refusing payload handoff with incomplete CPU initialization\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("after_mitigations");
         if (enable_tso) {
             kboot_delete_chosen("apple,tso");
             do_enable_tso();
@@ -723,8 +931,8 @@ int payload_run(void)
         if (config_lost)
             kboot_set_config_lost();
         if (!boot_spec) {
-            secboot_measure("dtb", fdt, fdt_totalsize(fdt), SECBOOT_MEASURED);
-            secboot_measure("kernel", kernel, kernel_payload_size, SECBOOT_MEASURED);
+            secboot_measure("dtb", fdt, fdt_totalsize(fdt), fdt_verdict);
+            secboot_measure("kernel", kernel, kernel_payload_size, kernel_verdict);
         }
 #ifdef SPTM_VIRT
         /*
@@ -739,10 +947,21 @@ int payload_run(void)
          * their endpoints stopped and RTKit running, before the device tree reports them. */
         if (chip_id == T8152 && display_shutdown(DCP_HANDOFF) < 0)
             printf("display: a DCP endpoint did not stop; Linux is told which\n");
+#if defined(ESP_STAGE2) && !defined(NO_DISPLAY)
+        /*
+         * The display search woke T8152's USB-C port controllers, and a reset takes them 0.3 s:
+         * let that run while kboot_prepare_dt() waits for the SEP. With boot= the SEP is ready by
+         * then (sep_csr_stage2_start()).
+         */
+        if (chip_id == T8152 && !boot_spec)
+            t8152_usb_reset_early(fdt);
+#endif
         if (kboot_prepare_dt(fdt)) {
             printf("Failed to prepare FDT!\n");
             goto boot_failed;
         }
+        if (nvme_keep_running_for_linux)
+            boot_storage_log_checkpoint("before_kernel_jump");
 
         if (kboot_boot(kernel))
             goto boot_failed;
@@ -751,10 +970,16 @@ int payload_run(void)
 
     boot_failed:
         next_stage.entry = NULL;
+#if defined(ESP_STAGE2) && !defined(NO_DISPLAY)
+        /* A proxy may wake the port controllers next, and must not find one resetting. */
+        t8152_usb_reset_early_wait();
+#endif
         if (boot_spec)
             kboot_set_initrd(NULL, 0);
         if (nvme_keep_running_for_linux) {
             nvme_keep_running_for_linux = false;
+            boot_storage_log_checkpoint("payload_boot_failed");
+            boot_storage_clear_esp_log();
             nvme_shutdown();
         }
         return -1;
@@ -762,6 +987,15 @@ int payload_run(void)
         printf("ERROR: Kernel found but no devicetree for %s available.\n", expect_compatible);
     } else if (!kernel && fdt) {
         printf("ERROR: Devicetree found but no kernel.\n");
+#ifdef ESP_STAGE2
+        const char esp_prefix[] = "chosen.aurora,efi-system-partition=";
+        for (size_t i = 0; i < chosen_cnt; i++) {
+            if (!strncmp(chosen[i], esp_prefix, sizeof(esp_prefix) - 1)) {
+                boot_storage_log_payload_rejection(chosen[i] + sizeof(esp_prefix) - 1);
+                break;
+            }
+        }
+#endif
     }
 #endif
 

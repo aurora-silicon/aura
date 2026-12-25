@@ -227,7 +227,7 @@ int pmgr_set_mode(uintptr_t addr, u8 target_mode)
 struct hprop {
     const char *name;
     u32 len;
-    u8 data[1024] __attribute__((aligned(8)));
+    u8 *heap;
 };
 
 struct hnode {
@@ -260,10 +260,12 @@ static void hset(const char *path, const char *name, const void *data, u32 len)
         assert(n->nprops < (int)ARRAY_SIZE(n->props));
         p = &n->props[n->nprops++];
     }
-    assert(len <= sizeof(p->data));
     p->name = name;
     p->len = len;
-    memcpy(p->data, data, len);
+    p->heap = malloc(len ? len : 1);
+    assert(p->heap);
+    if (len)
+        memcpy(p->heap, data, len);
 }
 
 static void hdel(const char *path, const char *name)
@@ -315,7 +317,7 @@ const void *adt_getprop(const void *tree, int node, const char *name, u32 *lenp)
         if (!strcmp(n->props[i].name, name)) {
             if (lenp)
                 *lenp = n->props[i].len;
-            return n->props[i].data;
+            return n->props[i].heap;
         }
     return NULL;
 }
@@ -1326,15 +1328,16 @@ static void t8122_powered_identity_counts2_fault(void)
 }
 
 /*
- * A J613 G15G match: the reservation diagnostic and powered identity probe
- * opted in, the root marked apple,j613, the SGX registers reading this J613's
- * exact identity, and the owner-supplied image metadata strings in /chosen.
+ * A T8122 G15G match: the reservation diagnostic and powered identity probe
+ * opted in, the root carrying apple,t8122, the SGX registers reading a valid
+ * G15G C0 identity, and the owner-supplied image metadata strings in /chosen.
  */
 #define J613_UUID "0cbb17af783d367b9cedd5910944731e"
 static void prepare_j613(void)
 {
+    static const char compat[] = "apple,j613\0apple,t8122";
     prepare_powered_identity();
-    CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,j613"));
+    CHK(fdt_setprop(dtbuf, 0, "compatible", compat, sizeof(compat)));
     mmio_set(SGX_BASE + 0xd04010, 0x0011010a, 0);
     mmio_set(SGX_BASE + 0xe01500, 0x37e, 0);
     int chosen = fdt_path_offset(dtbuf, "/chosen");
@@ -1345,14 +1348,14 @@ static void prepare_j613(void)
 
 static void t8122_j613_image_admitted(void)
 {
-    /* Image admission publishes apple,firmware-compat but enables nothing */
+    /* Image admission publishes apple,firmware-compat for any valid 8- or 10-core T8122 */
     prepare_j613();
     run();
     assert(identity_u32("probe-result") == T8122_ID_PASS);
     assert(identity_u32("id-counts-1") == 0x0011010a);
     assert(identity_u32("id-counts-2") == 0x00040404);
     assert(identity_u32("core-mask-0") == 0x37e);
-    assert(log_has("J613 exact image metadata admitted"));
+    assert(log_has("T8122 exact image metadata admitted"));
     int gpu = fdt_path_offset(dtbuf, "/soc/gpu@292400000"), len = 0;
     const fdt32_t *compat = fdt_getprop(dtbuf, gpu, "apple,firmware-compat", &len);
     assert(compat && len == 12 && fdt32_to_cpu(compat[0]) == 14 && fdt32_to_cpu(compat[1]) == 8 &&
@@ -1360,6 +1363,25 @@ static void t8122_j613_image_admitted(void)
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
     assert(unguarded_faults == 0);
+
+    /* 10-core T8122 sibling (e.g. J615) is also admitted; invalid core count is refused */
+    static const char j615_compat[] = "apple,j615\0apple,t8122";
+    prepare_j613();
+    CHK(fdt_setprop(dtbuf, 0, "compatible", j615_compat, sizeof(j615_compat)));
+    mmio_set(SGX_BASE + 0xe01500, 0x3ff, 0);
+    run();
+    assert(log_has("T8122 exact image metadata admitted"));
+    compat = fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"),
+                         "apple,firmware-compat", &len);
+    assert(compat && len == 12 && fdt32_to_cpu(compat[0]) == 14);
+
+    prepare_j613();
+    mmio_set(SGX_BASE + 0xe01500, 0x1ff, 0); /* 9 cores: unsupported */
+    run();
+    assert(!log_has("T8122 exact image metadata admitted"));
+    compat = fdt_getprop(dtbuf, fdt_path_offset(dtbuf, "/soc/gpu@292400000"),
+                         "apple,firmware-compat", &len);
+    assert(!compat || (len == 12 && fdt32_to_cpu(compat[0]) == 0));
 }
 
 static void t8122_asc_preflight_enables(void)
@@ -1369,7 +1391,7 @@ static void t8122_asc_preflight_enables(void)
     CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"),
                            "aurora,t8122-gpu-asc-preflight", "1"));
     run();
-    assert(log_has("J613 exact image metadata admitted"));
+    assert(log_has("T8122 exact image metadata admitted"));
     assert(log_has("one-boot ASC register preflight enabled"));
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
     assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
@@ -1384,7 +1406,7 @@ static void t8122_asc_preflight_full_optin_noop(void)
      */
     prepare_j613();
     run(); /* admits image metadata, sets apple,firmware-compat; nodes stay disabled */
-    assert(log_has("J613 exact image metadata admitted"));
+    assert(log_has("T8122 exact image metadata admitted"));
     assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
     int chosen = fdt_path_offset(dtbuf, "/chosen");
     CHK(fdt_setprop_string(dtbuf, chosen, "aurora,t8122-gpu", "1"));
@@ -2752,6 +2774,247 @@ static void t6031_27_not_armed(void)
     check_t6031_27_refused();
     assert(!pmgr_enables && !trace_len);
     assert(fdt_path_offset(dtbuf, "/chosen/aurora,t6031-gpu-image") < 0);
+    check_t6031_27_reserved_all();
+}
+
+/*
+ * The default of the M3 Max boards without a switch of their own (J514C, J514M, J516M): the GPU
+ * for a known 27.2 image beside a display that was handed over. In every other case the Mac starts
+ * as it did without the default: dt_set_gpu() returns 0, the GPU and its mailbox are disabled, no
+ * GPU register is read, the display nodes are what the display handoff left, and the GPU
+ * firmware's memory is kept from Linux.
+ */
+static const char m3max_dcp[] = "/soc/dcp@386c00000";
+static char *m3max_display;
+
+static void prepare_m3max_default(u32 chip, const char *board)
+{
+    char compat[64];
+    const char *soc = chip == T6034 ? "apple,t6034" : "apple,t6031";
+    prepare_t6031_27(t6031_27_b000);
+    int len = snprintf(compat, sizeof(compat), "%s%c%s", board, 0, soc) + 1;
+    CHK(fdt_setprop(dtbuf, 0, "compatible", compat, len));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6031-gpu"));
+    if (chip == T6034) {
+        chip_id = T6034;
+        fx.chip = T6034;
+        CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible",
+                               "apple,agx-t6034"));
+        hset("/arm-io/sgx", "compatible", "gpu,t6034", sizeof("gpu,t6034"));
+        mmio_set(T31_SGX + 0xe01500, 0x5ed7f5fd, 0); /* 30 of 40 cores */
+        mmio_set(T31_SGX + 0xe01504, 0x7b, 0);
+    }
+    /* As kboot_display_handoff.c leaves it: marked, still disabled for the kernel's gate */
+    int dcp = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "dcp@386c00000");
+    CHK(dcp);
+    CHK(fdt_setprop_string(dtbuf, dcp, "status", "disabled"));
+    CHK(fdt_setprop_u32(dtbuf, dcp, "apple,t6031-handoff", 1));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp", m3max_dcp));
+}
+
+static void m3max_run(void)
+{
+    m3max_display = dump_path(dtbuf, m3max_dcp);
+    t31_run();
+    assert(!strcmp(m3max_display, dump_path(dtbuf, m3max_dcp)));
+}
+
+static void m3max_starts_as_before(bool powered)
+{
+    m3max_run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,g16-handoff-version") < 0);
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,firmware-segment-vas") < 0);
+    assert(log_has("GPU left disabled; reserving the GPU firmware memory only"));
+    assert(!log_has("could not reserve all"));
+    for (size_t i = 0; i < ARRAY_SIZE(t31_seg); i++) {
+        char path[80];
+        int len;
+        snprintf(path, sizeof(path), "/reserved-memory/asc-firmware@%llx",
+                 (unsigned long long)t31_seg[i].phys);
+        int node = fdt_path_offset(dtbuf, path);
+        CHK(node);
+        assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+    }
+    assert(powered == !!pmgr_enables);
+}
+
+static const struct {
+    u32 chip;
+    const char *board, *gpu_switch, *dcp_switch;
+} m3max_boards[] = {
+    {T6031, "apple,j514c", "aurora,t6031-gpu", "aurora,t6031-dcp"},
+    {T6034, "apple,j514m", "aurora,t6034-gpu", "aurora,t6034-dcp"},
+    {T6034, "apple,j516m", "aurora,t6034-gpu", "aurora,t6034-dcp"},
+};
+
+#define FOR_M3MAX(i)                                                                               \
+    for (size_t i = 0; i < ARRAY_SIZE(m3max_boards) &&                                             \
+                       (prepare_m3max_default(m3max_boards[i].chip, m3max_boards[i].board), 1);    \
+         i++)
+
+static void m3max_chosen(const char *name, const char *value)
+{
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), name, value));
+}
+
+static void m3max_27_default(void)
+{
+    FOR_M3MAX(i) {
+        m3max_run();
+        assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+        assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+        assert(gpu_u32("apple,g16-handoff-version") == 2);
+        assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,m3-handoff-version") < 0);
+        assert(log_has(m3max_boards[i].chip == T6034
+                           ? "T6034 firmware 27.2 handoff published, GPU enabled"
+                           : "T6031 firmware 27.2 handoff published, GPU enabled"));
+    }
+}
+
+/* The native display was not handed over, by any of the ways its marker can be missing */
+static void m3max_27_no_display(void)
+{
+    FOR_M3MAX(i) {
+        CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, m3max_dcp), "apple,t6031-handoff"));
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        CHK(fdt_setprop_u32(dtbuf, fdt_path_offset(dtbuf, m3max_dcp), "apple,t6031-handoff", 2));
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp"));
+        m3max_starts_as_before(false);
+    }
+}
+
+static void m3max_27_owner_off(void)
+{
+    FOR_M3MAX(i) {
+        m3max_chosen(m3max_boards[i].gpu_switch, "0");
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        m3max_chosen("aurora,m3-defaults", "0");
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        mock_config_lost = true;
+        m3max_starts_as_before(false);
+        mock_config_lost = false;
+    }
+}
+
+/* The image iBoot loaded is not one this chip is known to run */
+static void m3max_27_other_image(void)
+{
+    FOR_M3MAX(i) {
+        hset(T31_NUB, "uuid", t6030_27_b000, strlen(t6030_27_b000) + 1);
+        t31_set_header(t6030_27_b000);
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        t31_set_header(t6031_27_a000); /* the ADT names b000 */
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        fw_hdr[0] = 0xd503201f; /* no image header */
+        m3max_starts_as_before(false);
+    }
+    FOR_M3MAX(i) {
+        /* and the owner's own switch does not get the GPU of an unknown image powered either */
+        m3max_chosen(m3max_boards[i].gpu_switch, "1");
+        t31_set_header(t6031_27_a000);
+        m3max_starts_as_before(false);
+    }
+}
+
+/* The hardware is not the GPU this chip has, or does not answer */
+static void m3max_27_other_gpu(void)
+{
+    FOR_M3MAX(i) {
+        mmio_set(T31_SGX + 0xd04000, 0x07031100, 0); /* another GPU variant */
+        m3max_starts_as_before(true);
+    }
+    FOR_M3MAX(i) {
+        mmio_set(T31_SGX + 0xd04000, 0, 1); /* the read faults */
+        m3max_starts_as_before(true);
+    }
+}
+
+/* The ADT does not describe the GPU's memory as the handoff needs it */
+static void m3max_27_adt_mismatch(void)
+{
+    FOR_M3MAX(i) {
+        t31_seg[2].size = 0x4000; /* not what it was, still three segments */
+        t31_seg[2].iova += 0x4000;
+        t31_set_segments(3);
+        m3max_starts_as_before(true);
+    }
+    FOR_M3MAX(i) {
+        CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "compatible",
+                               "apple,asc-mailbox-v4"));
+        m3max_starts_as_before(true);
+    }
+}
+
+/*
+ * However the GPU of an M3 Max or M3 Ultra stays off on 27.2, its firmware's memory is kept from
+ * Linux and nothing is powered: no switch, the owner's =0, and an owner's =1 for an image that is
+ * not known (the T6032 has no 27.2 setup at all).
+ */
+static void m3max_27_off_reserves(void)
+{
+    static const struct {
+        u32 chip;
+        const char *board, *soc, *gpu, *sgx, *optin;
+    } macs[] = {
+        {T6031, "apple,j514c", "apple,t6031", "apple,agx-t6031", "gpu,t6031", "aurora,t6031-gpu"},
+        {T6034, "apple,j514m", "apple,t6034", "apple,agx-t6034", "gpu,t6034", "aurora,t6034-gpu"},
+        {T6034, "apple,j516m", "apple,t6034", "apple,agx-t6034", "gpu,t6034", "aurora,t6034-gpu"},
+        {T6032, "apple,j575d", "apple,t6032", "apple,agx-t6032", "gpu,t6032", "aurora,t6032-gpu"},
+    };
+    static const char *const switches[] = {NULL, "0", "1"};
+    /* Every switch with 27.2, then with a version that is not in the table */
+    for (size_t m = 0; m < ARRAY_SIZE(macs); m++)
+        for (size_t k = 0; k < 2 * ARRAY_SIZE(switches); k++) {
+            const char *value = switches[k % ARRAY_SIZE(switches)];
+            prepare_t6031_27(t6031_27_b000);
+            if (k >= ARRAY_SIZE(switches))
+                os_firmware = fw_versions[V_UNKNOWN];
+            char compat[64];
+            int len = snprintf(compat, sizeof(compat), "%s%c%s", macs[m].board, 0, macs[m].soc) + 1;
+            int chosen = fdt_path_offset(dtbuf, "/chosen");
+            CHK(fdt_delprop(dtbuf, chosen, "aurora,t6031-gpu"));
+            if (value)
+                CHK(fdt_setprop_string(dtbuf, chosen, macs[m].optin, value));
+            CHK(fdt_setprop(dtbuf, 0, "compatible", compat, len));
+            CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible",
+                                   macs[m].gpu));
+            hset("/arm-io/sgx", "compatible", macs[m].sgx, strlen(macs[m].sgx) + 1);
+            t31_set_header(t6031_27_a000); /* the ADT names b000 */
+            chip_id = fx.chip = macs[m].chip;
+            t31_run();
+            assert(!pmgr_enables);
+            assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+            assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+            assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,firmware-segment-vas") < 0);
+            assert(!log_has("could not reserve all of the GPU firmware memory"));
+            for (size_t i = 0; i < ARRAY_SIZE(t31_seg) + 4; i++) {
+                char path[80];
+                if (i < 4)
+                    snprintf(path, sizeof(path), "/reserved-memory/%s", t6030_27_ranges[i].node);
+                else
+                    snprintf(path, sizeof(path), "/reserved-memory/asc-firmware@%llx",
+                             (unsigned long long)t31_seg[i - 4].phys);
+                int node = fdt_path_offset(dtbuf, path);
+                CHK(node);
+                assert_node_available(node);
+                assert(fdt_getprop(dtbuf, node, "no-map", &len) && len == 0);
+            }
+        }
 }
 
 /* A handoff that does not fit in the device tree leaves it as it was, and boots */
@@ -3414,11 +3677,181 @@ static void g13c_27_identity(void)
     assert(!g13c_target.pmp_label && g13c_target.zero_data_flag_3seg && g13c_target.sram_optional);
 }
 
-static void g13x_27_t6002_refused(void)
+static void g13d_27_identity(void)
 {
-    prepare_g13x(T6002, "apple,agx-t6002", g13x_uuids[1]);
-    assert(!firmware_gfx_version(T6002));
+    for (size_t i = 0; i < ARRAY_SIZE(g13x_uuids); i++) {
+        prepare_g13x(T6002, "apple,agx-t6002", g13x_uuids[i]);
+        const struct fw_version_info *ver = firmware_gfx_version(T6002);
+        assert(ver && ver->version == V27_2);
+    }
+    assert(!g13d_target.pmp_label && g13d_target.zero_data_flag_3seg && g13d_target.sram_optional);
+}
+
+static void g13d_27_handoff(void)
+{
+    prepare_27_start();
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6000", sizeof("gpu,t6000"));
+    hdel("/arm-io/sgx", "perf-states-sram");
+    u64 ro = T27_DATA + T27_DATA_SIZE;
+    struct adt_segment_ranges segs[3] = {
+        {T27_TEXT, FW_VA, T27_TEXT, T27_TEXT_SIZE, 1},
+        {T27_DATA, FW_VA + T27_TEXT_SIZE, T27_DATA, T27_DATA_SIZE, 0},
+        {ro, FW_VA + T27_TEXT_SIZE + T27_DATA_SIZE, ro, T27_RO_SIZE, 0},
+    };
+    hset("/arm-io/gfx-asc", "segment-ranges", segs, sizeof(segs));
+    hset(nub, "segment-ranges", segs, sizeof(segs));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6002"));
+
+    /* Missing coredump-copy-buffer must refuse without modifying the DT. */
+    static u8 before[sizeof(dtbuf)];
+    hdel(nub, "coredump-copy-buffer");
+    memcpy(before, dtbuf, sizeof(dtbuf));
     assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
+
+    const u32 copy_bytes = 3 * SZ_16K;
+    hset_u32(nub, "coredump-copy-buffer", copy_bytes);
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]));
+    assert(!strcmp(status_of(dtbuf, "gpu"), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(gpu_u32("apple,coredump-copy-buffer") == copy_bytes);
+    int len;
+    const fdt32_t *v = gpu_prop("apple,firmware-compat", &len);
+    assert(v && len == 12 && fdt32_ld(v) == 27 && fdt32_ld(v + 1) == 2 && !fdt32_ld(v + 2));
+    assert(fdt_path_offset(dtbuf, "/chosen/aurora-gpu-resources/sgx") < 0);
+    assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+}
+
+static const char *const g14d_uuids[] = {
+    "5AA73472-544A-385C-B001-B3646635DBD6",
+    "120B9BD3-E792-31A2-A308-CB83A79A523C",
+};
+
+static void g14d_27_identity(void)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(g14d_uuids); i++) {
+        static const struct fixture f = {T6022, "apple,agx-t6022", NULL, 1, 1, 65536};
+        prepare(&f);
+        os_firmware = fw_versions[V27_2];
+        memset(fw_hdr, 0, sizeof(fw_hdr));
+        const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+        hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+        hset(nub, "uuid", g14d_uuids[i], strlen(g14d_uuids[i]) + 1);
+        hset("/arm-io/sgx", "compatible", "gpu,t6022", sizeof("gpu,t6022"));
+        assert(firmware_gfx_version(T6022) == &fw_versions[V27_2]);
+    }
+}
+
+static void g14d_27_pmp_domain(void)
+{
+    check_g14x_pmp_domain(&g14d_target);
+}
+
+static void g14d_27_handoff(void)
+{
+    prepare_27_start();
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6022", sizeof("gpu,t6022"));
+    int entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", T27_PS_PHANDLE));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6021"));
+
+    /* Mismatched DT compatible and missing coredump-copy-buffer must leave the DT intact. */
+    static u8 before[sizeof(dtbuf)];
+    memcpy(before, dtbuf, sizeof(dtbuf));
+    assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6022"));
+    hdel(nub, "coredump-copy-buffer");
+    memcpy(before, dtbuf, sizeof(dtbuf));
+    assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
+
+    const u32 copy_bytes = 3 * SZ_16K;
+    hset_u32(nub, "coredump-copy-buffer", copy_bytes);
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]));
+    assert(!strcmp(status_of(dtbuf, "gpu"), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(gpu_u32("apple,coredump-copy-buffer") == copy_bytes);
+    int len;
+    const fdt32_t *v = gpu_prop("apple,firmware-compat", &len);
+    assert(v && len == 12 && fdt32_ld(v) == 27 && fdt32_ld(v + 1) == 2 && !fdt32_ld(v + 2));
+    assert(gpu26_phandle_node(dtbuf, &g14d_target, "power-domains") ==
+           fdt_path_offset(dtbuf, "/soc/report@a"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
+    assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+}
+
+static void g14s_27_handoff(void)
+{
+    prepare_27_start();
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6020", sizeof("gpu,t6020"));
+    int entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "phandle", 0x99));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", T27_PS_PHANDLE));
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6020"));
+    hset_u32(nub, "coredump-copy-buffer", 3 * SZ_16K);
+
+    /* Case 1: DT starts with GPU on ps_gfx; relink to pmp-gfx while marking ps_gfx. */
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]));
+    assert(gpu26_phandle_node(dtbuf, &g14s_target, "power-domains") ==
+           fdt_path_offset(dtbuf, "/soc/report@a"));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
+
+    /* Case 2: DT already points GPU to pmp-gfx; still marks underlying ps_gfx. */
+    prepare_27_start();
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6020", sizeof("gpu,t6020"));
+    hset_u32(nub, "coredump-copy-buffer", 3 * SZ_16K);
+    entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "phandle", 0x99));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", T27_PS_PHANDLE));
+    gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6020"));
+    CHK(fdt_setprop_u32(dtbuf, gpu, "power-domains", 0x99));
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]));
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
+
+    /* Case 3: pmp-gfx with a dangling parent phandle is refused cleanly. */
+    prepare_27_start();
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6020", sizeof("gpu,t6020"));
+    hset_u32(nub, "coredump-copy-buffer", 3 * SZ_16K);
+    entry = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "report@a");
+    CHK(entry);
+    CHK(fdt_setprop_string(dtbuf, entry, "label", "pmp-gfx"));
+    CHK(fdt_setprop_u32(dtbuf, entry, "phandle", 0x99));
+    CHK(fdt_setprop_u32(dtbuf, entry, "power-domains", 0xdead));
+    gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6020"));
+    CHK(fdt_setprop_u32(dtbuf, gpu, "power-domains", 0x99));
+    static u8 before[sizeof(dtbuf)];
+    memcpy(before, dtbuf, sizeof(dtbuf));
+    assert(dt_set_gpu_g14g_handoff(dtbuf, &fw_versions[V27_2]) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
 }
 #endif
 
@@ -3487,9 +3920,50 @@ static void g14c_27_handoff(void)
     assert(t27_region_size("fw-data") == T27_DATA_SIZE + T27_RO_SIZE);
     assert(gpu26_phandle_node(dtbuf, &g14c_target, "power-domains") ==
            fdt_path_offset(dtbuf, "/soc/report@a"));
-    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") == 0);
-    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,no-auto-pm") == 0);
+    assert(prop_len(dtbuf, "/soc/power-controller@gfx", "apple,sleep-retained") == 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,no-auto-pm") < 0);
+    assert(prop_len(dtbuf, "/soc/report@a", "apple,sleep-retained") < 0);
     assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
+}
+
+static void g14c_27_opp_overflow(void)
+{
+    prepare_g14c(g14c_uuids[0]);
+    struct perf_state ps[4][2];
+    for (size_t j = 0; j < ARRAY_SIZE(ps); j++) {
+        ps[j][0] = (struct perf_state){0, 125};
+        ps[j][1] = (struct perf_state){338000000, 650};
+    }
+    hset_u32("/arm-io/sgx", "perf-state-count", 2);
+    hset_u32("/arm-io/sgx", "perf-state-table-count", 4);
+    hset("/arm-io/sgx", "perf-states", ps, sizeof(ps));
+    hset("/arm-io/sgx", "perf-states-sram", ps, sizeof(ps));
+    const u64 aux[] = {1, 2, 650000, 24, 700000, 338000000};
+    hset("/arm-io/sgx", "cs-perf-states", aux, sizeof(aux));
+    hset("/arm-io/sgx", "afr-perf-states", aux, sizeof(aux));
+    mmio_set(SGX_BASE + 0xe01500, 0xffffffff, 0);
+    mmio_set(SGX_BASE + 0xe01504, 0xff, 0);
+    for (u64 addr = 0x29e2cc1f8; addr <= 0x29e2cc214; addr += 4)
+        mmio_set(addr, 0, 0);
+    fdt32_t zeros[4] = {0};
+    int opps = fdt_path_offset(dtbuf, "/opp-table-gpu"), opp;
+    CHK(opps);
+    int extra = fdt_add_subnode(dtbuf, opps, "opp02");
+    CHK(extra);
+    fdt_for_each_subnode(opp, dtbuf, opps)
+    {
+        CHK(fdt_setprop(dtbuf, opp, "opp-microvolt", zeros, sizeof(zeros)));
+        CHK(fdt_setprop_u64(dtbuf, opp, "opp-hz", 0));
+        CHK(fdt_setprop_u32(dtbuf, opp, "opp-microwatt", 0));
+    }
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "status", "okay"));
+    CHK(fdt_setprop(dtbuf, gpu, "apple,core-leak-coef", zeros, sizeof(zeros)));
+    CHK(fdt_setprop(dtbuf, gpu, "apple,sram-leak-coef", zeros, sizeof(zeros)));
+    assert(run() == 0);
+    assert(log_has("Expected 2 operating points, but found more"));
+    assert(!strcmp(status_of(dtbuf, "gpu"), "disabled"));
 }
 
 static void g14c_27_aux_opp(void)
@@ -4420,6 +4894,13 @@ static const struct {
     {"t6031-27-other-mailbox", t6031_27_other_mailbox},
     {"t6031-27-dt-window", t6031_27_dt_window},
     {"t6031-27-not-armed", t6031_27_not_armed},
+    {"m3max-27-off-reserves", m3max_27_off_reserves},
+    {"m3max-27-default", m3max_27_default},
+    {"m3max-27-no-display", m3max_27_no_display},
+    {"m3max-27-owner-off", m3max_27_owner_off},
+    {"m3max-27-other-image", m3max_27_other_image},
+    {"m3max-27-other-gpu", m3max_27_other_gpu},
+    {"m3max-27-adt-mismatch", m3max_27_adt_mismatch},
     {"t6031-27-small-dt", t6031_27_small_dt},
     {"t6031-27-refused-reserves-all", t6031_27_refused_reserves_all},
     {"t6031-27-refused-reserve-failure", t6031_27_refused_reserve_failure},
@@ -4427,9 +4908,11 @@ static const struct {
     {"g14s-27-pmp-domain", g14s_27_pmp_domain},
     {"g14c-27-identity", g14c_27_identity},
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    {"g14s-27-handoff", g14s_27_handoff},
     {"g14c-27-pmp-domain", g14c_27_pmp_domain},
     {"g14c-27-handoff", g14c_27_handoff},
     {"g14c-27-aux-opp", g14c_27_aux_opp},
+    {"g14c-27-opp-overflow", g14c_27_opp_overflow},
 #endif
 #endif
     {"t8122-25-calibrated", t8122_25_calibrated},
@@ -4469,7 +4952,11 @@ static const struct {
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
     {"g13s-27-identity", g13s_27_identity},
     {"g13c-27-identity", g13c_27_identity},
-    {"g13x-27-t6002-refused", g13x_27_t6002_refused},
+    {"g13d-27-identity", g13d_27_identity},
+    {"g13d-27-handoff", g13d_27_handoff},
+    {"g14d-27-identity", g14d_27_identity},
+    {"g14d-27-pmp-domain", g14d_27_pmp_domain},
+    {"g14d-27-handoff", g14d_27_handoff},
 #endif
 #endif
     {"t6030-dry", t6030_dry},

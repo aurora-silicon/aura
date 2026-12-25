@@ -12,5 +12,9 @@ int payload_run(void);
 const void *payload_fdt(void);
 #endif
 int payload_boot_storage(const char *spec);
+#ifdef ESP_STAGE2
+/* The PARTUUID this stage's lines will give the next one as aurora,efi-system-partition, or NULL */
+const char *payload_esp(void);
+#endif
 
 #endif

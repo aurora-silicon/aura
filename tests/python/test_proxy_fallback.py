@@ -92,6 +92,7 @@ def test_window_is_shorter_than_the_trial_watchdog():
 
 
 HARNESS = r'''
+#include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -148,6 +149,7 @@ int main(int argc, char **argv)
         stream_at[on] = !strcmp(c, "late") ? 20000 : 3000;
     }
     bool host = uartproxy_wait_host(15000);
+    assert(polls > 0);
     printf("%d %d %llu %d\n", host, host ? presynced_iodev : -1, (unsigned long long)now_ms,
            attached);
     return 0;

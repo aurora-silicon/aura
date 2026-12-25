@@ -120,6 +120,12 @@ enum secboot_verdict { SECBOOT_MEASURED = 6 };
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v) {}
 static int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 static u8 *secboot_payload_next(u8 *p) { return p; }
+static enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{
+    (void)src;
+    (void)len;
+    return SECBOOT_MEASURED;
+}
 static void secboot_note_chosen(const char *line) {}
 
 /* heapblock: one bump allocator */
@@ -157,6 +163,7 @@ void kboot_delete_chosen(const char *name);
 ''' + function(kboot, "int kboot_set_chosen(const char *name, const char *value)\n{") + \
         function(kboot, "void kboot_delete_chosen(const char *name)\n{") + \
         optional(kboot, "void kboot_set_config_lost(void)\n{") + \
+        optional(kboot, "bool kboot_config_lost(void)\n{") + \
         between(kboot, "struct m3_default_board {", "/* The config value of chosen.") + \
         function(kboot, "static const char *kboot_chosen_param(const char *name)\n{") + \
         function(kboot, "static void dt_drop_m3_defaults(void)\n{") + \
@@ -205,6 +212,12 @@ static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *image)
     selected = "t6031-27";
     return 0;
 }
+static const struct fw_version_info *dt_t6031_gpu_image_named(void *d, const char *name)
+{
+    return NULL;
+}
+static struct { unsigned num[4]; } os_firmware = {{14}}; /* 14.x: nothing to keep from Linux */
+static int dt_keep_gpu_off_g15c_27(void *d) { return 0; }
 static int dt_measure_gpu_t6034(void *d)
 {
     printf("PROBE t6034-identity\n");
@@ -214,6 +227,10 @@ static int dt_measure_gpu_t6034(void *d)
         function(t6031, "bool t6034_tree(const void *dt)\n{") + \
         function(gpu, "static bool g15_optin(") + \
         function(gpu, "static int dt_set_gpu_t8122_select(void *dt)\n{") + \
+        function(gpu, "static bool g15c_display_handed_over(void *dt)\n{") + \
+        function(gpu, "static bool g15c_gpu_wanted(void *dt, const char *name)\n{") + \
+        function(gpu, "static bool g15c_new_firmware(void)\n{") + \
+        function(gpu, "static int g15c_gpu_off(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6031(void *dt)\n{") + \
         function(gpu, "static int dt_set_gpu_t6034(void *dt)\n{") + r'''
 /* kboot's handoff: /chosen as dt_set_chosen() writes it, then what the GPU code would see */
@@ -306,11 +323,18 @@ static int display_configure_second(const char *s) { printf("DISPLAY2 %s\n", s);
 static bool display_set_afk_live(const char *s) { printf("AFKLIVE %s\n", s); return true; }
 #define T8132 0x8132
 #define T8152 0x8152
-/* display.c: the T8152 display hand-off before kboot_prepare_dt(); not this chip. */
+/* display.c and bringup_t8152.c: the T8152 hand-offs before kboot_prepare_dt(); not this chip. */
 typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
 static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
+static __attribute__((unused)) void t8152_usb_reset_early(const void *fdt) { (void)fdt; abort(); }
+static __attribute__((unused)) void t8152_usb_reset_early_wait(void) {}
 static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
+static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
+static void boot_storage_clear_esp_log(void) {}
+#ifdef ESP_STAGE2
+static void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
+#endif
 /* A stage 1 configured with its target (stage1_config.c), or not (NULL) */
 static const char *stage1_target;
 static __attribute__((unused)) const char *stage1_config_target(void) { return stage1_target; }

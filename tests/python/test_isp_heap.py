@@ -254,6 +254,14 @@ static void failure(void)
         }
     }
 }
+/* T8142 logs an error for every write to ISP_CPU_CORE1 (+0x4010). */
+static void t8142_leaves_core1_alone(int powered_on, int restored)
+{
+    assert(active == powered_on && gated == restored);
+    assert(mode_calls == powered_on + restored);
+    for (int i = 0; i < mode_calls; i++)
+        assert(mode_addrs[i] != 0x300704010ULL);
+}
 int main(void)
 {
     reset(); invalid_aperture = true;
@@ -321,6 +329,16 @@ int main(void)
     assert(isp_get_heap(&phys, &iova, &size) == 0);
     assert(iova == 0x16ec000 && size == 0x114000);
     assert(dapf_calls == 1 && allocations == 1);
+    t8142_leaves_core1_alone(3, 0);
+
+    /* It is not written on the way out either. */
+    reset(); chip_id = T8142; dapf_fails = true;
+    os_firmware.version = V27_0; os_firmware.string = "27.0";
+    segments[0].size = 0xd68000;
+    segments[1].iova = 0xd68000; segments[1].size = 0x984000;
+    assert(isp_init() != 0);
+    assert(disabled == 1 && memcmp(global_mode, initial_mode, sizeof(global_mode)) == 0);
+    t8142_leaves_core1_alone(3, 3);
 
     /* T8140 26.7/26.7.1 train stubs map to V26_6_2 via firmware_os_components(). */
     reset(); chip_id = T8140; revision = ISP_VER_T8140;

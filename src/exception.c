@@ -177,10 +177,11 @@ void exception_initialize(void)
     /* Initial T8152 bring-up polls KIS without configuring the AIC. A core reset while the
      * virtualized SPTM's guest is live must not take the guest's interrupts at EL2. A core back
      * from a system sleep returns to the OS that slept, which owns every interrupt source by
-     * then: nothing may be taken here on the way back. */
+     * then: nothing may be taken here on the way back. A regular IRQ needs aic_ack(), so
+     * aura_main() unmasks it once aic_init() succeeds. */
     bool s2r = smp_s2r_published();
     if (is_boot_cpu() && chip_id != T8152 && !sptm_virt_guest_live && !s2r)
-        msr(DAIF, 0 << 6); // Enable SError, IRQ and FIQ
+        msr(DAIF, 2 << 6); // Enable SError and FIQ, IRQ waits for the AIC
     else if (s2r)
         msr(DAIF, 0xf << 6); // Mask debug, SError, IRQ and FIQ
     else

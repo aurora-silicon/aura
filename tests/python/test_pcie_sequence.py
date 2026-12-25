@@ -73,6 +73,8 @@ static int ans_present, ans_secure_bar;
 #define RC_MISC 0x394000004ULL
 static u32 rc_misc;
 static int rc_misc_reads, rc_misc_writes;
+/* The host's lane-cfg, -1 for a tree without one */
+static int lane_cfg;
 static int adt_path_offset(const void *a, const char *path)
 {
     if (!strcmp(path, "/arm-io/apcie")) return 1;
@@ -116,6 +118,8 @@ static int adt_getprop_copy(const void *a, int node, const char *prop, void *out
     /* Absent, or not the size asked for, is a miss, as in adt_getprop_copy. */
     else if (!strcmp(prop, "apcie-port") && node == 2 && bridge_port_len == len)
         *(u32 *)out = bridge_port;
+    else if (!strcmp(prop, "lane-cfg") && node == 1 && lane_cfg >= 0)
+        *(u32 *)out = lane_cfg;
     else return -1;
     return 4;
 }
@@ -272,6 +276,7 @@ static void reset_model(void)
     ans_secure_bar = 0;
     rc_misc = 0;
     rc_misc_reads = rc_misc_writes = 0;
+    lane_cfg = -1;
     pcie_set_os_restores_apcie(false);
     os_restored_path = NULL;
     asked[0] = 0;
@@ -364,6 +369,24 @@ int main(void)
     rc_misc = 0x5;
     assert(pcie_reinit_after_sleep() == 0 && rc_misc == 0);
     assert(rc_misc_reads == 2 && rc_misc_writes == 2);
+    /* A tree that says 0 is the same as one that says nothing. */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,t8132";
+    rc_misc = 0x5;
+    lane_cfg = 0;
+    assert(pcie_init() == 0 && rc_misc == 0 && rc_misc_writes == 1);
+    /* The iMacs' 2 is written at boot, and after a sleep only if the sleep lost it. */
+    reset_model();
+    chip_id = 0x8132;
+    controller_compat = "apcie,t8132";
+    lane_cfg = 2;
+    assert(pcie_init() == 0 && rc_misc == 2 && rc_misc_reads == 0 && rc_misc_writes == 1);
+    power_cycle();
+    assert(pcie_reinit_after_sleep() == 0 && rc_misc == 2 && rc_misc_writes == 1);
+    power_cycle();
+    rc_misc = 0;
+    assert(pcie_reinit_after_sleep() == 0 && rc_misc == 2 && rc_misc_writes == 2);
     /* Not replayed: an OS that got the tables, an ANS on the APCIe block, or no ANS. */
     pcie_set_os_restores_apcie(true);
     assert(!pcie_needs_sleep_reinit());

@@ -19,7 +19,7 @@ def guarded_block(text, marker):
 def reset_traces(tmp_path_factory):
     src = Path(__file__).resolve().parents[2] / "src"
     controller = (src / "pcie.c").read_text()
-    gen4 = (src / "j813_n1.c").read_text()
+    gen4 = (src / "pcie_t8142.c").read_text()
     gen5 = (src / "pcie_t6050.c").read_text()
 
     stage_b = gen5[gen5.index("static int stage_b("):]
