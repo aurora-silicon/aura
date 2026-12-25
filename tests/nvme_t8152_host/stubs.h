@@ -96,4 +96,18 @@ int pcie_init(void);
 int pcie_ans_power_on(void);
 int pcie_ans_power_off(void);
 
+/* payload.h, libfdt/libfdt.h */
+static inline const void *payload_fdt(void)
+{
+    return NULL;
+}
+static inline int fdt_node_offset_by_compatible(const void *fdt, int startoffset,
+                                                const char *compatible)
+{
+    (void)fdt;
+    (void)startoffset;
+    (void)compatible;
+    return -1;
+}
+
 #endif

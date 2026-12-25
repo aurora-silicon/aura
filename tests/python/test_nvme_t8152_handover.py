@@ -19,8 +19,8 @@ from host_compiler import host_cc
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / "tests/nvme_t8152_host"
 
-HEADERS = ("adt.h", "asc.h", "assert.h", "dart.h", "iova.h", "malloc.h", "memory.h", "pcie.h",
-           "pmgr.h", "sart.h", "soc.h", "string.h", "types.h", "utils.h", "xnuboot.h")
+HEADERS = ("adt.h", "asc.h", "assert.h", "dart.h", "iova.h", "malloc.h", "memory.h", "payload.h",
+           "pcie.h", "pmgr.h", "sart.h", "soc.h", "string.h", "types.h", "utils.h", "xnuboot.h")
 STAGES = {"stage1": "", "stage2": "#define ESP_STAGE2\n"}
 
 
@@ -44,6 +44,8 @@ def host(tmp_path_factory):
         (tmp / stage / "config.h").write_text("")
         for name in HEADERS:
             (src / name).write_text('#include "stubs.h"\n')
+        (src / "libfdt").mkdir()
+        (src / "libfdt/libfdt.h").write_text('#include "stubs.h"\n')
         for name in ("nvme.c", "nvme.h", "rtkit.c", "rtkit.h"):
             shutil.copy(ROOT / "src" / name, src / name)
         for name in ("nvme", "rtkit"):

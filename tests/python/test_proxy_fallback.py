@@ -208,10 +208,11 @@ typedef unsigned int u32;
 #define WDT_TRIAL_SECONDS 178
 #define WDT_BOOT_SECONDS 178
 static bool trial, host, boot_wdt, arm_fails, host_seen, debug;
-static unsigned waited, reboots, trial_arms, boot_arms;
+static unsigned waited, reboots, trial_arms, boot_arms, boot_wdt_s;
 static bool aura_trial_enabled(void) { return trial; }
 static bool aura_debug_enabled(void) { return debug; }
 static bool wdt_boot_watchdog_armed(void) { return boot_wdt; }
+static unsigned wdt_boot_watchdog_seconds(void) { return boot_wdt ? boot_wdt_s : 0; }
 static bool wdt_host_was_attached(void) { return host_seen; }
 static int wdt_arm_boot(void)
 {
@@ -219,12 +220,14 @@ static int wdt_arm_boot(void)
     if (arm_fails)
         return -1;
     boot_wdt = true;
+    boot_wdt_s = WDT_BOOT_SECONDS;
     return 0;
 }
 static int wdt_arm_trial(void)
 {
     trial_arms++;
     boot_wdt = false;
+    boot_wdt_s = 0;
     return arm_fails ? -1 : 0;
 }
 static bool uartproxy_wait_host(unsigned int ms)
@@ -246,6 +249,7 @@ int main(int argc, char **argv)
     trial = atoi(argv[1]);
     host = atoi(argv[2]);
     boot_wdt = atoi(argv[3]);
+    boot_wdt_s = boot_wdt ? WDT_BOOT_SECONDS : 0;
     arm_fails = atoi(argv[4]);
     host_seen = atoi(argv[5]);
     debug = atoi(argv[6]);
@@ -401,11 +405,13 @@ int main(void)
     wdt_arm_boot();
     wdt_arm_seconds(170);
     wdt_host_attached();
-    printf("%d %d %d %d\n", arms, disables, wdt_boot_watchdog_armed(), wdt_host_was_attached());
+    printf("%d %d %d %d %u\n", arms, disables, wdt_boot_watchdog_armed(), wdt_host_was_attached(),
+           wdt_boot_watchdog_seconds());
     /* a boot watchdog that nothing replaced is turned off by the first host */
     wdt_arm_boot();
     wdt_host_attached();
-    printf("%d %d %d\n", arms, disables, wdt_boot_watchdog_armed());
+    printf("%d %d %d %u\n", arms, disables, wdt_boot_watchdog_armed(),
+           wdt_boot_watchdog_seconds());
     return 0;
 }
 '''
@@ -415,10 +421,11 @@ def test_another_watchdog_takes_over_from_the_boot_watchdog(tmp_path):
     """usb_cdc's CDC transition watchdog (and a host's P_WDT_ARM) reprogram the same hardware:
     a later host must not turn that one off as if it were the boot watchdog."""
     wdt = (ROOT / "src/wdt.c").read_text()
-    parts = ["static bool wdt_boot_armed;", "static bool wdt_host_seen;"]
+    parts = ["static bool wdt_boot_armed;", "static unsigned wdt_boot_seconds;",
+             "static bool wdt_host_seen;"]
     for sig in ("int wdt_arm_seconds(unsigned seconds)", "int wdt_arm_boot(void)",
-                "bool wdt_boot_watchdog_armed(void)", "bool wdt_host_was_attached(void)",
-                "void wdt_host_attached(void)"):
+                "bool wdt_boot_watchdog_armed(void)", "unsigned wdt_boot_watchdog_seconds(void)",
+                "bool wdt_host_was_attached(void)", "void wdt_host_attached(void)"):
         parts.append(_body(wdt, sig))
     src = tmp_path / "h.c"
     src.write_text(WDT_HANDOVER.replace("@WDT@", "\n".join(parts)).replace("printf(\"WDT: host attached",
@@ -427,5 +434,5 @@ def test_another_watchdog_takes_over_from_the_boot_watchdog(tmp_path):
     subprocess.run([*host_cc(), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
                     str(src), "-o", str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.split("\n")
-    assert out[0] == "2 0 0 1"
-    assert out[1] == "3 1 0"
+    assert out[0] == "2 0 0 1 0"
+    assert out[1] == "3 1 0 0"

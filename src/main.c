@@ -233,7 +233,11 @@ static void stage1_explain_failure(const char *file)
            file);
     if (wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
         printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
+#ifdef STAGE1
                WDT_BOOT_SECONDS);
+#else
+               wdt_boot_watchdog_seconds());
+#endif
 }
 
 /*
@@ -335,6 +339,17 @@ void run_actions(void)
     fb_set_active(true);
 
     printf("No valid payload found\n");
+#ifndef STAGE1
+    if (wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed() && nvme_io_failed())
+        /*
+         * A failed NVMe session stays failed until a reboot (nvme.c), so no host action short of
+         * one reads the next stage either: restart soon instead of after the whole boot watchdog
+         * period in Stage 2 / non-Stage-1 builds (leaving Stage 1 unchanged). A host still gets
+         * the time to attach, and its sync disarms the watchdog. ESP Stage 2 prints the deadline
+         * once in proxy_fallback().
+         */
+        wdt_boot_watchdog_shorten(WDT_NVME_RESTART_SECONDS);
+#endif
     if (stage1_config_target())
         stage1_explain_failure("the file this Stage 1 names");
 
