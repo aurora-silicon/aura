@@ -23,6 +23,9 @@
 
 #ifndef STAGE1
 #include "boot_storage.h"
+#ifdef ESP_STAGE2
+#include "bringup_t8152.h"
+#endif
 #include "cpufreq.h"
 #include "kboot.h"
 #include "mitigations.h"
@@ -726,6 +729,22 @@ bool payload_logo(void **custom_128, void **custom_256)
     return false;
 }
 
+#ifdef ESP_STAGE2
+const char *payload_esp(void)
+{
+    /* LEGACY-ASAHI(2027-02-28): kboot_set_chosen() reads both names as one property. */
+    static const char *const lines[] = {"chosen.aurora,efi-system-partition=",
+                                        "chosen.asahi,efi-system-partition="};
+
+    /* As there, the last line counts. */
+    for (size_t i = chosen_cnt; i-- > 0;)
+        for (size_t j = 0; j < ARRAY_SIZE(lines); j++)
+            if (!strncmp(chosen[i], lines[j], strlen(lines[j])))
+                return chosen[i] + strlen(lines[j]);
+    return NULL;
+}
+#endif
+
 int payload_run(void)
 {
 #ifndef STAGE1
@@ -922,6 +941,15 @@ int payload_run(void)
          * their endpoints stopped and RTKit running, before the device tree reports them. */
         if (chip_id == T8152 && display_shutdown(DCP_HANDOFF) < 0)
             printf("display: a DCP endpoint did not stop; Linux is told which\n");
+#if defined(ESP_STAGE2) && !defined(NO_DISPLAY)
+        /*
+         * The display search woke T8152's USB-C port controllers, and a reset takes them 0.3 s:
+         * let that run while kboot_prepare_dt() waits for the SEP. With boot= the SEP is ready by
+         * then (sep_csr_stage2_start()).
+         */
+        if (chip_id == T8152 && !boot_spec)
+            t8152_usb_reset_early(fdt);
+#endif
         if (kboot_prepare_dt(fdt)) {
             printf("Failed to prepare FDT!\n");
             goto boot_failed;
@@ -936,6 +964,10 @@ int payload_run(void)
 
     boot_failed:
         next_stage.entry = NULL;
+#if defined(ESP_STAGE2) && !defined(NO_DISPLAY)
+        /* A proxy may wake the port controllers next, and must not find one resetting. */
+        t8152_usb_reset_early_wait();
+#endif
         if (boot_spec)
             kboot_set_initrd(NULL, 0);
         if (nvme_keep_running_for_linux) {

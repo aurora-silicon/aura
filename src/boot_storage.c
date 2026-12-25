@@ -11,7 +11,9 @@
 #include "kboot.h"
 #include "malloc.h"
 #include "nvme.h"
+#include "payload.h"
 #include "secboot.h"
+#include "sep_csr.h"
 #include "string.h"
 #include "utils.h"
 #include "wdt.h"
@@ -160,9 +162,10 @@ static int boot_storage_join_initrd(void **files, size_t *sizes, size_t n, void 
 
 /*
  * Load and check the files spec names from the partition uuid; on success the kernel is prepared
- * and *kernel and *fdt are set. Each refusal says why.
+ * and *kernel and *fdt are set. Each refusal says why. A trial's files may still be refused for
+ * the configured ones, so only those start the SEP while the rest loads.
  */
-static int boot_storage_files(const char *uuid, const struct boot_spec *spec,
+static int boot_storage_files(const char *uuid, const struct boot_spec *spec, bool trial,
                               struct kernel_header **kernel, void **fdt)
 {
     size_t count = 2 + spec->initrds;
@@ -173,13 +176,16 @@ static int boot_storage_files(const char *uuid, const struct boot_spec *spec,
     size_t sizes[2 + BOOT_INITRD_MAX] = {0};
     void *initrd = NULL;
     size_t initrd_size = 0;
+    bool dtb_ok = false;
     int ret = -1;
 
     for (size_t i = 0; i < spec->initrds; i++)
         names[2 + i] = spec->initrd[i];
     if (!file_spec)
         return -1;
-    for (size_t i = 0; i < count; i++) {
+    for (size_t n = 0; n < count; n++) {
+        /* The dtb first: it says whether this kernel takes the SEP over from us. */
+        size_t i = n < 2 ? 1 - n : n;
         const char *what = i == 0 ? "kernel" : i == 1 ? "dtb" : "initramfs";
         int len = snprintf(file_spec, cap, "%s;%s", uuid, names[i]);
         if (len < 0 || (size_t)len >= cap) {
@@ -194,15 +200,22 @@ static int boot_storage_files(const char *uuid, const struct boot_spec *spec,
             printf("boot: the %s %s is empty\n", what, names[i]);
             goto out;
         }
+        if (i != 1 || boot_check_dtb(files[1], sizes[1]))
+            continue;
+        dtb_ok = true;
+        /* ESP files carry no signature: an enforcing stage does not boot them. */
+        if (!secboot_allow_unverified("an ESP boot= kernel"))
+            goto out;
+#ifdef ESP_STAGE2
+        if (!trial)
+            sep_csr_stage2_start(files[1], payload_esp());
+#endif
     }
 
-    if (boot_check_dtb(files[1], sizes[1])) {
+    if (!dtb_ok) {
         printf("boot: dtb %s is not a valid devicetree for this machine's target-type\n", names[1]);
         goto out;
     }
-    /* ESP files carry no signature: an enforcing stage does not boot them. */
-    if (!secboot_allow_unverified("an ESP boot= kernel"))
-        goto out;
     secboot_measure("esp-kernel", files[0], sizes[0], SECBOOT_UNSIGNED);
     secboot_measure("esp-dtb", files[1], sizes[1], SECBOOT_UNSIGNED);
     for (size_t i = 2; i < count; i++) {
@@ -242,6 +255,11 @@ out:
             free(initrd);
     }
     free(file_spec);
+#ifdef ESP_STAGE2
+    sep_csr_stage2_wait();
+#else
+    UNUSED(trial);
+#endif
     return ret;
 }
 
@@ -268,7 +286,7 @@ static bool boot_storage_trial(const char *uuid, struct kernel_header **kernel, 
         goto none;
     }
     printf("boot: aura-try: booting %s once\n", trial);
-    if (boot_storage_files(uuid, &spec, kernel, fdt)) {
+    if (boot_storage_files(uuid, &spec, true, kernel, fdt)) {
         printf("boot: aura-try files failed; booting the configured files\n");
         goto none;
     }
@@ -372,7 +390,7 @@ int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fd
     if (strlen(parsed.uuid) < sizeof(esp_log_uuid))
         strcpy(esp_log_uuid, parsed.uuid);
     if (!boot_storage_trial(parsed.uuid, kernel, fdt) &&
-        boot_storage_files(parsed.uuid, &parsed, kernel, fdt))
+        boot_storage_files(parsed.uuid, &parsed, false, kernel, fdt))
         goto fail;
     free(fields);
     return 0;

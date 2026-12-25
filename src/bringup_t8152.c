@@ -221,9 +221,10 @@ static bool t8152_hpm_has_driver(const void *fdt, const char *bus, const char *p
     return false;
 }
 
-#define HPM_RESET_US    3000000
-#define HPM_READ_TRIES  6
-#define HPM_CMD_IDLE_MS 100
+#define HPM_RESET_US     3000000
+#define HPM_RESET_MIN_US 100000
+#define HPM_READ_TRIES   6
+#define HPM_CMD_IDLE_MS  100
 
 enum hpm_handoff {
     HPM_FAILED = -1,
@@ -512,6 +513,55 @@ int t8152_usb_prep(void)
     return ret;
 }
 
+/* What t8152_usb_reset_early() did with the controllers of usb-drd0 and t8152_usb[]. */
+static struct {
+    bool done;  /* nothing more to do */
+    bool reset; /* cold reset sent, to be waited for */
+    u64 deadline;
+} early_handoff[1 + ARRAY_SIZE(t8152_usb)];
+
+void t8152_usb_reset_early(const void *fdt)
+{
+    char bus[32], path[48];
+
+    for (size_t i = 0; i < ARRAY_SIZE(early_handoff); i++) {
+        const struct t8152_usb *u = i ? &t8152_usb[i - 1] : &t8152_usb0;
+
+        if (!t8152_usb_described(u) || !t8152_hpm_find(u, bus, sizeof(bus), path, sizeof(path)) ||
+            !t8152_hpm_has_driver(fdt, bus, path))
+            continue;
+        enum hpm_handoff state = t8152_hpm_to_boot_state(bus, path);
+        early_handoff[i].done = state == HPM_DONE;
+        early_handoff[i].reset = state == HPM_RESET;
+        early_handoff[i].deadline = timeout_calculate(HPM_RESET_US);
+    }
+}
+
+/* Its result for port i, once a reset is over: 0 or -1. 1 if there is none, or it was asked for. */
+static int t8152_early_handoff_end(size_t i, const char *bus, const char *path)
+{
+    int ret = early_handoff[i].done ? 0 : 1;
+
+    if (early_handoff[i].reset) {
+        /* However long the steps between took, a failed read must not be the last. */
+        u64 min = timeout_calculate(HPM_RESET_MIN_US);
+        ret = t8152_hpm_reset_wait(bus, path, max(early_handoff[i].deadline, min));
+    }
+    early_handoff[i].done = early_handoff[i].reset = false;
+    return ret;
+}
+
+void t8152_usb_reset_early_wait(void)
+{
+    char bus[32], path[48];
+
+    for (size_t i = 0; i < ARRAY_SIZE(early_handoff); i++)
+        if ((early_handoff[i].done || early_handoff[i].reset) &&
+            t8152_hpm_find(i ? &t8152_usb[i - 1] : &t8152_usb0, bus, sizeof(bus), path,
+                           sizeof(path)))
+            t8152_early_handoff_end(i, bus, path);
+}
+
 /*
  * On the way to the kernel, with its device tree: bring up usb-drd0, then hand over the USB
  * hosts' port controllers. A device tree with a driver for a controller gets it in its boot
@@ -533,6 +583,9 @@ int t8152_usb_handoff(const void *fdt)
         if (!t8152_usb_described(ports[i]) ||
             !t8152_hpm_find(ports[i], bus[i], sizeof(bus[i]), path[i], sizeof(path[i])))
             continue;
+        int early = t8152_early_handoff_end(i, bus[i], path[i]);
+        if (early < 0)
+            ret = -1;
         if (!t8152_hpm_has_driver(fdt, bus[i], path[i])) {
             if (!t8152_usb_is_up(ports[i]))
                 printf("t8152: %s: no driver in the device tree, host not up: left as it is\n",
@@ -543,6 +596,8 @@ int t8152_usb_handoff(const void *fdt)
                 printf("t8152: %s: no driver in the device tree, woken to S0\n", path[i]);
             continue;
         }
+        if (early <= 0)
+            continue;
         enum hpm_handoff state = t8152_hpm_to_boot_state(bus[i], path[i]);
         if (state == HPM_FAILED)
             ret = -1;
