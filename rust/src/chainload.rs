@@ -612,3 +612,280 @@ mod esp_log_tests {
         assert!(write_extents_padded(&mut disk, 2, 2, &[(4096, 8192)], b"hi").is_err());
     }
 }
+
+#[cfg(feature = "direct_boot")]
+fn normalize_fat_path(path: &str) -> Option<&str> {
+    let stripped = path.strip_prefix('/').unwrap_or(path);
+    valid_fat_path(stripped).then_some(stripped)
+}
+
+#[cfg(feature = "direct_boot")]
+fn open_esp_entry<'a>(
+    root: &'a Root<'a>,
+    path: &str,
+) -> Result<
+    Option<
+        fatfs::DirEntry<'a, nvme::NVMEStorage, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>,
+    >,
+    Error,
+> {
+    let (parent, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir = if parent.is_empty() {
+        root.clone()
+    } else {
+        match root.open_dir(parent) {
+            Ok(d) => d,
+            Err(fatfs::Error::NotFound) => return Ok(None),
+            Err(e) => return Err(Error::FATError(e)),
+        }
+    };
+    let mut matched = None;
+    for result in dir.iter() {
+        let entry = result?;
+        if entry.eq_name(file_name) {
+            if matched.is_some() {
+                return Err(Error::AmbiguousFile);
+            }
+            matched = Some(entry);
+        }
+    }
+    Ok(matched)
+}
+
+#[cfg(feature = "direct_boot")]
+#[derive(Debug, PartialEq, Eq)]
+enum SkipAction {
+    Proceed,
+    SkipPersistent,
+    SkipAndSpend,
+}
+
+#[cfg(feature = "direct_boot")]
+fn classify_skip_marker(contents: &[u8]) -> SkipAction {
+    if contents.starts_with(trial::SPENT) {
+        SkipAction::Proceed
+    } else if contents.starts_with(trial::ARMED) {
+        SkipAction::SkipAndSpend
+    } else {
+        SkipAction::SkipPersistent
+    }
+}
+
+#[cfg(feature = "direct_boot")]
+fn check_direct_skip(
+    root: &Root,
+    offset: u64,
+    sectors: u64,
+    skip_path: &str,
+) -> Result<bool, Error> {
+    let Some(entry) = open_esp_entry(root, skip_path)? else {
+        return Ok(false);
+    };
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    let len = entry.len() as usize;
+    if len == 0 || len > nvme::SECTOR_SIZE {
+        println!(
+            "direct-boot: persistent skip marker {} ({} bytes)",
+            skip_path, len
+        );
+        return Ok(true);
+    }
+    let mut contents = vec![0u8; len];
+    let mut file = entry.to_file();
+    let mut slice = &mut contents[..];
+    while !slice.is_empty() {
+        let n = file.read(slice)?;
+        if n == 0 {
+            return Err(Error::UnexpectedEof);
+        }
+        slice = &mut slice[n..];
+    }
+    match classify_skip_marker(&contents) {
+        SkipAction::Proceed => Ok(false),
+        SkipAction::SkipPersistent => {
+            println!("direct-boot: persistent skip marker {}", skip_path);
+            Ok(true)
+        }
+        SkipAction::SkipAndSpend => {
+            if let Some(Ok(first)) = file.extents().next() {
+                let block = first.offset / nvme::SECTOR_SIZE as u64;
+                if first.offset % nvme::SECTOR_SIZE as u64 == 0
+                    && block < sectors
+                    && trial::spend(&mut trial::Nvme(1), offset + block, &contents)
+                {
+                    println!("direct-boot: spent one-shot skip marker {}", skip_path);
+                    return Ok(true);
+                }
+            }
+            println!(
+                "direct-boot: could not spend skip marker {}; skipping direct boot anyway",
+                skip_path
+            );
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(feature = "direct_boot")]
+fn take_direct_once(root: &Root, offset: u64, sectors: u64, once_path: &str) -> Option<String> {
+    let entry = open_esp_entry(root, once_path).ok()??;
+    if !entry.is_file() {
+        return None;
+    }
+    let len = entry.len() as usize;
+    if len < trial::ARMED.len() + 2 || len > nvme::SECTOR_SIZE {
+        println!("direct-once: ignoring a marker of {} bytes", len);
+        return None;
+    }
+    let mut contents = vec![0u8; len];
+    let mut file = entry.to_file();
+    let mut slice = &mut contents[..];
+    while !slice.is_empty() {
+        match file.read(slice) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => slice = &mut slice[n..],
+        }
+    }
+    let path = trial::armed_path(&contents)?;
+    let Some(norm) = normalize_fat_path(path) else {
+        println!("direct-once: ignoring an invalid config path");
+        return None;
+    };
+    let first = file.extents().next()?.ok()?;
+    let block = first.offset / nvme::SECTOR_SIZE as u64;
+    if first.offset % nvme::SECTOR_SIZE as u64 != 0 || block >= sectors {
+        println!("direct-once: marker data is not block aligned");
+        return None;
+    }
+    if !trial::spend(&mut trial::Nvme(1), offset + block, &contents) {
+        println!("direct-once: could not spend the marker, using configured direct.conf");
+        return None;
+    }
+    println!("direct-once: marker spent, trying {}", norm);
+    Some(String::from(norm))
+}
+
+/// Check direct-boot ESP markers in a single FAT open:
+/// - Returns `1` when `raw_skip_path` requests skipping direct boot (spending an `armed\n`
+///   one-shot skip in place, or honoring a persistent skip including a 0-byte file).
+/// - Returns `0` to proceed; if `raw_once_path` and `once_buf` are non-null and an armed
+///   `direct-once` marker is spent, copies its normalized config path into `once_buf` (otherwise
+///   sets `once_buf[0] = 0`).
+/// - Returns `-1` on invalid arguments or ESP/FAT error (caller falls back safely).
+#[cfg(feature = "direct_boot")]
+#[no_mangle]
+pub unsafe extern "C" fn rust_direct_prepare(
+    raw_uuid: *const c_char,
+    raw_skip_path: *const c_char,
+    raw_once_path: *const c_char,
+    once_buf: *mut c_char,
+    once_capacity: c_size_t,
+) -> c_int {
+    if raw_uuid.is_null() || raw_skip_path.is_null() {
+        return -1;
+    }
+    let Some(uuid) = (unsafe { CStr::from_ptr(raw_uuid).to_str() })
+        .ok()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return -1;
+    };
+    let Ok(skip_path) = (unsafe { CStr::from_ptr(raw_skip_path).to_str() }) else {
+        return -1;
+    };
+    if !valid_fat_path(skip_path) {
+        return -1;
+    }
+    let once_path = if raw_once_path.is_null() {
+        None
+    } else {
+        let Ok(p) = (unsafe { CStr::from_ptr(raw_once_path).to_str() }) else {
+            return -1;
+        };
+        if !valid_fat_path(p) {
+            return -1;
+        }
+        Some(p)
+    };
+    let out = if once_buf.is_null() || once_capacity == 0 {
+        None
+    } else {
+        let s = unsafe { core::slice::from_raw_parts_mut(once_buf as *mut u8, once_capacity) };
+        s[0] = 0;
+        Some(s)
+    };
+
+    let (fs, offset, sectors) = match open_esp(uuid) {
+        Ok(esp) => esp,
+        Err(err) => {
+            println!("direct-boot: {:?}", err);
+            return -1;
+        }
+    };
+    let root = fs.root_dir();
+
+    match check_direct_skip(&root, offset, sectors, skip_path) {
+        Ok(true) => return 1,
+        Ok(false) => {}
+        Err(err) => {
+            println!("direct-boot: skip check failed: {:?}", err);
+            return -1;
+        }
+    }
+
+    if let (Some(once_path), Some(out)) = (once_path, out) {
+        if let Some(trial_conf) = take_direct_once(&root, offset, sectors, once_path) {
+            if trial_conf.len() < out.len() {
+                out[..trial_conf.len()].copy_from_slice(trial_conf.as_bytes());
+                out[trial_conf.len()] = 0;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(all(test, feature = "direct_boot"))]
+mod direct_boot_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_fat_path_allows_single_leading_slash_and_rejects_traversal() {
+        assert_eq!(
+            normalize_fat_path("/aurora/direct.conf"),
+            Some("aurora/direct.conf")
+        );
+        assert_eq!(
+            normalize_fat_path("aurora/direct.conf"),
+            Some("aurora/direct.conf")
+        );
+        for bad in [
+            "",
+            "/",
+            "//aurora/direct.conf",
+            "/aurora//direct.conf",
+            "/aurora/../direct.conf",
+            "/aurora/./direct.conf",
+            "aurora/direct.conf/",
+            "/aurora\\direct.conf",
+            "/aurora;direct.conf",
+        ] {
+            assert_eq!(normalize_fat_path(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn skip_marker_classification() {
+        assert_eq!(classify_skip_marker(b"spent\n"), SkipAction::Proceed);
+        assert_eq!(classify_skip_marker(b"spent\nmenu\n"), SkipAction::Proceed);
+        assert_eq!(classify_skip_marker(b"armed\n"), SkipAction::SkipAndSpend);
+        assert_eq!(
+            classify_skip_marker(b"armed\nmenu\n"),
+            SkipAction::SkipAndSpend
+        );
+        assert_eq!(classify_skip_marker(b""), SkipAction::SkipPersistent);
+        assert_eq!(classify_skip_marker(b"1\n"), SkipAction::SkipPersistent);
+        assert_eq!(classify_skip_marker(b"armed"), SkipAction::SkipPersistent);
+    }
+}

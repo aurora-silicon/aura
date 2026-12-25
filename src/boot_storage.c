@@ -6,6 +6,7 @@
 #include "adt.h"
 #include "boot_options.h"
 #include "boot_spec.h"
+#include "ctxr_exec.h"
 #include "heapblock.h"
 #include "iodev.h"
 #include "kboot.h"
@@ -27,6 +28,8 @@
 int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
                     size_t trial_capacity);
 int rust_take_boot_trial(const char *uuid, char *buf, size_t capacity);
+int rust_direct_prepare(const char *uuid, const char *skip_path, const char *once_path,
+                        char *once_buf, size_t once_capacity);
 int rust_dump_esp_log(const char *uuid, const void *data, size_t len);
 void rust_free_image(void *image, size_t size);
 
@@ -50,7 +53,11 @@ static int boot_ram_end(u64 *end)
 {
     if (!cur_boot_args.mem_size || cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
         return -1;
-    *end = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    u64 ram_end = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    u64 lim = heapblock_limit();
+    if (lim && lim < ram_end)
+        ram_end = lim;
+    *end = ram_end;
     return 0;
 }
 
@@ -289,6 +296,175 @@ none:
 
 static char esp_log_uuid[48];
 static bool esp_log_in_progress;
+static char direct_cmdline_buf[DIRECT_CMDLINE_MAX + 1];
+
+static int boot_direct_read_file(const char *uuid, const char *path, const char *what,
+                                 char *file_spec, size_t cap, void **data, size_t *size)
+{
+    int len = snprintf(file_spec, cap, "%s;%s", uuid, path);
+    if (len < 0 || (size_t)len >= cap) {
+        printf("direct-boot: %s name %s is too long\n", what, path);
+        return -1;
+    }
+    if (rust_load_image(file_spec, data, size, NULL, NULL, 0) || !*data) {
+        printf("direct-boot: could not read %s %s\n", what, path);
+        return -1;
+    }
+    if (!*size) {
+        printf("direct-boot: %s %s is empty\n", what, path);
+        rust_free_image(*data, *size);
+        *data = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Load, validate, and commit one direct.conf descriptor from the ESP partition uuid.
+ * Transactional: on any failure, *kernel, *fdt, initrd, chosen, and secboot measurements are left
+ * untouched so the caller can fall back cleanly to the embedded payload.
+ */
+static int boot_direct_load_conf(const char *uuid, const char *conf_path,
+                                 struct kernel_header **kernel, void **fdt, bool *used_esp_dtb,
+                                 const char **cmdline_out)
+{
+    size_t cap = strlen(uuid) + BOOT_SPEC_MAX + 2;
+    char *file_spec = malloc(cap);
+    void *conf_raw = NULL;
+    size_t conf_size = 0;
+    char *conf_buf = NULL;
+    void *dtb_file = NULL;
+    size_t dtb_size = 0;
+    void *initrd_files[BOOT_INITRD_MAX] = {0};
+    size_t initrd_sizes[BOOT_INITRD_MAX] = {0};
+    void *initrd = NULL;
+    size_t initrd_size = 0;
+    void *kern_file = NULL;
+    size_t kern_size = 0;
+    struct boot_direct_conf conf;
+    char why[BOOT_SPEC_WHY_MAX];
+    int ret = -1;
+
+    memset(&conf, 0, sizeof(conf));
+    if (!file_spec)
+        return -1;
+
+    if (boot_direct_read_file(uuid, conf_path, "config", file_spec, cap, &conf_raw, &conf_size))
+        goto out;
+    if (conf_size > DIRECT_CONF_MAX) {
+        printf("direct-boot: %s exceeds %d bytes (%lu bytes)\n", conf_path, DIRECT_CONF_MAX,
+               (unsigned long)conf_size);
+        goto out;
+    }
+    conf_buf = malloc(conf_size + 1);
+    if (!conf_buf)
+        goto out;
+    memcpy(conf_buf, conf_raw, conf_size);
+    conf_buf[conf_size] = '\0';
+    rust_free_image(conf_raw, conf_size);
+    conf_raw = NULL;
+
+    if (boot_direct_conf_parse(conf_buf, conf_size, &conf, why, sizeof(why))) {
+        printf("direct-boot: %s refused: %s\n", conf_path, why);
+        goto out;
+    }
+
+    if (!conf.dtb) {
+        if (!*fdt) {
+            printf("direct-boot: dtb=- requested in %s, but no embedded devicetree is available\n",
+                   conf_path);
+            goto out;
+        }
+    } else {
+        if (boot_direct_read_file(uuid, conf.dtb, "dtb", file_spec, cap, &dtb_file, &dtb_size))
+            goto out;
+        if (boot_check_dtb(dtb_file, dtb_size) || fdt_path_offset(dtb_file, "/chosen") < 0) {
+            printf("direct-boot: dtb %s is not a valid devicetree for this machine's target-type\n",
+                   conf.dtb);
+            goto out;
+        }
+    }
+
+    for (size_t i = 0; i < conf.initrds; i++) {
+        if (boot_direct_read_file(uuid, conf.initrd[i], "initramfs", file_spec, cap,
+                                  &initrd_files[i], &initrd_sizes[i]))
+            goto out;
+        const char *bad = boot_initrd_check(initrd_files[i], initrd_sizes[i]);
+        if (bad) {
+            printf("direct-boot: initramfs %s is %s\n", conf.initrd[i], bad);
+            goto out;
+        }
+    }
+    if (conf.initrds &&
+        boot_storage_join_initrd(initrd_files, initrd_sizes, conf.initrds, &initrd, &initrd_size))
+        goto out;
+
+    if (boot_direct_read_file(uuid, conf.kernel, "kernel", file_spec, cap, &kern_file, &kern_size))
+        goto out;
+
+    struct kernel_header *prepared = boot_prepare_image(kern_file, kern_size);
+    if (!prepared) {
+        printf("direct-boot: kernel %s is not an arm64 Image or Image.gz that fits in RAM\n",
+               conf.kernel);
+        goto out;
+    }
+
+    u64 max_span = ctxr_exec_max_kernel_span(kboot_hibernate_layout_requested());
+    if (max_span && (prepared->text_offset > max_span ||
+                     prepared->image_size > max_span - prepared->text_offset)) {
+        printf("direct-boot: kernel %s (0x%lx bytes) exceeds CTXR exec window (0x%lx bytes)\n",
+               conf.kernel, (unsigned long)(prepared->text_offset + prepared->image_size),
+               (unsigned long)max_span);
+        goto out;
+    }
+
+    /* Commit point: all files are validated and prepared; double-check secboot before mutating. */
+    if (!secboot_allow_unverified("an ESP direct_boot= kernel"))
+        goto out;
+
+    secboot_measure("esp-kernel", kern_file, kern_size, SECBOOT_UNSIGNED);
+    if (dtb_file)
+        secboot_measure("esp-dtb", dtb_file, dtb_size, SECBOOT_UNSIGNED);
+    if (initrd)
+        secboot_measure("esp-initramfs", initrd, initrd_size, SECBOOT_UNSIGNED);
+
+    kboot_set_initrd(initrd, initrd_size);
+    *kernel = prepared;
+    if (dtb_file) {
+        *fdt = dtb_file;
+        *used_esp_dtb = true;
+        dtb_file = NULL;
+    } else {
+        *used_esp_dtb = false;
+    }
+    if (conf.cmdline) {
+        strcpy(direct_cmdline_buf, conf.cmdline);
+        *cmdline_out = direct_cmdline_buf;
+    } else {
+        direct_cmdline_buf[0] = '\0';
+        *cmdline_out = NULL;
+    }
+    initrd = NULL;
+    printf("direct-boot: loaded %s (%s DTB%s%s)\n", conf.kernel, *used_esp_dtb ? "ESP" : "embedded",
+           conf.initrds ? ", initramfs" : "", *cmdline_out ? ", cmdline" : "");
+    ret = 0;
+
+out:
+    rust_free_image(conf_raw, conf_size);
+    rust_free_image(kern_file, kern_size);
+    rust_free_image(dtb_file, dtb_size);
+    for (size_t i = 0; i < conf.initrds; i++)
+        rust_free_image(initrd_files[i], initrd_sizes[i]);
+    if (initrd) {
+        if (conf.initrds == 1)
+            rust_free_image(initrd, initrd_size);
+        else
+            free(initrd);
+    }
+    free(conf_buf);
+    free(file_spec);
+    return ret;
+}
 #endif
 
 void boot_storage_clear_esp_log(void)
@@ -371,6 +547,133 @@ fail:
     nvme_shutdown();
 fail_specs:
     boot_storage_clear_esp_log();
+    free(fields);
+    return -1;
+#endif
+}
+
+int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, void **fdt,
+                             bool *used_esp_dtb, const char **cmdline_out)
+{
+#ifndef CHAINLOADING
+    UNUSED(spec);
+    UNUSED(kernel);
+    UNUSED(fdt);
+    UNUSED(used_esp_dtb);
+    UNUSED(cmdline_out);
+    return -1;
+#else
+    if (!spec || !kernel || !fdt || !used_esp_dtb || !cmdline_out)
+        return -1;
+    *used_esp_dtb = false;
+    *cmdline_out = NULL;
+    direct_cmdline_buf[0] = '\0';
+
+    /*
+     * Fail closed before touching NVMe or measurement state: an enforcing stage (or one started
+     * by an enforcing Stage 1) never boots unsigned ESP files, leaving signed embedded payloads
+     * intact and verified.
+     */
+    if (secboot_refuses_unverified()) {
+        printf("direct-boot: refusing unsigned ESP target under policy enforce\n");
+        return -1;
+    }
+
+    size_t spec_len = strnlen(spec, BOOT_SPEC_MAX + 1);
+    if (!spec_len || spec_len > BOOT_SPEC_MAX) {
+        printf("direct-boot: direct_boot= is %s\n", spec_len ? "too long" : "empty");
+        return -1;
+    }
+
+    char *fields = malloc(spec_len + 1);
+    char *skip_path = NULL;
+    char *once_path = NULL;
+    char *trial_conf = NULL;
+    if (!fields)
+        return -1;
+    memcpy(fields, spec, spec_len + 1);
+
+    const char *uuid = NULL, *conf_path = NULL;
+    char why[BOOT_SPEC_WHY_MAX];
+    if (boot_direct_spec_split(fields, &uuid, &conf_path, why, sizeof(why))) {
+        printf("direct-boot: direct_boot=%s refused: %s\n", spec, why);
+        goto fail_no_nvme;
+    }
+
+    if (!nvme_init()) {
+        printf("direct-boot: NVMe did not start\n");
+        goto fail_no_nvme;
+    }
+
+    size_t path_cap = BOOT_SPEC_MAX + 16;
+    bool allow_once = !aura_trial_enabled();
+    skip_path = malloc(path_cap);
+    once_path = malloc(path_cap);
+    if (allow_once)
+        trial_conf = malloc(BOOT_SPEC_MAX + 1);
+    if (!skip_path || !once_path || (allow_once && !trial_conf))
+        goto fail;
+    if (trial_conf)
+        trial_conf[0] = '\0';
+
+    if (boot_direct_sibling_path(conf_path, "direct-skip", skip_path, path_cap) ||
+        boot_direct_sibling_path(conf_path, "direct-once", once_path, path_cap)) {
+        printf("direct-boot: config path %s is too long for marker paths\n", conf_path);
+        goto fail;
+    }
+
+    int prep = rust_direct_prepare(uuid, skip_path, allow_once ? once_path : NULL, trial_conf,
+                                   allow_once ? BOOT_SPEC_MAX + 1 : 0);
+    if (prep != 0) {
+        if (prep > 0)
+            printf("direct-boot: skipped by %s\n", skip_path);
+        else
+            printf("direct-boot: could not check ESP markers\n");
+        goto fail;
+    }
+
+    if (trial_conf && trial_conf[0]) {
+        printf("direct-boot: direct-once: booting %s once\n", trial_conf);
+        if (!boot_direct_load_conf(uuid, trial_conf, kernel, fdt, used_esp_dtb, cmdline_out)) {
+            if (kboot_set_chosen("aurora,trial", trial_conf) < 0)
+                printf("direct-boot: could not record the trial in chosen\n");
+            if (kboot_set_chosen("asahi,efi-system-partition", uuid) < 0)
+                printf("direct-boot: could not record the trial ESP in chosen\n");
+            boot_options_set_trial(true);
+            if (wdt_arm_trial())
+                printf("WDT: could not arm the trial watchdog\n");
+            if (strlen(uuid) < sizeof(esp_log_uuid))
+                strcpy(esp_log_uuid, uuid);
+            free(trial_conf);
+            free(once_path);
+            free(skip_path);
+            free(fields);
+            return 0;
+        }
+        printf("direct-boot: direct-once %s failed; falling back to %s\n", trial_conf, conf_path);
+    }
+
+    if (boot_direct_load_conf(uuid, conf_path, kernel, fdt, used_esp_dtb, cmdline_out))
+        goto fail;
+
+    if (strlen(uuid) < sizeof(esp_log_uuid))
+        strcpy(esp_log_uuid, uuid);
+    free(trial_conf);
+    free(once_path);
+    free(skip_path);
+    free(fields);
+    return 0;
+
+fail:
+    /*
+     * Do not shut NVMe down here: on post-M4 Macs the fallback embedded U-Boot adopts a live ANS
+     * session (payload.c keeps it running), while on M1-M3/T8152 payload.c shuts it down cleanly.
+     */
+    boot_storage_clear_esp_log();
+fail_no_nvme:
+    free(trial_conf);
+    free(once_path);
+    free(skip_path);
     free(fields);
     return -1;
 #endif

@@ -31,6 +31,170 @@ static void refused(const char *line, bool has_uuid, const char *expect)
     }
 }
 
+static int parse_direct(const char *text, struct boot_direct_conf *conf, char *why)
+{
+    static char buf[DIRECT_CONF_MAX + 32];
+    size_t len = strlen(text);
+    assert(len < sizeof(buf));
+    memcpy(buf, text, len + 1);
+    return boot_direct_conf_parse(buf, len, conf, why, BOOT_SPEC_WHY_MAX);
+}
+
+static void direct_refused(const char *text, const char *expect)
+{
+    struct boot_direct_conf conf;
+    char why[BOOT_SPEC_WHY_MAX];
+    assert(parse_direct(text, &conf, why) == -1);
+    if (!strstr(why, expect)) {
+        fprintf(stderr, "direct.conf refused with \"%s\", expected \"%s\"\n", why, expect);
+        assert(0);
+    }
+}
+
+static void test_direct_boot_spec_and_conf(void)
+{
+    /* FAT path normalization and traversal rejection. */
+    assert(!strcmp(boot_normalize_fat_path("/aurora/direct.conf"), "aurora/direct.conf"));
+    assert(!strcmp(boot_normalize_fat_path("aurora/direct.conf"), "aurora/direct.conf"));
+    assert(!strcmp(boot_normalize_fat_path("/Image"), "Image"));
+    assert(!strcmp(boot_normalize_fat_path("Image"), "Image"));
+    const char *bad_paths[] = {
+        NULL,
+        "",
+        "/",
+        "//aurora/Image",
+        "/aurora//Image",
+        "aurora/Image/",
+        "../Image",
+        "/../Image",
+        "aurora/../Image",
+        "aurora/./Image",
+        ".",
+        "..",
+        "aurora\\Image",
+        "aurora;Image",
+        "aurora/\x1fImage",
+        "aurora/\x7fImage",
+    };
+    for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++)
+        assert(!boot_normalize_fat_path(bad_paths[i]));
+
+    /* direct_boot= spec splitting. */
+    char spec_buf[128];
+    const char *uuid = NULL, *conf_path = NULL;
+    char why[BOOT_SPEC_WHY_MAX];
+
+    strcpy(spec_buf, "11111111-2222-3333-4444-555555555555;/aurora/direct.conf");
+    assert(!boot_direct_spec_split(spec_buf, &uuid, &conf_path, why, sizeof(why)));
+    assert(!strcmp(uuid, "11111111-2222-3333-4444-555555555555"));
+    assert(!strcmp(conf_path, "aurora/direct.conf"));
+
+    strcpy(spec_buf, "ESP-UUID;direct.conf");
+    assert(!boot_direct_spec_split(spec_buf, &uuid, &conf_path, why, sizeof(why)));
+    assert(!strcmp(uuid, "ESP-UUID") && !strcmp(conf_path, "direct.conf"));
+
+    const char *bad_specs[] = {
+        "ESP-UUID",
+        ";aurora/direct.conf",
+        "ESP-UUID;",
+        "ESP-UUID;/aurora/../direct.conf",
+        "ESP-UUID;aurora/direct.conf;extra",
+        "ESP UUID;aurora/direct.conf",
+    };
+    for (size_t i = 0; i < sizeof(bad_specs) / sizeof(bad_specs[0]); i++) {
+        strcpy(spec_buf, bad_specs[i]);
+        assert(boot_direct_spec_split(spec_buf, &uuid, &conf_path, why, sizeof(why)) == -1);
+    }
+
+    /* Sibling marker paths. */
+    char sibling[64];
+    assert(
+        !boot_direct_sibling_path("aurora/direct.conf", "direct-skip", sibling, sizeof(sibling)));
+    assert(!strcmp(sibling, "aurora/direct-skip"));
+    assert(!boot_direct_sibling_path("direct.conf", "direct-once", sibling, sizeof(sibling)));
+    assert(!strcmp(sibling, "direct-once"));
+    assert(boot_direct_sibling_path("aurora/direct.conf", "direct-skip", sibling, 10) == -1);
+
+    /* Valid direct.conf with dtb=-, multi-initrd, comments, blank lines, CRLF, cmdline=. */
+    struct boot_direct_conf conf;
+    assert(!parse_direct("# Aurora Stage 2 direct boot\r\n"
+                         "\r\n"
+                         "kernel=/Aurora/direct/Image\r\n"
+                         "dtb=-\r\n"
+                         "initrd=/Aurora/direct/initramfs.img;Aurora/direct/fw.cpio\r\n"
+                         "initrd=Aurora/direct/extra.cpio  \r\n"
+                         "cmdline=root=UUID=abc quiet loglevel=3\r\n",
+                         &conf, why));
+    assert(!strcmp(conf.kernel, "Aurora/direct/Image"));
+    assert(conf.dtb == NULL);
+    assert(conf.initrds == 3);
+    assert(!strcmp(conf.initrd[0], "Aurora/direct/initramfs.img"));
+    assert(!strcmp(conf.initrd[1], "Aurora/direct/fw.cpio"));
+    assert(!strcmp(conf.initrd[2], "Aurora/direct/extra.cpio"));
+    assert(!strcmp(conf.cmdline, "root=UUID=abc quiet loglevel=3"));
+
+    /* Valid direct.conf with explicit dtb path and no initrd/cmdline. */
+    assert(!parse_direct("kernel=aurora/Image.gz\ndtb=/aurora/board.dtb\ninitrd=-\n", &conf, why));
+    assert(!strcmp(conf.kernel, "aurora/Image.gz"));
+    assert(!strcmp(conf.dtb, "aurora/board.dtb"));
+    assert(conf.initrds == 0);
+    assert(conf.cmdline == NULL);
+
+    /* Omitting dtb defaults to embedded DTB (NULL). */
+    assert(!parse_direct("kernel=Image", &conf, why));
+    assert(!strcmp(conf.kernel, "Image") && !conf.dtb && !conf.initrds && !conf.cmdline);
+
+    /* Reject malformed, duplicate, unknown, traversal, and oversized configs. */
+    direct_refused("", "empty");
+    direct_refused("# only comments\n\n", "missing kernel=");
+    direct_refused("dtb=-\n", "missing kernel=");
+    direct_refused("kernel=Image\nbadline\n", "no '='");
+    direct_refused("kernel=\n", "empty value");
+    direct_refused("kernel=Image\nunknown=1\n", "unknown key");
+    direct_refused("kernel=Image\nkernel=Image2\n", "duplicate kernel=");
+    direct_refused("kernel=Image\ndtb=-\ndtb=a.dtb\n", "duplicate dtb=");
+    direct_refused("kernel=Image\ncmdline=a\ncmdline=b\n", "duplicate cmdline=");
+    direct_refused("kernel=../Image\n", "invalid kernel path");
+    direct_refused("kernel=aurora//Image\n", "invalid kernel path");
+    direct_refused("kernel=Image\ndtb=/aurora/../bad.dtb\n", "invalid dtb path");
+    direct_refused("kernel=Image\ninitrd=/aurora/../bad.img\n", "invalid initrd path");
+    direct_refused("kernel=Image\ninitrd=a;../b\n", "invalid initrd path");
+    direct_refused("kernel=Image\ninitrd=a;;b\n", "empty initrd path");
+    direct_refused("kernel=Image\ninitrd=-;a\n", "initrd - must appear alone");
+    direct_refused("kernel=Image\ninitrd=-\ninitrd=a\n", "cannot be combined");
+    direct_refused("kernel=Image\ninitrd=a\ninitrd=-\n", "cannot be combined");
+    direct_refused("kernel=Image\ninitrd=1;2;3;4;5;6;7;8;9\n", "more than 8 initrd");
+    direct_refused("kernel=Image\ncmdline=ok\x01"
+                   "bad\n",
+                   "non-printable");
+    direct_refused("kernel=Image\rbad\n", "bare CR");
+
+    /* Embedded NUL and oversized file rejection. */
+    char nul_buf[] = "kernel=Image\0\n";
+    assert(boot_direct_conf_parse(nul_buf, sizeof(nul_buf) - 1, &conf, why, sizeof(why)) == -1);
+    assert(strstr(why, "NUL"));
+
+    char *big = malloc(DIRECT_CONF_MAX + 2);
+    assert(big);
+    memset(big, 'a', DIRECT_CONF_MAX + 1);
+    big[DIRECT_CONF_MAX + 1] = '\0';
+    assert(boot_direct_conf_parse(big, DIRECT_CONF_MAX + 1, &conf, why, sizeof(why)) == -1);
+    assert(strstr(why, "exceeds"));
+    free(big);
+
+    /* Oversized cmdline (> DIRECT_CMDLINE_MAX). */
+    size_t clen = strlen("kernel=Image\ncmdline=") + DIRECT_CMDLINE_MAX + 1;
+    char *big_cmd = malloc(clen + 2);
+    assert(big_cmd);
+    strcpy(big_cmd, "kernel=Image\ncmdline=");
+    memset(big_cmd + strlen("kernel=Image\ncmdline="), 'x', DIRECT_CMDLINE_MAX + 1);
+    big_cmd[clen] = '\n';
+    big_cmd[clen + 1] = '\0';
+    assert(boot_direct_conf_parse(big_cmd, clen + 1, &conf, why, sizeof(why)) == -1);
+    assert(strstr(why, "cmdline exceeds"));
+    free(big_cmd);
+}
+
 int main(void)
 {
     struct boot_spec spec;
@@ -112,6 +276,9 @@ int main(void)
     size_t huge2[2] = {SIZE_MAX - 1, 0};
     assert(boot_initrd_layout(huge2, 2, offsets, &total) == -1);
 
-    printf("PASS: boot= refusals name the field, several initramfs pieces join 4-byte aligned\n");
+    test_direct_boot_spec_and_conf();
+
+    printf("PASS: boot= refusals name the field, several initramfs pieces join 4-byte aligned, "
+           "direct.conf parser validated\n");
     return 0;
 }

@@ -318,6 +318,11 @@ static bool nvme_post_m4_passed_off(void)
 {
     return getenv("M1N1_TEST_POST_M4") && nvme_sart_passed && !nvme_started;
 }
+static bool nvme_keep_for_kboot(bool keep)
+{
+    (void)keep;
+    return false;
+}
 static int display_configure(const char *s) { printf("DISPLAY %s\n", s); return 0; }
 static int display_configure_second(const char *s) { printf("DISPLAY2 %s\n", s); return 0; }
 static bool display_set_afk_live(const char *s) { printf("AFKLIVE %s\n", s); return true; }
@@ -328,6 +333,12 @@ typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
 static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
 static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
+static int boot_storage_load_direct(const char *spec, struct kernel_header **k, void **f, bool *u,
+                                    const char **c)
+{
+    (void)spec; (void)k; (void)f; (void)u; (void)c;
+    return -1;
+}
 static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 static void boot_storage_clear_esp_log(void) {}
 /* A stage 1 configured with its target (stage1_config.c), or not (NULL) */
