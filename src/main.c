@@ -475,6 +475,9 @@ void aura_main(void)
 #ifndef BRINGUP
     if (pmgr_init() && chip_id == T8140)
         panic("T8140 PMGR initialization failed\n");
+#ifndef STAGE1
+    cpufreq_fixup();
+#endif
 #ifdef USE_DEBUG_USB
     tps6598x_enable_debugusb();
 #else
@@ -482,6 +485,9 @@ void aura_main(void)
         tps6598x_enable_debugusb();
 #endif
 #ifdef USE_FB
+#ifndef STAGE1
+    cpufreq_payload_boost(true);
+#endif
     display_init();
     // Kick DCP to sleep, so dodgy monitors which cause reconnect cycles don't cause us to lose the
     // framebuffer.
@@ -494,10 +500,9 @@ void aura_main(void)
 #else
     fb_set_active(true);
 #endif
-#endif
-
 #ifndef STAGE1
-    cpufreq_fixup();
+    cpufreq_payload_boost(false);
+#endif
 #endif
 #endif
 
