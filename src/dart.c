@@ -1697,6 +1697,20 @@ int dart_t8110_stream_state(uintptr_t base, u64 size, u32 sid)
 }
 
 /*
+ * The words that say how a T8110 stream translates: PROTECT, the stream's TCR and its TTBR.
+ * Reads only; for a caller that checks a locked stream reads the same after a sleep.
+ */
+int dart_t8110_stream_regs(uintptr_t base, u64 size, u32 sid, u32 regs[3])
+{
+    if (sid >= (u32)dart_t8110.sid_count || size < DART_T8110_TTBR_OFF + 4 * ((u64)sid + 1))
+        return -1;
+    regs[0] = read32(base + DART_T8110_PROTECT);
+    regs[1] = read32(base + DART_T8110_TCR_OFF + 4 * sid);
+    regs[2] = read32(base + DART_T8110_TTBR_OFF + 4 * sid);
+    return 0;
+}
+
+/*
  * The host address of a buffer a device names by its DVA, when every DART page it
  * touches (the tables' 16 KiB pages) translates to one contiguous range, else NULL.
  * The buffer need not start on a page boundary, so every page from the one holding
