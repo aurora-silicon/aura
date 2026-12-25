@@ -207,6 +207,7 @@ uintptr_t pmgr_psreg_by_name(int die, const char *name);
 #define UNUSED(x) ((void)(x))
 extern u32 chip_id, board_id;
 static inline void sysop(const char *op) { (void)op; }
+void udelay(u32 us);
 u32 read32(u64 addr);
 u64 read64(u64 addr);
 void write32(u64 addr, u32 val);
@@ -509,7 +510,7 @@ def _compile_and_run(tmp_path, harness_src, exe_name, expect_str):
     stubs.mkdir(exist_ok=True)
     for name, text in SEP_STUBS.items():
         (stubs / name).write_text(text)
-    for name in ("hv_sep_j804.c", "hv_sep_j804.h"):
+    for name in ("hv_sep_j804.c", "hv_sep_j804.h", "hv_s2r_sep.c", "hv_s2r_sep.h"):
         shutil.copyfile(REPO / "src/hv/windows" / name, stubs / name)
     for name in ("adt_gpio.c", "adt_gpio.h"):
         shutil.copyfile(REPO / "src" / name, stubs / name)
@@ -518,10 +519,13 @@ def _compile_and_run(tmp_path, harness_src, exe_name, expect_str):
     exe = tmp_path / exe_name
     subprocess.run(
         [cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-format",
+         # clang 22 and later: values a mock only keeps for the debugger
+         "-Wno-unknown-warning-option", "-Wno-unused-but-set-global",
          "-DHV_SEP_J804_HOST_TEST",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
          "-iquote", str(stubs),
-         str(stubs / "hv_sep_j804.c"), str(stubs / "adt_gpio.c"), str(harness),
+         str(stubs / "hv_sep_j804.c"), str(stubs / "hv_s2r_sep.c"), str(stubs / "adt_gpio.c"),
+         str(harness),
          "-o", str(exe)],
         check=True,
     )
@@ -549,6 +553,7 @@ u32 chip_id = T8152, board_id = 0x22;
 volatile enum exc_guard_t exc_guard = GUARD_OFF;
 volatile int exc_count = 0;
 void *adt = (void *)1;
+void udelay(u32 us) { (void)us; }
 
 /* Fake DRAM holding lpol & ibot manifests + SEPFW range */
 static u8 fake_dram[0x20000] __attribute__((aligned(0x4000)));
@@ -1031,6 +1036,7 @@ u32 chip_id = T6030, board_id = 0x04;
 volatile enum exc_guard_t exc_guard = GUARD_OFF;
 volatile int exc_count = 0;
 void *adt = (void *)1;
+void udelay(u32 us) { (void)us; }
 
 static u8 fake_dram[0x20000] __attribute__((aligned(0x4000)));
 static const u8 fake_preboot_uuid[16] = {
@@ -1524,6 +1530,7 @@ u32 chip_id = T6031, board_id = 0x06;
 volatile enum exc_guard_t exc_guard = GUARD_OFF;
 volatile int exc_count = 0;
 void *adt = (void *)1;
+void udelay(u32 us) { (void)us; }
 
 static u8 fake_dram[0x40000] __attribute__((aligned(0x4000)));
 static const u8 fake_preboot_uuid[16] = {

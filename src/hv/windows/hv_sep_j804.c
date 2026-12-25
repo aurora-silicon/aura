@@ -6,7 +6,9 @@
  *
  * Security & safety invariants:
  *   - Aura EL2 NEVER sends a message to the SEP mailbox, preserving iBoot's
- *     one-shot warm registration (or M1 cold boot) for Windows.
+ *     one-shot warm registration (or M1 cold boot) for Windows. The one
+ *     exception is the SoC's sleep on a T8142 (hv_s2r_sep.h): the sleep request
+ *     and the wake message, neither a registration.
  *   - dart-sep stays strictly EL2-owned and is NEVER reset or exposed to
  *     Windows. Only SID 0 is programmed; SID 1/2 are verified unchanged
  *     before/after, and dart-sep / asc_mbox are unmapped from Stage-2 on
@@ -33,6 +35,7 @@
 #include "exception.h"
 #include "hv.h"
 #include "hv_ahci_nvme.h"
+#include "hv_s2r_sep.h"
 #include "hv_t8152.h"
 #include "malloc.h"
 #include "memory.h"
@@ -91,6 +94,7 @@ struct sep_hw {
     u64 ready_gpio;
     u64 ps_spi_p;
     u64 ps_spi2;
+    u64 ps_sep;           /* the SEP's own domain, for the SoC's sleep; 0: aura does not sleep it */
     bool mbox_postoffice; /* true: ASCWrap-v8 post-office FIFO; false: ASC v4/v6 mailbox */
     u64 mbox_phys;        /* post-office PA or ASC v4/v6 mailbox base (reg[0] + 0x8000) */
     enum sep_dart_kind dart_kind;
@@ -372,6 +376,8 @@ static const struct sep_hw *sep_hw_discover(void)
         return NULL;
     }
 
+    hw.ps_sep = pmgr_psreg_by_name(0, "SEP");
+
     if (!adt_getprop(adt, sep_node, "sepfw-booted", NULL)) {
         hw.cold_boot = true;
         hw.sepos13 = true;
@@ -462,6 +468,7 @@ bool hv_sep_j804_board_supported(void)
 /* ASC v4/v6 mailbox (the guest's J804-style FIFO is emulated on top of it) */
 #define ASC_A2I_CONTROL   0x110UL
 #define ASC_I2A_CONTROL   0x114UL
+#define ASC_CONTROL_ON    BIT(0) /* I2A: towards the AP */
 #define ASC_CONTROL_FULL  BIT(16)
 #define ASC_CONTROL_EMPTY BIT(17)
 #define ASC_A2I_SEND0     0x800UL
@@ -1082,6 +1089,8 @@ bool hv_sep_j804_xart_snapshotted(void)
 
 static u64 sep_mbox_recv_hi_latch;
 static u64 sep_mbox_send_lo_latch;
+static struct hv_s2r_sep sep_kept; /* the SoC's sleep: what is lost, and messages kept from it */
+static int sep_kept_exc;
 
 static inline void sep_mbox_ldp(u64 pa, u64 *lo, u64 *hi)
 {
@@ -1115,13 +1124,22 @@ static bool sep_asc_mbox(u64 base, u64 off, u64 *val, bool write, int width)
     if (!write && width > 3)
         val[1] = 0;
 
+    /* hv_s2r_sep.h, 4: no message and no free slot; the block may be off */
+    if (sep_kept.lost)
+        return true;
+
     if (!write && off == 0x20UL && width >= 2) {
         u32 rx = read32(base + ASC_I2A_CONTROL);
         u32 tx = read32(base + ASC_A2I_CONTROL);
-        val[0] = ((rx & ASC_CONTROL_EMPTY) ? 0 : 1) | ((tx & ASC_CONTROL_FULL) ? 0 : BIT(8));
+        val[0] = ((rx & ASC_CONTROL_EMPTY) && !sep_kept.carried ? 0 : 1) |
+                 ((tx & ASC_CONTROL_FULL) ? 0 : BIT(8));
     } else if (!write && off == 0x00UL && width >= 3) {
         u64 lo = 0, hi = 0;
-        if (!(read32(base + ASC_I2A_CONTROL) & ASC_CONTROL_EMPTY)) {
+        struct hv_s2r_sep_msg kept;
+        if (hv_s2r_sep_pop(&sep_kept, &kept)) { /* 6: older than what the mailbox has */
+            lo = kept.lo;
+            hi = kept.hi;
+        } else if (!(read32(base + ASC_I2A_CONTROL) & ASC_CONTROL_EMPTY)) {
             lo = read64(base + ASC_I2A_RECV0);
             hi = read64(base + ASC_I2A_RECV1);
         }
@@ -1668,6 +1686,165 @@ bool hv_sep_j804_ready(void)
     return sep_prepared;
 }
 
+/* ---- The SoC's sleep (hv_s2r_sep.h) ------------------------------------------------------- */
+
+static u32 sep_kept_dart_r32(void *ctx, u32 offset)
+{
+    return read32(((const struct sep_hw *)ctx)->dart_base + offset);
+}
+
+static void sep_kept_dart_w32(void *ctx, u32 offset, u32 val)
+{
+    write32(((const struct sep_hw *)ctx)->dart_base + offset, val);
+}
+
+static u32 sep_kept_ps_r32(void *ctx)
+{
+    return read32(((const struct sep_hw *)ctx)->ps_sep);
+}
+
+static void sep_kept_ps_w32(void *ctx, u32 val)
+{
+    write32(((const struct sep_hw *)ctx)->ps_sep, val);
+}
+
+static bool sep_kept_can_send(void *ctx)
+{
+    return !(read32(((const struct sep_hw *)ctx)->mbox_phys + ASC_A2I_CONTROL) & ASC_CONTROL_FULL);
+}
+
+static bool sep_kept_can_recv(void *ctx)
+{
+    return !(read32(((const struct sep_hw *)ctx)->mbox_phys + ASC_I2A_CONTROL) & ASC_CONTROL_EMPTY);
+}
+
+static void sep_kept_send(void *ctx, const struct hv_s2r_sep_msg *m)
+{
+    u64 base = ((const struct sep_hw *)ctx)->mbox_phys;
+
+    sysop("dsb sy");
+    write64(base + ASC_A2I_SEND0, m->lo);
+    write64(base + ASC_A2I_SEND1, m->hi);
+}
+
+static void sep_kept_recv(void *ctx, struct hv_s2r_sep_msg *m)
+{
+    u64 base = ((const struct sep_hw *)ctx)->mbox_phys;
+
+    m->lo = read64(base + ASC_I2A_RECV0);
+    m->hi = read64(base + ASC_I2A_RECV1);
+}
+
+static void sep_kept_recv_enable(void *ctx, bool on)
+{
+    u64 control = ((const struct sep_hw *)ctx)->mbox_phys + ASC_I2A_CONTROL;
+    u32 val = read32(control);
+
+    write32(control, on ? val | ASC_CONTROL_ON : val & ~(u32)ASC_CONTROL_ON);
+}
+
+static bool sep_kept_faulted(void *ctx)
+{
+    UNUSED(ctx);
+    sysop("dsb sy"); /* a write's fault too */
+    return exc_count != sep_kept_exc;
+}
+
+static void sep_kept_delay(void *ctx, u32 us)
+{
+    UNUSED(ctx);
+    udelay(us);
+}
+
+static struct hv_s2r_sep_io sep_kept_io = {
+    .dart_r32 = sep_kept_dart_r32,
+    .dart_w32 = sep_kept_dart_w32,
+    .ps_r32 = sep_kept_ps_r32,
+    .ps_w32 = sep_kept_ps_w32,
+    .can_send = sep_kept_can_send,
+    .can_recv = sep_kept_can_recv,
+    .send = sep_kept_send,
+    .recv = sep_kept_recv,
+    .recv_enable = sep_kept_recv_enable,
+    .faulted = sep_kept_faulted,
+    .delay_us = sep_kept_delay,
+};
+
+bool hv_sep_soc_save(void)
+{
+    const struct sep_hw *hw = sep_hw_get();
+    enum exc_guard_t saved = exc_guard;
+
+    if (sep_prepared && !sep_warm_shmem_sent) {
+        static bool unattached_logged;
+        if (!unattached_logged) {
+            printf("HV: SEP: no SoC sleep: guest has not attached SEP yet (no 0xFE SHMEM)\n");
+            unattached_logged = true;
+        }
+        return false;
+    }
+
+    sep_kept_io.ctx = (void *)hw;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    sep_kept_exc = exc_count;
+    enum hv_s2r_sep_stop r = hv_s2r_sep_save(&sep_kept, &sep_kept_io,
+                                             sep_prepared && hw && !hw->mbox_postoffice &&
+                                                 hw->dart_kind == SEP_DART_T8110 && hw->ps_sep);
+    exc_guard = saved;
+    if (r == HV_S2R_SEP_NO_SEP)
+        printf("HV: SEP: no SoC sleep: no SEP handoff in this boot (WINDOWS_TOUCHID=1)\n");
+    else if (r == HV_S2R_SEP_NOT_LIVE || r == HV_S2R_SEP_FAULT)
+        printf("HV: SEP: no SoC sleep: the SEP is not as aura set it up (%u: power 0x%x, dart-sep "
+               "protect 0x%x enable 0x%x SID 0 %x/%x)\n",
+               r, sep_kept.ps, sep_kept.dart.protect, sep_kept.dart.enable, sep_kept.dart.tcr[0],
+               sep_kept.dart.ttbr[0]);
+    return r == HV_S2R_SEP_STOPPED;
+}
+
+bool hv_sep_soc_stop(bool *lost)
+{
+    enum exc_guard_t saved = exc_guard;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    sep_kept_exc = exc_count;
+    enum hv_s2r_sep_stop r = hv_s2r_sep_stop(&sep_kept, &sep_kept_io);
+    exc_guard = saved;
+    /* aura's image was cleaned before this; the way back reads it */
+    dc_cvac_range(&sep_kept, sizeof(sep_kept));
+    sysop("dsb sy");
+    *lost = r == HV_S2R_SEP_LOST;
+    if (*lost)
+        printf("HV: SEP: it did not go to sleep (answer 0x%lx after %u us, power 0x%x); no Touch "
+               "ID until a reboot\n",
+               sep_kept.answer, sep_kept.answer_us, sep_kept.ps);
+    return r == HV_S2R_SEP_STOPPED;
+}
+
+bool hv_sep_soc_woke(void)
+{
+    bool slept = sep_kept.asleep;
+    enum exc_guard_t saved = exc_guard;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    sep_kept_exc = exc_count;
+    enum hv_s2r_sep_woke r = hv_s2r_sep_woke(&sep_kept, &sep_kept_io);
+    exc_guard = saved;
+    if (!slept)
+        return true;
+    if (r != HV_S2R_SEP_WOKE) {
+        printf("HV: SEP: it did not come through the SoC sleep (%u: wake messages %u, dart-sep "
+               "registers written back %u); no Touch ID until a reboot\n",
+               r, sep_kept.seen, sep_kept.restored);
+        return false;
+    }
+    if (sep_kept.restored || sep_kept.no_disable || sep_kept.dropped)
+        printf("HV: SEP: awake after %u us; dart-sep registers written back %u, power-down %s, "
+               "messages dropped %u\n",
+               sep_kept.wake_us, sep_kept.restored, sep_kept.no_disable ? "not seen" : "seen",
+               sep_kept.dropped);
+    return true;
+}
+
 static bool derive_windows_os_uuid(u8 out[16])
 {
     int chosen = adt_path_offset(adt, "/chosen");
@@ -1942,5 +2119,6 @@ void hv_sep_j804_host_reset(void)
     xart_native_armed = false;
     sep_mbox_recv_hi_latch = 0;
     sep_mbox_send_lo_latch = 0;
+    memset(&sep_kept, 0, sizeof(sep_kept));
 }
 #endif
