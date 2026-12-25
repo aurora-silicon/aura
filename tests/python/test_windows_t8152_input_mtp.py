@@ -239,16 +239,20 @@ def test_no_nvram_no_tlbi_and_one_smc_write():
     assert glue.count("smc_init_timed(") == 1 and "smc_init()" not in glue
     assert glue.count("smc_shutdown(") == 1
     smc = (REPO / "src/smc.c").read_text()
-    # smc_init_timed() adopts a running SMC only on T8152; the Windows power-off path asks
-    # for adoption explicitly (smc_init_adopt_timed) with bounded init and command waits.
-    assert "return smc_init_common(timeout_usec, chip_id == T8152);" in \
+    # smc_init_timed() adopts a running SMC only on T8152, and only after a handshake was tried;
+    # the Windows power-off path asks for adoption explicitly (smc_init_adopt_timed) with bounded
+    # init and command waits, and is the only one to adopt the guest's session directly.
+    assert "return smc_init_common(timeout_usec, chip_id == T8152, false);" in \
         function_body(smc, "smc_dev_t *smc_init_timed(u32 timeout_usec)\n{")
     adopt_fn = function_body(smc, "smc_dev_t *smc_init_adopt_timed(u32 timeout_usec)\n{")
     assert "if (!timeout_usec)\n        return NULL;" in adopt_fn
-    assert "smc_init_common(timeout_usec, true)" in adopt_fn
+    assert "smc_init_common(timeout_usec, true, true)" in adopt_fn
+    assert smc.count("smc_init_common(timeout_usec, true, true)") == 1
     assert "smc_set_timeout(smc, timeout_usec);" in adopt_fn
-    timed = function_body(smc, "static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)\n{")
-    assert "if (allow_adopt)\n        booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted)" in timed
+    timed = function_body(smc, "static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt, "
+                               "bool direct_adopt)\n{")
+    assert "if (direct_adopt)\n        booted = rtkit_adopt_running_timed(" in timed
+    assert "else if (allow_adopt)\n        booted = rtkit_boot_or_adopt_timed(" in timed
     assert "(adopted || timeout_usec) && timeout_expired(timeout)" in timed
     rtkit = (REPO / "src/rtkit.c").read_text()
     adopt = function_body(rtkit, "bool rtkit_boot_or_adopt_timed(")
