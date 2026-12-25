@@ -152,6 +152,8 @@
 #define GL2_PT_FEAT_DMA_NVMMU		(_GL2_PT_ULL(1) << 27) /* ANS2 NVMMU TCB/PRP ownership, shadow PRP & MMIO mediation */
 #define GL2_PT_FEAT_DMA_GPU_UAT		(_GL2_PT_ULL(1) << 28) /* GPU UAT page-table & TTBAT mediation */
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	(_GL2_PT_ULL(1) << 29) /* GL2_PT_OP_PRE_ADOPT_WRITE before activation */
+/* Bits 30..33 reserved for ABI v1.18–v1.19 (hibernate, sticky GXF, SEP mbox, fTPM NV) */
+#define GL2_PT_FEAT_DIAG_NO_EAGAIN	(_GL2_PT_ULL(1) << 34) /* Benign -EAGAIN retries excluded from last_err_seq */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */
