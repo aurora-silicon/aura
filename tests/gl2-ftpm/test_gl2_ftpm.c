@@ -242,6 +242,42 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 		ftpm_put_be16((buf) + (pos), 0); (pos) += 2; \
 	} while (0)
 
+	/*
+	 * Reproduce Linux CONFIG_TCG_TPM2_HMAC's tpm2_create_null_primary()
+	 * (drivers/char/tpm/tpm2-sessions.c): TPM2_CreatePrimary under
+	 * TPM2_RH_NULL with TPM2_OA_NULL_KEY (FTPM_PRIMARY | TPMA_OBJ_NO_DA).
+	 * GL2 fTPM intentionally restricts primaries to TPM2_RH_OWNER (no
+	 * salted/AES-CFB bus encryption), so TPM2_RH_NULL must fail cleanly
+	 * with TPM2_RC_HANDLE (0x8b / 139), while the exact same NO_DA
+	 * template succeeds under TPM2_RH_OWNER.
+	 */
+	p = 10;
+	ftpm_put_be32(cmd + p, TPM2_RH_NULL); p += 4;
+	APPEND_PW_AUTH(cmd, p);
+	ftpm_put_be16(cmd + p, 4); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	ftpm_put_be16(cmd + p, 0); p += 2;
+	uint8_t null_tmpl[26] = {0};
+	ftpm_put_be16(null_tmpl + 0, TPM2_ALG_ECC);
+	ftpm_put_be16(null_tmpl + 2, TPM2_ALG_SHA256);
+	ftpm_put_be32(null_tmpl + 4, FTPM_PRIMARY | TPMA_OBJ_NO_DA);
+	ftpm_put_be16(null_tmpl + 8, 0);
+	memcpy(null_tmpl + 10, ftpm_storage_params, sizeof(ftpm_storage_params));
+	ftpm_put_be16(cmd + p, sizeof(null_tmpl)); p += 2;
+	memcpy(cmd + p, null_tmpl, sizeof(null_tmpl)); p += sizeof(null_tmpl);
+	memset(cmd + p, 0, 6); p += 6;
+	ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+	ftpm_put_be32(cmd + 2, p);
+	ftpm_put_be32(cmd + 6, TPM2_CC_CREATE_PRIMARY);
+	assert(submit_wire(mb, cmd, p) == 10);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_HANDLE);
+
+	/* Same NO_DA P-256 primary template under TPM2_RH_OWNER succeeds */
+	ftpm_put_be32(cmd + 10, TPM2_RH_OWNER);
+	assert(submit_wire(mb, cmd, p) > 30);
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, ftpm_get_be32(mb->resp_buf + 10)));
+
 	/* CreatePrimary (SRK P-256 storage key under RH_OWNER) */
 	p = 10;
 	ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;

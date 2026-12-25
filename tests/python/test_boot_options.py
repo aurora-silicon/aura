@@ -78,3 +78,42 @@ int main(void) {
     binary = tmp_path/'test'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c11','-Wall','-Wextra','-Werror','-I',str(ROOT/'src'),str(test),str(ROOT/'src/boot_options.c'),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
+
+
+def test_ptmon_default_modes(tmp_path):
+    test = tmp_path / 'test_ptmon_default.c'
+    test.write_text(r'''
+#include "boot_options.h"
+#include <assert.h>
+
+int main(void) {
+    boot_options_init_ptmon("quiet", 6);
+    assert(aura_ptmon_default_mode() == EXPECTED_DEFAULT);
+    assert(aura_ptmon_mode() == EXPECTED_DEFAULT);
+    assert(boot_options_set_ptmon_var("off"));
+    assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+    assert(boot_options_set_ptmon_var("full"));
+    assert(aura_ptmon_mode() == AURA_PTMON_FULL);
+    boot_options_init_ptmon("aura-ptmon=off", 15);
+    assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+    assert(boot_options_set_ptmon_var("full"));
+    assert(aura_ptmon_mode() == AURA_PTMON_OFF);
+    return 0;
+}
+''')
+    cc = shlex.split(os.environ.get('CC', 'cc'))
+    cases = [
+        ('off', [], 'AURA_PTMON_OFF'),
+        ('regs', ['-DGL2_PTMON_DEFAULT_REGS'], 'AURA_PTMON_REGS'),
+        ('full', ['-DGL2_PTMON_DEFAULT_FULL'], 'AURA_PTMON_FULL'),
+    ]
+    for name, extra, expected in cases:
+        binary = tmp_path / f'test_ptmon_{name}'
+        subprocess.run(
+            cc + ['-std=c11', '-Wall', '-Wextra', '-Werror', '-DGL2_PT_HOST',
+                  f'-DEXPECTED_DEFAULT={expected}', *extra,
+                  '-I', str(ROOT / 'src'), str(test), str(ROOT / 'src/boot_options.c'),
+                  '-o', str(binary)],
+            check=True,
+        )
+        subprocess.run([str(binary)], check=True)

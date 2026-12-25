@@ -242,9 +242,20 @@ endif
 
 # Development option (default off): enable the GL2 page-table monitor
 # boot-time loader and locked-RVBAR reset handoff when aura-ptmon is also
-# passed on the boot command line. Stage 2 only.
+# passed on the boot command line or selected via ptmon= / GL2_PTMON_DEFAULT.
+# Stage 2 only.
 ifeq ($(GL2_PTMON),1)
 CFG += GL2_PTMON
+GL2_PTMON_DEFAULT ?= off
+GL2_PTMON_DEFAULT_VAL := $(strip $(GL2_PTMON_DEFAULT))
+ifeq ($(GL2_PTMON_DEFAULT_VAL),off)
+else ifeq ($(GL2_PTMON_DEFAULT_VAL),regs)
+CFG += GL2_PTMON_DEFAULT_REGS
+else ifeq ($(GL2_PTMON_DEFAULT_VAL),full)
+CFG += GL2_PTMON_DEFAULT_FULL
+else
+$(error GL2_PTMON_DEFAULT must be off, regs, or full)
+endif
 endif
 
 # Shipped Stage 1 (CHAINLOADING=1 without ESP_STAGE2=1 or SPTM_VIRT=1): storage, debug-USB proxy,
