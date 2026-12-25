@@ -116,6 +116,7 @@ static void dt_copy_dart_tunables(const char *const *darts)
     leaf("dart");
 }
 static int dt_set_fb2_t8152(void) { return leaf("fb2"); }
+static void dt_add_legacy_aliases(void) {}
 static struct {
     u64 phys_base, mem_size;
 } cur_boot_args = {0x10000000000, 0x200000000};
