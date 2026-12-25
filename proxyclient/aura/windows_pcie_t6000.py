@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""T6000 (J316s) apcie port bring-up and NWH2 v2 wireless DART handoff."""
+"""T6000/T6001 (J314s/J316s/J314c/J316c) apcie port bring-up and NWH2 v2 wireless DART handoff."""
 import os
 import struct
 import time
 import zlib
 
 from .windows import require
+
+_T6000_PCIE_PROFILES = ("j314s-v1", "j316s-v1", "j314c-v1", "j316c-v1")
 
 J316S_DART0 = 0x581008000
 J316S_ECAM = 0x590000000
@@ -20,7 +22,7 @@ S2_MEMATTR_DEVICE_NGNRE = 0b0001 << 2
 
 def prepare_j316s_pcie_power(hv):
     """Power the BCM4387 (gP0d) and GL9755 (gP1a) rails through SMC before hv.init()."""
-    if getattr(hv, "windows_pcie", "disabled") != "j316s-v1":
+    if getattr(hv, "windows_pcie", "disabled") not in _T6000_PCIE_PROFILES:
         return None
     from .fw.smc import SMCClient
     p, u = hv.p, hv.u
@@ -39,14 +41,15 @@ def prepare_j316s_pcie_power(hv):
 
 def prepare_j316s_pcie_handoff(hv):
     """Train apcie ports 0/1 after hv.init()'s pcie_shutdown(), program RID2SID/MSI and SID 1."""
-    if getattr(hv, "windows_pcie", "disabled") != "j316s-v1":
+    pcie_profile = getattr(hv, "windows_pcie", "disabled")
+    if pcie_profile not in _T6000_PCIE_PROFILES:
         return None
     p, u = hv.p, hv.u
     adt, ba = u.adt, u.ba
     p.get_exc_count()
     gpio0 = adt["/arm-io/gpio0"].get_reg(0)[0]
     require(adt["/arm-io/dart-apcie0"].get_reg(0)[0] == J316S_DART0, "unexpected dart-apcie0 base")
-    require(p.pcie_init() == 0, "p.pcie_init() failed for J316s apcie")
+    require(p.pcie_init() == 0, f"p.pcie_init() failed for {pcie_profile} apcie")
 
     def gpio_out(pin, level):
         addr = gpio0 + 4 * pin
@@ -158,7 +161,7 @@ def prepare_j316s_pcie_handoff(hv):
     p.write32(dart + 0x20, 1 << 20)
     require(poll(dart + 0x20, 1 << 2, 0, 1000, 0), "dart-apcie0 SID 1 invalidate timed out")
 
-    receipt = {"profile": "j316s-v1", "reservation_base": hex(rsv_base), "reservation_size": hex(rsv_size),
+    receipt = {"profile": pcie_profile, "reservation_base": hex(rsv_base), "reservation_size": hex(rsv_size),
                "guest_top": hex(guest_top), "phys_top": hex(phys_top), "descriptor_crc32": hex(dcrc),
                "ports": ports}
     hv.windows_pcie_handoff = receipt
@@ -185,15 +188,16 @@ def prepare_j316s_pcie_handoff(hv):
             spec, _, flags = spec.partition(":")
             start, size = (int(x, 16) for x in spec.split("+"))
             hv.trace_range(irange(start, size), TraceMode.ASYNC, read=True, write=flags != "r")
-    print(f"J316s PCIe handoff: NWH2 v2 @ {rsv_base:#x}+{rsv_size:#x}, {ports}", flush=True)
+    print(f"{pcie_profile} PCIe handoff: NWH2 v2 @ {rsv_base:#x}+{rsv_size:#x}, {ports}", flush=True)
     return receipt
 
 
 def prepare_j316s_usb_handoff(hv):
     """Alias the right USB-C port's (usb-drd2) xHCI at a low IPA for Mu's XHC2 node."""
-    if getattr(hv, "windows_usb", "disabled") != "j316s-v1":
+    usb_profile = getattr(hv, "windows_usb", "disabled")
+    if usb_profile not in _T6000_PCIE_PROFILES:
         return None
     require(hv.u.adt["/arm-io/usb-drd2"].get_reg(0)[0] == J316S_XHCI, "unexpected usb-drd2 base")
     hv.map_hw(J316S_XHCI_ALIAS, J316S_XHCI, J316S_XHCI_SIZE)
-    print(f"J316s USB handoff: usb-drd2 xHCI {J316S_XHCI:#x} at IPA {J316S_XHCI_ALIAS:#x}", flush=True)
+    print(f"{usb_profile} USB handoff: usb-drd2 xHCI {J316S_XHCI:#x} at IPA {J316S_XHCI_ALIAS:#x}", flush=True)
     return True
