@@ -367,7 +367,8 @@ static void win_preload_esp_authvars_while_up(void *arg)
 
 static int win_load_xarm_nvme(struct sep_xarm_store *store)
 {
-    if (chip_id == T8142 || chip_id == T6050) {
+    if (chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8142 ||
+        chip_id == T6050) {
         bool keep = false;
         const struct sep_xarm_nvme_ops ops = {
             .init = nvme_init,
@@ -467,12 +468,36 @@ int hv_windows_secboot_attach_sep(void)
     win_load_lpol_from_adt();
 
     /*
-     * On J804 (T8152 board 0x22), AppleMesaBio owns SEP's one-shot warm mailbox
-     * registration. Never touch SEP mailbox/DART/xART here.
+     * On boards where AppleMesaBio owns SEP's one-shot warm mailbox registration,
+     * never touch SEP mailbox/DART/xART here.
      */
-    if (hv_sep_j804_ready() || (chip_id == T8152 && board_id == 0x22)) {
+#ifdef WINDOWS_TOUCHID
+    bool sep_owned_by_mesa = hv_sep_j804_ready() || hv_sep_j804_board_supported();
+#else
+    bool sep_owned_by_mesa =
+        hv_sep_j804_ready() || (chip_id == T8152 && hv_sep_j804_board_supported());
+#endif
+    if (sep_owned_by_mesa) {
+#ifdef WINDOWS_TOUCHID
+        if (!hv_standalone_mu_active() && chip_id != T8152 && hv_sep_j804_board_supported()) {
+            bool started_here = !nvme_session_live();
+            if (!started_here || nvme_init()) {
+                win_preload_esp_authvars_while_up(NULL);
+                if (hv_sep_j804_snapshot_xart_nvme() < 0)
+                    printf("HV secboot: Touch ID xART snapshot unavailable (non-fatal)\n");
+                if (started_here) {
+                    if (chip_id == T8142 || chip_id == T6050)
+                        (void)win_t8142_nvme_quiesce_shutdown();
+                    else
+                        (void)nvme_shutdown();
+                }
+            } else {
+                printf("HV secboot: NVMe init failed during Touch ID xART snapshot (non-fatal)\n");
+            }
+        }
+#endif
         win_sep_deferred_j804 = true;
-        printf("HV secboot: J804 SEP owned by AppleMesaBio; deferring EL2 SEP attach\n");
+        printf("HV secboot: SEP owned by AppleMesaBio; deferring EL2 SEP attach\n");
         return 0;
     }
 

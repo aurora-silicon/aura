@@ -444,6 +444,10 @@ u64 ticks_to_usecs(u64 ticks);
 
 void reboot(void) __attribute__((noreturn));
 void flush_and_reboot(void) __attribute__((noreturn));
+#ifdef AURA_WINDOWS
+/* The guest asked for a restart and has closed its disks: flush_and_reboot() never parks. */
+void reboot_set_guest_restart(void);
+#endif
 
 u64 timeout_calculate(u32 usec);
 bool timeout_expired(u64 timeout);

@@ -1542,7 +1542,8 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
                              ctx->regs[0] == HV_WINDOWS_ANE_TLBI_CALL ||
                              ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                              ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
-                             ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL))
+                             ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL ||
+                             ctx->regs[0] == AURA_WIN_RTC_HVC_CALL))
                 return HV_NV2_NOT_HANDLED;
             /* Hyper-V HVC #1 / guest PSCI HVC #0 -> hand to L1 (hvaa64.exe). */
             hv_nv2_child_exit(c, ctx, 0, esr, false, 0);

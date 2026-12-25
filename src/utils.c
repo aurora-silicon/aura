@@ -10,6 +10,7 @@
 #include "sptm_virt.h"
 #include "types.h"
 #include "vsprintf.h"
+#include "wdt.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv_logstrip.h"
 #endif
@@ -228,6 +229,20 @@ bool timeout_expired(u64 timeout)
     return expired;
 }
 
+#ifdef AURA_WINDOWS
+static int guest_restart_cpu = -1;
+
+void reboot_set_guest_restart(void)
+{
+    __atomic_store_n(&guest_restart_cpu, smp_id(), __ATOMIC_RELEASE);
+}
+
+static bool guest_restart_here(void)
+{
+    return __atomic_load_n(&guest_restart_cpu, __ATOMIC_ACQUIRE) == smp_id();
+}
+#endif
+
 void flush_and_reboot(void)
 {
 #ifdef SPTM_VIRT
@@ -251,6 +266,12 @@ void flush_and_reboot(void)
      */
     static int entered;
     if (__atomic_fetch_add(&entered, 1, __ATOMIC_ACQ_REL)) {
+        /*
+         * A fault on the CPU that is restarting Windows, inside this very path: the guest closed
+         * its disks before it asked, so finish the restart. Touch nothing else first.
+         */
+        if (guest_restart_here())
+            wdt_reboot_retry();
         printf("reset re-entered; parking this CPU\n");
         goto park;
     }
@@ -267,7 +288,7 @@ void flush_and_reboot(void)
      * the controller lock, then the normal shutdown, or CC.SHN directly.  Without the backend
      * this is nvme_shutdown() as before.  Reset only once the controller confirmed it.
      */
-    if (!hv_ahci_nvme_reset_close()) {
+    if (!hv_ahci_nvme_reset_close() && !guest_restart_here()) {
         printf("NVMe shutdown not confirmed: not resetting. Parking. Holding power to exit is a "
                "hard reset: the NVMe writes of this session may be lost or reordered, so restore "
                "the Windows partition from the image or check it (chkdsk from WinPE) before the "
@@ -276,8 +297,12 @@ void flush_and_reboot(void)
     }
     /* A guest that drove ANS itself (J514s): its controller, not an aura session, holds the cache. */
     if (!hv_guest_nvme_reset_close()) {
-        printf("Guest NVMe controller shutdown not confirmed: not resetting. Parking. Holding "
-               "power to exit is a hard reset: the guest's last writes may be lost\n");
+        if (guest_restart_here())
+            printf("Guest NVMe controller shutdown not confirmed: parking until the restart's "
+                   "backstop watchdog resets the Mac. The guest's last writes may be lost\n");
+        else
+            printf("Guest NVMe controller shutdown not confirmed: not resetting. Parking. Holding "
+                   "power to exit is a hard reset: the guest's last writes may be lost\n");
         goto park;
     }
 #if defined(ESP_STAGE2)
@@ -287,6 +312,10 @@ void flush_and_reboot(void)
 #endif
 #endif
     iodev_console_flush();
+#ifdef AURA_WINDOWS
+    if (guest_restart_here())
+        wdt_reboot_retry();
+#endif
     reboot();
 #ifdef AURA_WINDOWS
 park:

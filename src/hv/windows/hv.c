@@ -21,6 +21,7 @@
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_audio_j813.h"
+#include "hv_sep_j804.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
@@ -284,6 +285,12 @@ void hv_guest_actlr_write(u64 value)
         msr(SYS_IMP_APL_ACTLR_EL12, value);
 }
 
+void hv_guest_actlr_write_sync(u64 value)
+{
+    hv_guest_actlr_write(value);
+    __atomic_store_n(&hv_secondary_info.actlr_el1, value, __ATOMIC_RELEASE);
+}
+
 /*
  * The software GIC CPU interface (trapped ICC_* accesses, no list registers).
  * T8142 uses its own model (hv_handle_t8142_gic_cpuif).  T8152 always uses
@@ -516,16 +523,29 @@ void hv_windows_disable_nested_el2(void)
     hv_windows_soft_gic_auto = false;
 
     /*
-     * On T6031/T6034, FEAT_NV2 GICv2m arms apcie0 PORT_T602X_MSIADDR (+0x16c) to
-     * 0xfffff040 (GICv2m MSI_SETSPI_NS). When AuroraBios disarms Virtualization
-     * back to bare-metal EL1, restore 0xfffff000 so HalExtAppleInterruptController's
-     * native AIC3 V2m bank receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     * On T603x and M4 (T8132/T6040/T6041), FEAT_NV2 GICv2m arms apcie/apcie0
+     * PORT_T602X_MSIADDR (+0x16c) to 0xfffff040 (GICv2m MSI_SETSPI_NS). When
+     * AuroraBios disarms Virtualization back to bare-metal EL1, restore
+     * 0xfffff000 so HalExtAppleInterruptController's native AIC3 V2m bank
+     * receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     *
+     * Per-chip ADT reg geometry:
+     *   T6030:       /arm-io/apcie,  7 shared + 4/port -> ports 0,1 at reg[7], reg[11]
+     *   T6031/T6034: /arm-io/apcie0, 8 shared + 5/port -> ports 0,1 at reg[8], reg[13]
+     *   T8132:       /arm-io/apcie,  7 shared + 8/port -> ports 0,1 at reg[7], reg[15]
+     *   T6040/T6041: /arm-io/apcie0, 7 shared + 7/port -> ports 0,1 at reg[7], reg[14]
      */
-    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034) && adt) {
-        const char *apcie_path = (chip_id == T6030) ? "/arm-io/apcie" : "/arm-io/apcie0";
+    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
+         chip_id == T6040 || chip_id == T6041) &&
+        adt) {
+        const char *apcie_path =
+            (chip_id == T6030 || chip_id == T8132) ? "/arm-io/apcie" : "/arm-io/apcie0";
         const int port_reg_idx[2] = {
-            (chip_id == T6030) ? 7 : 8,
-            (chip_id == T6030) ? 11 : 13,
+            (chip_id == T6031 || chip_id == T6034) ? 8 : 7,
+            (chip_id == T6030) ? 11
+            : (chip_id == T6031 || chip_id == T6034) ? 13
+            : (chip_id == T8132) ? 15
+                                 : 14,
         };
         int path[8];
         if (adt_path_offset_trace(adt, apcie_path, path) >= 0) {
@@ -1002,6 +1022,8 @@ static void hv_trap_smc_chicken(void)
     sysop("isb");
 }
 
+static void hv_rtc_reset_hook(void);
+
 int hv_init(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -1037,11 +1059,14 @@ int hv_init(void)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
     /*
-     * T8142: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage
-     * that read its ESP (Stage 1 before a host chainload) powered ANS off; start it again and
-     * quiesce it for Mu. A failure is reported here and Mu reports its own storage bring-up.
+     * T8132/T8142/T6050: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier
+     * aura stage that read its ESP (Stage 1 before a host chainload) powered ANS off; start it
+     * again and quiesce it for Mu. T6040/T6041 are intentionally omitted here because
+     * nvme_post_m4_keeps_live() keeps ANS running across stages on M4 Pro/Max without powering
+     * it off (and RTKit quiesce times out there). A failure is reported here and Mu reports its
+     * own storage bring-up.
      */
-    if ((chip_id == T8142 || chip_id == T6050) && nvme_prepare_wake_handoff())
+    if ((chip_id == T8132 || chip_id == T8142 || chip_id == T6050) && nvme_prepare_wake_handoff())
         printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
                chip_id);
 
@@ -1101,6 +1126,7 @@ int hv_init(void)
     hv_wdt_init();
 
     hv_pt_init();
+    hv_rtc_reset_hook();
     hv_nv2_init();
     if (hv_map_hook(0, handle_zero_page_read, 0x4000) < 0) {
         printf("HV: failed to map Windows zero-page probe hook\n");
@@ -1623,6 +1649,16 @@ static void hv_t8103_prepare_board(bool standalone)
 #define SMC_MBSE_OFFW 0x6f666677U /* offw */
 #define SMC_MBSE_OFF1 0x6f666631U /* off1 */
 #define SMC_MBSE_REST 0x72657374U /* rest */
+#define SMC_MBSE_PHRA 0x70687261U /* phra */
+
+/*
+ * The watchdog that bounds a restart. Outside the NVMe close every step is short (2 s SMC waits).
+ * The close of a session aura itself owns is not: 12 s for the controller lock, 30 s for the flush,
+ * 2 s for the queues and up to 10 s of CC.SHN, then 5 s for a guest's own controller. A reset in
+ * the middle of it would drop the writes it waits for, so it gets a budget of its own.
+ */
+#define HV_WINDOWS_RESTART_BACKSTOP_S 20
+#define HV_WINDOWS_RESTART_NVME_S     90
 
 static void hv_windows_standalone_power_off(void)
 {
@@ -1632,14 +1668,17 @@ static void hv_windows_standalone_power_off(void)
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+    pmu_set_win_note(PMU_WIN_OFF);
     bool nvme_down = hv_ahci_nvme_reset_close() && hv_guest_nvme_reset_close();
     if (!nvme_down) {
+        pmu_set_win_note(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
         return;
     }
     /* Adopt the SMC session the guest's SMC driver left running, with bounded 2 s waits. */
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
     if (!smc) {
+        pmu_set_win_note(PMU_WIN_OFF_NO_SMC);
         printf("HV: standalone power-off skipped: SMC unavailable\n");
         return;
     }
@@ -1651,30 +1690,336 @@ static void hv_windows_standalone_power_off(void)
 #ifdef ESP_STAGE2
     hv_fb_logstrip_refresh();
 #endif
+    pmu_set_win_note(PMU_WIN_OFF1);
     if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1)) {
         printf("HV: standalone power-off: MBSE = off1 failed\n");
     } else {
         /* Give SMC up to 2 s to cut rails before assuming power-off did not take. */
         mdelay(2000);
     }
+    pmu_set_win_note(PMU_WIN_OFF_FAILED);
     printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
     pmu_prepare_shutdown(false);
+    /* The SMC must stay awake for the reset that follows, see hv_windows_standalone_restart(). */
     smc_detach(smc);
 }
 
-static void hv_windows_standalone_prepare_restart(void)
+/*
+ * PSCI SYSTEM_RESET, in the order of Linux's macsmc-reboot and apple_wdt: MBSE = rest, the PMU
+ * flags, then, with the disk closed, MBSE = phra, which makes the SMC restart the Mac; the
+ * watchdog (flush_and_reboot()) only if it does not. The SMC's RTKit session is never shut down on
+ * this path: on the simple-reconfig machines the watchdog's bark goes through the SMC, and one
+ * put to sleep first left the Mac neither running nor restarted, with a black panel (J815).
+ *
+ * Windows has closed its disks before this call, so from the first line a watchdog bounds the
+ * rest, and a fault here goes on to the reset instead of parking. The one exception is a guest
+ * that drives ANS itself (J514s): MBSE = phra waits for its controller's shutdown. Without it,
+ * flush_and_reboot() parks with the same warning as before, until the backstop resets the Mac.
+ */
+static void hv_windows_standalone_restart(void)
 {
+    int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
+    reboot_set_guest_restart();
+    pmu_set_win_note(PMU_WIN_RESET);
+    printf("HV: standalone restart: watchdog %s\n",
+           armed > 0 ? "armed" : armed == 0 ? "armed, not read back" : "not available");
+
     if (hv_sleep_is_prepared())
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
-    /* Clear any lingering PMU shutdown flag and best-effort notify SMC of restart.
-     * Keep SMC awake (smc_detach) so watchdog / SMC reset paths never hang. */
     pmu_prepare_shutdown(false);
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
-    if (smc) {
-        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
-            printf("HV: standalone restart: MBSE = rest failed\n");
+    if (!smc)
+        printf("HV: standalone restart: SMC unavailable\n");
+    else if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_REST))
+        printf("HV: standalone restart: MBSE = rest failed\n");
+
+    /* A guest that drives ANS itself (J514s): no MBSE = phra before its controller's CC.SHN. */
+    wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
+    bool guest_nvme_down = hv_guest_nvme_reset_close();
+    bool own_nvme_down = hv_ahci_nvme_reset_close();
+    bool nvme_down = own_nvme_down && guest_nvme_down;
+    pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
+    /* flush_and_reboot() tries a close of aura's own session that failed once more. */
+    wdt_arm_backstop(own_nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
+
+    if (smc && guest_nvme_down) {
+        pmu_set_win_note(PMU_WIN_PHRA);
+        if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
+            printf("HV: standalone restart: MBSE = phra failed\n");
+        else
+            mdelay(1000);
         smc_detach(smc);
     }
+    pmu_set_win_note(PMU_WIN_WDT);
+}
+
+bool hv_windows_rtc_hvc(u64 *regs)
+{
+    if (!regs || regs[0] != AURA_WIN_RTC_HVC_CALL)
+        return false;
+
+    u64 op = regs[1];
+    u64 epoch_arg = regs[2];
+
+    regs[0] = AURA_WIN_RTC_HVC_ACK;
+    regs[1] = 0;
+    regs[2] = 0;
+    regs[3] = 0;
+
+    if (op == AURA_RTC_HVC_OP_GET) {
+        u64 epoch = 0;
+        if (pmu_read_rtc_epoch(&epoch) < 0) {
+            regs[1] = (u64)-1;
+            return true;
+        }
+        regs[2] = epoch;
+        return true;
+    }
+
+    if (op == AURA_RTC_HVC_OP_SET) {
+        if (pmu_write_rtc_epoch(epoch_arg) < 0)
+            regs[1] = (u64)-1;
+        return true;
+    }
+
+    regs[1] = (u64)-22;
+    return true;
+}
+
+/*
+ * ACPI 6.5 Time and Alarm Device (ACPI000E) EL2 MMIO backend at HV_RTC_BASE (0xF70044000).
+ *   +0x00 RTCL (R/W): read -> "RTC1"; write 1 = latch PMU RTC into W0..W3; write 2 = commit W0..W3
+ *   +0x04 RTW0 (R/W): ACPI _GRT/_SRT bytes 0..3  (Year u16, Month u8, Day u8)
+ *   +0x08 RTW1 (R/W): ACPI _GRT/_SRT bytes 4..7  (Hour u8, Minute u8, Second u8, Valid u8)
+ *   +0x0C RTW2 (R/W): ACPI _GRT/_SRT bytes 8..11 (Milliseconds u16, TimeZone s16)
+ *   +0x10 RTW3 (R/W): ACPI _GRT/_SRT bytes 12..15 (Daylight u8, Pad u8[3])
+ *   +0x14 RTST (RO):  0 = last _SRT commit succeeded, 0xFFFFFFFF = failed
+ */
+#define HV_RTC_MAGIC      0x31435452U /* "RTC1" */
+#define HV_RTC_CMD_LATCH  1U
+#define HV_RTC_CMD_COMMIT 2U
+#define HV_RTC_TZ_UNSPEC  2047
+
+static bool hv_rtc_hooked;
+static u32 hv_rtc_w[4];
+static u32 hv_rtc_stat;
+static s16 hv_rtc_tz;
+static u8 hv_rtc_dst;
+static DECLARE_SPINLOCK(hv_rtc_lock);
+
+static bool hv_rtc_is_leap(u32 y)
+{
+    return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u);
+}
+
+static u8 hv_rtc_days_in_month(u32 y, u32 m)
+{
+    static const u8 days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1u || m > 12u)
+        return 0;
+    return (m == 2u && hv_rtc_is_leap(y)) ? 29 : days[m - 1u];
+}
+
+static void hv_rtc_epoch_to_ymd(u64 epoch, u16 *y, u8 *m, u8 *d, u8 *hr, u8 *mn, u8 *sc)
+{
+    u64 days = epoch / 86400ULL;
+    u64 rem = epoch % 86400ULL;
+    s64 z = (s64)days + 719468LL;
+    s64 era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    u64 doe = (u64)(z - era * 146097LL);
+    u64 yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+    s64 yr = (s64)yoe + era * 400LL;
+    u64 doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+    u64 mp = (5ULL * doy + 2ULL) / 153ULL;
+    u64 day = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    u64 mon = mp < 10ULL ? mp + 3ULL : mp - 9ULL;
+    if (mon <= 2ULL)
+        yr += 1LL;
+    *y = (u16)yr;
+    *m = (u8)mon;
+    *d = (u8)day;
+    *hr = (u8)(rem / 3600ULL);
+    *mn = (u8)((rem % 3600ULL) / 60ULL);
+    *sc = (u8)(rem % 60ULL);
+}
+
+static int hv_rtc_ymd_to_epoch(u16 y, u8 m, u8 d, u8 hr, u8 mn, u8 sc, u64 *out_epoch)
+{
+    if (y < 2020u || y > 2099u || m < 1u || m > 12u || d < 1u || d > hv_rtc_days_in_month(y, m) ||
+        hr > 23u || mn > 59u || sc > 59u)
+        return -1;
+    s64 yr = (s64)y - (m <= 2u ? 1LL : 0LL);
+    s64 era = (yr >= 0 ? yr : yr - 399LL) / 400LL;
+    u64 yoe = (u64)(yr - era * 400LL);
+    u64 doy = (153ULL * (m > 2u ? (u64)(m - 3u) : (u64)(m + 9u)) + 2ULL) / 5ULL + d - 1ULL;
+    u64 doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
+    s64 days = era * 146097LL + (s64)doe - 719468LL;
+    if (days < 0)
+        return -1;
+    *out_epoch = (u64)days * 86400ULL + (u64)hr * 3600ULL + (u64)mn * 60ULL + (u64)sc;
+    return 0;
+}
+
+static bool hv_rtc_mmio(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+
+    if (addr < HV_RTC_BASE || addr >= HV_RTC_BASE + HV_RTC_SIZE) {
+        if (!write) {
+            val[0] = 0;
+            if (width > 3)
+                val[1] = 0;
+        }
+        return true;
+    }
+    if (write && width != 2)
+        return true;
+
+    u64 off = addr - HV_RTC_BASE;
+
+    spin_lock(&hv_rtc_lock);
+    if (!write) {
+        u32 out = 0;
+        switch (off) {
+            case 0x00:
+                out = HV_RTC_MAGIC;
+                break;
+            case 0x04:
+                out = hv_rtc_w[0];
+                break;
+            case 0x08:
+                out = hv_rtc_w[1];
+                break;
+            case 0x0c:
+                out = hv_rtc_w[2];
+                break;
+            case 0x10:
+                out = hv_rtc_w[3];
+                break;
+            case 0x14:
+                out = hv_rtc_stat;
+                break;
+            default:
+                out = 0;
+                break;
+        }
+        val[0] = out;
+        if (width > 3)
+            val[1] = 0;
+    } else {
+        u32 v = (u32)val[0];
+        switch (off) {
+            case 0x04:
+                hv_rtc_w[0] = v;
+                break;
+            case 0x08:
+                hv_rtc_w[1] = v;
+                break;
+            case 0x0c:
+                hv_rtc_w[2] = v;
+                break;
+            case 0x10:
+                hv_rtc_w[3] = v;
+                break;
+            case 0x00:
+                if (v == HV_RTC_CMD_LATCH) {
+                    u64 utc_epoch = 0;
+                    if (pmu_read_rtc_epoch(&utc_epoch) == 0) {
+                        s64 local_epoch = (s64)utc_epoch;
+                        if (hv_rtc_tz != HV_RTC_TZ_UNSPEC)
+                            local_epoch -= (s64)hv_rtc_tz * 60LL;
+                        else if (hv_rtc_dst & 0x02u)
+                            local_epoch += 3600LL;
+                        if (local_epoch >= 0) {
+                            u16 y;
+                            u8 m, d, hr, mn, sc;
+                            hv_rtc_epoch_to_ymd((u64)local_epoch, &y, &m, &d, &hr, &mn, &sc);
+                            hv_rtc_w[0] = (u32)y | ((u32)m << 16) | ((u32)d << 24);
+                            hv_rtc_w[1] = (u32)hr | ((u32)mn << 8) | ((u32)sc << 16) | (1u << 24);
+                            hv_rtc_w[2] = ((u32)(u16)hv_rtc_tz << 16);
+                            hv_rtc_w[3] = (u32)hv_rtc_dst;
+                        } else {
+                            hv_rtc_w[0] = hv_rtc_w[1] = hv_rtc_w[2] = hv_rtc_w[3] = 0;
+                        }
+                    } else {
+                        hv_rtc_w[0] = hv_rtc_w[1] = hv_rtc_w[2] = hv_rtc_w[3] = 0;
+                    }
+                } else if (v == HV_RTC_CMD_COMMIT) {
+                    u16 y = (u16)(hv_rtc_w[0] & 0xffffu);
+                    u8 m = (u8)((hv_rtc_w[0] >> 16) & 0xffu);
+                    u8 d = (u8)((hv_rtc_w[0] >> 24) & 0xffu);
+                    u8 hr = (u8)(hv_rtc_w[1] & 0xffu);
+                    u8 mn = (u8)((hv_rtc_w[1] >> 8) & 0xffu);
+                    u8 sc = (u8)((hv_rtc_w[1] >> 16) & 0xffu);
+                    s16 tz = (s16)(hv_rtc_w[2] >> 16);
+                    u8 dst = (u8)(hv_rtc_w[3] & 0xffu);
+                    u64 local_epoch = 0;
+                    bool tz_ok = (tz == HV_RTC_TZ_UNSPEC) || (tz >= -1440 && tz <= 1440);
+                    bool dst_ok = (dst & (u8)~0x03u) == 0u;
+                    if (tz_ok && dst_ok &&
+                        hv_rtc_ymd_to_epoch(y, m, d, hr, mn, sc, &local_epoch) == 0) {
+                        s64 utc_epoch = (s64)local_epoch;
+                        if (tz != HV_RTC_TZ_UNSPEC)
+                            utc_epoch += (s64)tz * 60LL;
+                        else if (dst & 0x02u)
+                            utc_epoch -= 3600LL;
+                        if (utc_epoch >= 0 && pmu_write_rtc_epoch((u64)utc_epoch) == 0) {
+                            hv_rtc_tz = tz;
+                            hv_rtc_dst = dst;
+                            hv_rtc_stat = 0;
+                        } else {
+                            hv_rtc_stat = 0xffffffffU;
+                        }
+                    } else {
+                        hv_rtc_stat = 0xffffffffU;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    spin_unlock(&hv_rtc_lock);
+    return true;
+}
+
+static void hv_rtc_reset_hook(void)
+{
+    spin_lock(&hv_rtc_lock);
+    hv_rtc_hooked = false;
+    spin_unlock(&hv_rtc_lock);
+}
+
+static bool hv_rtc_overlaps_ram(u64 ram_base, u64 ram_size)
+{
+    if (!ram_size)
+        return false;
+    u64 ram_top = ram_size > ~0ULL - ram_base ? ~0ULL : ram_base + ram_size;
+    return HV_RTC_BASE < ram_top && ram_base < HV_RTC_BASE + HV_RTC_SIZE;
+}
+
+static bool hv_rtc_ensure_hooked(u64 ram_base, u64 ram_size)
+{
+    if (hv_rtc_overlaps_ram(ram_base, ram_size))
+        return false;
+    if (pmu_rtc_init() < 0)
+        return false;
+
+    spin_lock(&hv_rtc_lock);
+    if (!hv_rtc_hooked) {
+        if (hv_map_hook(HV_RTC_BASE, hv_rtc_mmio, HV_RTC_SIZE) == 0)
+            hv_rtc_hooked = true;
+        else
+            printf("HV: RTC: failed to hook ACPI000E MMIO page 0x%lx\n", HV_RTC_BASE);
+    }
+    bool hooked = hv_rtc_hooked;
+    spin_unlock(&hv_rtc_lock);
+    return hooked;
+}
+
+void hv_rtc_guest_entered(void)
+{
+    (void)hv_rtc_ensure_hooked(cur_boot_args.phys_base, cur_boot_args.mem_size);
 }
 
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
@@ -1964,6 +2309,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (hv_audio_j813_prepare() < 0)
         printf("HV: standalone audio setup failed (non-fatal)\n");
 #endif
+#ifdef WINDOWS_TOUCHID
+    /* Touch ID (hv_sep_j804.c): SEP mailbox/GPIO aliases, RO handoff, and dart-sep SID 0 arena. */
+    if (chip_id != T8152 && hv_sep_j804_board_supported() && hv_sep_j804_prepare() < 0)
+        printf("HV: standalone Touch ID setup failed (non-fatal)\n");
+#endif
 
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
@@ -2100,6 +2450,26 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             else
                 printf("HV: standalone failed to insert /chosen/%s\n",
                        HV_WINDOWS_HIBER_WRITE_PROPERTY);
+        }
+        if (pmu_rtc_init() == 0) {
+            u64 boot_epoch = 0;
+            if (pmu_read_rtc_epoch(&boot_epoch) == 0) {
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  "aura,boot-epoch", &boot_epoch,
+                                                  sizeof(boot_epoch)))
+                    printf("HV: standalone failed to insert /chosen/aura,boot-epoch\n");
+                else
+                    printf("HV: PMU RTC epoch %lu handed off to guest\n",
+                           (unsigned long)boot_epoch);
+            }
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              "aura,rtc-hvc-v1", &one, sizeof(one)))
+                printf("HV: standalone failed to insert /chosen/aura,rtc-hvc-v1\n");
+            if (hv_rtc_ensure_hooked(guest_phys_base, mem_top - guest_phys_base)) {
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  "aura,rtc-tad-v1", &one, sizeof(one)))
+                    printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");
+            }
         }
     }
     struct hv_j313_gpu_regions j313_gpu;
@@ -2247,6 +2617,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #ifdef ESP_STAGE2
     hv_logstrip_start();
 #endif
+    pmu_set_win_note(PMU_WIN_RUNNING);
     int ret = hv_start(mu_base, regs);
     /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
      * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
@@ -2258,7 +2629,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         hv_logstrip_clean_exit();
 #endif
         printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
-        hv_windows_standalone_prepare_restart();
+        hv_windows_standalone_restart();
         flush_and_reboot();
         return ret;
     }
@@ -2454,10 +2825,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (caps->slow_primary_tick) {
         hv_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
         printf("HV: %s: arming safe primary EL2 liveness tick\n", caps->name);
-        hv_arm_tick(false);
     } else {
         printf("HV: Arming primary host tick\n");
-        hv_arm_tick(false);
     }
     hv_pinned_cpu = -1;
     hv_want_cpu = -1;
@@ -2497,6 +2866,37 @@ static int hv_start_session(void *entry, u64 regs[4])
      */
     if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
         printf("HV: T8142: audio setup failed (non-fatal)\n");
+#endif
+
+#ifdef WINDOWS_TOUCHID
+    /*
+     * Touch ID on a host-launched boot (hv_sep_j804.c): snapshot xART if secboot attach did not
+     * already do so, then map the RO handoff, 4 MiB NC DMA arena, dart-sep SID 0, and
+     * mailbox/GPIO aliases on top of the host's mappings, as the standalone boot does. Not fatal.
+     */
+    if (chip_id != T8152 && !hv_standalone_mu_active() && hv_sep_j804_board_supported()) {
+        if (!hv_sep_j804_xart_snapshotted()) {
+            bool started_here = !nvme_session_live();
+            if (!started_here || nvme_init()) {
+                if (hv_sep_j804_snapshot_xart_nvme() < 0)
+                    printf("HV: Touch ID xART snapshot unavailable (non-fatal)\n");
+                if (started_here) {
+                    if (chip_id == T8142 || chip_id == T6050) {
+                        nvme_quiesce_for_next = true;
+                        nvme_request_normal_shutdown();
+                        (void)nvme_shutdown();
+                        nvme_quiesce_for_next = false;
+                    } else {
+                        (void)nvme_shutdown();
+                    }
+                }
+            } else {
+                printf("HV: NVMe init failed during Touch ID xART snapshot (non-fatal)\n");
+            }
+        }
+        if (hv_sep_j804_prepare() < 0)
+            printf("HV: Touch ID setup failed (non-fatal)\n");
+    }
 #endif
 
     hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
@@ -2565,6 +2965,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_cppc_guest_entered();
     /* T8152 SMC Power: hook battery/AC + keyboard backlight page and sample SMC. */
     hv_power_guest_entered();
+    /* ACPI000E Time & Alarm Device MMIO backend backed by primary SPMI PMU RTC. */
+    hv_rtc_guest_entered();
     hv_fatal_armed = caps->arm_hv_fatal;
     if (caps->preferred_tick_cpu >= 0 && hv_tick_cpu_req == -1 &&
         boot_cpu_idx != caps->preferred_tick_cpu && smp_is_alive(caps->preferred_tick_cpu)) {
@@ -2591,9 +2993,15 @@ static int hv_start_session(void *entry, u64 regs[4])
                 msr(SYS_IMP_APL_L2C_ERR_STS, sts);
         }
         fb_set_active(false);
-        hv_arm_tick(false);
-        sysop("isb");
     }
+    /*
+     * Arm the primary host tick immediately before guest entry (after all ADT,
+     * SPMI/RTC, NV2, and console printf setup) so a >200 us EL2h setup step
+     * cannot fire the 5 kHz tick in EL2h and get permanently masked by
+     * exc_fiq() ("PHYS timer IRQ, masking") before ERET.
+     */
+    hv_arm_tick(false);
+    sysop("isb");
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     hv_pmccntr_fastpath_enabled = 0;
 
@@ -2657,7 +3065,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
         msr(SYS_IMP_APL_APSTS_EL12, info->apsts);
     }
     msr(ACTLR_EL2, info->actlr_el2);
-    hv_guest_actlr_write(info->actlr_el1);
+    hv_guest_actlr_write(__atomic_load_n(&info->actlr_el1, __ATOMIC_ACQUIRE));
     if (cpu_features->apple_sysregs_unlocked) {
         msr(SYS_IMP_APL_SPRR_CONFIG_EL1, info->sprr_config);
         if (info->sprr_config & SPRR_CONFIG_EN)
@@ -2700,8 +3108,6 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     if (hv_soc_caps_get()->defer_secondary_tick)
         printf("HV: %s: deferring secondary EL2 host tick during Mu/NVMe bring-up\n",
                hv_soc_caps_get()->name);
-    else
-        hv_arm_tick(true);
     if (arm_nv2)
         hv_nv2_cpu_arm();
     else if (hv_sw_vel2_active())
@@ -2757,6 +3163,11 @@ static void hv_prepare_secondary_stack(int cpu)
 static void hv_enter_secondary(void *entry, u64 regs[4])
 {
     u8 *stack = hv_secondary_stacks[smp_id()];
+
+    if (!hv_soc_caps_get()->defer_secondary_tick) {
+        hv_arm_tick(true);
+        sysop("isb");
+    }
 
     if (stack) {
         /*
@@ -2880,6 +3291,10 @@ void hv_windows_abort_guest(void)
  * the physical host remains in the proxy for an explicit subsequent boot. */
 void hv_windows_system_exit(bool reset)
 {
+    /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
+     * never asked for one. Not with the sleep state armed: the PMU's SPMI bus may be off. */
+    if (standalone_mu_active && !hv_sleep_is_prepared())
+        pmu_set_win_note(reset ? PMU_WIN_RESET_CALL : PMU_WIN_OFF_CALL);
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2

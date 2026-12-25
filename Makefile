@@ -150,6 +150,12 @@ endif
 ifeq ($(WINDOWS_AUDIO),1)
 CFG += WINDOWS_AUDIO
 endif
+
+# Windows Touch ID (universal M1..M6 native NVMe): snapshot xART .gl store before NVMe handoff,
+# defer EL2 SEP secboot attach, and expose SEP mailbox/GPIO/DART/handoff for AppleMesaBio.
+ifeq ($(WINDOWS_TOUCHID),1)
+CFG += WINDOWS_TOUCHID
+endif
 # Select an ESP-loaded image and omit the embedded Stage 1 configuration.
 # Transport and handoff special cases remain scoped to their supported chips;
 # the option does not imply hardware qualification on every platform.

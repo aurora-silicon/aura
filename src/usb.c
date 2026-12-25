@@ -1320,7 +1320,7 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
 
         /* Park PIPEHANDLER on DUMMY:
          * - T8142/T6050: CLK[6:4]=4, DATA[1:0]=2 -> 0x42, clear BOOT_HOLD, set DUMMY_PHY_EN
-         * - T6031/T6034 (T8122): CLK[5:3]=4, DATA[2:0]=2 -> 0x22, set DUMMY_PHY_EN */
+         * - T603x/T8122/T8132/T604x: CLK[5:3]=4, DATA[2:0]=2 -> 0x22, set DUMMY_PHY_EN */
         if (chip_id == T8142 || chip_id == T6050) {
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0);
             udelay(10);
@@ -1330,7 +1330,8 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
             udelay(10);
             clear32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, BIT(16)); /* BOOT_HOLD */
             set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
-        } else if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8122) {
+        } else if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8122 ||
+                   chip_id == T8132 || chip_id == T6040 || chip_id == T6041) {
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x38, 0);
             udelay(10);
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x7, 2);
