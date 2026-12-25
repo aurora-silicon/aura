@@ -152,3 +152,48 @@ int pmu_prepare_shutdown(bool off)
            scrpad + PMU_SCRPAD_SHUTDOWN, flags);
     return 0;
 }
+
+/*
+ * Shared with Linux's apple-sleep, which keeps its own note in these two bytes under tag 0xa5. The
+ * tag tells whose note it is, but there is room for one: a Windows boot overwrites the note of a
+ * Linux sleep, and the other way round. Read either before the other system runs.
+ */
+#define PMU_WIN_NOTE     0x8308
+#define PMU_WIN_NOTE_TAG 0xb7
+
+static int pmu_win_note(u8 note[2], bool write)
+{
+    char path[64];
+    u8 addr;
+    u16 scrpad;
+    if (pmu_find_scratchpad(path, sizeof(path), &addr, &scrpad))
+        return -1;
+
+    spmi_dev_t *spmi = spmi_init(path);
+    if (!spmi)
+        return -1;
+
+    int ret = write ? spmi_ext_write_long(spmi, addr, PMU_WIN_NOTE, note, 2)
+                    : spmi_ext_read_long(spmi, addr, PMU_WIN_NOTE, note, 2);
+    spmi_shutdown(spmi);
+    return ret ? -1 : 0;
+}
+
+/* Only where these bytes are known to be free: T8142. */
+int pmu_set_win_note(u8 step)
+{
+    u8 note[2] = {PMU_WIN_NOTE_TAG, step};
+    return chip_id == T8142 ? pmu_win_note(note, true) : -1;
+}
+
+int pmu_take_win_note(u8 *step)
+{
+    u8 note[2] = {0};
+    if (chip_id != T8142 || pmu_win_note(note, false) || note[0] != PMU_WIN_NOTE_TAG)
+        return -1;
+    *step = note[1];
+    u8 clear[2] = {0, 0};
+    if (pmu_win_note(clear, true))
+        printf("pmu: Windows exit note not cleared\n");
+    return 0;
+}

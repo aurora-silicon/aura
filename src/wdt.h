@@ -8,6 +8,8 @@
 void wdt_disable(void);
 void wdt_reboot(void);
 int wdt_arm_seconds(unsigned seconds);
+int wdt_arm_backstop(unsigned seconds);
+void wdt_reboot_retry(void) __attribute__((noreturn));
 bool wdt_simple_reconfig_reg(u64 *primary_out, u64 *reconfig_out);
 
 /* wdt_s2r_guard_enter(): the primary watchdog as read, and whether it was borrowed */
