@@ -7932,11 +7932,12 @@ static int gl2_dma_hib_mmio_powered_locked(struct gl2_pt_state *pt, uint32_t mmi
 
 		if (rc != GL2_PT_OK)
 			return rc;
-		uint32_t act = (ps >> 4) & 0xFU;
-
-		if (act == 0U)
+		if ((ps & 0xFFU) == 0U)
 			return GL2_PT_OK;
-		if (act != 0xFU || ((ps ^ (ps >> 4)) & 0xFU) != 0U)
+		if ((ps & GL2_USB_PS_UNSTABLE) != 0U)
+			return GL2_PT_ERR_BUSY;
+		if ((ps & 0xFFU) != 0xFFU &&
+		    !((ps & (1U << 28)) != 0U && (ps & 0xFU) == 0xFU))
 			return GL2_PT_ERR_BUSY;
 	}
 	*powered_out = true;
