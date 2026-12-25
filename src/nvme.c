@@ -22,7 +22,12 @@
 #define NVME_WRITE_TIMEOUT    30000000
 #define NVME_SHUTDOWN_TIMEOUT 5000000
 #define NVME_SUSPEND_TIMEOUT  35000 /* macOS's, from its console */
-#define NVME_QUEUE_SIZE       64
+/*
+ * The firmware first ends its own work, and that takes longer after a boot that no shutdown ended.
+ * To give up means such an end again: the next boot would meet the same wait.
+ */
+#define NVME_QUIESCE_TIMEOUT 60000000
+#define NVME_QUEUE_SIZE      64
 
 static u32 nvme_cmd_timeout_us = NVME_TIMEOUT;
 
@@ -1362,6 +1367,21 @@ bool nvme_keeping_for_linux(void)
            !nvme_secure_regs;
 }
 
+/*
+ * The last step, the RTKit handshake, waits for the ANS firmware to finish its own work first. Name
+ * the phases, so a slow handoff shows where it spent its time and how long the firmware had run.
+ */
+static void nvme_log_shutdown(u64 start, u64 queues, u64 disabled, const char *ctrl,
+                              const char *rtkit)
+{
+    u64 end = get_ticks();
+
+    printf("nvme: shutdown %lu ms: queues %lu ms, %s %lu ms, %s %lu ms; ANS up %lu ms\n",
+           ticks_to_msecs(end - start), ticks_to_msecs(queues - start), ctrl,
+           ticks_to_msecs(disabled - queues), rtkit, ticks_to_msecs(end - disabled),
+           nvme_boot_ticks ? ticks_to_msecs(end - nvme_boot_ticks) : 0);
+}
+
 bool nvme_shutdown(void)
 {
     if (nvme_reboot_required) {
@@ -1471,31 +1491,27 @@ bool nvme_shutdown(void)
         if (nvme_type == NVME_T8132)
             goto out_preserve;
     }
+    u64 t_disabled = get_ticks();
+    const char *ctrl = normal_shutdown ? "shutdown+disable" : "disable";
 
     if (nvme_type == NVME_T8132) {
         /* T8152: Linux wakes ANS with a fresh RTKit handshake and neither adopts a live session
          * nor restarts a stopped ANS. Quiesce RTKit and leave the ASC running, as iBoot does. */
         write64_lo_hi(nvme_qreg(NVME_IOQ_CMDS), 0);
         write64_lo_hi(nvme_qreg(NVME_IOQ_CQES), 0);
-        if (!nvme_own_rtkit() || !rtkit_quiesce(nvme_rtkit))
+        bool quiesced = nvme_own_rtkit() && rtkit_quiesce_timed(nvme_rtkit, NVME_QUIESCE_TIMEOUT);
+        nvme_log_shutdown(t_start, t_queues, t_disabled, ctrl,
+                          quiesced ? "RTKit quiesce" : "RTKit quiesce FAILED");
+        if (!quiesced)
             goto out_preserve;
         nvme_initialized = false;
         printf("nvme: controller disabled, RTKit quiesced\n");
         return true;
     }
 
-    u64 t_disabled = get_ticks();
     bool asleep = nvme_ans_sleep_and_reset();
-    u64 t_asleep = get_ticks();
-    /*
-     * The sleep handshake waits for the ANS firmware to finish its own work first. Name the
-     * phases, so a slow handoff shows where it spent its time and how long the firmware had run.
-     */
-    printf("nvme: shutdown %lu ms: queues %lu ms, %s %lu ms, %s %lu ms; ANS up %lu ms\n",
-           ticks_to_msecs(t_asleep - t_start), ticks_to_msecs(t_queues - t_start),
-           normal_shutdown ? "shutdown+disable" : "disable", ticks_to_msecs(t_disabled - t_queues),
-           asleep ? "IOP sleep" : "IOP sleep FAILED", ticks_to_msecs(t_asleep - t_disabled),
-           nvme_boot_ticks ? ticks_to_msecs(t_asleep - nvme_boot_ticks) : 0);
+    nvme_log_shutdown(t_start, t_queues, t_disabled, ctrl,
+                      asleep ? "IOP sleep" : "IOP sleep FAILED");
     rtkit_free(nvme_rtkit);
     sart_free(nvme_sart);
     asc_free(nvme_asc);
