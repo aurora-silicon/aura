@@ -31,6 +31,8 @@
 #define CPU_REG_CLUSTER GENMASK(10, 8)
 #define CPU_REG_DIE     GENMASK(14, 11)
 
+#define SMP_MPIDR_MATCH_AFF01 BIT(SMP_MPIDR_MATCH_AFF01_BIT)
+
 /*
  * State a core reads with its MMU off or uncached (start.S, the spin table, the S2R mailbox):
  * its own 16 KiB pages, mapped uncached (memory.c), in .bss and not in the file. Everything here
@@ -795,6 +797,7 @@ void smp_kernel_park_wait(struct kernel_park_slot *slot) __attribute__((noreturn
 void smp_secondary_entry(void)
 {
     u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
+    u64 aff01_tag = (mpidr & 0xFFFF) | SMP_MPIDR_MATCH_AFF01;
     int index = chip_id == T8152 ? smp_id() : target_cpu;
 
     /*
@@ -819,21 +822,26 @@ void smp_secondary_entry(void)
     if (chip_id == T8152)
         mmu_init_secondary_local();
 
-    // target_cpu identifies us during the initial start handshake, but may
-    // be stale on an RVBAR re-entry after deep wfi
+    // target_cpu identifies us during the sequential start handshake, but may
+    // be stale on an RVBAR re-entry after deep wfi or during parallel bring-up
     for (int i = 0; i < MAX_CPUS; i++) {
-        if (smp_reset_stacks[i].mpidr == mpidr) {
+        if (smp_reset_stacks[i].mpidr == mpidr || smp_reset_stacks[i].mpidr == aff01_tag) {
             index = i;
             break;
         }
     }
 
+    if (index < 0 || index >= MAX_CPUS) {
+        while (1)
+            sysop("wfe");
+    }
+
     /* On T8142 the table is read-only here (CTRR_D); smp_init() published this entry. */
     u64 stack = secondary_stack_top(index);
-    if (smp_reset_stacks[index].stack != stack || smp_reset_stacks[index].mpidr != mpidr) {
+    if (smp_reset_stacks[index].stack != stack)
         smp_reset_stacks[index].stack = stack;
+    if (smp_reset_stacks[index].mpidr != mpidr)
         smp_reset_stacks[index].mpidr = mpidr;
-    }
     sysop("dsb sy");
 
     struct spin_table *me = &spin_table[index];
@@ -1083,14 +1091,14 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     // Actually start the core
     write32(start_base + 0x8 + 4 * cpu->cluster, 1u << cpu->core);
 
-    for (i = 0; i < 2000; i++) {
+    for (i = 0; i < 20000; i++) {
         sysop("dmb ld");
         if (spin_table[index].flag)
             break;
-        udelay(50);
+        udelay(5);
     }
 
-    if (i >= 2000) {
+    if (i >= 20000) {
         printf("Failed!\n");
     } else {
         sysop("dmb ld");
@@ -1099,7 +1107,7 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
 
     _reset_stack = dummy_stack + DUMMY_STACK_SIZE;
     _reset_stack_el1 = dummy_stack_el1 + DUMMY_STACK_SIZE;
-    return i >= 2000 ? -1 : 0;
+    return i >= 20000 ? -1 : 0;
 }
 
 static int smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)
@@ -1473,6 +1481,7 @@ static void smp_start_t8152(void)
     dc_cvac_range(_smp_shared_start, _smp_shared_end - _smp_shared_start);
     mmu_publish_secondary();
 
+    u64 kicked = 0;
     for (int i = 0; i < 12; i++) {
         const struct cpu_info *cpu = &cpu_info[i];
         if (i == boot_cpu_idx || !cpu->valid || spin_table[i].flag)
@@ -1490,32 +1499,54 @@ static void smp_start_t8152(void)
         /* Setting the start bits leaves the cores already released running. */
         set32(cpu_start_base + 4, BIT(i));
         set32(cpu_start_base + 8 + 4 * cpu->cluster, BIT(cpu->core));
+        kicked |= BIT(i);
+    }
+    if (kicked) {
         sysop("dsb sy");
         sysop("sev");
-        unsigned int waited;
-#ifdef ESP_STAGE2
-        for (waited = 0; waited < 100000; waited++) {
+        for (unsigned int waited = 0; waited < 100000; waited++) {
             sysop("dmb sy");
-            if (spin_table[i].flag)
+            u64 pending = 0;
+            for (int i = 0; i < 12; i++) {
+                if ((kicked & BIT(i)) && !spin_table[i].flag)
+                    pending |= BIT(i);
+            }
+            if (!pending)
                 break;
             udelay(10);
         }
-        if (waited == 100000) {
-#else
-        for (waited = 0; waited < 1000; waited++) {
-            sysop("dmb sy");
+        sysop("dmb sy");
+        for (int i = 0; i < 12; i++) {
+            if (!(kicked & BIT(i)))
+                continue;
             if (spin_table[i].flag)
-                break;
-            udelay(1000);
+                smp_started_mask |= BIT(i);
+            else
+                smp_start_fail_mask |= BIT(i);
         }
-        if (waited == 1000) {
-#endif
-            smp_start_fail_mask |= BIT(i);
-            break;
-        }
-        smp_started_mask |= BIT(i);
     }
     printf("SMP: T8152 started 0x%lx failed 0x%lx\n", smp_started_mask, smp_start_fail_mask);
+}
+
+static bool smp_can_start_parallel(void)
+{
+    if (has_el3() || boot_cpu_idx < 0 || boot_cpu_idx >= MAX_CPUS || !cpu_info[boot_cpu_idx].valid)
+        return false;
+
+    if ((boot_cpu_mpidr & 0xffff) != (cpu_info[boot_cpu_idx].reg & 0xffff))
+        return false;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!cpu_info[i].valid)
+            continue;
+        if (cpu_info[i].reg & ~0xffffu)
+            return false;
+        for (int j = i + 1; j < MAX_CPUS; j++) {
+            if (cpu_info[j].valid && (cpu_info[i].reg & 0xffff) == (cpu_info[j].reg & 0xffff))
+                return false;
+        }
+    }
+    return true;
 }
 
 int smp_start_secondaries(void)
@@ -1532,16 +1563,53 @@ int smp_start_secondaries(void)
     if (cpu_features->unsafe_wfi)
         smp_set_wfe_mode(true);
 
-    bool failed = false;
-    for (int i = 0; i < MAX_CPUS; i++) {
-        struct cpu_info *cpu = &cpu_info[i];
+    if (boot_cpu_idx >= 0 && boot_cpu_idx < MAX_CPUS && cpu_info[boot_cpu_idx].valid) {
+        const struct cpu_info *boot = &cpu_info[boot_cpu_idx];
+        if (chip_id != T8142 && smp_prepare_rvbar(boot)) {
+            printf("SMP: boot CPU RVBAR check failed\n");
+            return -1;
+        }
+        // Check if already locked
+        if (!FIELD_GET(RVBAR_LOCK, read64(boot->impl_reg))) {
+            // Unlocked, write _vectors_start into boot CPU's rvbar
+            write64(boot->impl_reg, (u64)_vectors_start);
+            sysop("dmb sy");
+        }
+    }
 
-        /*
-         * A CPU is expected when the ADT lists it. iBoot removes the node of a core fused off on
-         * a binned part, so those never reach this loop. A listed core aura cannot describe
-         * (no reg, or no cpu-impl-reg and no /arm-io reg slot for it) cannot be started, and
-         * counts as missing on every chip.
-         */
+    bool failed = false;
+    if (!smp_can_start_parallel()) {
+        for (int i = 0; i < MAX_CPUS; i++) {
+            struct cpu_info *cpu = &cpu_info[i];
+
+            /*
+             * A CPU is expected when the ADT lists it. iBoot removes the node of a core fused off
+             * on a binned part, so those never reach this loop. A listed core aura cannot describe
+             * (no reg, or no cpu-impl-reg and no /arm-io reg slot for it) cannot be started, and
+             * counts as missing on every chip.
+             */
+            if (!cpu->valid) {
+                if (cpu_nodes[i]) {
+                    printf("SMP: ADT CPU %d has no valid implementation register\n", i);
+                    failed = true;
+                }
+                continue;
+            }
+
+            if (i == boot_cpu_idx)
+                continue;
+
+            if (smp_start_cpu(i, cpu))
+                failed = true;
+        }
+        return failed ? -1 : 0;
+    }
+
+    _Static_assert(MAX_CPUS <= 64, "kicked bitmask");
+    u64 kicked = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        const struct cpu_info *cpu = &cpu_info[i];
+
         if (!cpu->valid) {
             if (cpu_nodes[i]) {
                 printf("SMP: ADT CPU %d has no valid implementation register\n", i);
@@ -1550,24 +1618,81 @@ int smp_start_secondaries(void)
             continue;
         }
 
-        if (i == boot_cpu_idx) {
-            if (chip_id != T8142 && smp_prepare_rvbar(cpu)) {
-                printf("SMP: boot CPU RVBAR check failed\n");
-                return -1;
-            }
-            // Check if already locked
-            if (FIELD_GET(RVBAR_LOCK, read64(cpu->impl_reg)))
+        if (i == boot_cpu_idx || spin_table[i].flag)
+            continue;
+
+        if (chip_id == T8142) {
+            if (!t8142_prepare_reset_vector(read64(cpu->impl_reg))) {
+                failed = true;
                 continue;
-
-            // Unlocked, write _vectors_start into boot CPU's rvbar
-            write64(cpu->impl_reg, (u64)_vectors_start);
-            sysop("dmb sy");
-
+            }
+        } else if (smp_prepare_rvbar(cpu)) {
+            failed = true;
             continue;
         }
 
-        if (smp_start_cpu(i, cpu))
-            failed = true;
+        memset(&spin_table[i], 0, sizeof(struct spin_table));
+
+        /*
+         * Publish each core's private reset stack keyed by its ADT Aff1:Aff0 before releasing any
+         * secondary so start.S and smp_secondary_entry() never share _reset_stack or target_cpu.
+         * Keep an existing exact 24-bit entry (T8142 CTRR_D read-only table or restart).
+         */
+        u64 stack = secondary_stack_top(i);
+        if (chip_id != T8142 &&
+            (smp_reset_stacks[i].stack != stack || (smp_reset_stacks[i].mpidr & ~0xffffffULL) ||
+             (smp_reset_stacks[i].mpidr & 0xffff) != (cpu->reg & 0xffff))) {
+            smp_reset_stacks[i].stack = stack;
+            smp_reset_stacks[i].mpidr = (u64)(cpu->reg & 0xffff) | SMP_MPIDR_MATCH_AFF01;
+        }
+        kicked |= BIT(i);
+    }
+
+    if (kicked) {
+        target_cpu = -1;
+        _reset_stack = dummy_stack + DUMMY_STACK_SIZE;
+        _reset_stack_el1 = dummy_stack_el1 + DUMMY_STACK_SIZE;
+        sysop("dsb sy");
+
+        for (int i = 0; i < MAX_CPUS; i++) {
+            if (!(kicked & BIT(i)))
+                continue;
+            const struct cpu_info *cpu = &cpu_info[i];
+            if (cpu_features->apple_sysregs_unlocked) {
+                // This also clears RVBAR_LOCK, so that HV can set RVBAR later when running
+                write64(cpu->impl_reg, (u64)_vectors_start);
+            }
+            u64 start_base = cpu_start_base + cpu->die * pmgr_die_stride();
+            write32(start_base + 0x4, cpu_start_bit(i, cpu));
+            write32(start_base + 0x8 + 4 * cpu->cluster, 1u << cpu->core);
+        }
+        sysop("dsb sy");
+
+        for (int waited = 0; waited < 20000; waited++) {
+            sysop("dmb ld");
+            u64 pending = 0;
+            for (int i = 0; i < MAX_CPUS; i++) {
+                if ((kicked & BIT(i)) && !spin_table[i].flag)
+                    pending |= BIT(i);
+            }
+            if (!pending)
+                break;
+            udelay(5);
+        }
+        sysop("dmb ld");
+
+        for (int i = 0; i < MAX_CPUS; i++) {
+            if (!(kicked & BIT(i)))
+                continue;
+            const struct cpu_info *cpu = &cpu_info[i];
+            printf("Starting CPU %d (%d:%d:%d)... ", i, cpu->die, cpu->cluster, cpu->core);
+            if (!spin_table[i].flag) {
+                printf("Failed!\n");
+                failed = true;
+            } else {
+                printf("  Started, MPIDR 0x%lx.\n", spin_table[i].mpidr);
+            }
+        }
     }
 
     return failed ? -1 : 0;
@@ -1774,33 +1899,187 @@ u64 smp_get_kernel_release_addr(int cpu)
     return (u64)&kernel_park[cpu].release;
 }
 
+int smp_call_all_sync0_timed(void *func, bool run_on_boot, u32 timeout_ms, u64 *retvals,
+                             int *errors)
+{
+    if (!func)
+        return -1;
+
+    if (retvals)
+        memset(retvals, 0, sizeof(*retvals) * MAX_CPUS);
+    if (errors)
+        memset(errors, 0, sizeof(*errors) * MAX_CPUS);
+
+    /* 0 = skipped, 1 = dispatched, 2 = busy (join only), 3 = rejected */
+    u8 state[MAX_CPUS] = {0};
+    bool coherent = mmu_coherent();
+    bool any_dispatched = false;
+    bool any_to_join = false;
+    int ret = 0;
+
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == boot_cpu_idx || !spin_table[cpu].flag)
+            continue;
+        if (!coherent) {
+            state[cpu] = 3;
+            if (errors)
+                errors[cpu] = -1;
+            if (!ret)
+                ret = -1;
+            continue;
+        }
+        struct spin_table *target = &spin_table[cpu];
+        if (target->target) {
+            /* Busy slot: never overwrite; join it just like smp_call_sync0(). */
+            state[cpu] = 2;
+            any_to_join = true;
+            continue;
+        }
+        target->args[0] = 0;
+        target->args[1] = 0;
+        target->args[2] = 0;
+        target->args[3] = 0;
+        sysop("dmb sy");
+        target->target = (u64)func;
+        state[cpu] = 1;
+        any_dispatched = true;
+        any_to_join = true;
+    }
+
+    if (any_dispatched) {
+        sysop("dsb sy");
+        if (wfe_mode) {
+            sysop("sev");
+        } else {
+            for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+                if (state[cpu] == 1)
+                    smp_send_ipi(cpu);
+            }
+        }
+    }
+
+    if (run_on_boot) {
+        if (retvals) {
+            u64 boot_ret = ((u64 (*)(void))func)();
+            if (boot_cpu_idx >= 0 && boot_cpu_idx < MAX_CPUS)
+                retvals[boot_cpu_idx] = boot_ret;
+        } else {
+            ((void (*)(void))func)();
+        }
+    }
+
+    if (any_to_join) {
+        u64 started = get_ticks();
+        while (1) {
+            bool pending = false;
+            sysop("dmb sy");
+            for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+                if ((state[cpu] == 1 || state[cpu] == 2) && spin_table[cpu].target)
+                    pending = true;
+            }
+            if (!pending)
+                break;
+            if (ticks_to_msecs(get_ticks() - started) >= timeout_ms)
+                break;
+        }
+        /* Final observation after deadline: a call that completed by the deadline is complete. */
+        sysop("dmb sy");
+        for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+            if (state[cpu] != 1 && state[cpu] != 2)
+                continue;
+            struct spin_table *target = &spin_table[cpu];
+            int err;
+            if (target->target) {
+                printf("SMP: CPU %d call did not complete\n", cpu);
+                err = SMP_TIMEOUT;
+            } else if (state[cpu] == 2) {
+                err = -1;
+            } else {
+                if (retvals)
+                    retvals[cpu] = target->retval;
+                err = 0;
+            }
+            if (errors)
+                errors[cpu] = err;
+            if (err == SMP_TIMEOUT)
+                ret = SMP_TIMEOUT;
+            else if (err && !ret)
+                ret = err;
+        }
+    }
+
+    return ret;
+}
+
+int smp_call_all_sync0(void *func, int *errors)
+{
+    return smp_call_all_sync0_timed(func, true, SMP_SETUP_JOIN_MS, NULL, errors);
+}
+
 int smp_park_for_kernel(void)
 {
     extern void smp_kernel_park(void);
-    if (chip_id != T8152 || smp_has_pending_calls())
+    if (chip_id != T8152 || !mmu_coherent() || smp_has_pending_calls())
         return -1;
+
+    _Static_assert(MAX_CPUS <= 64, "parked bitmask");
+    u64 self_mpidr = mrs(MPIDR_EL1) & 0xffffff;
+    u64 parked = 0;
+
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        if (!smp_is_alive(cpu) || smp_get_mpidr(cpu) == (mrs(MPIDR_EL1) & 0xffffff))
+        if (!smp_is_alive(cpu) || smp_get_mpidr(cpu) == self_mpidr)
             continue;
         struct kernel_park_slot *slot = &kernel_park[cpu];
+        struct spin_table *target = &spin_table[cpu];
         memset(slot, 0, sizeof(*slot));
         dc_civac_range(slot, sizeof(*slot));
-        /* The callback deliberately never returns; wait for its MMU-off ACK. */
-        int ret = smp_call4(cpu, smp_kernel_park, (u64)slot, 0, 0, 0);
-        if (ret && ret != SMP_TIMEOUT)
-            return -1;
+        /* The callback deliberately never returns; wait for its MMU-off ACK below. */
+        target->args[0] = (u64)slot;
+        target->args[1] = 0;
+        target->args[2] = 0;
+        target->args[3] = 0;
+        sysop("dmb sy");
+        target->target = (u64)smp_kernel_park;
+        parked |= BIT(cpu);
+    }
+
+    if (parked) {
+        sysop("dsb sy");
+        sysop("sev");
+
         u64 deadline = timeout_calculate(3000000);
+        u64 pending = parked;
         do {
-            dc_civac_range(slot, sizeof(*slot));
-            if (slot->ready)
+            for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+                if (!(pending & BIT(cpu)))
+                    continue;
+                struct kernel_park_slot *slot = &kernel_park[cpu];
+                dc_civac_range(slot, sizeof(*slot));
+                if (slot->ready)
+                    pending &= ~BIT(cpu);
+            }
+            if (!pending)
                 break;
         } while (!timeout_expired(deadline));
-        if (slot->ready != 1 || (slot->sctlr & 0x1005))
+
+        bool failed = false;
+        for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+            if (!(parked & BIT(cpu)))
+                continue;
+            struct kernel_park_slot *slot = &kernel_park[cpu];
+            dc_civac_range(slot, sizeof(*slot));
+            if (slot->ready != 1 || (slot->sctlr & 0x1005)) {
+                failed = true;
+                continue;
+            }
+            /* This is now a kernel park, no longer a pending Aura callback. */
+            spin_table[cpu].target = 0;
+            printf("SMP: CPU %d parked for Linux with MMU/cache off\n", cpu);
+        }
+        if (failed)
             return -1;
-        /* This is now a kernel park, no longer a pending Aura callback. */
-        spin_table[cpu].target = 0;
-        printf("SMP: CPU %d parked for Linux with MMU/cache off\n", cpu);
     }
+
     sysop("dsb sy");
     return 0;
 }

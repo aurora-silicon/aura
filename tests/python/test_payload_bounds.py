@@ -144,6 +144,7 @@ extern int boot_cpu_idx;
 int smp_start_secondaries(void);
 bool smp_is_alive(int cpu);
 int smp_call_sync0(int cpu, void (*fn)(void));
+int smp_call_all_sync0(void *fn, int *errors);
 """,
     "stage1_config.h": """
 #pragma once
@@ -295,6 +296,7 @@ void secboot_measure(const char *c, const void *d, size_t l, enum secboot_verdic
 int smp_start_secondaries(void) { return 0; }
 bool smp_is_alive(int cpu) { (void)cpu; return false; }
 int smp_call_sync0(int cpu, void (*fn)(void)) { (void)cpu; (void)fn; return 0; }
+int smp_call_all_sync0(void *fn, int *errors) { (void)fn; (void)errors; return 0; }
 const char *stage1_config_target(void) { return NULL; }
 const char *stage1_config_esp_uuid(void) { return NULL; }
 

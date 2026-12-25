@@ -40,13 +40,21 @@ int smp_stop_secondaries(bool deep_sleep);
 
 int smp_call4(int cpu, void *func, u64 arg0, u64 arg1, u64 arg2, u64 arg3);
 
-#define SMP_TIMEOUT -2
+#define SMP_TIMEOUT       -2
+#define SMP_SETUP_JOIN_MS 5000
 
 int smp_wait_timed(int cpu, u64 *retval, u32 timeout_ms);
 /* A NULL result discards the callback value, never the completion status. */
 int smp_wait(int cpu, u64 *retval);
 /* Join even a timed-out or busy dispatch; never treat an ACK timeout as cancellation. */
 int smp_call_sync0(int cpu, void *func);
+/*
+ * Fan out a zero-argument callback to all alive secondaries in parallel, optionally running it
+ * concurrently on the boot CPU, then join every dispatched or busy slot within @timeout_ms.
+ */
+int smp_call_all_sync0_timed(void *func, bool run_on_boot, u32 timeout_ms, u64 *retvals,
+                             int *errors);
+int smp_call_all_sync0(void *func, int *errors);
 bool smp_has_pending_calls(void);
 /* The locked reset vector rewritten to reach this image, or 0 */
 u64 smp_rvbar_relay(void);
