@@ -14,6 +14,7 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_s2r.h"
+#include "hv/windows/hv_s2r_extoff.h"
 #include "hv/windows/hv_s2r_test.h"
 #include "hv/windows/hv_secboot.h"
 #include "hv/windows/hv_sep_j804.h"
@@ -364,7 +365,7 @@ static const char *const config_names[] = {
     "hib=",       "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
     "winmu=",     "winsleep=",         "winhib=",
-    "wintrial=",  "wins2rtest=",
+    "wintrial=",  "wins2rtest=",       "winextoff=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -486,6 +487,10 @@ static bool check_var(u8 **p, size_t size)
     } else if (IS_VAR("wins2rtest=")) {
         /* wins2rtest=<seconds>[:<steps>]: such a trial's test of standby (hv_s2r_test.h). */
         hv_s2r_test_set(val);
+    } else if (IS_VAR("winextoff=")) {
+        /* winextoff=<port 0><port 1>: 1 stops the port's idle display firmware before Windows
+         * (hv_s2r_extoff.h); off without it. */
+        hv_s2r_extoff_set(val);
 #endif
 #endif
 #ifdef SPTM_VIRT_ESP
@@ -947,6 +952,7 @@ int payload_run(void)
             printf("Payload: Touch ID xART snapshot unavailable (non-fatal)\n");
 #endif
 
+        hv_s2r_extoff_boot();
         /* From here the PMU note says how far the start got. */
         pmu_set_win_note(PMU_WIN_START_STORAGE);
         if (!nvme_shutdown()) {
