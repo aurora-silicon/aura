@@ -18,7 +18,8 @@
  * RTL8127A) step by step from the proxy (stages A, S, B-G below).
  * iBoot leaves the GP side powered down and storage live on the same controller, so this raises
  * only the GP power closure, starts the shared GP PHY only while no GP port has a link (A, S), then
- * brings up each port in `ports` on its own (B-G). Writes meant to stick are read back; the first
+ * brings up all present down ports in `ports` together in phases (B-G), overlapping their reset,
+ * refclk, link-training and post-link settle waits. Writes meant to stick are read back; the first
  * unexpected value stops that port with no cleanup (a reboot is the cleanup). An already trained
  * port is adopted as found. Storage (ANS, NVMe, its SART and power) is snapshotted before and
  * compared after each stage that touches shared state; any change Linux's nvme-apple would trip
@@ -581,24 +582,28 @@ static int stage_d(const struct port_regs *pp)
     return 0;
 }
 
-/* E: lane PHY, refclk, PERST# release, LTSSM, link up */
-static int stage_e(const struct port_regs *pp)
+/* E (part 1): lane PHY clock handshake and reset release; caller waits 1 ms before refclk */
+static int stage_e_lane_start(const struct port_regs *pp)
 {
-    u64 p2 = pp->ctl;
-
     if (read32(pp->lane) & BIT(28))
         FAIL("lane PHY bit 28 set\n");
     TRY(rmw("lane clk0 req", pp->lane, 0, BIT(0)));
     TRY(poll_set("lane clk0 ack", pp->lane, BIT(2), 50));
     TRY(rmw("lane clk1 req", pp->lane, 0, BIT(1)));
     TRY(poll_set("lane clk1 ack", pp->lane, BIT(3), 50));
-    TRY(rmw("lane bit 4 clear", pp->lane, BIT(4), 0));
-    mdelay(1);
-    TRY(rmw("lane bit 9", pp->lane, 0, BIT(9)));
-    TRY(rmw("lane bit 10", pp->lane, 0, BIT(10)));
-    /* refclk to PERST#: the bridge's t-refclk-to-perst (port 2: 100 us), at least 1 ms */
-    udelay(max(pp->refclk_to_perst_us, 1000u));
+    return rmw("lane bit 4 clear", pp->lane, BIT(4), 0);
+}
 
+/* E (part 2): lane refclk enable; caller waits max(t-refclk-to-perst, 1 ms) before PERST# */
+static int stage_e_refclk(const struct port_regs *pp)
+{
+    TRY(rmw("lane bit 9", pp->lane, 0, BIT(9)));
+    return rmw("lane bit 10", pp->lane, 0, BIT(10));
+}
+
+/* E (part 3): PERST# release and LTSSM start; caller polls PORT_LINKSTS and settles 100 ms */
+static int stage_e_start_link(const struct port_regs *pp)
+{
     u32 old = read32(pp->perst);
     if (old & GPIO_PERST_LOCK)
         FAIL("PERST# pad locked\n");
@@ -607,10 +612,7 @@ static int stage_e(const struct port_regs *pp)
     if ((read32(pp->perst) ^ want) & GPIO_PERST_MASK)
         FAIL("PERST# readback 0x%x\n", read32(pp->perst));
 
-    TRY(rmw("LTSSM start", p2 + PORT_LTSSMCTL, 0, BIT(0)));
-    TRY(poll_set("link up", p2 + PORT_LINKSTS, BIT(0), 500));
-    mdelay(100);
-    return 0;
+    return rmw("LTSSM start", pp->ctl + PORT_LTSSMCTL, 0, BIT(0));
 }
 
 /* Whether an up port's root port has secondary bus `bus` */
@@ -693,29 +695,162 @@ static int stage_g(const struct port_regs *pp)
     return 0;
 }
 
-/* B-G for one port, after the shared A and S */
-static int port_up(struct port_regs *pp)
+/* What a port's stop may not cost is storage: that one still stops the boot. */
+static int port_stop(const struct port_regs *pp)
 {
-    u64 p2 = pp->ctl;
+    TRY(storage_check("after a port stop", false));
+    printf("pcie-t6050: port %d (%s) left down\n", pp->p->port, pp->p->endpoint);
+    return 0;
+}
 
-    if (read32(p2 + PORT_LINKSTS) & BIT(0)) {
-        printf("pcie-t6050: port %d already has a link: adopting it\n", pp->p->port);
-    } else {
-        int ret = smc_adt_function_reset(pp->bridge, 50);
-        if (ret < 0)
-            FAIL("port %d: its SMC function-reset was not released\n", pp->p->port);
-        if (!ret)
-            mdelay(100); /* the endpoint out of reset before the port's own reset table */
-        TRY(stage_b(pp));
-        TRY(stage_c(pp));
-        TRY(stage_d(pp));
-        TRY(stage_e(pp));
-    }
-    TRY(stage_f(pp));
+/* F, storage check, and G for one adopted or newly trained port */
+static int port_finish(struct port_regs *pp)
+{
+    if (stage_f(pp) < 0)
+        return port_stop(pp);
     TRY(storage_check("after F", false));
-    TRY(stage_g(pp));
+    if (stage_g(pp) < 0)
+        return port_stop(pp);
     printf("pcie-t6050: port %d up, %s at %02x:00.0\n", pp->p->port, pp->p->endpoint, pp->bus);
     pp->up = true;
+    return 0;
+}
+
+/*
+ * B-G across all present ports in parallel phases after the shared A and S:
+ *  1. Release SMC function-reset on all down ports, then one shared 100 ms settle if any released.
+ *  2. Run B, C, D and lane-PHY setup across all active ports, sharing the 1 ms lane settle and
+ *     max(t-refclk-to-perst, 1 ms) refclk-to-PERST# settle, then release PERST# and start LTSSM.
+ *  3. Poll PORT_LINKSTS across all active ports against one shared 500 ms deadline, recording each
+ *     port's 100 ms post-link settle deadline as soon as its link comes up.
+ *  4. Run F, storage check, and G on adopted ports first (keeping their existing bus numbers) and
+ *     then on newly trained ports once each port's 100 ms post-link settle has elapsed.
+ */
+static int ports_up(void)
+{
+    enum {
+        PS_SKIP = 0,
+        PS_ADOPTED,
+        PS_DOWN,
+        PS_LINKED,
+    } ps[ARRAY_SIZE(ports)] = {0};
+    u64 settle_deadline[ARRAY_SIZE(ports)] = {0};
+
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (!pr[i].ctl) /* its resources were not found: reported above */
+            continue;
+        if (read32(pr[i].ctl + PORT_LINKSTS) & BIT(0)) {
+            printf("pcie-t6050: port %d already has a link: adopting it\n", ports[i].port);
+            ps[i] = PS_ADOPTED;
+        } else {
+            ps[i] = PS_DOWN;
+        }
+    }
+
+    /* Phase 1: release SMC function-reset on all down ports, then one shared 100 ms settle */
+    bool any_reset = false;
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (ps[i] != PS_DOWN)
+            continue;
+        int ret = smc_adt_function_reset(pr[i].bridge, 50);
+        if (ret < 0) {
+            printf("pcie-t6050: STOP: port %d: its SMC function-reset was not released\n",
+                   ports[i].port);
+            ps[i] = PS_SKIP;
+            TRY(port_stop(&pr[i]));
+        } else if (!ret) {
+            any_reset = true;
+        }
+    }
+    if (any_reset)
+        mdelay(100); /* endpoints out of reset before their port reset tables */
+
+    /* Phase 2: B, C, D and pre-PERST lane setup across all active ports */
+    bool any_lane = false;
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (ps[i] != PS_DOWN)
+            continue;
+        if (stage_b(&pr[i]) < 0 || stage_c(&pr[i]) < 0 || stage_d(&pr[i]) < 0 ||
+            stage_e_lane_start(&pr[i]) < 0) {
+            ps[i] = PS_SKIP;
+            TRY(port_stop(&pr[i]));
+            continue;
+        }
+        any_lane = true;
+    }
+    if (any_lane)
+        mdelay(1);
+
+    u32 refclk_wait = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (ps[i] != PS_DOWN)
+            continue;
+        if (stage_e_refclk(&pr[i]) < 0) {
+            ps[i] = PS_SKIP;
+            TRY(port_stop(&pr[i]));
+            continue;
+        }
+        /* refclk to PERST#: the bridge's t-refclk-to-perst (port 2: 100 us), at least 1 ms */
+        refclk_wait = max(refclk_wait, max(pr[i].refclk_to_perst_us, 1000u));
+    }
+    if (refclk_wait)
+        udelay(refclk_wait);
+
+    size_t training = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (ps[i] != PS_DOWN)
+            continue;
+        if (stage_e_start_link(&pr[i]) < 0) {
+            ps[i] = PS_SKIP;
+            TRY(port_stop(&pr[i]));
+            continue;
+        }
+        training++;
+    }
+
+    /* Phase 3: shared 500 ms link-up poll with per-port 100 ms post-link settle tracking */
+    if (training) {
+        u64 link_deadline = timeout_calculate(500 * 1000);
+        u32 last_sts[ARRAY_SIZE(ports)] = {0};
+
+        while (training) {
+            for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+                if (ps[i] != PS_DOWN)
+                    continue;
+                last_sts[i] = read32(pr[i].ctl + PORT_LINKSTS);
+                if (last_sts[i] & BIT(0)) {
+                    ps[i] = PS_LINKED;
+                    settle_deadline[i] = timeout_calculate(100 * 1000);
+                    training--;
+                }
+            }
+            if (!training || timeout_expired(link_deadline))
+                break;
+            udelay(10);
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+            if (ps[i] != PS_DOWN)
+                continue;
+            printf("pcie-t6050: STOP: link up: 0x%lx = 0x%08x after %u ms\n",
+                   (unsigned long)(pr[i].ctl + PORT_LINKSTS), last_sts[i], 500u);
+            ps[i] = PS_SKIP;
+            TRY(port_stop(&pr[i]));
+        }
+    }
+
+    /* Phase 4: F, storage check, and G; adopted ports first so their buses stay reserved */
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (ps[i] != PS_ADOPTED)
+            continue;
+        TRY(port_finish(&pr[i]));
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
+        if (ps[i] != PS_LINKED)
+            continue;
+        while (!timeout_expired(settle_deadline[i]))
+            udelay(10);
+        TRY(port_finish(&pr[i]));
+    }
     return 0;
 }
 
@@ -792,15 +927,7 @@ int pcie_t6050_init(void)
             TRY(storage_check("after S", false));
         }
     }
-    for (size_t i = 0; i < ARRAY_SIZE(ports); i++) {
-        if (!pr[i].ctl) /* its resources were not found: reported above */
-            continue;
-        if (port_up(&pr[i]) < 0) {
-            /* What a port's stop may not cost is storage: that one still stops the boot */
-            TRY(storage_check("after a port stop", false));
-            printf("pcie-t6050: port %d (%s) left down\n", ports[i].port, ports[i].endpoint);
-        }
-    }
+    TRY(ports_up());
     TRY(number_like_linux());
     state = 0;
     return 0;
