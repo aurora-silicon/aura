@@ -21,6 +21,7 @@
 #include "hv_ctxr.h"
 #include "hv_fatal.h"
 #include "hv_audio_j813.h"
+#include "hv_sep_j804.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
@@ -2285,6 +2286,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (hv_audio_j813_prepare() < 0)
         printf("HV: standalone audio setup failed (non-fatal)\n");
 #endif
+#ifdef WINDOWS_TOUCHID
+    /* Touch ID (hv_sep_j804.c): SEP mailbox/GPIO aliases, RO handoff, and dart-sep SID 0 arena. */
+    if (chip_id != T8152 && hv_sep_j804_board_supported() && hv_sep_j804_prepare() < 0)
+        printf("HV: standalone Touch ID setup failed (non-fatal)\n");
+#endif
 
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
@@ -2832,6 +2838,37 @@ static int hv_start_session(void *entry, u64 regs[4])
      */
     if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
         printf("HV: T8142: audio setup failed (non-fatal)\n");
+#endif
+
+#ifdef WINDOWS_TOUCHID
+    /*
+     * Touch ID on a host-launched boot (hv_sep_j804.c): snapshot xART if secboot attach did not
+     * already do so, then map the RO handoff, 4 MiB NC DMA arena, dart-sep SID 0, and
+     * mailbox/GPIO aliases on top of the host's mappings, as the standalone boot does. Not fatal.
+     */
+    if (chip_id != T8152 && !hv_standalone_mu_active() && hv_sep_j804_board_supported()) {
+        if (!hv_sep_j804_xart_snapshotted()) {
+            bool started_here = !nvme_session_live();
+            if (!started_here || nvme_init()) {
+                if (hv_sep_j804_snapshot_xart_nvme() < 0)
+                    printf("HV: Touch ID xART snapshot unavailable (non-fatal)\n");
+                if (started_here) {
+                    if (chip_id == T8142 || chip_id == T6050) {
+                        nvme_quiesce_for_next = true;
+                        nvme_request_normal_shutdown();
+                        (void)nvme_shutdown();
+                        nvme_quiesce_for_next = false;
+                    } else {
+                        (void)nvme_shutdown();
+                    }
+                }
+            } else {
+                printf("HV: NVMe init failed during Touch ID xART snapshot (non-fatal)\n");
+            }
+        }
+        if (hv_sep_j804_prepare() < 0)
+            printf("HV: Touch ID setup failed (non-fatal)\n");
+    }
 #endif
 
     hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
