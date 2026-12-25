@@ -49,7 +49,9 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define T6041 0x6041
 #define T6050 0x6050
 #define T8103 0x8103
+#define T8112 0x8112
 #define T8132 0x8132
+#define T8140 0x8140
 #define T8142 0x8142
 #define SZ_16K 0x4000UL
 #define SZ_1M  0x100000UL
@@ -178,6 +180,12 @@ static void *dt = blob;
 #define J616C_TOP_OFF 0xc8d8000UL
 #define J616C_LOAD    0x10006b30000UL
 
+/* J713 (T8132, Mac16,12): from the ADT of a live 24 GiB J713; its iBoot loaded the object here */
+#define J713_RAM      0x10002780000UL
+#define J713_RAM_SIZE 0x5daa18000UL
+#define J713_BELOW    0xd4000UL
+#define J713_LOAD     0x100051b0000UL
+
 static _Alignas(8) unsigned char input[1 << 16];
 static _Alignas(8) unsigned char input_t8103_hib[1 << 16];
 static _Alignas(8) unsigned char input_t8103_disabled_wdt[1 << 16];
@@ -185,6 +193,9 @@ static _Alignas(8) unsigned char input_t8103_bad_status[1 << 16];
 static _Alignas(8) unsigned char input_t8103_other_node[1 << 16];
 static _Alignas(8) unsigned char input_t8103_ok_status[1 << 16];
 static _Alignas(8) unsigned char input_t8103_generic_wdt[1 << 16];
+static _Alignas(8) unsigned char input_t8112_no_backstop[1 << 16];
+static _Alignas(8) unsigned char input_t8112_hib[1 << 16];
+static _Alignas(8) unsigned char input_t8112_disabled_wdt[1 << 16];
 
 static void reset(void)
 {
@@ -281,6 +292,34 @@ static void boot_j616c(u64 load, u64 ram_size, u64 heap_off)
     cur_boot_args.top_of_kernel_data = load + J616C_TOP_OFF;
 }
 
+/* J713 (T8132, Mac16,12) boot: RAM and the carveouts from the ADT of a live 24 GiB J713. */
+static void boot_j713(u64 load, u64 heap_off)
+{
+    boot_at(load, TOP_OFF, heap_off);
+    chip_id = T8132;
+    cur_boot_args.phys_base = J713_RAM;
+    cur_boot_args.mem_size = J713_RAM_SIZE;
+    map_count[2] = 0;
+    map_entry(2, "region-id-1", 0x10000000000UL, 0x4000);
+    map_entry(2, "region-id-25", 0x10001cd8000UL, 0xaa8000);
+    map_entry(2, "region-id-24", J713_RAM, J713_RAM_SIZE);
+    map_entry(2, "region-id-45", LO, 512 * SZ_1M);
+    map_entry(2, "region-id-46", LO + 512 * SZ_1M, 480 * SZ_1M);
+    map_entry(2, "region-id-48", 0x10042100000UL, 0x20000000);
+    map_entry(2, "region-id-167", 0x100b4004000UL, 0x9c00000);
+    map_entry(2, "region-id-4", 0x105dd198000UL, 0x2070000);
+    map_entry(2, "region-id-14", 0x105e1be8000UL, 0x3f70000);
+    map_entry(2, "region-id-2", 0x105e6da4000UL, 0x19000000);
+    armed[CTXR_RANGE_D][0] = load - J713_BELOW;
+    map_move(1, "DeviceTree", load - J713_BELOW, 0x74000);
+    map_move(1, "TrustCache", load - J713_BELOW + 0x74000, 0x60000);
+    map_move(1, "SEPFW", load + 0xcd90000UL, 0x5d0000);
+    map_move(1, "preoslog", load + 0xd360000UL, 0x40000);
+    boot_args_addr = load + 0xd3a0000UL;
+    map_move(1, "BootArgs", boot_args_addr, SZ_16K);
+    cur_boot_args.top_of_kernel_data = load + 0xd3a4000UL;
+}
+
 static bool meets(u64 a, u64 b, u64 c, u64 d) { return a < d && c < b; }
 
 /* What the kernel's aura-hibernate accepts as the tree in the slot (aura_slot_tree_valid()) */
@@ -343,6 +382,12 @@ static void make_input(void)
                     3, true, false);
     make_input_tree(input_t8103_generic_wdt, sizeof(input_t8103_generic_wdt), "apple,wdt", "okay", 5,
                     true, false);
+    make_input_tree(input_t8112_no_backstop, sizeof(input_t8112_no_backstop), "apple,t8112-wdt",
+                    NULL, 0, false, false);
+    make_input_tree(input_t8112_hib, sizeof(input_t8112_hib), "apple,t8112-wdt", NULL, 0, true,
+                    false);
+    make_input_tree(input_t8112_disabled_wdt, sizeof(input_t8112_disabled_wdt), "apple,t8112-wdt",
+                    "disabled", 9, true, false);
 }
 
 /* kboot_prepare_dt() with the end check */
@@ -522,7 +567,7 @@ int main(int argc, char **argv)
     assert(!memcmp(props[0], props[1], 24) && !memcmp(props[0], props[2], 24) &&
            !memcmp(props[0], props[3], 24));
     /* Another chip doesn't ask ctxr_exec.c for the fixed window. */
-    static const int unsupported_chips[] = {T8132, T6050};
+    static const int unsupported_chips[] = {T8140, T6050};
     for (size_t i = 0; i < ARRAY_SIZE(unsupported_chips); i++) {
         boot(loads[0], afters[0]);
         chip_id = unsupported_chips[i];
@@ -593,6 +638,29 @@ int main(int argc, char **argv)
     boot_j616c(J616C_LOAD, j616c_ram_sizes[0], HEAP_OFF);
     kboot_request_hibernate_layout(true);
     assert(unchanged(run(false)) && !strstr(log_text, "hib:"));
+    /* T8132 (J713): opt-in as T6041 is. Off after the default hook, on with hib=1. */
+    boot_j713(loads[0], HEAP_OFF);
+    capture_reference();
+    boot_j713(loads[0], HEAP_OFF);
+    kboot_request_hibernate_layout_default();
+    assert(!kboot_hibernate_layout_requested() && !fixed_asked);
+    assert(unchanged(run_current()) && !strstr(log_text, "hib:"));
+    boot_j713(loads[0], HEAP_OFF);
+    kboot_request_hibernate_layout(true);
+    assert(unchanged(run(false)) && !strstr(log_text, "hib:"));
+    boot_j713(loads[0], HEAP_OFF);
+    check_t6041_accept(J713_RAM, SLOT, END, NULL);
+    boot_j713(J713_LOAD, HEAP_OFF);
+    check_t6041_accept(J713_RAM, SLOT, END, NULL);
+    boot_j713(LO + 0x3000000UL, HEAP_OFF);
+    check_t6041_accept(J713_RAM, SLOT, END, NULL);
+    boot_j713(LO + 0x3000000UL, 0x11800000UL);
+    refused("the heap reaches the fixed slot");
+    /* A firmware carveout in the fixed range refuses it. */
+    boot_j713(loads[0], HEAP_OFF);
+    map_move(2, "region-id-46", END - SZ_16K, 0x1e000000);
+    refused("meets ADT /chosen/carveout-memory-map/region-id-46");
+
     /* T6041 with direct boot= pushing heap past SLOT: cleanly refused. */
     boot_j616c(LO + 0x3000000UL, j616c_ram_sizes[0], 0x11800000UL);
     refused("the heap reaches the fixed slot");
@@ -635,8 +703,8 @@ int main(int argc, char **argv)
 
     /* Refused: nothing changes, and the tree is the one without hib=1. */
     struct { const char *why; int what; } cases[] = {
-        {"only known for T6040, T6041, T8103, and T8142", 0},
-        {"only known for T6040, T6041, T8103, and T8142", 18},
+        {"only known for T6040, T6041, T8103, T8112, T8132, and T8142", 0},
+        {"only known for T6040, T6041, T8103, T8112, T8132, and T8142", 18},
         {"invalid RAM extent", 1},
         {"invalid RAM extent", 2},
         {"too little RAM", 3},
@@ -660,7 +728,7 @@ int main(int argc, char **argv)
         run_reference(load, after);
         boot(load, after);
         switch (cases[i].what) {
-        case 0: chip_id = T8132; break;
+        case 0: chip_id = T8140; break;
         case 18: chip_id = T6050; break;
         case 1: cur_boot_args.mem_size = 0; break;
         case 2: cur_boot_args.phys_base = ~0UL - SZ_16K; break;
@@ -687,7 +755,7 @@ int main(int argc, char **argv)
             continue; /* the model's later steps need valid RAM */
         boot(load, after);
         switch (cases[i].what) { /* again, through the whole flow */
-        case 0: chip_id = T8132; break;
+        case 0: chip_id = T8140; break;
         case 18: chip_id = T6050; break;
         case 4: window_base = SLOT - 64 * SZ_1M; break;
         case 5: window_base = RAM; break;
@@ -807,13 +875,14 @@ int main(int argc, char **argv)
         kboot_decide_hibernate_layout(input);
         assert(!hib_heap_end && strstr(log_text, "the heap reaches the fixed slot"));
 
-        /* Negative control: T8132 is refused. */
+        /* Negative control: T8140 is refused. */
         boot_at(loads[0], TOP_OFF, HEAP_OFF);
-        chip_id = T8132;
+        chip_id = T8140;
         kboot_request_hibernate_layout(true);
         assert(!fixed_asked);
         kboot_decide_hibernate_layout(input);
-        assert(!hib_heap_end && strstr(log_text, "only known for T6040, T6041, T8103, and T8142"));
+        assert(!hib_heap_end &&
+               strstr(log_text, "only known for T6040, T6041, T8103, T8112, T8132, and T8142"));
     }
     puts("T8142 hibernation layout PASS");
 
@@ -1012,6 +1081,129 @@ int main(int argc, char **argv)
     }
     puts("T8103 hibernation layout PASS");
 
+    /*
+     * T8112 (J413, MacBook Air M2): no CTXR exec window, RAM starts at 0x801fbc000,
+     * LO = 0x802000000, slot = LO + 192 MiB (0x80e000000), end = LO + 256 MiB (0x812000000).
+     * Target-DT gated in production ESP Stage 2 via apple,wd1-hibernation-backstop on an enabled
+     * watchdog node; explicit hib=0 disables it, explicit hib=1 enables it.
+     */
+    {
+        const u64 j413_ram = 0x801fbc000UL;
+        const u64 j413_lo = 0x802000000UL;
+        const u64 j413_slot = j413_lo + 192 * SZ_1M;
+        const u64 j413_end = j413_lo + 256 * SZ_1M;
+        const u64 j413_sizes[] = {0x1cfbf0000UL, 0x3cfbf0000UL, 0x5cfbf0000UL}; /* 8 / 16 / 24 GiB */
+        const unsigned char *no_support_trees[] = {
+            input_t8112_no_backstop,
+            input_t8112_disabled_wdt,
+            input_t8103_other_node,
+            NULL,
+        };
+        const unsigned char *support_trees[] = {
+            input_t8112_hib,
+            input_t8103_generic_wdt,
+        };
+#define T8112_SETUP(ram_sz, with_r24)                                                              \
+    do {                                                                                           \
+        reset();                                                                                   \
+        chip_id = T8112;                                                                           \
+        confined = false;                                                                          \
+        window_base = 0;                                                                           \
+        window_size = 0;                                                                           \
+        cur_boot_args.phys_base = j413_ram;                                                        \
+        cur_boot_args.mem_size = (ram_sz);                                                         \
+        aura_base = 0x802e00000UL;                                                                 \
+        aura_end = 0x803500000UL;                                                                  \
+        boot_args_addr = 0x804300000UL;                                                            \
+        cur_boot_args.top_of_kernel_data = 0x804320000UL;                                          \
+        heap_base = (void *)0x805800000UL;                                                         \
+        memset(map_count, 0, sizeof(map_count));                                                   \
+        mcc_carveout_count = 0;                                                                    \
+        if (with_r24)                                                                              \
+            map_entry(2, "region-id-24", j413_ram, (ram_sz));                                      \
+        map_entry(2, "region-id-49", 0x800a04000UL, 0xa88000UL);                                   \
+        map_entry(2, "region-id-14", j413_ram + (ram_sz) + 0x3204000UL, 0x2d5c000UL);              \
+        map_entry(1, "SEPFW", 0x803d44000UL, 0x5dc000UL);                                          \
+        map_entry(1, "BootArgs", boot_args_addr, SZ_16K);                                          \
+        mcc_carveouts[mcc_carveout_count++] =                                                      \
+            (struct mcc_carveout){j413_ram + (ram_sz) + 0x1000000UL, 0x8000000UL};                 \
+    } while (0)
+
+        for (size_t i = 0; i < ARRAY_SIZE(no_support_trees); i++) {
+            T8112_SETUP(j413_sizes[1], true);
+            u64 saved_heap = (u64)heap_base;
+            kboot_request_hibernate_layout_default();
+            assert(!fixed_asked);
+            kboot_decide_hibernate_layout(no_support_trees[i]);
+            assert(!hib_dt_base && !hib_heap_base && !hib_heap_end &&
+                   (u64)heap_base == saved_heap);
+            assert(strstr(log_text, "T8112 target device tree does not declare hibernation support"));
+            assert(!prepare_dt() && !has_chosen("aura,hibernate-layout") &&
+                   !has_chosen("aura,hibernate-dt") && !rsv_covers(j413_ram, j413_end));
+        }
+
+        for (size_t t = 0; t < ARRAY_SIZE(support_trees); t++) {
+            for (size_t i = 0; i < ARRAY_SIZE(j413_sizes); i++) {
+                for (int with_r24 = 0; with_r24 <= 1; with_r24++) {
+                    T8112_SETUP(j413_sizes[i], with_r24 != 0);
+                    kboot_request_hibernate_layout_default();
+                    assert(!fixed_asked);
+                    kboot_decide_hibernate_layout(support_trees[t]);
+                    assert(hib_dt_base == j413_slot && hib_heap_base == j413_slot + 2 * SZ_1M &&
+                           hib_heap_end == j413_end && hib_window_base == 0 &&
+                           hib_window_end == 0);
+                    assert(!prepare_dt() && has_chosen("aura,hibernate-layout") &&
+                           has_chosen("aura,hibernate-dt"));
+                    assert(rsv_covers(j413_ram, j413_end));
+                    assert(kernel_accepts(dt, j413_slot));
+                }
+            }
+        }
+
+        /* Explicit hib=0 overrides target support indication. */
+        T8112_SETUP(j413_sizes[1], true);
+        u64 saved_heap = (u64)heap_base;
+        kboot_request_hibernate_layout_default();
+        kboot_request_hibernate_layout(false);
+        assert(!fixed_asked);
+        kboot_decide_hibernate_layout(input_t8112_hib);
+        assert(!hib_dt_base && !hib_heap_base && !hib_heap_end && (u64)heap_base == saved_heap);
+        assert(!strstr(log_text, "hib:"));
+
+        /* Explicit hib=1 enables the layout even without target DTB marker. */
+        T8112_SETUP(j413_sizes[1], true);
+        kboot_request_hibernate_layout(true);
+        assert(!fixed_asked);
+        kboot_decide_hibernate_layout(input_t8112_no_backstop);
+        assert(hib_dt_base == j413_slot && hib_heap_end == j413_end);
+        assert(!prepare_dt() && has_chosen("aura,hibernate-layout") &&
+               has_chosen("aura,hibernate-dt") && rsv_covers(j413_ram, j413_end));
+
+        /* Refusal checks: region-id-24 short, heap past slot, CTXR window armed. */
+        T8112_SETUP(j413_sizes[1], true);
+        map_move(2, "region-id-24", j413_ram, j413_end - j413_ram - SZ_16K);
+        kboot_request_hibernate_layout_default();
+        kboot_decide_hibernate_layout(input_t8112_hib);
+        assert(!hib_heap_end &&
+               strstr(log_text, "T8112: ADT carveout region-id-24 does not cover the fixed layout"));
+
+        T8112_SETUP(j413_sizes[1], true);
+        heap_base = (void *)(j413_slot + SZ_16K);
+        kboot_request_hibernate_layout_default();
+        kboot_decide_hibernate_layout(input_t8112_hib);
+        assert(!hib_heap_end && strstr(log_text, "the heap reaches the fixed slot"));
+
+        T8112_SETUP(j413_sizes[1], true);
+        confined = true;
+        window_base = j413_lo + 64 * SZ_1M;
+        window_size = 32 * SZ_1M;
+        kboot_request_hibernate_layout_default();
+        kboot_decide_hibernate_layout(input_t8112_hib);
+        assert(!hib_heap_end && strstr(log_text, "CTXR exec window is not supported"));
+#undef T8112_SETUP
+    }
+    puts("T8112 hibernation layout PASS");
+
     /* The copy into the slot, at the slot's own address: what the kernel then finds there. */
     void *slot = mmap((void *)SLOT, 2 * SZ_1M, PROT_READ | PROT_WRITE,
 #ifdef MAP_FIXED_NOREPLACE
@@ -1070,6 +1262,7 @@ def test_t6040_hibernate_layout(tmp_path):
     assert "T6040 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
     assert "T8142 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
     assert "T8103 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
+    assert "T8112 hibernation layout PASS" in result.stdout, result.stdout + result.stderr
     if result.returncode == 77:
         pytest.skip(result.stdout.splitlines()[-1])
     assert result.returncode == 0, result.stdout + result.stderr
@@ -1144,7 +1337,9 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 #define T6040 0x6040
 #define T6041 0x6041
+#define T8132 0x8132
 #define T8103 0x8103
+#define T8112 0x8112
 #define T8142 0x8142
 #define SZ_16K 0x4000UL
 #define SZ_1M  0x100000UL
@@ -1194,9 +1389,23 @@ int main(void)
     kboot_request_hibernate_layout(true);
     assert(!fixed_asked);
     kboot_decide_hibernate_layout(NULL);
-    assert(!hib_heap_end && strstr(log_text, "only known for T6040, T8103, and T8142"));
+    assert(!hib_heap_end && strstr(log_text, "only known for T6040, T8103, T8112, and T8142"));
+
+    chip_id = T8132;
+    fixed_asked = false;
+    hib_requested = hib_explicit = hib_decided = false;
+    log_text[0] = 0;
+    kboot_request_hibernate_layout(true);
+    assert(!fixed_asked);
+    kboot_decide_hibernate_layout(NULL);
+    assert(!hib_heap_end && strstr(log_text, "only known for T6040, T8103, T8112, and T8142"));
 
     chip_id = T8103;
+    fixed_asked = false;
+    kboot_request_hibernate_layout(true);
+    assert(!fixed_asked);
+
+    chip_id = T8112;
     fixed_asked = false;
     kboot_request_hibernate_layout(true);
     assert(!fixed_asked);

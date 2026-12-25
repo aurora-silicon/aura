@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise the production ESP loader with and without an OS initramfs, with several initramfs
-pieces, and its aura-try trial."""
+pieces, its aura-try trial, and the SEP that an ESP Stage 2 attaches while the files load."""
 
 from pathlib import Path
 import subprocess
 
+import pytest
 
-def test_optional_initramfs(tmp_path):
+
+@pytest.mark.parametrize("flags", [[], ["-DESP_STAGE2"]], ids=["plain", "esp-stage2"])
+def test_optional_initramfs(tmp_path, flags):
     source = (Path(__file__).resolve().parents[2] / "src/boot_storage.c").read_text()
     # The files loader and the trial sit in their own #ifdef CHAINLOADING block.
     loader = "#ifdef CHAINLOADING\n" + source[source.index("static int boot_storage_join_initrd("):]
@@ -20,6 +23,7 @@ def test_optional_initramfs(tmp_path):
 typedef uint8_t u8;
 #define CHAINLOADING 1
 #define T8140 0x8140
+#define UNUSED(x) (void)(x)
 #include "boot_spec.c"
 struct kernel_header { int unused; };
 static struct kernel_header image;
@@ -30,13 +34,17 @@ static const char *armed, *chosen, *chosen_esp;
 static char chosen_value[BOOT_SPEC_MAX + 1], chosen_esp_value[64];
 static void *initrd;
 static size_t initrd_size;
-static bool nvme_init(void) { return true; }
-static bool nvme_shutdown(void) { shutdowns++; return true; }
+/* What happened, in order, since NVMe was last asked for. */
+static char trace[512];
+static void note(const char *what) { strcat(strcat(trace, trace[0] ? " " : ""), what); }
+static bool nvme_init(void) { trace[0] = 0; return true; }
+static bool nvme_shutdown(void) { shutdowns++; note("nvme-off"); return true; }
 static int rust_load_image(const char *spec, void **data, size_t *size, bool *proxy_request,
                            char *trial, size_t trial_capacity)
 {
     assert(!proxy_request && !trial && !trial_capacity);
     loaded++;
+    note(spec + strlen("esp;"));
     if (!strcmp(spec, "esp;image")) { *data = &image; *size = sizeof(image); }
     else if (!strcmp(spec, "esp;dtb")) { *data = &tree; *size = 1; }
     else if (!strcmp(spec, "esp;trial-dtb")) { *data = &trial_tree; *size = 1; }
@@ -62,13 +70,37 @@ static size_t iodev_console_snapshot(char *dst, size_t max_len)
     (void)max_len;
     return 0;
 }
-/* secboot.c: not enforcing, ESP files only measured */
+/* secboot.c: ESP files are only measured, or refused by an enforcing stage */
 enum secboot_verdict { SECBOOT_UNSIGNED = 5 };
-static bool secboot_allow_unverified(const char *what) { (void)what; return true; }
+static bool enforcing;
+static bool secboot_allow_unverified(const char *what) { (void)what; return !enforcing; }
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v)
 {
-    (void)c; (void)d; (void)s; (void)v;
+    (void)d; (void)s; (void)v;
+    note(c);
 }
+#ifdef ESP_STAGE2
+static bool happened(const char *want)
+{
+    if (strcmp(trace, want))
+        printf("want: %s\n got: %s\n", want, trace);
+    return !strcmp(trace, want);
+}
+static const char *payload_esp(void) { return "stage1-esp"; }
+static bool sep_running;
+static void sep_csr_stage2_start(const void *fdt, const char *esp)
+{
+    assert(fdt == &tree && !strcmp(esp, "stage1-esp") && !sep_running);
+    sep_running = true;
+    note("SEP:");
+}
+static void sep_csr_stage2_wait(void)
+{
+    if (sep_running)
+        note(":SEP");
+    sep_running = false;
+}
+#endif
 static int boot_check_dtb(const void *data, size_t size)
 { return (data == &tree || data == &trial_tree) && size == 1 ? 0 : -1; }
 static struct kernel_header *boot_prepare_image(const void *data, size_t size)
@@ -195,12 +227,40 @@ int main(void)
     assert(trial_enabled && trial_wdt_arms == 1);
     free(initrd);
     assert(shutdowns == 3);
+
+#ifdef ESP_STAGE2
+    /* The SEP attaches while everything after the dtb loads, and is joined before NVMe goes off
+     * or another CPU is needed. The measurements keep their order. */
+    trial_enabled = false;
+    assert(boot_storage_load("esp;image;dtb;initrd", &kernel, &dtb) == 0);
+    assert(happened("dtb SEP: image initrd esp-kernel esp-dtb esp-initramfs :SEP"));
+    missing_initrd = true;
+    assert(boot_storage_load("esp;image;dtb;initrd", &kernel, &dtb) == -1);
+    assert(happened("dtb SEP: image initrd :SEP nvme-off"));
+    missing_initrd = false;
+    /* Not for a tree that does not fit this Mac, nor for a stage that will refuse the files. */
+    assert(boot_storage_load("esp;image;bad-dtb;initrd", &kernel, &dtb) == -1);
+    assert(happened("bad-dtb image initrd nvme-off"));
+    enforcing = true;
+    assert(boot_storage_load("esp;image;dtb;initrd", &kernel, &dtb) == -1);
+    assert(happened("dtb nvme-off"));
+    enforcing = false;
+    /* A trial's tree may still give way to the configured one, so the SEP waits for that. */
+    armed = "image;trial-dtb;initrd";
+    assert(boot_storage_load("esp;image;dtb;initrd", &kernel, &dtb) == 0);
+    assert(happened("trial-dtb image initrd esp-kernel esp-dtb esp-initramfs"));
+    trial_enabled = false;
+    armed = "image;trial-dtb;bad-initrd";
+    assert(boot_storage_load("esp;image;dtb;-", &kernel, &dtb) == 0);
+    assert(happened("trial-dtb image bad-initrd esp-kernel esp-dtb dtb SEP: image esp-kernel esp-dtb "
+                    ":SEP"));
+#endif
     return 0;
 }
 '''
     binary = tmp_path / "boot-storage-initrd"
     src = Path(__file__).resolve().parents[2] / "src"
-    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DBOOT_SPEC_HOST",
+    subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-DBOOT_SPEC_HOST", *flags,
                     f"-I{src}", "-x", "c", "-", "-o", str(binary)],
                    input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)

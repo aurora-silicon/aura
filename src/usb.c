@@ -168,6 +168,54 @@ bool usb_cdc_t6040_usb2(void)
     return usb_atc0_phy_is_t6040();
 }
 
+/* Select the T8142/T8152 explicit USB2 CDC handoff by USB0's PHY, controller, and HPM0
+ * port association in the ADT rather than by board ID: usb_cdc_poll() routes
+ * /arm-io/nub-spmi-a0/hpm0, so all three nodes must agree on a non-zero port-number and
+ * external USB-C port-type (2), T8142 reuses the live USB0 gadget, and usb_t8152_init()
+ * still validates every T8152 register window, PMGR2 power layout, and USB2 PHY tunable
+ * before touching hardware. */
+static bool usb_atc0_usb2_capable(const char *phy_compat, const char *drd_compat)
+{
+    if (!adt)
+        return false;
+    int phy = adt_path_offset(adt, "/arm-io/atc-phy0");
+    int drd = adt_path_offset(adt, "/arm-io/usb-drd0");
+    int hpm = adt_path_offset(adt, "/arm-io/nub-spmi-a0/hpm0");
+    u32 phy_port, drd_port, hpm_port, port_type;
+    if (phy < 0 || drd < 0 || hpm < 0 || !adt_is_compatible(adt, phy, phy_compat) ||
+        !adt_is_compatible(adt, drd, drd_compat) ||
+        adt_get_property(adt, drd, "usb-device-disable") ||
+        ADT_GETPROP(adt, phy, "port-number", &phy_port) < 0 ||
+        ADT_GETPROP(adt, drd, "port-number", &drd_port) < 0 ||
+        ADT_GETPROP(adt, hpm, "port-number", &hpm_port) < 0 || !phy_port || phy_port != drd_port ||
+        phy_port != hpm_port || ADT_GETPROP(adt, phy, "port-type", &port_type) < 0 ||
+        port_type != 2)
+        return false;
+    return true;
+}
+
+bool usb_cdc_t8142_usb2(void)
+{
+    static int capable = -1;
+    if (!adt)
+        return false;
+    /* Queried on every proxy poll; the firmware ADT is fixed. */
+    if (capable < 0)
+        capable = chip_id == T8142 && usb_atc0_usb2_capable("atc-phy,t8142", "usb-drd,t8142");
+    return capable;
+}
+
+bool usb_cdc_t8152_usb2(void)
+{
+    static int capable = -1;
+    if (!adt)
+        return false;
+    /* Queried on every proxy poll; the firmware ADT is fixed. */
+    if (capable < 0)
+        capable = chip_id == T8152 && usb_atc0_usb2_capable("atc-phy,t8152", "usb-drd,t8152");
+    return capable;
+}
+
 /* The T6050 ATC PHY has a different PIPE clock field. Never run the older automatic gadget
  * initialization on it, including when the explicit setup is refused. The T6040 keeps the generic
  * gadget and proxy on boots without the inherited debug carrier; only the explicit USB2 CDC handoff
@@ -181,11 +229,15 @@ bool usb_cdc_deferred_usb2(void)
     if (deferred < 0) {
         int node = adt_path_offset(adt, "/arm-io/atc-phy0");
         /*
-         * The J714c (M5 Max) enumerates through the generic gadget path on every port, as the
-         * omacom m1n1 Stage 1 does there; the explicit port-0 setup never comes up on it.
+         * M5 Max boards (J714c, J716c, K114c, K116c) enumerate through the generic gadget path
+         * on every port, as the omacom m1n1 Stage 1 does there; the explicit port-0 setup never
+         * comes up on them.
          */
         deferred = node >= 0 && adt_is_compatible(adt, node, "atc-phy,t6050") &&
-                   !adt_is_compatible(adt, 0, "J714cAP");
+                   !adt_is_compatible(adt, 0, "J714cAP") &&
+                   !adt_is_compatible(adt, 0, "J716cAP") &&
+                   !adt_is_compatible(adt, 0, "K114cAP") &&
+                   !adt_is_compatible(adt, 0, "K116cAP");
     }
     return deferred;
 }
@@ -564,16 +616,15 @@ static int usb_drd_get_regs(u32 idx, struct usb_drd_regs *regs)
 }
 
 /*
- * J514s (Mac15,6: T6030, board 0x04, hv_platform.c's caps entry) runs USB2 through eUSB2
- * repeaters, and a Windows build hands ports 1 and 2 to the guest. The M1 MISCTUNE/SIG constants
- * usb_phy_bringup() writes are wrong for them, and atc-phy,t8122 has no tunable_USB2PHY_DFLT to
- * put the PHY back, so a Windows build on J514s brings up and serves the proxy on USB0 only.
- * Every other board, J516s and other T6030 boards included, keeps all ports.
+ * T6030 MacBook Pros (J514s/J516s) run USB2 through eUSB2 repeaters, and a Windows build hands
+ * ports 1 and 2 to the guest. The M1 MISCTUNE/SIG constants usb_phy_bringup() writes are wrong
+ * for them, and atc-phy,t8122 has no tunable_USB2PHY_DFLT to put the PHY back, so a Windows
+ * build on T6030 brings up and serves the proxy on USB0 only using the T8122 eUSB2 sequence.
  */
 static inline bool usb_j514s_windows_ports(void)
 {
 #ifdef AURA_WINDOWS
-    return chip_id == T6030 && board_id == 0x04;
+    return chip_id == T6030;
 #else
     return false;
 #endif
@@ -1056,19 +1107,20 @@ static int usb_init_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
 }
 
 /*
- * J514s (Mac15,6: T6030, board 0x04, hv_platform.c's caps entry) runs USB2 on ports 1 and 2
- * through eUSB2 repeaters, and a Windows build hands those ports to the guest. The M1
- * MISCTUNE/SIG constants usb_phy_bringup() writes are wrong for them, and atc-phy,t8122 has no
- * tunable_USB2PHY_DFLT to put the PHY back, so a Windows build on J514s brings up and serves the
- * proxy on USB0 only. Every other board, J516s and other T6030 boards included, keeps all ports.
- *
- * J613 (Mac15,12: T8122, board 0x30) has the same atc-phy,t8122 without tunable_USB2PHY_DFLT, so
- * its port 1 needs the same PMGR reset before the guest gets it.
+ * T6030 (J514s/J516s) and T8122 (J613/J615/J504) use atc-phy,t8122 without tunable_USB2PHY_DFLT
+ * and run USB2 through eUSB2 repeaters. A Windows build serves the proxy on USB0 only and resets
+ * the non-proxy ATC<N>_USB* PMGR domains before handing those ports to the guest.
  */
 static inline bool usb_windows_proxy_usb0_only(void)
 {
 #ifdef AURA_WINDOWS
-    return (chip_id == T6030 && board_id == 0x04) || (chip_id == T8122 && board_id == 0x30);
+    if (chip_id == T6030)
+        return true;
+    if (chip_id == T8122 && adt) {
+        int node = adt_path_offset(adt, "/arm-io/atc-phy0");
+        return node >= 0 && adt_is_compatible(adt, node, "atc-phy,t8122");
+    }
+    return false;
 #else
     return false;
 #endif
@@ -1345,10 +1397,10 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
             set32(pipe + PIPEHANDLER_NONSELECTED_OVERRIDE, PIPEHANDLER_DUMMY_PHY_EN);
         }
 
-        /* On J514s and J613, Stage 1 aura-stage1.macho already ran usb_phy_bringup() with M1
-         * constants (MISCTUNE=0x008c0813, SIG=0x01c1000f) before chainloading us, and
-         * atc-phy,t8122 has no tunable_USB2PHY_DFLT to restore them. Both clock-gates
-         * on /arm-io/atc-phyN are virtual wrappers, so reset the dedicated real PMGR
+        /* On T6030 and T8122 boards (atc-phy,t8122), Stage 1 aura-stage1.macho already ran
+         * usb_phy_bringup() with M1 constants (MISCTUNE=0x008c0813, SIG=0x01c1000f) before
+         * chainloading us, and atc-phy,t8122 has no tunable_USB2PHY_DFLT to restore them. Both
+         * clock-gates on /arm-io/atc-phyN are virtual wrappers, so reset the dedicated real PMGR
          * domains ATC<N>_USB and ATC<N>_USB_AON (disjoint from ATC0_*) to restore POR
          * defaults before configuring HOST role. pmgr_reset() looks each name up in the
          * ADT's PMGR device table. A port whose reset or re-power fails stays clamped
@@ -1450,12 +1502,13 @@ int usb_cdc_poll32(u64 addr, u32 mask, u32 target, u32 timeout_us)
 int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
 {
     if (chip_id == T8142) {
-        /* Normal J813 startup already initialized USB0. Do not reinitialize
+        /* Normal T8142 startup already initialized USB0. Do not reinitialize
          * its live controller or DART during the carrier transition. */
-        return !force_swapped && board_id == 0x24 && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
+        return !force_swapped && usb_cdc_t8142_usb2() && iodev_get_opaque(IODEV_USB0) ? 0 : -1;
     }
     bool t6040 = usb_cdc_t6040_usb2();
-    if (chip_id == T8152 || usb_cdc_deferred_usb2() || t6040) {
+    bool t8152 = usb_cdc_t8152_usb2();
+    if (t8152 || usb_cdc_deferred_usb2() || t6040) {
         /* On the T6040 a live generic gadget owns USB0 when there was no debug carrier to keep:
          * refuse the explicit handoff and leave that gadget running. */
         if (force_swapped || iodev_get_opaque(IODEV_USB0))
@@ -1464,12 +1517,12 @@ int usb_cdc_link_start(void (*set_step)(unsigned step), bool force_swapped)
         if (!device)
             return -1;
         dwc3_dev_t *dwc;
-        if (usb_cdc_deferred_usb2())
-            dwc = usb_t6050_init(set_step);
-        else if (t6040)
+        if (t6040)
             dwc = usb_t6040_init(set_step);
-        else
+        else if (t8152)
             dwc = usb_t8152_init(set_step);
+        else
+            dwc = usb_t6050_init(set_step);
         if (!dwc) {
             free(device);
             return -1;

@@ -91,6 +91,8 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_t8142_ecpu_cfg = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
         .log_tso_boot_sysregs = true,
@@ -121,12 +123,15 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = 3,
     },
     {
-        /* Generic T6031 fallback */
+        /* Generic T6031 fallback (J514c 14" M3 Max 16c) */
         .chip_id = T6031,
         .board_id = 0,
         .name = "T6031",
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_t6031_boot_dvfs = true,
+        .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
         .supports_standby_wake = true,
         .supports_sysreg_fastpath = true,
@@ -139,19 +144,25 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = 3,
     },
     {
-        /* T6034 (M3 Max 14-core variant) */
+        /* T6034 (M3 Max 14-core variant: J514m 14" / J516m 16") */
         .chip_id = T6034,
         .board_id = 0,
         .name = "T6034",
+        .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_t6031_boot_dvfs = true,
+        .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
+        .init_t6031_dapf = true,
         .alias_port2_axi2af = true,
-        .preferred_tick_cpu = -1,
+        .preferred_tick_cpu = 3,
     },
     {
         /*
@@ -183,18 +194,23 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = 3,
     },
     {
-        /* T6030 / T6032 (M3 Pro / M3 Ultra) */
+        /* Generic T6030 fallback (J516s 16" M3 Pro) */
         .chip_id = T6030,
         .board_id = 0,
         .name = "T6030",
+        .guest_owns_ans = true,
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
+        .supports_t6031_boot_dvfs = true,
         .supports_deep_wfi_cap = true,
         .supports_standby_wake = true,
         .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
+        .restore_proxy_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .init_t6031_dapf = true,
         .alias_port2_axi2af = true,
@@ -234,16 +250,23 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* Generic T8122 (M3) fallback */
+        /*
+         * Generic T8122 (M3) fallback (J615 15" Air, J504 14" MBP, J433/J434 iMac).
+         * hide_notch is safe for non-notched iMacs because hv_fb_hidden_rows() also
+         * requires /product/partially-occluded-display in the live ADT.
+         */
         .chip_id = T8122,
         .board_id = 0,
         .name = "T8122",
+        .guest_owns_ans = true,
         .lower_tick_when_fb_paused = true,
+        .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
         .supports_standby_wake = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
+        .hide_notch = true,
         .map_el2_adt_alias = true,
         .preferred_tick_cpu = -1,
     },
@@ -308,6 +331,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_sysreg_fastpath = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
+        .standalone_board_prep = true,
         .map_el2_adt_alias = true,
         .adt_36bit_va = true,
         .preferred_tick_cpu = -1,
@@ -327,6 +351,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_sysreg_fastpath = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
+        .standalone_board_prep = true,
         .map_el2_adt_alias = true,
         .adt_36bit_va = true,
         .preferred_tick_cpu = -1,
@@ -375,6 +400,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .chip_id = T8103,
         .board_id = 0,
         .name = "T8103",
+        .lower_tick_when_fb_paused = true,
         .trap_el1_cntp_timer = true,
         .quiesce_guest_vtimer = true,
         .supports_nv2 = true,

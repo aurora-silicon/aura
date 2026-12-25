@@ -226,6 +226,9 @@ const struct fw_version_info fw_versions[NUM_FW_VERSIONS] = {
     [V27_3B]     = {V27_3B,     "27.3 beta",   {27, 2, 98, 1}, 4, "mBoot-20457.60.65.0.1"},
     // macOS 27.3 (26C60 and 26C62), verified from UniversalMac_27.3_{26C60,26C62}_Restore.ipsw.
     [V27_3]      = {V27_3,      "27.3",        {27, 3, 0},     3, "mBoot-20457.61.4"},
+    // macOS 27.4 dev beta 1 (26D5036g), read from a Mac16,8 (J614s, M4 Pro): system and OS iBoot
+    // alike. Follows the beta row numbering above (N.M beta = {N, M-1, 98, k}).
+    [V27_4B1]    = {V27_4B1,    "27.4 beta",   {27, 3, 98, 1}, 4, "mBoot-20457.80.49.0.1"},
     // clang-format on
 };
 

@@ -169,9 +169,13 @@ verified can write anything here.
 
 ## Stage 2 SEP measured boot
 
-Stage 2 records component bytes in AURMBL01 using SHA-384. The embedded
-`initramfs` event covers the bytes passed to the kernel. The `stage1-info`
-event covers iBoot's trusted boot policy measurement when present.
+Stage 2 records component bytes in AURMBL01 using SHA-384. Embedded payload
+components (`dtb`, `kernel` / U-Boot, and `initramfs`) carry the verdict of
+the covering `aura_sig` payload record when their source bytes lie wholly
+within it (`verified` / `0` for a trusted key, `test-key` / `7` for the
+published test key, and `measured` / `6` otherwise). The embedded `initramfs`
+event covers the bytes passed to the kernel. The `stage1-info` event covers
+iBoot's trusted boot policy measurement when present.
 Each imported `aurora,measure-N` becomes a type 2 event named `prev-stage-N`
 with the original verdict. Its input is the exact seven-field property
 value, including the loading stage, policy, `next-stage`, verdict, key ID,
@@ -195,6 +199,14 @@ untouched. Incomplete measurements prevent sealing. Once attach starts, a
 failure stops boot. Only a confirmed lock publishes `aurora,sep-handoff`, with
 five DMA reservations, any Aura-allocated DART page-table reservations, and a
 separate log reservation.
+
+A T8152 SEP takes about 0.77 s to open its key store. When Stage 2 loads
+`boot=` files there, a secondary CPU attaches the SEP while the kernel and
+initramfs are read and hashed. Only the attach is early: the log is written and
+locked at the same place as before, after the last measurement and before the
+next stage. The session's DMA window, DART stream, manifests, OS identity and
+ESP must be those of the final device tree, or the boot stops. If the early
+attach cannot start, the whole step runs at its old place.
 
 ## What a stage that does not enforce trusts
 

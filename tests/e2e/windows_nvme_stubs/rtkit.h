@@ -16,6 +16,7 @@ rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *asc, void *dart, void *ops,
                         bool sram);
 bool rtkit_boot(rtkit_dev_t *rtk);
 bool rtkit_quiesce(rtkit_dev_t *rtk);
+bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_us);
 bool rtkit_quiesce_ap(rtkit_dev_t *rtk);
 bool rtkit_sleep(rtkit_dev_t *rtk);
 void rtkit_stop(rtkit_dev_t *rtk);

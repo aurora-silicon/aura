@@ -22,7 +22,7 @@ static u64 pmgr_die_stride(void) { return 0x2000000000ULL; }
 struct dt_ranges_tbl { int unused; };
 static void dt_parse_ranges(void *d,int n,struct dt_ranges_tbl *r) {}
 static u64 dt_translate_address(struct dt_ranges_tbl *r,u64 a) { return a; }
-static int dt_reg_address(void *d,int b,int n,u64 *a) { const fdt64_t *p=fdt_getprop(d,n,"reg",NULL); if (!p) return 0; *a=fdt64_to_cpu(*p); return 1; }
+static int dt_reg_address(void *d,int b,int n,u64 *a) { const fdt64_t *p=fdt_getprop(d,n,"reg",NULL); if (!p) return 0; *a=fdt64_ld(p); return 1; }
 
 /* PRODUCTION ROUTINE */
 
@@ -31,8 +31,9 @@ int main(int argc,char **argv) {
  fseek(f,0,SEEK_END);long n=ftell(f);rewind(f);
  void *b=malloc(n); if(fread(b,1,n,f)!=n)return 3;fclose(f);
  dt=malloc(n+65536);if(fdt_open_into(b,dt,n+65536))return 4;
+ free(b);
  if(dt_disable_missing_devs("usb-drd","usb@",8,0))return 5;
  if(fdt_pack(dt))return 6;
  f=fopen(argv[2],"wb");if(!f)return 7;
- fwrite(dt,1,fdt_totalsize(dt),f);fclose(f);return 0;
+ fwrite(dt,1,fdt_totalsize(dt),f);fclose(f);free(dt);return 0;
 }
