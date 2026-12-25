@@ -2531,7 +2531,15 @@ class HV(Reloadable):
 
         if self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
-            shared_proxy_usb4 = getattr(self, "windows_usb", None) in ("j813-v1", "j516c-v1", "j514s-v1")
+            shared_proxy_usb4 = getattr(self, "windows_usb", None) in (
+                "j813-v1", "j815-v1", "j704-v1",
+                "j516c-v1", "j514c-v1", "j514m-v1", "j516m-v1",
+                "j514s-v1", "j516s-v1",
+                "j713-v1", "j715-v1", "j604-v1",
+                "j614s-v1", "j616s-v1", "j614c-v1", "j616c-v1",
+                "j714s-v1", "j716s-v1", "j714c-v1", "j716c-v1",
+                "k114s-v1", "k116s-v1", "k114c-v1", "k116c-v1",
+            )
             if shared_proxy_usb4:
                 # Same-port Aura USB2 proxy + guest USB4/Thunderbolt split:
                 # Keep usb-drd%d and dart-usb%d hidden/owned by Aura for the live USB2 CDC proxy,

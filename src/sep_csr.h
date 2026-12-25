@@ -45,14 +45,14 @@
 #define SEP_CSR_MAX_IMAGE_LEN       256u
 
 /* Cold SEP (left loaded but not started by the firmware): boot endpoint handshake. */
-#define SEP_CSR_EP_BOOT              0xffu
-#define SEP_CSR_BOOT_TZ0             0x05u
-#define SEP_CSR_BOOT_IMG4            0x06u
-#define SEP_CSR_SET_SHMEM            0x18u
-#define SEP_CSR_BOOT_TZ0_ACK1        0x69u
-#define SEP_CSR_BOOT_TZ0_ACK2        0xd2u
-#define SEP_CSR_BOOT_IMG4_ACK        0x6au
-#define SEP_CSR_COLD_BOOT_TIMEOUT_US 5000000u
+#define SEP_CSR_EP_BOOT         0xffu
+#define SEP_CSR_BOOT_TZ0        0x05u
+#define SEP_CSR_BOOT_IMG4       0x06u
+#define SEP_CSR_SET_SHMEM       0x18u
+#define SEP_CSR_BOOT_TZ0_ACK1   0x69u
+#define SEP_CSR_BOOT_TZ0_ACK2   0xd2u
+#define SEP_CSR_BOOT_IMG4_ACK   0x6au
+#define SEP_CSR_BOOT_TIMEOUT_US 5000000u
 
 /* /chosen/aurora,sep-handoff contract constants */
 #define SEP_HANDOFF_VERSION            1u
@@ -194,11 +194,11 @@ struct sep_csr_handoff {
     u64 discovered_messages[SEP_CSR_MAX_MESSAGES];
 
     /*
-     * Cold SEP only (not exported): bus IOVA of the firmware image the boot loader left in
-     * memory, and the handshake budget. Zero means the SEP is already running (warm attach).
+     * Internal only: a zero firmware IOVA means a warm attach. Both paths use the boot
+     * timeout for xARM discovery. A cold SEP also gets that budget for the handshake.
      */
     u64 cold_fw_iova;
-    u32 cold_timeout_us;
+    u32 boot_timeout_us;
 };
 
 /* Serve one xARM request using read-only xART data, including its DMA sync and reply. */
@@ -266,8 +266,8 @@ int sep_csr_handle_async_msg(const struct sep_csr_transport *tp, struct sep_csr_
                              u64 msg0, u32 msg1);
 int sep_csr_wait_endpoint(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                           u8 endpoint, u32 timeout_us);
-int sep_csr_register_shmem(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
-                           u32 settle_timeout_us);
+u32 sep_csr_boot_timeout_us(const void *dt, int sep_node);
+int sep_csr_register_shmem(const struct sep_csr_transport *tp, struct sep_csr_handoff *h);
 int sep_csr_cold_boot(const struct sep_csr_transport *tp, struct sep_csr_handoff *h);
 bool sep_csr_sep_is_cold(bool has_sepfw_booted, int sepfw_len, const u64 sepfw[2]);
 int sep_csr_register_ool(const struct sep_csr_transport *tp, struct sep_csr_handoff *h, u8 endpoint,
@@ -279,6 +279,7 @@ int sep_csr_send_sealed_hash(const struct sep_csr_transport *tp, struct sep_csr_
 int sep_csr_ratchet_and_lock(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                              const struct sep_csr_log *log, void *sks_in_buf, void *sks_out_buf,
                              u32 target_flags);
+int sep_csr_attach(const struct sep_csr_transport *tp, struct sep_csr_handoff *h);
 int sep_csr_attach_and_lock(const struct sep_csr_transport *tp, struct sep_csr_handoff *h,
                             const struct sep_csr_log *log, void *sks_in_buf, void *sks_out_buf);
 
@@ -305,6 +306,13 @@ int sep_csr_record(u32 event_type, u32 verdict, const char *component, const voi
 /* Reserve before dt_set_memory(), finish after the warm firmware split. */
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
 void sep_csr_stage2_reserve(const void *dt);
+/*
+ * T8152: attach the SEP on a secondary CPU while the boot CPU loads boot= files. fdt is the checked
+ * payload tree, esp the ESP's PARTUUID as the next stage will see it; NVMe must be up. Every start
+ * is followed by a wait before the secondaries are used again.
+ */
+void sep_csr_stage2_start(const void *fdt, const char *esp);
+void sep_csr_stage2_wait(void);
 #endif
 #if defined(ESP_STAGE2) || defined(SEP_CSR_HOST)
 int sep_csr_stage2_finish(void *dt);

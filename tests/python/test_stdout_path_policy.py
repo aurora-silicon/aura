@@ -18,7 +18,7 @@ BOARDS = {
     "neo-full-path": ("apple,dockchannel-uart", "/soc/serial@30812c000"),
 }
 
-# Each tree is built with libfdt (no dtc on the CI runners):
+# Each tree is built with libfdt:
 #   / { aliases { serial0 = "/soc/serial@30812c000"; serial1 = "/soc/serial@1000"; };
 #       chosen { [stdout-path] [linux,stdout-path] };
 #       soc { serial@30812c000 { compatible = <UART>; }; serial@1000 { "vendor,real-uart" }; }; }

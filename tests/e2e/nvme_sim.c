@@ -640,6 +640,11 @@ bool rtkit_quiesce(struct rtkit_dev *r)
     sim_event('Q');
     return true;
 }
+bool rtkit_quiesce_timed(struct rtkit_dev *r, u32 timeout_us)
+{
+    (void)timeout_us;
+    return rtkit_quiesce(r);
+}
 bool rtkit_quiesce_ap(struct rtkit_dev *r)
 {
     (void)r;

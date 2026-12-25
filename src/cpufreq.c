@@ -961,8 +961,9 @@ static int windows_boot_ladder_target(const struct cluster_t *c, const char *lad
 
 int cpufreq_t6000_windows_boot(void)
 {
-    if (chip_id != T6000)
+    if (chip_id != T6000 && chip_id != T6001)
         return -1;
+    const char *soc = chip_id == T6001 ? "T6001" : "T6000";
 
     for (unsigned int i = 0; t6000_clusters[i].base; i++) {
         const struct cluster_t *c = &t6000_clusters[i];
@@ -971,11 +972,11 @@ int cpufreq_t6000_windows_boot(void)
         u32 cur = pstate_reg_to_pstate(read64(c->base + CLUSTER_PSTATE));
         for (u32 ps = cur + 1u; ps <= T6000_WINDOWS_PCPU_TARGET; ps++) {
             if (set_pstate(c, ps)) {
-                printf("cpufreq: T6000 %s failed stepping to P%u\n", c->name, ps);
+                printf("cpufreq: %s %s failed stepping to P%u\n", soc, c->name, ps);
                 return -1;
             }
         }
-        printf("cpufreq: T6000 %s at P%u (0x%lx)\n", c->name,
+        printf("cpufreq: %s %s at P%u (0x%lx)\n", soc, c->name,
                pstate_reg_to_pstate(read64(c->base + CLUSTER_PSTATE)),
                read64(c->base + CLUSTER_PSTATE));
     }
@@ -986,9 +987,9 @@ int cpufreq_t6031_windows_boot(void)
 {
     const struct cluster_t *clusters;
     const char *soc;
-    if (chip_id == T6031) {
+    if (chip_id == T6031 || chip_id == T6034) {
         clusters = t6031_clusters;
-        soc = "T6031";
+        soc = chip_id == T6034 ? "T6034" : "T6031";
     } else if (chip_id == T6030) {
         clusters = t6030_clusters;
         soc = "T6030";
@@ -1022,8 +1023,9 @@ int cpufreq_t6031_windows_boot(void)
         }
     }
 
-    if (chip_id == T6031) {
-        printf("cpufreq: T6031 Windows boot states: ECPU0=P%u (0x%lx) PCPU0=P%u (0x%lx) PCPU1=P%u (0x%lx)\n",
+    if (chip_id == T6031 || chip_id == T6034) {
+        printf("cpufreq: %s Windows boot states: ECPU0=P%u (0x%lx) PCPU0=P%u (0x%lx) PCPU1=P%u (0x%lx)\n",
+               soc,
                pstate_reg_to_pstate(read64(t6031_clusters[0].base + CLUSTER_PSTATE)),
                read64(t6031_clusters[0].base + CLUSTER_PSTATE),
                pstate_reg_to_pstate(read64(t6031_clusters[1].base + CLUSTER_PSTATE)),

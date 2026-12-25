@@ -579,6 +579,7 @@ int hv_windows_secboot_attach_sep(void)
         goto fail_before_sep;
     }
 
+    win_sep_handoff.boot_timeout_us = SEP_CSR_BOOT_TIMEOUT_US;
     if (is_cold) {
         u64 fw_iova = iova_base + total_dma;
         size_t fw_mapped = ALIGN_UP((size_t)fw[1], SZ_16K);
@@ -588,7 +589,6 @@ int hv_windows_secboot_attach_sep(void)
             goto fail_before_sep;
         }
         win_sep_handoff.cold_fw_iova = fw_iova;
-        win_sep_handoff.cold_timeout_us = SEP_CSR_COLD_BOOT_TIMEOUT_US;
         printf("HV secboot: cold SEP boot (SEPFW 0x%lx+0x%lx at IOVA 0x%lx)\n", fw[0], fw[1],
                fw_iova);
     }
@@ -626,7 +626,7 @@ int hv_windows_secboot_attach_sep(void)
     };
 
     win_control_tag = 1u;
-    if (sep_csr_register_shmem(&tp, &win_sep_handoff, 2000000u)) {
+    if (sep_csr_register_shmem(&tp, &win_sep_handoff)) {
         printf("HV secboot: SEP shmem registration failed\n");
         goto fail_after_sep;
     }

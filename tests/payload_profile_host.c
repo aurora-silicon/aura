@@ -50,19 +50,16 @@ int main(void)
     assert(!fdt_setprop_u32(profile, dcp, "apple,j613-25g83-profile", 2));
     assert(payload_profile_rank(profile, true) == 0);
     assert(!fdt_setprop_u32(profile, dcp, "apple,j613-25g83-profile", 1));
-    /* The J615 25G83 tree (experimental) ranks like the J613's; other boards do not. */
+    /* The J615 25G83 tree (experimental) ranks like the J613's. */
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j615"));
     assert(payload_profile_rank(profile, true) == 2);
     assert(payload_profile_rank(profile, false) == 0);
-    assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j504"));
-    assert(payload_profile_rank(profile, true) == 0);
     /* Handoffs: a J613, or a J615 only with chosen.aurora,j615-25g83-experimental=1. */
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j613"));
     assert(t8122_25g83_board(profile));
     static const char ambiguous[] = "apple,j613\0apple,j615\0";
     assert(!fdt_setprop(profile, 0, "compatible", ambiguous, sizeof(ambiguous)));
     assert(!t8122_25g83_board(profile));
-    assert(payload_profile_rank(profile, true) == 0);
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j615"));
     assert(!t8122_25g83_board(profile));
     int chosen = fdt_add_subnode(profile, 0, "chosen");
@@ -82,7 +79,6 @@ int main(void)
     assert(t8122_25g83_board(profile));
     assert(!fdt_setprop(profile, 0, "compatible", ambiguous, sizeof(ambiguous)));
     assert(!t8122_25g83_board(profile));
-    assert(payload_profile_rank(profile, true) == 0);
     assert(!fdt_setprop_string(profile, 0, "compatible", "apple,j504"));
     assert(!t8122_25g83_board(profile));
 

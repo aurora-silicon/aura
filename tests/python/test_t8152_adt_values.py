@@ -24,10 +24,9 @@ one implementation, called once on T8152 and once on every other chip.
 
 from pathlib import Path
 import re
-import shutil
 import subprocess
 
-import pytest
+from host_compiler import require_dtc
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBFDT = ROOT / "src/libfdt"
@@ -57,8 +56,7 @@ def run_c(tmp_path, name, source):
 
 
 def dtb(tmp_path, name, dts):
-    if not shutil.which("dtc"):
-        pytest.skip("needs dtc")
+    require_dtc()
     out = tmp_path / (name + ".dtb")
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(out), "-"],
                    input=dts, text=True, check=True)

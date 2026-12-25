@@ -58,6 +58,11 @@ test_image_run_base:
 test_image_relocated_from:
 relocated_from:
     .quad 0
+    .p2align 14
+    .globl test_image_file_end
+test_image_file_end:
+_file_end:
+    .fill 0x8000, 1, 0x5a
     .ascii "STACKBOT"
     .p2align 16
     .globl test_image_end
@@ -77,6 +82,7 @@ _end:
 
 extern const unsigned char test_image_start[], test_image_end[];
 extern const unsigned char test_image_run_base[], test_image_relocated_from[];
+extern const unsigned char test_image_file_end[];
 
 static size_t size;
 static unsigned char *run_area, *staged;
@@ -141,7 +147,7 @@ int main(void)
     for (size_t i = 0; i < size; i++)
         assert(run_area[i] == 0xa5);
 
-    /* run_base set: copies [_base, _end), records the staged base, continues there */
+    /* run_base set: copies [_base, _file_end), records the staged base, continues there */
     stage(run);
     uint64_t pc = enter();
     assert(pc >= run && pc < run + size);
@@ -150,7 +156,10 @@ int main(void)
     assert(field(staged, test_image_relocated_from) == 0);
     size_t rf = test_image_relocated_from - test_image_start;
     assert(!memcmp(run_area, staged, rf));
-    assert(!memcmp(run_area + rf + 8, staged + rf + 8, size - rf - 8));
+    size_t file = test_image_file_end - test_image_start;
+    assert(!memcmp(run_area + rf + 8, staged + rf + 8, file - rf - 8));
+    for (size_t i = file; i < size; i++)
+        assert(run_area[i] == 0xa5);
     /* A copy that ends exactly at the staged image is allowed */
     staged = run_area + size;
     stage(run);

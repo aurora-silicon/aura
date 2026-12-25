@@ -16,6 +16,18 @@ struct pmgr_gate {
 int pmgr_reset(int die, const char *name);
 int pmgr_reset_held(int die, const char *name);
 int pmgr_adt_is_powered(const char *path);
+static inline int pmgr_name_is_powered(u32 die, const char *name)
+{
+    (void)die;
+    (void)name;
+    return 0;
+}
+static inline int pmgr_power_is_on(int die, const char *name)
+{
+    (void)die;
+    (void)name;
+    return 1;
+}
 /* nvme_prepare_wake_handoff() inspects T8142's ST0_AUS5 gate; the simulated T8152 never calls it. */
 static inline int pmgr_device_count(void) { return 0; }
 static inline int pmgr_device_at(u32 index, struct pmgr_gate *gate)

@@ -307,6 +307,10 @@ static int afk_epic_poll(afk_epic_t *afk, int endpoint, bool block)
             break;
 
         case RBEP_GETBUF:
+            if (epic->buf.bfr) {
+                printf("EPIC: duplicate GETBUF for endpoint 0x%02x\n", epic->ep);
+                return -1;
+            }
             size = FIELD_GET(GETBUF_SIZE, msg.msg) << BLOCK_SHIFT;
             epic->tag = FIELD_GET(GETBUF_TAG, msg.msg);
             if (!rtkit_alloc_buffer(epic->afk->rtk, &epic->buf, size)) {
@@ -317,6 +321,7 @@ static int afk_epic_poll(afk_epic_t *afk, int endpoint, bool block)
                        FIELD_PREP(GETBUF_ACK_DVA, epic->buf.dva));
             if (!rtkit_send(epic->afk->rtk, &msg)) {
                 printf("EPIC: failed to send buffer address\n");
+                rtkit_free_buffer(epic->afk->rtk, &epic->buf);
                 return -1;
             }
             break;
@@ -413,11 +418,15 @@ static int afk_epic_tx(afk_epic_ep_t *epic, u32 channel, u32 type, void *data, s
 {
     struct afk_rb *rb = &epic->tx;
 
-    if (size > rb->bufsz - sizeof(struct afk_qe))
+    if (!rb->ready || rb->bufsz < sizeof(struct afk_qe) || size > rb->bufsz - sizeof(struct afk_qe))
         return -1;
 
+    dma_rmb();
     u32 rptr = *rb->rptr;
     u32 wptr = *rb->wptr;
+    if (rptr >= rb->bufsz || wptr >= rb->bufsz || (rptr % rb->block_size) ||
+        (wptr % rb->block_size))
+        return -1;
     struct afk_qe *hdr = rb->buf + wptr;
     size_t buf_advance = ALIGN_UP(sizeof(struct afk_qe) + size, rb->block_size);
 
@@ -587,6 +596,10 @@ static int afk_epic_handle_std_service(afk_epic_ep_t *epic, int channel, u8 cate
 
         size_t tx_size = sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr) + payload_size;
         void *msg = calloc(tx_size, 1);
+        if (!msg) {
+            free(reply);
+            return -1;
+        }
 
         struct epic_hdr *hdr = msg;
         struct epic_sub_hdr *sub = msg + sizeof(struct epic_hdr);
@@ -970,16 +983,22 @@ int afk_epic_command(afk_epic_ep_t *epic, int channel, u16 sub_type, void *txbuf
             continue;
         }
 
+        u32 rmsg_size = rmsg->size;
+        if (rmsg_size < sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr)) {
+            printf("EPIC: short message (%u bytes) during command\n", rmsg_size);
+            afk_epic_rx_ack(epic);
+            return -1;
+        }
+
         struct epic_hdr *hdr = (void *)(rmsg + 1);
         struct epic_sub_hdr *sub = (void *)(hdr + 1);
 
         if (sub->category == CAT_NOTIFY && sub->type == SUBTYPE_STD_SERVICE) {
             void *payload = rmsg->data + sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr);
-            size_t payload_size =
-                rmsg->size - sizeof(struct epic_hdr) - sizeof(struct epic_sub_hdr);
-            afk_epic_rx_ack(epic);
-            afk_epic_handle_std_service(epic, channel, sub->category, sub->seq, payload,
+            size_t payload_size = rmsg_size - sizeof(struct epic_hdr) - sizeof(struct epic_sub_hdr);
+            afk_epic_handle_std_service(epic, rmsg->channel, sub->category, sub->seq, payload,
                                         payload_size);
+            afk_epic_rx_ack(epic);
             continue;
         } else if (sub->category != CAT_REPLY || sub->type != sub_type) {
             printf("EPIC: got unexpected message %02x:%04x during command\n", sub->category,
@@ -988,21 +1007,37 @@ int afk_epic_command(afk_epic_ep_t *epic, int channel, u16 sub_type, void *txbuf
             continue;
         }
 
+        if (rmsg_size <
+            sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr) + sizeof(struct epic_cmd)) {
+            printf("EPIC: short reply (%u bytes) during command\n", rmsg_size);
+            afk_epic_rx_ack(epic);
+            return -1;
+        }
+
         rcmd = (void *)(sub + 1);
         break;
     }
 
-    if (rcmd->retcode != 0) {
-        printf("EPIC: IOP returned 0x%x\n", rcmd->retcode);
+    /* The IOP may reuse the entry once it is acked */
+    u32 retcode = rcmd->retcode;
+    if (retcode != 0) {
+        printf("EPIC: IOP returned 0x%x\n", retcode);
         afk_epic_rx_ack(epic);
-        return rcmd->retcode; // should be negative already
+        return retcode; // should be negative already
     }
 
     if (rxsize) {
-        assert(*rxsize >= rcmd->rxlen);
-        *rxsize = rcmd->rxlen;
+        u32 rxlen = rcmd->rxlen;
+        u64 rcmd_rxbuf = rcmd->rxbuf;
+        if (rxlen > *rxsize || rxlen > epic->rxbuf.sz || (rxlen && rcmd_rxbuf && !rxbuf)) {
+            printf("EPIC: invalid reply rxlen %u (max %zu, buf %zu)\n", rxlen, *rxsize,
+                   epic->rxbuf.sz);
+            afk_epic_rx_ack(epic);
+            return -1;
+        }
+        *rxsize = rxlen;
 
-        if (*rxsize && rcmd->rxbuf)
+        if (*rxsize && rcmd_rxbuf)
             memcpy(rxbuf, epic->rxbuf.bfr, *rxsize);
     }
 
@@ -1045,12 +1080,19 @@ static void afk_epic_notify_handler(afk_epic_ep_t *epic)
         return;
     }
 
+    u32 rmsg_size = rmsg->size;
+    if (rmsg_size < sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr)) {
+        printf("EPIC[0x%02x]: short notify message (%u bytes)\n", epic->ep, rmsg_size);
+        afk_epic_rx_ack(epic);
+        return;
+    }
+
     struct epic_hdr *hdr = (void *)(rmsg + 1);
     struct epic_sub_hdr *sub = (void *)(hdr + 1);
 
     if (sub->category == CAT_NOTIFY && sub->type == SUBTYPE_STD_SERVICE) {
         void *payload = rmsg->data + sizeof(struct epic_hdr) + sizeof(struct epic_sub_hdr);
-        size_t payload_size = rmsg->size - sizeof(struct epic_hdr) - sizeof(struct epic_sub_hdr);
+        size_t payload_size = rmsg_size - sizeof(struct epic_hdr) - sizeof(struct epic_sub_hdr);
         afk_epic_handle_std_service(epic, rmsg->channel, sub->category, sub->seq, payload,
                                     payload_size);
     } else {
@@ -1064,6 +1106,9 @@ static void afk_epic_notify_handler(afk_epic_ep_t *epic)
 afk_epic_ep_t *afk_epic_start_ep(afk_epic_t *afk, int endpoint, const afk_epic_service_ops_t *ops,
                                  bool notify)
 {
+    if (!afk || endpoint < 0x20 || endpoint >= 0x30 || afk->endpoint[endpoint - 0x20])
+        return NULL;
+
     afk_epic_ep_t *epic = calloc(1, sizeof(afk_epic_ep_t));
     if (!epic)
         return NULL;
@@ -1098,6 +1143,8 @@ afk_epic_ep_t *afk_epic_start_ep(afk_epic_t *afk, int endpoint, const afk_epic_s
     return epic;
 
 err:
+    /* If RBEP_GETBUF_ACK already handed epic->buf's DVA to the IOP, keep it
+     * mapped until a confirmed shutdown rather than unmapping under live DMA. */
     afk->endpoint[endpoint - 0x20] = NULL;
     free(epic);
     return NULL;

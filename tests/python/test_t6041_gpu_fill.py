@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
 """Run kboot_gpu.c's T6041 GPU fill on real FDTs with a modelled ADT, efuse page and SGX.
 
-The accepted cases use the operating points, CS/AFR tables, AON PTD rows, active MCC mask, regions
-and live efuse page (0x508374c10..0x508374c28) of one J616C (32-core M4 Max) on 26.6.2 (two
-gfx-asc segments: __TEXT and __DATA) and on 27.2 / 26B123 (three gfx-asc segments: __TEXT, __DATA
-and a contiguous __DATA_SHARED_RO tail merged into gpu-fw-data), plus a 40-core (8-MCC) topology
-check matching the measured 40-core T6041 leakage reference.
+The accepted cases use the clocks, active MCC mask and firmware regions of the J616C (32-core M4
+Max) on 26.6.2 (two gfx-asc segments: __TEXT and __DATA) and on 27.2 / 26B123 (three gfx-asc
+segments: __TEXT, __DATA and a contiguous __DATA_SHARED_RO tail merged into gpu-fw-data), plus a
+40-core (8-MCC) topology check.
+
+Everything the factory sets for one chip is made up here: voltages, efuse words, AON PTD rows and
+the pattern of enabled cores. The expected power and relative-A values were computed from these
+inputs with a separate Python version of the power model, not taken from the C code's output.
 
 Failure model for 3-segment 27.2 framing and v2 calibration handoff recorded before implementation:
 - segment-ranges counts other than 2 or 3 must be refused.
@@ -247,44 +250,44 @@ static u32 read32(u64 addr)
 '''
 
 MAIN = r'''
-/* One J616C (M4 Max, 32 GPU cores), 26.6.2 boot firmware: MHz and mV per cluster. */
-static const u32 j616c_mhz[16] = {0, 338, 618, 796, 924, 952, 1056, 1062,
+/* The M4 Max's GPU clocks in MHz. Voltages, PTD rows and efuse fields below are made up. */
+static const u32 t6041_mhz[16] = {0, 338, 618, 796, 924, 952, 1056, 1062,
                                   1182, 1182, 1312, 1242, 1380, 1326, 1470, 1578};
-static const u32 j616c_mv[4][16] = {
-    {125, 600, 650, 695, 720, 770, 770, 815, 815, 870, 870, 910, 910, 950, 950, 1030},
-    {125, 595, 645, 690, 720, 760, 760, 805, 805, 850, 850, 890, 890, 930, 930, 1025},
-    {125, 615, 660, 705, 725, 775, 775, 805, 805, 855, 855, 895, 895, 935, 935, 1030},
-    {125, 600, 660, 700, 715, 770, 770, 805, 805, 860, 860, 900, 900, 940, 940, 1020},
-};
-static const u32 j616c_aux_mhz[8] = {24, 338, 618, 796, 992, 1188, 1380, 1470};
-static const u32 j616c_aux_uv[8] = {585000, 585000, 630000, 680000,
-                                    720000, 770000, 865000, 900000};
-static const u32 j616c_aon_want[15] = {
-    0x67305452, 0x00c20001, 0x00001401,
-    0x67315452, 0x00970001, 0x00001401,
-    0x67325452, 0x00920001, 0x00001401,
-    0x67335452, 0x00c70001, 0x00001401,
-    0x72305452, 0x012c0001, 0x00001401,
+static const u32 t6041_aux_mhz[8] = {24, 338, 618, 796, 992, 1188, 1380, 1470};
+static const u32 aon_want[15] = {
+    0x67305452, 0x00100001, 0x00001401,
+    0x67315452, 0x00200001, 0x00001401,
+    0x67325452, 0x00300001, 0x00001401,
+    0x67335452, 0x00400001, 0x00001401,
+    0x72305452, 0x00500001, 0x00001401,
 };
 static const u32 good_a[16] = {0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15};
 static const u32 good_b[16] = {0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15};
-static const u32 want_rel_a[16] = {0, 10, 18, 25, 31, 40, 51, 62, 69, 78, 100};
 static const u32 want_rel_b[16] = {0, 0, 22, 36, 47, 57, 68, 78, 84, 91, 100};
-/* Public 40-core T6041 (J575C) OPP voltages (t6041-j575c.dts) and relative-A (hw/t6041.rs). */
-static const u32 j575c_mv[4][16] = {
-    {125, 600, 665, 705, 725, 770, 770, 810, 810, 860, 860, 900, 900, 940, 940, 1020},
-    {125, 600, 665, 705, 725, 770, 770, 810, 810, 860, 860, 895, 895, 925, 925, 1020},
-    {125, 600, 660, 700, 715, 770, 770, 805, 805, 860, 860, 900, 900, 940, 940, 1020},
-    {125, 600, 660, 705, 730, 780, 780, 810, 810, 860, 860, 900, 900, 940, 940, 1020},
+
+/* Made-up inputs of the two accepted cases and what the power model gives for them. */
+struct unit {
+    u32 mv, mv_step;      /* operating point 1 of cluster 0; each cluster is 5 mV higher */
+    u32 aux_uv;           /* CS and AFR state 0; each state is 45 mV higher */
+    u32 core[4], sram, cs, afr; /* raw efuse fields */
+    u32 want_mw, want_rel_a[16];
+    u32 want_core[4], want_sram, want_cs, want_afr; /* binary32 */
 };
-static const u32 j575c_aux_uv[8] = {585000, 585000, 635000, 685000,
-                                    720000, 770000, 855000, 885000};
-static const u32 j575c_rel_a[16] = {0, 10, 18, 25, 31, 40, 50, 62, 70, 78, 100};
-/* Live J616C efuse words (0x508374c10, c14, c1c, c20, c24, c28) -> binary32 leakages. */
-static const u32 j616c_core_leak_want[4] = {0x4509b800, 0x45137800, 0x4506e800, 0x45005800};
-static const u32 j616c_sram_leak_want = 0x43f30000;
-static const u32 j616c_cs_leak_want = 0x440d4000;
-static const u32 j616c_afr_leak_want = 0x43e64000;
+static const struct unit unit32 = {
+    600, 30, 600000, {1000, 1100, 1200, 1300}, 300, 500, 250,
+    110118, {0, 10, 17, 23, 30, 39, 51, 64, 74, 89, 100},
+    {0x44bbb000, 0x44ce7000, 0x44e13000, 0x44f3f000}, 0x4461c000, 0x43fa8000, 0x43bc4000,
+};
+static const struct unit unit40 = {
+    610, 28, 590000, {900, 1000, 1100, 1200}, 400, 600, 350,
+    124640, {0, 10, 17, 24, 30, 40, 52, 65, 75, 89, 100},
+    {0x44a8f000, 0x44bbb000, 0x44ce7000, 0x44e13000}, 0x44966000, 0x44164000, 0x4403a000,
+};
+static u32 unit_mv(const struct unit *u, int cluster, int i)
+{
+    return i ? u->mv + u->mv_step * (i - 1) + 5 * cluster : 125;
+}
+static u32 unit_aux_uv(const struct unit *u, int i) { return u->aux_uv + 45000 * i; }
 static const char *const region_paths[6] = {
     "/reserved-memory/uat-handoff", "/reserved-memory/uat-l2-pagetables",
     "/reserved-memory/uat-pagetables", "/reserved-memory/uat-ttbs",
@@ -308,6 +311,26 @@ static void add_opp_table(const char *name, u32 phandle, int count, int volts)
         fdt32_t zero[4] = {0, 0, 0, 0};
         assert(!fdt_setprop(dt, opp, "opp-microvolt", zero, volts * sizeof(u32)));
     }
+}
+
+/* The tables and efuse words of one unit. Efuse bits outside the fields are all ones. */
+static void set_unit(const struct unit *u)
+{
+    for (int t = 0; t < 4; t++)
+        for (int i = 0; i < 16; i++)
+            states[t * 16 + i] = (struct perf_state){t6041_mhz[i] * 1000000u, unit_mv(u, t, i)};
+    for (int i = 0; i < 8; i++) {
+        cs.states[i] = (struct aux_perf_state){unit_aux_uv(u, i), t6041_aux_mhz[i] * 1000000UL};
+        afr.states[i] = cs.states[i];
+    }
+    u64 core = 1UL | (~0UL << 57), sram = 0xffffffUL | (~0UL << 34);
+    for (int c = 0; c < 4; c++)
+        core |= (u64)u->core[c] << (1 + 14 * c);
+    sram |= (u64)u->sram << 24;
+    ef_c10 = (u32)core; ef_c14 = (u32)(core >> 32);
+    ef_c20 = (u32)sram; ef_c24 = (u32)(sram >> 32);
+    ef_c1c = ~(0x1fffU << 9) | (u->cs << 9);
+    ef_c28 = ~(0xfffU << 4) | (u->afr << 4);
 }
 
 static void world_with(const char *compatible, int gpu_opps, int gpu_cells, int aux_opps)
@@ -334,21 +357,15 @@ static void world_with(const char *compatible, int gpu_opps, int gpu_cells, int 
     int aliases = fdt_add_subnode(dt, 0, "aliases");
     assert(aliases >= 0 && !fdt_setprop_string(dt, aliases, "gpu", "/soc/gpu"));
 
-    for (int t = 0; t < 4; t++)
-        for (int i = 0; i < 16; i++)
-            states[t * 16 + i] = (struct perf_state){j616c_mhz[i] * 1000000u, j616c_mv[t][i]};
-    for (int i = 0; i < 8; i++) {
-        cs.states[i] = (struct aux_perf_state){j616c_aux_uv[i], j616c_aux_mhz[i] * 1000000UL};
-        afr.states[i] = cs.states[i];
-    }
+    set_unit(&unit32);
     cs.dies = afr.dies = 1;
     cs.count = afr.count = 8;
     /* gfx-handoff, gfx-shared-l2-region, gfx-shared-region, gpu-region, gfx-data, TEXT */
-    const u64 j616c_regions[6][2] = {
+    const u64 regions_26_6[6][2] = {
         {0x108fff70000UL, 0x4000},  {0x108fff74000UL, 0x4000},  {0x108fff78000UL, 0x40000},
         {0x108fffb8000UL, 0x4000},  {0x10001fc4000UL, 0x138000}, {0x10000d30000UL, 0x60000},
     };
-    memcpy(region, j616c_regions, sizeof(region));
+    memcpy(region, regions_26_6, sizeof(region));
     segments[0] = (struct adt_segment_ranges){.phys = region[5][0], .iova = 0xfffffc0000000000UL,
                                               .remap = region[5][0], .size = region[5][1], .unk = 1};
     segments[1] = (struct adt_segment_ranges){.phys = region[4][0],
@@ -360,13 +377,11 @@ static void world_with(const char *compatible, int gpu_opps, int gpu_cells, int 
     base_pstate = 1; base_length = sizeof(u32);
     have_base_pstate = false;
     /* Include one unrelated PTD row alongside the five GPU/SoC rows to verify filtering. */
-    ptd_table[0] = 0x73305452; ptd_table[1] = 0x00f20001; ptd_table[2] = 0x00001601;
-    memcpy(&ptd_table[3], j616c_aon_want, sizeof(j616c_aon_want));
+    ptd_table[0] = 0x73305452; ptd_table[1] = 0x00600001; ptd_table[2] = 0x00001601;
+    memcpy(&ptd_table[3], aon_want, sizeof(aon_want));
     ptd_len = 18 * sizeof(u32);
-    /* Live J616C efuse capture (0x508374c10, c14, c1c, c20, c24, c28). */
-    ef_c10 = 0xc3120b78; ef_c14 = 0x002ac0b3; ef_c1c = 0x58046800;
-    ef_c20 = 0xa11505fc; ef_c24 = 0x602880e0; ef_c28 = 0x00001322;
-    sgx_masks[0] = 0xfdbf6fdb; sgx_masks[1] = 0xf6; sgx_masks[2] = 0;
+    /* 32 of 40 cores: 9, 8, 8 and 7 per cluster, a made-up pattern */
+    sgx_masks[0] = 0xbbb7fbfe; sgx_masks[1] = 0xbb; sgx_masks[2] = 0;
     memcpy(map_a, good_a, sizeof(map_a));
     memcpy(map_b, good_b, sizeof(map_b));
     missing_sgx = missing_asc = missing_aon = missing_mcc = false;
@@ -468,9 +483,9 @@ int main(void)
     {
         const fdt32_t *uv = fdt_getprop(dt, opp, "opp-microvolt", &len);
         const fdt64_t *hz = fdt_getprop(dt, opp, "opp-hz", NULL);
-        assert(uv && len == 16 && hz && fdt64_ld(hz) == j616c_mhz[n] * 1000000ULL);
+        assert(uv && len == 16 && hz && fdt64_ld(hz) == t6041_mhz[n] * 1000000ULL);
         for (int c = 0; c < 4; c++)
-            assert(fdt32_ld(&uv[c]) == j616c_mv[c][n] * 1000);
+            assert(fdt32_ld(&uv[c]) == unit_mv(&unit32, c, n) * 1000);
         n++;
     }
     assert(n == 16);
@@ -479,8 +494,8 @@ int main(void)
     {
         const fdt32_t *uv = fdt_getprop(dt, opp, "opp-microvolt", &len);
         const fdt64_t *hz = fdt_getprop(dt, opp, "opp-hz", NULL);
-        assert(uv && len == 4 && fdt32_ld(uv) == j616c_aux_uv[n] &&
-               fdt64_ld(hz) == j616c_aux_mhz[n] * 1000000ULL);
+        assert(uv && len == 4 && fdt32_ld(uv) == unit_aux_uv(&unit32, n) &&
+               fdt64_ld(hz) == t6041_aux_mhz[n] * 1000000ULL);
         n++;
     }
     assert(n == 8);
@@ -489,8 +504,8 @@ int main(void)
     {
         const fdt32_t *uv = fdt_getprop(dt, opp, "opp-microvolt", &len);
         const fdt64_t *hz = fdt_getprop(dt, opp, "opp-hz", NULL);
-        assert(uv && len == 4 && fdt32_ld(uv) == j616c_aux_uv[n] &&
-               fdt64_ld(hz) == j616c_aux_mhz[n] * 1000000ULL);
+        assert(uv && len == 4 && fdt32_ld(uv) == unit_aux_uv(&unit32, n) &&
+               fdt64_ld(hz) == t6041_aux_mhz[n] * 1000000ULL);
         n++;
     }
     assert(n == 8);
@@ -505,13 +520,13 @@ int main(void)
     const fdt32_t *mcc = fdt_getprop(dt, gpu, "apple,active-mcc-bit-vector", &len);
     assert(mcc && len == 4 && fdt32_ld(mcc) == 0x3f);
     const fdt64_t *cmask = fdt_getprop(dt, gpu, "apple,core-mask", &len);
-    assert(cmask && len == 8 && fdt64_ld(cmask) == 0xf6fdbf6fdbULL);
+    assert(cmask && len == 8 && fdt64_ld(cmask) == 0xbbbbb7fbfeULL);
     const fdt32_t *bp = fdt_getprop(dt, gpu, "apple,perf-base-pstate", &len);
     assert(bp && len == 4 && fdt32_ld(bp) == 1);
     const fdt32_t *aon = fdt_getprop(dt, gpu, "apple,aon-table", &len);
     assert(aon && len == 15 * 4);
     for (int i = 0; i < 15; i++)
-        assert(fdt32_ld(&aon[i]) == j616c_aon_want[i]);
+        assert(fdt32_ld(&aon[i]) == aon_want[i]);
     const fdt32_t *ma = fdt_getprop(dt, gpu, "apple,perf-map-a", &len);
     assert(ma && len == 16 * 4);
     const fdt32_t *mb = fdt_getprop(dt, gpu, "apple,perf-map-b", &len);
@@ -523,7 +538,7 @@ int main(void)
     for (int i = 0; i < 16; i++) {
         assert(fdt32_ld(&ma[i]) == good_a[i]);
         assert(fdt32_ld(&mb[i]) == good_b[i]);
-        assert(fdt32_ld(&ra[i]) == want_rel_a[i]);
+        assert(fdt32_ld(&ra[i]) == unit32.want_rel_a[i]);
         assert(fdt32_ld(&rb[i]) == want_rel_b[i]);
     }
     const fdt32_t *cleak = fdt_getprop(dt, gpu, "apple,core-leak-coef", &len);
@@ -531,32 +546,23 @@ int main(void)
     const fdt32_t *sleak = fdt_getprop(dt, gpu, "apple,sram-leak-coef", &len);
     assert(sleak && len == 4 * 4);
     for (int c = 0; c < 4; c++) {
-        assert(fdt32_ld(&cleak[c]) == j616c_core_leak_want[c]);
-        assert(fdt32_ld(&sleak[c]) == j616c_sram_leak_want);
+        assert(fdt32_ld(&cleak[c]) == unit32.want_core[c]);
+        assert(fdt32_ld(&sleak[c]) == unit32.want_sram);
     }
     const fdt32_t *csleak = fdt_getprop(dt, gpu, "apple,cs-leak-coef", &len);
-    assert(csleak && len == 4 && fdt32_ld(csleak) == j616c_cs_leak_want);
+    assert(csleak && len == 4 && fdt32_ld(csleak) == unit32.want_cs);
     const fdt32_t *afrleak = fdt_getprop(dt, gpu, "apple,afr-leak-coef", &len);
-    assert(afrleak && len == 4 && fdt32_ld(afrleak) == j616c_afr_leak_want);
+    assert(afrleak && len == 4 && fdt32_ld(afrleak) == unit32.want_afr);
     const fdt32_t *mw = fdt_getprop(dt, gpu, "apple,max-power-mw", &len);
-    assert(mw && len == 4 && fdt32_ld(mw) == 113169);
-    puts("PASS accepted: J616C v2 handoff, leakage, power, tables and regions");
+    assert(mw && len == 4 && fdt32_ld(mw) == unit32.want_mw);
+    puts("PASS accepted: 32-core v2 handoff, leakage, power, tables and regions");
 
-    /* 40-core (8-MCC) J575C OPPs + measured 40-core T6041 leakage reference (hw/t6041.rs). */
+    /* The 40-core (8-MCC) chip with a second made-up unit. */
     world();
-    for (int t = 0; t < 4; t++)
-        for (int i = 0; i < 16; i++)
-            states[t * 16 + i] = (struct perf_state){j616c_mhz[i] * 1000000u, j575c_mv[t][i]};
-    for (int i = 0; i < 8; i++) {
-        cs.states[i] = (struct aux_perf_state){j575c_aux_uv[i], j616c_aux_mhz[i] * 1000000UL};
-        afr.states[i] = cs.states[i];
-    }
+    set_unit(&unit40);
     active_mcc = 0xff;
     sgx_masks[0] = 0xffffffff; sgx_masks[1] = 0xff; sgx_masks[2] = 0;
     have_base_pstate = true; base_pstate = 1;
-    u64 ref40 = (1331ULL << 1) | (1317ULL << 15) | (1304ULL << 29) | (1286ULL << 43);
-    ef_c10 = (u32)ref40; ef_c14 = (u32)(ref40 >> 32);
-    ef_c1c = 527U << 9; ef_c20 = 151U << 24; ef_c24 = 0; ef_c28 = 297U << 4;
     assert(dt_set_gpu_t6041(dt) == 0 && !strcmp(status("gpu"), "okay"));
     gpu = fdt_path_offset(dt, "gpu");
     hver = fdt_getprop(dt, gpu, "apple,t6041-handoff-version", &len);
@@ -566,27 +572,28 @@ int main(void)
     mcc = fdt_getprop(dt, gpu, "apple,active-mcc-bit-vector", &len);
     assert(mcc && len == 4 && fdt32_ld(mcc) == 0xff);
     cleak = fdt_getprop(dt, gpu, "apple,core-leak-coef", &len);
-    assert(cleak && len == 16 && fdt32_ld(&cleak[0]) == 0x44f9c000 &&
-           fdt32_ld(&cleak[1]) == 0x44f72000 && fdt32_ld(&cleak[2]) == 0x44f4b000 &&
-           fdt32_ld(&cleak[3]) == 0x44f15000);
+    assert(cleak && len == 16);
     sleak = fdt_getprop(dt, gpu, "apple,sram-leak-coef", &len);
-    assert(sleak && len == 16 && fdt32_ld(&sleak[0]) == 0x43e40000 &&
-           fdt32_ld(&sleak[3]) == 0x43e40000);
+    assert(sleak && len == 16);
+    for (int c = 0; c < 4; c++) {
+        assert(fdt32_ld(&cleak[c]) == unit40.want_core[c]);
+        assert(fdt32_ld(&sleak[c]) == unit40.want_sram);
+    }
     csleak = fdt_getprop(dt, gpu, "apple,cs-leak-coef", &len);
-    assert(csleak && len == 4 && fdt32_ld(csleak) == 0x44040000);
+    assert(csleak && len == 4 && fdt32_ld(csleak) == unit40.want_cs);
     afrleak = fdt_getprop(dt, gpu, "apple,afr-leak-coef", &len);
-    assert(afrleak && len == 4 && fdt32_ld(afrleak) == 0x43df8000);
+    assert(afrleak && len == 4 && fdt32_ld(afrleak) == unit40.want_afr);
     ra = fdt_getprop(dt, gpu, "apple,perf-relative-a", &len);
     assert(ra && len == 16 * 4);
     rb = fdt_getprop(dt, gpu, "apple,perf-relative-b", &len);
     assert(rb && len == 16 * 4);
     for (int i = 0; i < 16; i++) {
-        assert(fdt32_ld(&ra[i]) == j575c_rel_a[i]);
+        assert(fdt32_ld(&ra[i]) == unit40.want_rel_a[i]);
         assert(fdt32_ld(&rb[i]) == want_rel_b[i]);
     }
     mw = fdt_getprop(dt, gpu, "apple,max-power-mw", &len);
-    assert(mw && len == 4 && fdt32_ld(mw) == 129702);
-    puts("PASS accepted: 40-core 8-MCC J575C T6041 power, relative-A and leakage parity");
+    assert(mw && len == 4 && fdt32_ld(mw) == unit40.want_mw);
+    puts("PASS accepted: 40-core 8-MCC power, relative-A and leakage");
 
     world_with("apple,agx-t6040", 16, 2, 8);
     expect_untouched("T6040 GPU node", "okay");
@@ -757,7 +764,7 @@ int main(void)
     hver = fdt_getprop(dt, fdt_path_offset(dt, "gpu"), "apple,t6041-handoff-version", &len);
     assert(hver && len == 4 && fdt32_ld(hver) == 2);
     mw = fdt_getprop(dt, fdt_path_offset(dt, "gpu"), "apple,max-power-mw", &len);
-    assert(mw && len == 4 && fdt32_ld(mw) == 113169);
+    assert(mw && len == 4 && fdt32_ld(mw) == unit32.want_mw);
     puts("PASS accepted: J616C 27.2 3-segment regions");
 
     world_27_2(); segments_len = sizeof(segments[0]);

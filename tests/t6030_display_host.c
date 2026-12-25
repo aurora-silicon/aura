@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "adt.h"
+#include "boot_options.h"
 #include "kboot_atc.h"
 #include "kboot_display_facts.h"
 #include "utils.h"
@@ -57,6 +58,17 @@ void host_mmio(u64 addr)
 {
     fprintf(stderr, "FAIL: register access at 0x%llx\n", (unsigned long long)addr);
     abort();
+}
+
+/* kboot_atc.c's T6050 ATC0 policy asks whether this is a debug boot: never here. */
+bool aura_debug_enabled(void)
+{
+    return false;
+}
+
+bool aura_console_enabled(void)
+{
+    return false;
 }
 
 #define CHECK(c)                                                                                   \

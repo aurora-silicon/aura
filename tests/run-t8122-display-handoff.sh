@@ -104,13 +104,23 @@ if [ -z "${J613_25G83:-}" ]; then
     done
 fi
 # T6034 (J514M, J516M, any T6034 board): the same ADT-driven handoff with the T6034 names.
-# 27.2 has no measured T6034 image: publish-27_2 must refuse and leave dart-dcp unlocked.
+# On 27.2 it goes out under the T6031 names, which the T6034 device trees use, and only for the
+# T6031's 27.2 image: any other image, or a tree with the T6034 names, leaves dart-dcp unlocked.
 sed -e 's/t8122/t6034/g' -e 's/j613/j514m/g' tests/t8122-j613-display.dts |
     ${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j514m.dtb" -
+sed -e 's/apple,t8122-d/apple,t6031-d/g' -e 's/t8122/t6034/g' -e 's/j613/j514m/g' \
+    tests/t8122-j613-display.dts | ${DTC:-dtc} -q -I dts -O dtb -o "$tmp/j514m-27.dtb" -
 for s in t6034-publish t6034-publish-unlisted-board t6034-unarmed t6034-wrong-image \
     t6034-not-running t6034-outside-segment t6034-power-off t6034-publish-27_2 \
-    t6034-27_2-owner-disabled t6034-27_2-m3-defaults-off t6034-27_2-config-lost; do
-    if ! "$tmp/t8122-display-host" "$tmp/j514m.dtb" "$s" > "$tmp/$s.log" 2>&1; then
+    t6034-27_2-owner-disabled t6034-27_2-m3-defaults-off t6034-27_2-config-lost \
+    t6034-27_2-wrong-image t6034-27_2-not-running t6034-27_2-outside-segment \
+    t6034-27_2-power-off t6034-27_2-other-tree; do
+    case $s in
+    t6034-27_2-other-tree) dtb=$tmp/j514m.dtb ;;
+    *27_2*) dtb=$tmp/j514m-27.dtb ;;
+    *) dtb=$tmp/j514m.dtb ;;
+    esac
+    if ! "$tmp/t8122-display-host" "$dtb" "$s" > "$tmp/$s.log" 2>&1; then
         fail=1
         cat "$tmp/$s.log"
     else

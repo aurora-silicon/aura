@@ -28,7 +28,7 @@ def start_bit(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("smp_start_bit")
     src = (REPO / "src/smp.c").read_text()
     info = re.search(r"struct cpu_info \{.*?\n\};\n", src, re.S)[0]
-    funcs = src[src.index("static bool smp_init_cpu_start_bits("):
+    funcs = src[src.index("static bool smp_decode_cpu_banks("):
                 src.index("static bool t8142_prepare_reset_vector(")]
     init = src[src.index("int smp_init(void)"):src.index("static void smp_start_t8152(void)")]
     pmgr = (REPO / "src/pmgr.c").read_text()
@@ -226,14 +226,29 @@ def test_inconsistent_cpu_dies(start_bit):
     assert start_bit(0x6031, [(0, 0, 0), (2, 0, 0)], dies=None) == []
 
 
+# J575D: two dies with a T6031 controller each. Its 27.2 ADT gives the J516C's "clusters" once,
+# and the bus and the controller are the T6031's. die-count is absent.
+J575D_CPUS = [(d, cl, c) for d in range(2) for _, cl, c in T6031_CPUS]
+
+
 @pytest.mark.parametrize("dies", [None, u32(2)])
 @pytest.mark.parametrize("die_ids", [False, True])
-def test_shared_primary_multidie_unchanged(start_bit, dies, die_ids):
-    # J575D shares the bus and can omit die-count. Check both die-id and reg.
-    cpus = [(d, cl, c) for d in range(2) for cl, c in [(0, 0), (2, 1)]]
-    bits = start_bit(0x6032, cpus, compat=["pmgr1,t6031"], bus=strs("arm-io,t6031"),
-                     dies=dies, die_ids=die_ids)
-    assert bits == [1, 1 << 9, 1, 1 << 9]
+@pytest.mark.parametrize("banks", [None, u32(3), u32(6)])
+def test_every_die_has_the_banks(start_bit, dies, die_ids, banks):
+    bits = start_bit(0x6032, J575D_CPUS, compat=["pmgr1,t6031"], bus=strs("arm-io,t6031"),
+                     dies=dies, die_ids=die_ids, banks=banks,
+                     expected_dies=[0] * 16 + [1] * 16)
+    assert bits == [1 << n for n in range(16)] * 2
+
+
+@pytest.mark.parametrize("change", [
+    {"clusters": None}, {"clusters": b""}, {"clusters": u32(4, 0x40006)},
+    {"clusters": u32(4, 0x40006, 0x80006)}, {"compat": ["pmgr1,t6032"]},
+])
+def test_two_dies_without_banks_keep_the_old_packing(start_bit, change):
+    args = {"compat": ["pmgr1,t6031"], "bus": strs("arm-io,t6031"), "dies": None} | change
+    assert start_bit(0x6032, J575D_CPUS, **args) == \
+        [1 << (4 * cl + c) for _, cl, c in J575D_CPUS]
 
 
 def test_adt_supplies_the_bank_start(start_bit):

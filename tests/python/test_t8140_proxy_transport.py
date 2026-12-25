@@ -32,7 +32,6 @@ STUBS = """
 #define USB_IODEV_COUNT 4
 
 static u32 chip_id = T8140;
-static u32 board_id;
 static struct usb_cdc_state cdc;
 static bool watchdog_armed;
 static bool carrier_owned;
@@ -46,7 +45,9 @@ static u64 now_ms = 10;
 static bool aura_debug_enabled(void) { return debug; }
 static bool usb_cdc_deferred_usb2(void) { return false; }
 static bool usb_cdc_t6040_usb2(void) { return false; }
-static bool usb_j514s_windows_ports(void) { return false; }
+static bool usb_windows_proxy_usb0_only(void) { return false; }
+static bool usb_cdc_t8142_usb2(void) { return false; }
+static bool usb_cdc_t8152_usb2(void) { return false; }
 static u64 get_ticks(void) { return now_ms; }
 static u64 ticks_to_msecs(u64 ticks) { return ticks; }
 

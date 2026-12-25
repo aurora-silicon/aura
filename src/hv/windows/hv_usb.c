@@ -19,7 +19,7 @@
 #include "hv_aic_alias.h"
 #include "hv_t8152.h"
 #include "hv_usb_dart.h"
-#include "t8152_board.h"
+#include "bringup_t8152.h"
 #include "malloc.h"
 #include "memory.h"
 #include "soc.h"

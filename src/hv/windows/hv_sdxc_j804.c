@@ -21,7 +21,7 @@
 #include "malloc.h"
 #include "memory.h"
 #include "soc.h"
-#include "t8152_board.h"
+#include "bringup_t8152.h"
 #include "tunables.h"
 #include "utils.h"
 
@@ -428,12 +428,12 @@ int hv_sdxc_j804_prepare(void)
         return 0;
     }
 
-    if (j873_pcie_prep() < 0) {
+    if (t8152_pcie_prep() < 0) {
         printf("HV: T8152 SDXC: apcie common prep failed\n");
         return 0;
     }
     /* Power the SD reader rail while EL2 owns SMC (before guest entry). */
-    j804_sdreader_power();
+    t8152_sdreader_power();
     mdelay(50);
 
     if (sdxc_train_port2() < 0) {

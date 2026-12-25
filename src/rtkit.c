@@ -352,9 +352,15 @@ bool rtkit_set_early_ap_power(rtkit_dev_t *rtk, bool enable)
 
 void rtkit_free(rtkit_dev_t *rtk)
 {
+    if (!rtk)
+        return;
+
     /* A buffer the IOMMU may still reach is kept, and so is its owner. */
-    if (!rtkit_free_buffer(rtk, &rtk->syslog_bfr) || !rtkit_free_buffer(rtk, &rtk->crashlog_bfr) ||
-        !rtkit_free_buffer(rtk, &rtk->ioreport_bfr) || !rtkit_free_buffer(rtk, &rtk->oslog_bfr))
+    bool ok = rtkit_free_buffer(rtk, &rtk->syslog_bfr);
+    ok &= rtkit_free_buffer(rtk, &rtk->crashlog_bfr);
+    ok &= rtkit_free_buffer(rtk, &rtk->ioreport_bfr);
+    ok &= rtkit_free_buffer(rtk, &rtk->oslog_bfr);
+    if (!ok)
         return;
 #ifdef AURA_WINDOWS
     /* A premapped pool's DVAs belong to the caller: it is never unmapped here. */
@@ -389,7 +395,10 @@ bool rtkit_has_owned_buffers(const rtkit_dev_t *rtk)
 
 bool rtkit_map(rtkit_dev_t *rtk, void *phys, size_t sz, u64 *dva)
 {
-    sz = ALIGN_UP(sz, 16384);
+    if (!sz || sz > (size_t)-1 - (SZ_16K - 1))
+        return false;
+
+    sz = ALIGN_UP(sz, SZ_16K);
 
     if (rtk->sart) {
         if (!sart_add_allowed_region(rtk->sart, phys, sz)) {
@@ -435,7 +444,8 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
         return true;
     } else if (rtk->dart) {
         dva &= ~rtk->dva_base;
-        if (!dart_unmap_checked(rtk->dart, dva & rtkit_iova_mask(rtk), sz))
+        /* The address as rtkit_map() mapped it: a flush needs all of it. */
+        if (!dart_unmap_checked(rtk->dart, dva, sz))
             return false;
         iova_free(rtk->dart_iovad, dva, sz);
         return true;
@@ -525,8 +535,13 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
     size_t sz = n_4kpages << 12;
     u64 addr = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg->msg);
 
-    if (rtk->phys_window_size && (bfr->bfr || !sz))
-        return false;
+    if (bfr->bfr || !sz) {
+        if (rtk->phys_window_size)
+            return false;
+        rtkit_printf("ignoring %s buffer request (ep 0x%x, size 0x%zx)\n",
+                     bfr->bfr ? "duplicate" : "zero-size", msg->ep, sz);
+        return true;
+    }
 
 #ifdef AURA_WINDOWS
     if (rtk->windows_mode && addr && rtk->pool_premapped) {
@@ -592,6 +607,7 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
 
     if (!asc_send(rtk->asc, &reply)) {
         rtkit_printf("unable to send buffer reply\n");
+        rtkit_free_buffer(rtk, bfr);
         return false;
     }
 
@@ -1272,7 +1288,7 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     max_ver = FIELD_GET(MGMT_MSG_HELLO_MAXVER, msg.msg0);
     want_ver = min(RTKIT_MAX_VERSION, max_ver);
 
-    if (min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION) {
+    if (min_ver > max_ver || min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION) {
         rtkit_printf("supported versions [%d,%d] must overlap versions [%d,%d]\n",
                      RTKIT_MIN_VERSION, RTKIT_MAX_VERSION, min_ver, max_ver);
         return false;
@@ -1298,7 +1314,12 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     bool has_syslog = false;
     bool has_oslog = false;
     bool got_epmap = false;
+    unsigned int epmap_msgs = 0;
     while (!got_epmap) {
+        if (++epmap_msgs > ARRAY_SIZE(rtk->epmap)) {
+            rtkit_printf("too many endpoint map messages without DONE\n");
+            return false;
+        }
         if (!asc_recv_timeout(rtk->asc, &msg, USEC_PER_SEC)) {
             rtkit_printf("couldn't receive message while waiting for endpoint map\n");
             return false;
@@ -1730,9 +1751,14 @@ static bool rtkit_switch_power_state(rtkit_dev_t *rtk, enum rtkit_power_state ap
     return rtkit_wait_iop_power(rtk, target, timeout_usec);
 }
 
+bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_usec)
+{
+    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, timeout_usec);
+}
+
 bool rtkit_quiesce(rtkit_dev_t *rtk)
 {
-    return rtkit_switch_power_state(rtk, RTKIT_POWER_QUIESCED, RTKIT_POWER_QUIESCED, 0);
+    return rtkit_quiesce_timed(rtk, 0);
 }
 
 /* An IDLE the IOP acknowledged: the CPU stopped in its idle loop. */

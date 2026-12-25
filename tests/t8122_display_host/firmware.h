@@ -14,6 +14,7 @@ enum fw_version {
     V27_0 = 104,
     V27_2 = 105,
     V27_3B = 106,
+    V27_3 = 107,
 };
 struct fw_version_info {
     enum fw_version version;
