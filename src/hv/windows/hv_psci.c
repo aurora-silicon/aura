@@ -1362,12 +1362,17 @@ exit_suspend:
  * guest WFI and returns SUCCESS with the caller's registers intact, so the re-entry address and
  * context are never used.  Reached on the unlocked fast path from hv_handle_smc().
  */
+static unsigned long long hv_psci_suspend_seen[HV_PSCI_SUSPEND_SEEN_SLOTS];
+
 int hv_psci_suspend_cpu(uint64_t power_state, uint64_t cpu_reentry_addr, uint64_t context)
 {
-    UNUSED(cpu_reentry_addr);
-    UNUSED(context);
     if (hv_psci_suspend_check(power_state) != 0)
         return PSCI_STATUS_INVALID_PARAMETERS;
+    /* Once per new (power_state, entry usable): what an S2R design needs to know. */
+    if (hv_psci_suspend_note(hv_psci_suspend_seen,
+                             hv_psci_suspend_seen_key(power_state, cpu_reentry_addr)))
+        printf("PSCI: CPU_SUSPEND 0x%x first seen on cpu %d: entry 0x%lx context 0x%lx\n",
+               (u32)power_state, smp_id(), (u64)cpu_reentry_addr, (u64)context);
     if (hv_psci_suspend_is_powerdown(power_state) && cpu_features->apple_sysregs_unlocked) {
         hv_guest_deep_idle_wait();
         return PSCI_STATUS_SUCCESS;
