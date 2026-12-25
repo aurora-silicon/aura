@@ -1006,6 +1006,8 @@ static void hv_trap_smc_chicken(void)
     sysop("isb");
 }
 
+static void hv_rtc_reset_hook(void);
+
 int hv_init(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -1105,6 +1107,7 @@ int hv_init(void)
     hv_wdt_init();
 
     hv_pt_init();
+    hv_rtc_reset_hook();
     hv_nv2_init();
     if (hv_map_hook(0, handle_zero_page_read, 0x4000) < 0) {
         printf("HV: failed to map Windows zero-page probe hook\n");
@@ -1731,6 +1734,275 @@ static void hv_windows_standalone_restart(void)
     pmu_set_win_note(PMU_WIN_WDT);
 }
 
+bool hv_windows_rtc_hvc(u64 *regs)
+{
+    if (!regs || regs[0] != AURA_WIN_RTC_HVC_CALL)
+        return false;
+
+    u64 op = regs[1];
+    u64 epoch_arg = regs[2];
+
+    regs[0] = AURA_WIN_RTC_HVC_ACK;
+    regs[1] = 0;
+    regs[2] = 0;
+    regs[3] = 0;
+
+    if (op == AURA_RTC_HVC_OP_GET) {
+        u64 epoch = 0;
+        if (pmu_read_rtc_epoch(&epoch) < 0) {
+            regs[1] = (u64)-1;
+            return true;
+        }
+        regs[2] = epoch;
+        return true;
+    }
+
+    if (op == AURA_RTC_HVC_OP_SET) {
+        if (pmu_write_rtc_epoch(epoch_arg) < 0)
+            regs[1] = (u64)-1;
+        return true;
+    }
+
+    regs[1] = (u64)-22;
+    return true;
+}
+
+/*
+ * ACPI 6.5 Time and Alarm Device (ACPI000E) EL2 MMIO backend at HV_RTC_BASE (0xF70044000).
+ *   +0x00 RTCL (R/W): read -> "RTC1"; write 1 = latch PMU RTC into W0..W3; write 2 = commit W0..W3
+ *   +0x04 RTW0 (R/W): ACPI _GRT/_SRT bytes 0..3  (Year u16, Month u8, Day u8)
+ *   +0x08 RTW1 (R/W): ACPI _GRT/_SRT bytes 4..7  (Hour u8, Minute u8, Second u8, Valid u8)
+ *   +0x0C RTW2 (R/W): ACPI _GRT/_SRT bytes 8..11 (Milliseconds u16, TimeZone s16)
+ *   +0x10 RTW3 (R/W): ACPI _GRT/_SRT bytes 12..15 (Daylight u8, Pad u8[3])
+ *   +0x14 RTST (RO):  0 = last _SRT commit succeeded, 0xFFFFFFFF = failed
+ */
+#define HV_RTC_MAGIC      0x31435452U /* "RTC1" */
+#define HV_RTC_CMD_LATCH  1U
+#define HV_RTC_CMD_COMMIT 2U
+#define HV_RTC_TZ_UNSPEC  2047
+
+static bool hv_rtc_hooked;
+static u32 hv_rtc_w[4];
+static u32 hv_rtc_stat;
+static s16 hv_rtc_tz;
+static u8 hv_rtc_dst;
+static DECLARE_SPINLOCK(hv_rtc_lock);
+
+static bool hv_rtc_is_leap(u32 y)
+{
+    return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u);
+}
+
+static u8 hv_rtc_days_in_month(u32 y, u32 m)
+{
+    static const u8 days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1u || m > 12u)
+        return 0;
+    return (m == 2u && hv_rtc_is_leap(y)) ? 29 : days[m - 1u];
+}
+
+static void hv_rtc_epoch_to_ymd(u64 epoch, u16 *y, u8 *m, u8 *d, u8 *hr, u8 *mn, u8 *sc)
+{
+    u64 days = epoch / 86400ULL;
+    u64 rem = epoch % 86400ULL;
+    s64 z = (s64)days + 719468LL;
+    s64 era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    u64 doe = (u64)(z - era * 146097LL);
+    u64 yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+    s64 yr = (s64)yoe + era * 400LL;
+    u64 doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+    u64 mp = (5ULL * doy + 2ULL) / 153ULL;
+    u64 day = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    u64 mon = mp < 10ULL ? mp + 3ULL : mp - 9ULL;
+    if (mon <= 2ULL)
+        yr += 1LL;
+    *y = (u16)yr;
+    *m = (u8)mon;
+    *d = (u8)day;
+    *hr = (u8)(rem / 3600ULL);
+    *mn = (u8)((rem % 3600ULL) / 60ULL);
+    *sc = (u8)(rem % 60ULL);
+}
+
+static int hv_rtc_ymd_to_epoch(u16 y, u8 m, u8 d, u8 hr, u8 mn, u8 sc, u64 *out_epoch)
+{
+    if (y < 2020u || y > 2099u || m < 1u || m > 12u || d < 1u || d > hv_rtc_days_in_month(y, m) ||
+        hr > 23u || mn > 59u || sc > 59u)
+        return -1;
+    s64 yr = (s64)y - (m <= 2u ? 1LL : 0LL);
+    s64 era = (yr >= 0 ? yr : yr - 399LL) / 400LL;
+    u64 yoe = (u64)(yr - era * 400LL);
+    u64 doy = (153ULL * (m > 2u ? (u64)(m - 3u) : (u64)(m + 9u)) + 2ULL) / 5ULL + d - 1ULL;
+    u64 doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
+    s64 days = era * 146097LL + (s64)doe - 719468LL;
+    if (days < 0)
+        return -1;
+    *out_epoch = (u64)days * 86400ULL + (u64)hr * 3600ULL + (u64)mn * 60ULL + (u64)sc;
+    return 0;
+}
+
+static bool hv_rtc_mmio(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+
+    if (addr < HV_RTC_BASE || addr >= HV_RTC_BASE + HV_RTC_SIZE) {
+        if (!write) {
+            val[0] = 0;
+            if (width > 3)
+                val[1] = 0;
+        }
+        return true;
+    }
+    if (write && width != 2)
+        return true;
+
+    u64 off = addr - HV_RTC_BASE;
+
+    spin_lock(&hv_rtc_lock);
+    if (!write) {
+        u32 out = 0;
+        switch (off) {
+            case 0x00:
+                out = HV_RTC_MAGIC;
+                break;
+            case 0x04:
+                out = hv_rtc_w[0];
+                break;
+            case 0x08:
+                out = hv_rtc_w[1];
+                break;
+            case 0x0c:
+                out = hv_rtc_w[2];
+                break;
+            case 0x10:
+                out = hv_rtc_w[3];
+                break;
+            case 0x14:
+                out = hv_rtc_stat;
+                break;
+            default:
+                out = 0;
+                break;
+        }
+        val[0] = out;
+        if (width > 3)
+            val[1] = 0;
+    } else {
+        u32 v = (u32)val[0];
+        switch (off) {
+            case 0x04:
+                hv_rtc_w[0] = v;
+                break;
+            case 0x08:
+                hv_rtc_w[1] = v;
+                break;
+            case 0x0c:
+                hv_rtc_w[2] = v;
+                break;
+            case 0x10:
+                hv_rtc_w[3] = v;
+                break;
+            case 0x00:
+                if (v == HV_RTC_CMD_LATCH) {
+                    u64 utc_epoch = 0;
+                    if (pmu_read_rtc_epoch(&utc_epoch) == 0) {
+                        s64 local_epoch = (s64)utc_epoch;
+                        if (hv_rtc_tz != HV_RTC_TZ_UNSPEC)
+                            local_epoch -= (s64)hv_rtc_tz * 60LL;
+                        else if (hv_rtc_dst & 0x02u)
+                            local_epoch += 3600LL;
+                        if (local_epoch >= 0) {
+                            u16 y;
+                            u8 m, d, hr, mn, sc;
+                            hv_rtc_epoch_to_ymd((u64)local_epoch, &y, &m, &d, &hr, &mn, &sc);
+                            hv_rtc_w[0] = (u32)y | ((u32)m << 16) | ((u32)d << 24);
+                            hv_rtc_w[1] = (u32)hr | ((u32)mn << 8) | ((u32)sc << 16) | (1u << 24);
+                            hv_rtc_w[2] = ((u32)(u16)hv_rtc_tz << 16);
+                            hv_rtc_w[3] = (u32)hv_rtc_dst;
+                        } else {
+                            hv_rtc_w[0] = hv_rtc_w[1] = hv_rtc_w[2] = hv_rtc_w[3] = 0;
+                        }
+                    } else {
+                        hv_rtc_w[0] = hv_rtc_w[1] = hv_rtc_w[2] = hv_rtc_w[3] = 0;
+                    }
+                } else if (v == HV_RTC_CMD_COMMIT) {
+                    u16 y = (u16)(hv_rtc_w[0] & 0xffffu);
+                    u8 m = (u8)((hv_rtc_w[0] >> 16) & 0xffu);
+                    u8 d = (u8)((hv_rtc_w[0] >> 24) & 0xffu);
+                    u8 hr = (u8)(hv_rtc_w[1] & 0xffu);
+                    u8 mn = (u8)((hv_rtc_w[1] >> 8) & 0xffu);
+                    u8 sc = (u8)((hv_rtc_w[1] >> 16) & 0xffu);
+                    s16 tz = (s16)(hv_rtc_w[2] >> 16);
+                    u8 dst = (u8)(hv_rtc_w[3] & 0xffu);
+                    u64 local_epoch = 0;
+                    bool tz_ok = (tz == HV_RTC_TZ_UNSPEC) || (tz >= -1440 && tz <= 1440);
+                    bool dst_ok = (dst & (u8)~0x03u) == 0u;
+                    if (tz_ok && dst_ok &&
+                        hv_rtc_ymd_to_epoch(y, m, d, hr, mn, sc, &local_epoch) == 0) {
+                        s64 utc_epoch = (s64)local_epoch;
+                        if (tz != HV_RTC_TZ_UNSPEC)
+                            utc_epoch += (s64)tz * 60LL;
+                        else if (dst & 0x02u)
+                            utc_epoch -= 3600LL;
+                        if (utc_epoch >= 0 && pmu_write_rtc_epoch((u64)utc_epoch) == 0) {
+                            hv_rtc_tz = tz;
+                            hv_rtc_dst = dst;
+                            hv_rtc_stat = 0;
+                        } else {
+                            hv_rtc_stat = 0xffffffffU;
+                        }
+                    } else {
+                        hv_rtc_stat = 0xffffffffU;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    spin_unlock(&hv_rtc_lock);
+    return true;
+}
+
+static void hv_rtc_reset_hook(void)
+{
+    spin_lock(&hv_rtc_lock);
+    hv_rtc_hooked = false;
+    spin_unlock(&hv_rtc_lock);
+}
+
+static bool hv_rtc_overlaps_ram(u64 ram_base, u64 ram_size)
+{
+    if (!ram_size)
+        return false;
+    u64 ram_top = ram_size > ~0ULL - ram_base ? ~0ULL : ram_base + ram_size;
+    return HV_RTC_BASE < ram_top && ram_base < HV_RTC_BASE + HV_RTC_SIZE;
+}
+
+static bool hv_rtc_ensure_hooked(u64 ram_base, u64 ram_size)
+{
+    if (hv_rtc_overlaps_ram(ram_base, ram_size))
+        return false;
+    if (pmu_rtc_init() < 0)
+        return false;
+
+    spin_lock(&hv_rtc_lock);
+    if (!hv_rtc_hooked) {
+        if (hv_map_hook(HV_RTC_BASE, hv_rtc_mmio, HV_RTC_SIZE) == 0)
+            hv_rtc_hooked = true;
+        else
+            printf("HV: RTC: failed to hook ACPI000E MMIO page 0x%lx\n", HV_RTC_BASE);
+    }
+    bool hooked = hv_rtc_hooked;
+    spin_unlock(&hv_rtc_lock);
+    return hooked;
+}
+
+void hv_rtc_guest_entered(void)
+{
+    (void)hv_rtc_ensure_hooked(cur_boot_args.phys_base, cur_boot_args.mem_size);
+}
+
 #define HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY "aura,windows-unified-display-v1"
 
 /*
@@ -2144,6 +2416,26 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             else
                 printf("HV: standalone failed to insert /chosen/%s\n",
                        HV_WINDOWS_HIBER_WRITE_PROPERTY);
+        }
+        if (pmu_rtc_init() == 0) {
+            u64 boot_epoch = 0;
+            if (pmu_read_rtc_epoch(&boot_epoch) == 0) {
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  "aura,boot-epoch", &boot_epoch,
+                                                  sizeof(boot_epoch)))
+                    printf("HV: standalone failed to insert /chosen/aura,boot-epoch\n");
+                else
+                    printf("HV: PMU RTC epoch %lu handed off to guest\n",
+                           (unsigned long)boot_epoch);
+            }
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              "aura,rtc-hvc-v1", &one, sizeof(one)))
+                printf("HV: standalone failed to insert /chosen/aura,rtc-hvc-v1\n");
+            if (hv_rtc_ensure_hooked(guest_phys_base, mem_top - guest_phys_base)) {
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  "aura,rtc-tad-v1", &one, sizeof(one)))
+                    printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");
+            }
         }
     }
     struct hv_j313_gpu_regions j313_gpu;
@@ -2610,6 +2902,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_cppc_guest_entered();
     /* T8152 SMC Power: hook battery/AC + keyboard backlight page and sample SMC. */
     hv_power_guest_entered();
+    /* ACPI000E Time & Alarm Device MMIO backend backed by primary SPMI PMU RTC. */
+    hv_rtc_guest_entered();
     hv_fatal_armed = caps->arm_hv_fatal;
     if (caps->preferred_tick_cpu >= 0 && hv_tick_cpu_req == -1 &&
         boot_cpu_idx != caps->preferred_tick_cpu && smp_is_alive(caps->preferred_tick_cpu)) {
