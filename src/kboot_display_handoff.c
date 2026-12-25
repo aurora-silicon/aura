@@ -671,47 +671,49 @@ static struct {
     char uuid[40];          /* the DCP image the handoff publishes, once checked */
 } dcp6;
 
-static bool t6041_dcpext_only(void);
-static const struct dcp_fw *t6041_ext_select_fw(const struct dcp_soc *soc, u32 cur);
-
-static const struct dcp_fw *dcp6_match_fw(const struct dcp_soc *soc, u32 cur, const char *uuid,
-                                          u32 len)
-{
-    if (!uuid)
-        return NULL;
-    for (int i = 0; i < soc->nfws; i++) {
-        const struct dcp_fw *fw = &soc->fws[i];
-        if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur || !fw->uuid)
-            continue;
-        if (len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
-            return fw;
-    }
-    return NULL;
-}
-
 static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
 {
+    static const char *const ext_nubs[] = {
+        "/arm-io/dcpext0/iop-dcpext0-nub",
+        "/arm-io/dcpext1/iop-dcpext1-nub",
+        "/arm-io/dcpext2/iop-dcpext2-nub",
+        "/arm-io/dcpext3/iop-dcpext3-nub",
+    };
     u32 cur = firmware_os_components();
     if (cur == V_UNKNOWN)
         return NULL;
     if (soc->fws) {
         const struct dcp_fw *fallback = NULL;
-        for (int i = 0; i < soc->nfws; i++) {
-            if (soc->fws[i].os_fw != V_UNKNOWN && soc->fws[i].os_fw == cur) {
-                fallback = &soc->fws[i];
-                break;
-            }
-        }
         int nub = adt_path_offset(adt, DCP6_NUB);
-        if (nub >= 0) {
-            u32 len = 0;
-            const char *uuid = adt_getprop(adt, nub, "uuid", &len);
-            const struct dcp_fw *fw = dcp6_match_fw(soc, cur, uuid, len);
-            return fw ? fw : fallback;
+        u32 len = 0;
+        const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &len);
+        for (int i = 0; i < soc->nfws; i++) {
+            const struct dcp_fw *fw = &soc->fws[i];
+            if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur)
+                continue;
+            if (!fallback)
+                fallback = fw;
+            if (fw->uuid && uuid && len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
+                return fw;
         }
-        if (t6041_dcpext_only()) {
-            const struct dcp_fw *fw = t6041_ext_select_fw(soc, cur);
-            return fw ? fw : fallback;
+        if (nub < 0 && adt_path_offset(adt, "/arm-io/dcp") < 0 &&
+            adt_path_offset(adt, "/arm-io/disp0") < 0) {
+            for (size_t e = 0; e < ARRAY_SIZE(ext_nubs); e++) {
+                int enub = adt_path_offset(adt, ext_nubs[e]);
+                if (enub < 0)
+                    continue;
+                u32 elen = 0;
+                const char *euuid = adt_getprop(adt, enub, "uuid", &elen);
+                if (!euuid)
+                    continue;
+                for (int i = 0; i < soc->nfws; i++) {
+                    const struct dcp_fw *fw = &soc->fws[i];
+                    if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur || !fw->uuid)
+                        continue;
+                    if (elen == strlen(fw->uuid) + 1 && !memcmp(euuid, fw->uuid, elen))
+                        return fw;
+                }
+            }
         }
         return fallback;
     }
@@ -3515,21 +3517,6 @@ static const struct t6041_ext t6041_exts[] = {
     {"dcpext3", "/dcp@306e00000", "/arm-io/dcpext3", "/arm-io/dcpext3/iop-dcpext3-nub",
      "/arm-io/dart-dcpext3", 0x306e00000UL, 0x306340000UL},
 };
-
-static const struct dcp_fw *t6041_ext_select_fw(const struct dcp_soc *soc, u32 cur)
-{
-    for (size_t i = 0; i < ARRAY_SIZE(t6041_exts); i++) {
-        int nub = adt_path_offset(adt, t6041_exts[i].nub_path);
-        if (nub < 0)
-            continue;
-        u32 len = 0;
-        const char *uuid = adt_getprop(adt, nub, "uuid", &len);
-        const struct dcp_fw *fw = dcp6_match_fw(soc, cur, uuid, len);
-        if (fw)
-            return fw;
-    }
-    return NULL;
-}
 
 /*
  * No panel (J575c Mac Studio; any T6040/T6041 board whose ADT /arm-io/disp0 is "external", as on
