@@ -2,6 +2,7 @@
 
 #include "pmu_counter.h"
 #include "adt.h"
+#include "pmgr.h"
 #include "soc.h"
 #include "spmi.h"
 #include "string.h"
@@ -121,6 +122,8 @@ int pmu_read_boot_record(u8 *counts, u8 *error_stage)
 #define PMU_SCRPAD_SHUTDOWN   0xf
 #define PMU_SHUTDOWN_FLAG     BIT(3)
 
+static DECLARE_SPINLOCK(pmu_note_lock);
+
 int pmu_prepare_shutdown(bool off)
 {
     char path[64];
@@ -130,9 +133,14 @@ int pmu_prepare_shutdown(bool off)
         scrpad > 0xffff - PMU_SCRPAD_SHUTDOWN)
         return -1;
 
+    spin_lock(&pmu_note_lock);
+    /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
+    (void)pmgr_power_on(0, "NUB_SPMI0");
     spmi_dev_t *spmi = spmi_init(path);
-    if (!spmi)
+    if (!spmi) {
+        spin_unlock(&pmu_note_lock);
         return -1;
+    }
 
     u8 stage = 0, flags = 0;
     int ret = spmi_ext_write_long(spmi, addr, scrpad + PMU_SCRPAD_BOOT_STAGE, &stage, 1);
@@ -143,6 +151,7 @@ int pmu_prepare_shutdown(bool off)
         ret = spmi_ext_write_long(spmi, addr, scrpad + PMU_SCRPAD_SHUTDOWN, &flags, 1);
     }
     spmi_shutdown(spmi);
+    spin_unlock(&pmu_note_lock);
     if (ret) {
         printf("pmu: failed to write the shutdown flag at %s:%02x reg %x\n", path, addr,
                scrpad + PMU_SCRPAD_SHUTDOWN);
@@ -158,10 +167,12 @@ int pmu_prepare_shutdown(bool off)
  * tag tells whose note it is, but there is room for one: a Windows boot overwrites the note of a
  * Linux sleep, and the other way round. Read either before the other system runs.
  */
-#define PMU_WIN_NOTE     0x8308
 #define PMU_WIN_NOTE_TAG 0xb7
 
-static int pmu_win_note(u8 note[2], bool write)
+/* At most this many bytes in one extended SPMI access. */
+#define PMU_SPMI_MAX 8
+
+static int pmu_win_io(u16 reg, u8 *buf, u8 len, bool write)
 {
     char path[64];
     u8 addr;
@@ -169,21 +180,59 @@ static int pmu_win_note(u8 note[2], bool write)
     if (pmu_find_scratchpad(path, sizeof(path), &addr, &scrpad))
         return -1;
 
-    spmi_dev_t *spmi = spmi_init(path);
-    if (!spmi)
+    spin_lock(&pmu_note_lock);
+    /* The lock is recursive: a fault taken inside this very access must not start another one. */
+    static bool busy;
+    if (busy) {
+        spin_unlock(&pmu_note_lock);
         return -1;
-
-    int ret = write ? spmi_ext_write_long(spmi, addr, PMU_WIN_NOTE, note, 2)
-                    : spmi_ext_read_long(spmi, addr, PMU_WIN_NOTE, note, 2);
-    spmi_shutdown(spmi);
+    }
+    busy = true;
+    /* Ensure NUB_SPMI0 is powered if S2R/S0ix left it auto-gated. */
+    (void)pmgr_power_on(0, "NUB_SPMI0");
+    /* Kept from the first access, at the start-up of the one core there is: later ones come from
+     * paths without aura's lock, and its allocator has none of its own. */
+    static spmi_dev_t *spmi;
+    if (!spmi)
+        spmi = spmi_init(path);
+    int ret = spmi ? 0 : -1;
+    for (u8 done = 0; !ret && done < len;) {
+        u8 n = len - done > PMU_SPMI_MAX ? PMU_SPMI_MAX : len - done;
+        ret = write ? spmi_ext_write_long(spmi, addr, reg + done, buf + done, n)
+                    : spmi_ext_read_long(spmi, addr, reg + done, buf + done, n);
+        done += n;
+    }
+    busy = false;
+    spin_unlock(&pmu_note_lock);
     return ret ? -1 : 0;
+}
+
+static int pmu_win_note(u8 note[2], bool write)
+{
+    return pmu_win_io(PMU_WIN_NOTE, note, 2, write);
+}
+
+static u8 pmu_win_flags;
+
+void pmu_win_note_flags(u8 flags)
+{
+    pmu_win_flags |= flags;
 }
 
 /* Only where these bytes are known to be free: T8142. */
 int pmu_set_win_note(u8 step)
 {
-    u8 note[2] = {PMU_WIN_NOTE_TAG, step};
+    u8 note[2] = {PMU_WIN_NOTE_TAG, step | pmu_win_flags};
     return chip_id == T8142 ? pmu_win_note(note, true) : -1;
+}
+
+int pmu_set_win_detail(u8 first, const u8 *detail, u8 len)
+{
+    u8 buf[PMU_NOTE_DETAIL_LEN];
+    if (chip_id != T8142 || !len || first >= sizeof(buf) || len > sizeof(buf) - first)
+        return -1;
+    memcpy(buf, detail, len);
+    return pmu_win_io(PMU_WIN_DETAIL + first, buf, len, true);
 }
 
 int pmu_take_win_note(u8 *step)
@@ -201,7 +250,7 @@ int pmu_take_win_note(u8 *step)
 #define PMU_RTC_MIN_EPOCH 1577836800ULL /* 2020-01-01 00:00:00 UTC */
 #define PMU_RTC_MAX_EPOCH 4102444800ULL /* 2100-01-01 00:00:00 UTC */
 
-static DECLARE_SPINLOCK(pmu_rtc_lock);
+/* Under pmu_note_lock too: the clock sits on the notes' own bus. */
 static bool pmu_rtc_probed;
 static bool pmu_rtc_ready;
 static spmi_dev_t *pmu_rtc_spmi;
@@ -337,6 +386,8 @@ static int pmu_find_rtc(char *path, size_t path_len, u8 *addr, u16 *rtc_reg, u16
  */
 static int pmu_rtc_ensure_ready_locked(void)
 {
+    /* As for the notes: a sleep may have left the bus gated. */
+    (void)pmgr_power_on(0, "NUB_SPMI0");
     if (pmu_rtc_probed)
         return pmu_rtc_ready ? 0 : -1;
 
@@ -357,9 +408,9 @@ static int pmu_rtc_ensure_ready_locked(void)
 
 int pmu_rtc_init(void)
 {
-    spin_lock(&pmu_rtc_lock);
+    spin_lock(&pmu_note_lock);
     int ret = pmu_rtc_ensure_ready_locked();
-    spin_unlock(&pmu_rtc_lock);
+    spin_unlock(&pmu_note_lock);
     return ret;
 }
 
@@ -373,9 +424,9 @@ int pmu_read_rtc_epoch(u64 *out_epoch)
     u8 off_len = 0;
     int ret;
 
-    spin_lock(&pmu_rtc_lock);
+    spin_lock(&pmu_note_lock);
     if (pmu_rtc_ensure_ready_locked() < 0) {
-        spin_unlock(&pmu_rtc_lock);
+        spin_unlock(&pmu_note_lock);
         return -1;
     }
 
@@ -383,7 +434,7 @@ int pmu_read_rtc_epoch(u64 *out_epoch)
     ret = spmi_ext_read_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_cnt_reg, cnt_buf, sizeof(cnt_buf));
     if (!ret)
         ret = spmi_ext_read_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_off_reg, off_buf, off_len);
-    spin_unlock(&pmu_rtc_lock);
+    spin_unlock(&pmu_note_lock);
 
     if (ret) {
         printf("pmu: failed to read RTC at %s:%02x (rtc=0x%x off=0x%x/%u)\n", pmu_rtc_path,
@@ -432,9 +483,9 @@ int pmu_write_rtc_epoch(u64 target_epoch)
     u8 off_len = 0;
     int ret;
 
-    spin_lock(&pmu_rtc_lock);
+    spin_lock(&pmu_note_lock);
     if (pmu_rtc_ensure_ready_locked() < 0) {
-        spin_unlock(&pmu_rtc_lock);
+        spin_unlock(&pmu_note_lock);
         return -1;
     }
 
@@ -447,7 +498,7 @@ int pmu_write_rtc_epoch(u64 target_epoch)
             s64 cnt32k = (s64)(cnt48 >> 1);
             s64 off32k = target32k - cnt32k;
             if (off32k < -(1LL << 47) || off32k > ((1LL << 47) - 1LL)) {
-                spin_unlock(&pmu_rtc_lock);
+                spin_unlock(&pmu_note_lock);
                 return -1;
             }
             pmu_write_le48((u64)off32k & 0xffffffffffffULL, off_buf);
@@ -458,7 +509,7 @@ int pmu_write_rtc_epoch(u64 target_epoch)
         }
         ret = spmi_ext_write_long(pmu_rtc_spmi, pmu_rtc_addr, pmu_rtc_off_reg, off_buf, off_len);
     }
-    spin_unlock(&pmu_rtc_lock);
+    spin_unlock(&pmu_note_lock);
 
     if (ret) {
         printf("pmu: failed to write RTC offset at %s:%02x (off=0x%x/%u ret=%d)\n", pmu_rtc_path,
