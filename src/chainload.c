@@ -636,22 +636,6 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
         return -1;
     }
 
-    /* Post-M4: the SART entries the next stage starts ANS again with, after nvme_shutdown(). */
-    char *sart_var = nvme_sart_var();
-    if (sart_var) {
-        bool present = false;
-        for (size_t i = 0; i < *var_cnt; i++)
-            present |= vars[i] == sart_var;
-        if (!present) {
-            if (*var_cnt >= var_capacity) {
-                printf("chainload: no room for nvme.sart\n");
-                nvme_shutdown();
-                return -1;
-            }
-            vars[(*var_cnt)++] = sart_var;
-        }
-    }
-
     bool proxy_request = false;
     /* Only the first aura stage of a boot takes a trial: later ones already run in it. */
     bool may_trial = !aura_trial_enabled();
@@ -716,6 +700,27 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
     if (ret == 0)
         stage1_log_handoff(vars, var_cnt, var_capacity);
 #endif
+    /*
+     * Post-M4: sample the active NVMe session after any retry or proxy-window re-init, so a
+     * session that fell back to from-off recovery still passes nvme.sart= to the next stage.
+     */
+    if (ret == 0) {
+        char *sart_var = nvme_sart_var();
+        if (sart_var) {
+            bool present = false;
+            for (size_t i = 0; i < *var_cnt; i++)
+                present |= vars[i] == sart_var;
+            if (!present) {
+                if (*var_cnt >= var_capacity) {
+                    printf("chainload: no room for nvme.sart\n");
+                    rust_free_image(image, size);
+                    nvme_shutdown();
+                    return -1;
+                }
+                vars[(*var_cnt)++] = sart_var;
+            }
+        }
+    }
     /*
      * T8152: the next stage cannot stop a session it only adopts, so this one hands its display
      * controllers over now, as it would to Linux (display_shutdown(DCP_HANDOFF)).
