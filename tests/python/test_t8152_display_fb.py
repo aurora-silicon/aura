@@ -631,6 +631,40 @@ static void t8152_dcpext0_state(void)
     assert(display_dcpext0_handoff_state() == 1 && display_dcp_handoff_state() == -1);
 }
 
+/* The mode chosen from @list for a display= value. */
+static void picks(dcp_timing_mode_t *list, int cnt, const char *config, u32 w, u32 h, u32 hz)
+{
+    dcp_timing_mode_t want, best;
+    assert(display_parse_mode(config, &want, NULL));
+    display_choose_timing_mode(list, cnt, &best, &want);
+    assert(best.width == w && best.height == h && best.fps == hz << 16);
+}
+
+static void size_without_rate(void)
+{
+#define MODE(w, h, hz) {.valid = 1, .width = w, .height = h, .fps = (hz) << 16}
+    /* A 4K television. */
+    dcp_timing_mode_t tv[] = {
+        MODE(640, 480, 60),   MODE(1280, 720, 50),  MODE(1280, 720, 60),  MODE(1920, 1080, 24),
+        MODE(1920, 1080, 50), MODE(1920, 1080, 60), MODE(1920, 1080, 120), MODE(3840, 2160, 24),
+        MODE(3840, 2160, 25), MODE(3840, 2160, 30), MODE(3840, 2160, 50), MODE(3840, 2160, 60),
+    };
+#undef MODE
+    picks(tv, 12, "3840x2160", 3840, 2160, 60);
+    picks(tv, 12, "1920x1080", 1920, 1080, 60);
+    /* A zero or unreadable rate is no rate. */
+    picks(tv, 12, "3840x2160@0", 3840, 2160, 60);
+    picks(tv, 12, "3840x2160@auto", 3840, 2160, 60);
+    /* A given rate still decides. */
+    picks(tv, 12, "3840x2160@24", 3840, 2160, 24);
+    picks(tv, 12, "1920x1080@120", 1920, 1080, 120);
+    /* A size the display does not offer gets the usual boot console mode. */
+    picks(tv, 12, "2560x1440", 1920, 1080, 60);
+    /* The display's own modes come before those a converter added. */
+    tv[10].pad[0] = tv[11].pad[0] = 0x40;
+    picks(tv, 12, "3840x2160", 3840, 2160, 30);
+}
+
 static void t8152_hpd_pin_decides(void)
 {
     /* An unreadable pin keeps the asserted report and the status wait. */
@@ -754,6 +788,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-hdmi-alone-takes-the-largest-mode", t8152_hdmi_alone_takes_the_largest_mode},
     {"t8152-hdmi-alone-falls-back", t8152_hdmi_alone_falls_back},
     {"t8152-hdmi-alone-no-dcp", t8152_hdmi_alone_no_dcp},
+    {"size-without-rate", size_without_rate},
 #ifdef ESP_STAGE2
     {"t8152-hdmi-converter-is-serviced", t8152_hdmi_converter_is_serviced},
     {"no-converter-is-left-alone", no_converter_is_left_alone},
@@ -787,7 +822,7 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait", "usbc-sink-wait",
               "t8152-hdmi-alone-takes-the-largest-mode", "t8152-hdmi-alone-falls-back",
-              "t8152-hdmi-alone-no-dcp")
+              "t8152-hdmi-alone-no-dcp", "size-without-rate")
 # Only Stage 2 keeps the firmware serviced during the status wait.
 STAGE2_CASES = CASES_LIST + ("t8152-hdmi-converter-is-serviced", "no-converter-is-left-alone")
 
