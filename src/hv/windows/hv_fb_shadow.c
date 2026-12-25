@@ -376,7 +376,10 @@ bool hv_fb_init(struct boot_args *gba)
     u64 hidden = hv_fb_hidden_rows(gba);
     u64 height = gba->video.height - hidden;
     u64 size = ALIGN_UP((u64)gba->video.stride * height, SZ_16K);
-    hv_fb_shadow = memalign(SZ_16K, size);
+    /* A session that may hibernate goes on drawing to the address it got before the image. */
+    hv_fb_shadow = (u32 *)hv_windows_hib_fb_slot(size);
+    if (!hv_fb_shadow)
+        hv_fb_shadow = memalign(SZ_16K, size);
     if (!hv_fb_shadow) {
         printf("HV: cannot allocate BGRA shadow\n");
         return false;

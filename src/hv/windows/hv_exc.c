@@ -2758,33 +2758,21 @@ void hv_exc_sync(struct exc_info *ctx)
         u64 ec = FIELD_GET(ESR_EC, esr);
         if (ec == ESR_EC_HVC) {
             u32 imm = esr & 0xffff;
-            if (imm == HV_T8142_UNDEF_HVC_IMM && t8142_undef_vec_count) {
+            if ((hv_undef_trap_vector_insn(imm) & 0xffc003ffU) == 0xd10003ffU) {
                 u64 esr12 = mrs(ESR_EL12);
-                if (esr12 != 0x02000000 && FIELD_GET(ESR_EC, esr12) != ESR_EC_MSR) {
+                if (esr12 != 0x02000000 && FIELD_GET(ESR_EC, esr12) != ESR_EC_MSR &&
+                    (hv_get_spsr() & 1)) {
                     u64 vec_va = hv_get_elr() - sizeof(u32);
-                    u64 cur_vttbr = hv_nv2_current_vttbr();
-                    u32 orig = 0;
-                    u32 vec_count = __atomic_load_n(&t8142_undef_vec_count, __ATOMIC_ACQUIRE);
-                    for (u32 i = 0; i < vec_count; i++) {
-                        if (t8142_undef_vec[i].vttbr == cur_vttbr &&
-                            t8142_undef_vec[i].va == vec_va && !t8142_undef_vec[i].refused) {
-                            orig = t8142_undef_vec[i].orig;
-                            break;
-                        }
-                    }
-                    if ((orig & 0xffc003ffU) == 0xd10003ffU && (hv_get_spsr() & 1)) {
-                        u64 imm12 = (orig >> 10) & 0xfff;
-                        msr(SP_EL1, mrs(SP_EL1) - imm12);
-                        hv_el2_cause(HV_EL2_VEC);
-                        if ((vec_va & 0x7ff) == 0x400)
-                            el0_sync_pass_cpu[smp_id()]++;
-                        else
-                            el1_sync_pass_cpu[smp_id()]++;
-                        hv_wdt_breadcrumb('s');
-                        return;
-                    }
+                    msr(SP_EL1, mrs(SP_EL1) - ((hv_undef_trap_vector_insn(imm) >> 10) & 0xfff));
+                    hv_el2_cause(HV_EL2_VEC);
+                    if ((vec_va & 0x7ff) == 0x400)
+                        el0_sync_pass_cpu[smp_id()]++;
+                    else
+                        el1_sync_pass_cpu[smp_id()]++;
+                    hv_wdt_breadcrumb('s');
+                    return;
                 }
-            } else if (imm >= HV_T8142_SITE_HVC_IMM_BASE && hv_gic_cpuif_active()) {
+            } else if (hv_undef_trap_site_insn(imm) && hv_gic_cpuif_active()) {
                 ctx->elr = hv_get_elr();
                 if (hv_handle_t8142_pmu_site(ctx, imm)) {
                     hv_update_fiq(NULL);
@@ -3002,6 +2990,15 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL ||
                  ctx->regs[0] == AURA_WIN_RTC_HVC_CALL))
                 break;
+            /*
+             * One of aura's own traps that cannot be served stands for a guest instruction nobody
+             * runs: it must stop here, not come back from the PSCI handler as an unknown call.
+             */
+            if (hv_absent_pmuv3() && hv_windows_guest_compat_enabled() &&
+                hv_undef_trap_is_ours(FIELD_GET(ESR_ISS, ctx->esr) & 0xffff)) {
+                handled = hv_handle_t8142_undef_trampoline(ctx);
+                break;
+            }
             handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
                       hv_handle_aura_call(ctx) || hv_nv2_handle_l1_hvc(ctx) ||
                       (!hv_nv2_cpu_armed() && hv_handle_smc(ctx));

@@ -182,8 +182,8 @@ FWB is clear, stage 2 and the SMC trap are on, `framebuffer=bgra-shadow` is sele
     console once: `HV: T8152: handled forwarded EL1 sysreg instruction 0x… at EL2`;
   - with `guest_compatibility: t8152-pmu-undef` (`run_guest.py
     --windows-guest-compatibility t8152-pmu-undef`, resident bit 0): the sync-vector
-    redirect (`HVC #0x4d31`), the access-site replacement in kernel images, the module walk
-    and the `b .` wedge recovery, as on T8142. On T8152 these read and write guest memory only
+    redirect (an HVC that names the displaced instruction, `hv_undef_trap.h`), the access-site
+    replacement in kernel images, the module walk and the `b .` wedge recovery, as on T8142. On T8152 these read and write guest memory only
     inside the guest RAM window. The NT build-specific diagnostics (process names, the
     `KiBugCheckData` bugcheck and dead-process reports, both on the tick and in the stuck-PC
     path of the wedge recovery) and the Mu SP_EL0 repair stay T8142-only: their RVA and
