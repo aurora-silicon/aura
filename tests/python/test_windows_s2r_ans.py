@@ -541,3 +541,38 @@ def output(tmp_path_factory):
 
 def test_ans_across_a_sleep(output):
     assert output.strip().endswith("ok")
+
+
+def test_caller_order():
+    """The check twice (read-only block, then right before the SEP is told), the stop after the
+    SEP and before the PCIe block goes down, the wake after the PCIe block is back."""
+    down = _body(_code("hv_s2r_soc.c"), "static u64 s2r_soc_down(void *arg)")
+    first = down.index("hv_s2r_soc_ans_check(")
+    assert first < down.index("s2r_soc_clean(s)") < down.index("hv_s2r_cpu_boot_arm()")
+    second = down.index("hv_s2r_soc_ans_check(", first + 1)
+    assert down.index("hv_s2r_aic_save(") < second < down.index("hv_sep_soc_stop(")
+    stop = down.index("soc_ans_stop(s)")
+    assert down.index("hv_sep_soc_stop(") < stop < down.index("hv_s2r_t8142_pcie_down(")
+    assert stop < down.index("hv_s2r_smc_stop(")
+    up = _body(_code("hv_s2r_soc.c"), "static void s2r_soc_up(void *arg)")
+    assert up.index("hv_s2r_t8142_pcie_up(") < up.index("soc_ans_woke(s)")
+    # a refusal of the second check undoes what the first part armed
+    tail = down[second:down.index("hv_sep_soc_stop(")]
+    assert "hv_s2r_aic_restore(" in tail and "hv_s2r_t8142_finish(" in tail
+    assert "HV_S2R_SOC_ANS" in tail
+
+
+def test_caller_refuses_without_ans():
+    """1: no ANS window found at init keeps winsleep=5 off; the check runs unconditionally."""
+    code = _code("hv_s2r_soc.c")
+    init = _body(code, "void hv_s2r_soc_init(void)")
+    assert "soc_ans_init()" in init
+    chk = _body(code, "static bool hv_s2r_soc_ans_check(")
+    assert "hv_s2r_ans_check(" in chk and "soc_ans_have" in chk
+    assert "hv_s2r_ans_stop(" in _body(code, "static void soc_ans_stop(")
+    assert "hv_s2r_ans_woke(" in _body(code, "static void soc_ans_woke(")
+    # every touch of its registers under the fault guard
+    for f in ("static bool hv_s2r_soc_ans_check(", "static void soc_ans_stop(",
+              "static void soc_ans_woke("):
+        assert "exc_guard = GUARD_MARK | GUARD_SILENT" in _body(code, f)
+    assert "HV_S2R_SOC_ANS" in _body(code, "static bool soc_backs_off(")

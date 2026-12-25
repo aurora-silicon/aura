@@ -242,7 +242,7 @@ def test_wiring():
     conv = function_body(fb_c, "void hv_fb_convert_slice(u32 lines)")
     assert "if (!hv_fb_shadow || hv_scanout_owns_panel())\n        return;" in conv
     tick = function_body(hv_c, "void hv_tick(struct exc_info *ctx)")
-    assert tick.index("hv_fatal_stage(HV_FATAL_STAGE_FB);") < tick.index("hv_scanout_tick();") < \
+    assert tick.index("hv_tick_stage(HV_FATAL_STAGE_FB);") < tick.index("hv_scanout_tick();") < \
         tick.index("hv_fb_convert_slice(HV_FB_SLICE_TICK);")
     init = function_body(fb_c, "bool hv_fb_init(struct boot_args *gba)")
     assert "hv_scanout_set_panel((u64)hv_fb_shadow, hv_fb_scanout, gba->video.width" in init

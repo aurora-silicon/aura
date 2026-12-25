@@ -29,10 +29,9 @@ void hv_windows_abort_guest(void);
 int hv_windows_configure(u64 flags);
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size);
 bool hv_standalone_mu_active(void);
-/* winsleep=1 (payload.c): offer Modern Standby to a standalone Mu guest; see hv.c. */
-void hv_windows_set_s0ix(bool on);
 /* winhib=1 (payload.c): prepare a standalone Mu boot for Windows hibernation; see hv.c. */
 void hv_windows_set_hib(bool on);
+/* Where the guest's framebuffer of that size stays from boot to boot; 0: anywhere. */
 u64 hv_windows_hib_fb_slot(u64 size);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
@@ -120,6 +119,7 @@ void hv_t8152_vspi_refresh(void);
 /* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */
 void hv_gic_spi_disable(u32 intid);
 void hv_gic_spi_reroute(u32 intid);
+int hv_gic_cpuif_active_intid(void);
 void hv_kick_cpu(int cpu);
 /* Reset the machine only after NVMe is shut down; otherwise park (see hv.c). */
 void hv_safe_reset(const char *why) __attribute__((noreturn));
@@ -262,6 +262,7 @@ void hv_set_elr(u64 val);
 int hv_init(void);
 int hv_start(void *entry, u64 regs[4]);
 int hv_start_secondary(int cpu, void *entry, u64 regs[4]);
+u64 hv_secondary_stack_top(int cpu);
 void hv_exit_cpu(int cpu);
 void hv_rendezvous(void);
 bool hv_switch_cpu(int cpu);
@@ -270,6 +271,12 @@ void hv_pin_cpu(int cpu);
 int hv_windows_set_tick_cpu(s64 cpu);
 int hv_tick_owner(void);
 u64 hv_host_counter(void);
+/*
+ * How far the guest's physical counter, hv_host_counter(), is ahead of the CNTPCT that its EL02
+ * timers compare with: what sleeps of the SoC had to correct, if any did (hv_s2r_clock.h, 6).
+ * Written with every other core held.
+ */
+extern u64 hv_timer_skew;
 void hv_arm_tick(bool secondary);
 void hv_arm_wfi_wake(void);
 /* A guest WFI or CPU_SUSPEND: wait at EL2 on the unlocked fast path (hv_exc.c). */
@@ -326,17 +333,69 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
 #define HV_AURA_CAP_SOC_SLEEP       BIT(2)
 #define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
+#define HV_AURA_CAP_SOC_SLEEP_QUERY BIT(4)
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
  * a guest WFI held at EL2 is bounded at HV_STANDBY_WFI_WAKE_RATE instead of HV_WFI_WAKE_RATE
- * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); QUERY
- * returns the state in bit 0 and the number of entries in bits 32..63.
+ * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); EXIT
+ * is never refused, and with winsleep=2 and up its x0 is the last finished epoch's report word
+ * instead of 1, bit 0 still set (hv_s2r_report_word() in hv_s2r.h).  QUERY
+ * returns the state in bit 0 and the number of entries in bits 32..63.  SOC_SLEEP_QUERY
+ * (HV_AURA_CAP_SOC_SLEEP_QUERY) changes nothing and returns x0..x2 as hv_soc_sleep.h describes;
+ * a firmware without it returns x0 = 0.
  */
 #define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
+#define HV_STANDBY_CTL_SOC_SLEEP_QUERY 3ULL
+/*
+ * winsleep=5 (hv_s2r_soc.h): SOC_ALLOW says the guest stopped its devices and starts them cold
+ * after a sleep; x0 = 1 accepted, 0 refused (no standby epoch, or the query says NO_COMMIT).
+ * SOC_REVOKE takes it back, x0 = 1; EXIT and the epoch's end take it back too.
+ * SOC_GENERATION changes nothing: x0 = bit 63 | the number of SoC sleeps this boot, whole or
+ * not (hv_s2r_soc.h, failure mode 16), with or without winsleep=5.
+ */
+#define HV_STANDBY_CTL_SOC_ALLOW      4ULL
+#define HV_STANDBY_CTL_SOC_REVOKE     5ULL
+#define HV_STANDBY_CTL_SOC_GENERATION 6ULL
+/*
+ * SOC_SMC_BUFFER: x2 = the physical address of the SMC session's buffer, as its INITIALIZE gave
+ * it to the guest's driver; 0 takes it back.  Given again after each new session.  x0 = 0 when
+ * refused (no winsleep=5, or not inside the SMC window aura took from the ADT), else bit 63 and
+ * what the last sleep's SMC halves left the guest (hv_s2r_smc_word(), hv_s2r_smc.h;
+ * hv_s2r_soc.h, 18).  Not a consent to a sleep: that is SOC_ALLOW.
+ */
+#define HV_STANDBY_CTL_SOC_SMC_BUFFER 7ULL
+/*
+ * SOC_MTP_AP_POWER: x2 = 0 status, 1 idle (inside a standby epoch with winsleep=5 only), 2 on.
+ * Records the wish; aura's MTP poller sends the AP power notice and takes its answer.  x0 = 0
+ * when refused (no MTP of aura's, or an idle outside an epoch), else hv_s2r_mtp_word()
+ * (hv_s2r_mtp.h): the guest votes once IDLE is set with the wish it gave, and sleeps not at all
+ * while PENDING is.  EXIT takes an idle back.
+ */
+#define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL
+/*
+ * LIMIT_MODE / GET_CAPS: UEFI Setup sleep-mode selector (before the first standby epoch).
+ * LIMIT_MODE monotonically clamps hv_s2r_mode down to x2 (0..5), never raising it above the
+ * payload's winsleep=.  Returns bit 63 | effective mode, or 0 if x2 is out of range or a
+ * standby epoch has already started.  GET_CAPS takes no x2 and returns:
+ *   bit 63     valid (1)
+ *   bits 0..7  effective hv_s2r_mode
+ *   bits 8..15 payload hv_s2r_mode (winsleep=)
+ *   bit 16     winhib=1 enabled
+ */
+#define HV_STANDBY_CTL_LIMIT_MODE 9ULL
+#define HV_STANDBY_CTL_GET_CAPS   10ULL
+/* SOC_DETAIL: what the last epoch's report word has no room for, hv_s2r_soc_detail_word(). */
+#define HV_STANDBY_CTL_SOC_DETAIL 11ULL
+/*
+ * SOC_WAKE_RECORD: what ended the last sleep of the SoC, hv_s2r_smc_wake_word() (hv_s2r_smc.h),
+ * and in x1 the SMC's record itself (MBSW; 0 when it was not read).  The press or the lid that
+ * woke the Mac reaches the guest only here: aura takes the SMC's events of a sleep.
+ */
+#define HV_STANDBY_CTL_SOC_WAKE_RECORD 12ULL
 
 /* Vendor HVC to notify Aura's USB2 CDC proxy of port plug/unplug/UFP-swap events. */
 #define HV_USB_PROXY_CTL_MAGIC              0x4155524155534250ULL /* "AURAUSBP" */
@@ -409,6 +468,7 @@ void hv_fb_convert_idle(void);
 void hv_fb_draw_bugcheck_banner(const char *line1, const char *line2, const char *line3);
 void hv_fb_report(void);
 u64 hv_fb_shadow_ctl(u64 action);
+bool hv_fb_shadow_running(void);
 bool hv_fb_shadow_contains(u64 pa);
 bool hv_mask_pending_tick(void);
 void hv_rearm(void);

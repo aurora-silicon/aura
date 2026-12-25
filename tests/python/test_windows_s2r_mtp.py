@@ -418,3 +418,20 @@ def _body(src, head):
         if depth == 0:
             return src[j:k + 1]
     raise AssertionError(head)
+
+
+def test_mtp_glue():
+    handoff = (WIN / "mtp_handoff.c").read_text()
+    # 4: op 8 records the wish only; the tick runs in the poller, under busy, after the service
+    op = _body(handoff, "u64 hv_windows_mtp_ap_power(u64 want)")
+    assert not re.search(r"\brtkit_\w*\(|\bhv_s2r_mtp_tick\(|\bmtp_ap_tick\(", op)
+    poll = _body(handoff, "void hv_windows_mtp_poll(void)")
+    assert poll.count("mtp_ap_tick()") == 1
+    assert poll.index("__atomic_exchange_n(&mtp.busy") < poll.index("rtkit_service_quiet(") \
+        < poll.index("mtp_ap_tick()") < poll.index("__atomic_store_n(&mtp.busy, 0")
+    assert handoff.count("mtp_ap_tick()") == 1  # the poller is its only caller
+    # 3: the standby epoch's end takes an idle back, whatever the guest did
+    hv = (WIN / "hv.c").read_text()
+    stby = _body(hv, "u64 hv_standby_ctl(u64 op)")
+    exit_ = _body(stby, "if (op == HV_STANDBY_CTL_EXIT)")
+    assert "hv_windows_mtp_ap_power(HV_S2R_MTP_WANT_ON)" in exit_

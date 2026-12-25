@@ -78,6 +78,15 @@ u64 hv_t8152_unowned_irqs(void)
     return __atomic_load_n(&t8152_unowned_count, __ATOMIC_RELAXED);
 }
 u32 gic_cpuif_ack_count[MAX_CPUS];
+u64 gic_cpuif_clocked;
+
+/* A core that got a tick of the guest's clock since gic_cpuif_clocked was last cleared. */
+static void hv_gic_cpuif_note_clock(u64 cpu, u32 intid)
+{
+    if (intid == HV_VGIC_TIMER_V_INTID &&
+        !(__atomic_load_n(&gic_cpuif_clocked, __ATOMIC_RELAXED) & BIT(cpu)))
+        __atomic_fetch_or(&gic_cpuif_clocked, BIT(cpu), __ATOMIC_RELAXED);
+}
 u32 gic_cpuif_eoi_count[MAX_CPUS];
 
 
@@ -997,6 +1006,19 @@ static struct hv_gic_cpuif *hv_gic_cpuif_this(void)
  * an AIC build and never touches ICC_IGRPEN1_EL1, and it is the instruction NT
  * used to die on before the interface existed at all.
  */
+/* The highest INTID this CPU has acknowledged and not completed (a device's before an IPI's). */
+int hv_gic_cpuif_active_intid(void)
+{
+    u64 cpu = smp_id();
+
+    if (cpu < MAX_CPUS)
+        for (int intid = HV_GIC_MAX_INTID - 1; intid >= 0; intid--)
+            if (hv_t8152_gic() ? gicv3_cpuif_is_active(&t8152_cpuif[cpu], (u32)intid)
+                               : hv_gic_bitmap_test(gic_cpuif[cpu].active, (u32)intid))
+                return intid;
+    return -1;
+}
+
 bool hv_gic_cpuif_active(void)
 {
     /* Trap-all GICv3 CPUIF: live from the moment the guest OS owns the GIC. */
@@ -1547,6 +1569,19 @@ void hv_gic_cpuif_send_sgi(u64 val)
     }
 }
 
+/* Whether the guest has that PPI on at its redistributor; also yes while that is not known. */
+static bool hv_gic_cpuif_ppi_on(u64 cpu, u32 intid)
+{
+#ifdef ENABLE_VGIC_MODULE
+    u32 enabled = hv_vgic3_redist_enabled0((int)cpu); /* 0: not known */
+
+    return intid < 32 && (enabled == 0 || (enabled & BIT(intid)) != 0);
+#else
+    (void)cpu;
+    return intid < 32;
+#endif
+}
+
 /*
  * Pend an architectural timer, unless the deadline being reported is the one
  * inherited from firmware rather than one the guest asked for.  See the
@@ -1576,7 +1611,69 @@ void hv_gic_cpuif_timer_pend(bool physical)
         *stale = false;
     }
 
+    /*
+     * A PPI the guest has off at its redistributor is not delivered.  Windows never uses the
+     * physical timer, so once this one is active nothing completes it, and it blocks every tick
+     * after it.  The write that turns it on traps, and hv_update_fiq() asks again on that exit.
+     */
+    if (physical && !hv_gic_cpuif_ppi_on(smp_id(), HV_VGIC_TIMER_P_INTID))
+        return;
+
     hv_gic_cpuif_set_pending(physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID);
+}
+
+/*
+ * Whether @cval, what CNTP_CVAL_EL02 of @cpu holds, is still the one inherited from firmware, by
+ * which hv_gic_cpuif_timer_pend() knows it.  A guest's own value ends that, as it does there: a
+ * later one that happens to be the same is the guest's.  From a core that holds @cpu.
+ */
+bool hv_gic_cpuif_timer_inherited(int cpu, u64 cval)
+{
+    bool aux = hv_t8152_gic();
+
+    if (cpu < 0 || cpu >= MAX_CPUS)
+        return false;
+
+    bool *stale = aux ? &t8152_cpuif_aux[cpu].stale_p : &gic_cpuif[cpu].stale_p;
+
+    if (cval != (aux ? t8152_cpuif_aux[cpu].stale_cval_p : gic_cpuif[cpu].stale_cval_p))
+        *stale = false;
+    return *stale;
+}
+
+/*
+ * Whether this core's guest still gets the interrupt of that timer, which has fired.  Not for
+ * the deadline inherited from firmware, which hv_gic_cpuif_timer_pend() drops: a guest that
+ * never programs the timer leaves it enabled and expired for good.  And not while the guest has
+ * the timer's PPI off.
+ */
+bool hv_gic_cpuif_timer_reaches_guest(bool physical)
+{
+    u32 intid = physical ? HV_VGIC_TIMER_P_INTID : HV_VGIC_TIMER_V_INTID;
+    u64 cpu = smp_id();
+    bool stale;
+    u64 residue;
+
+    if (cpu >= MAX_CPUS)
+        return true;
+    if (hv_t8152_gic()) {
+        const struct hv_t8152_cpuif_aux *aux = &t8152_cpuif_aux[cpu];
+
+        if (!hv_t8152_gic_owned())
+            return true;
+        stale = physical ? aux->stale_p : aux->stale_v;
+        residue = physical ? aux->stale_cval_p : aux->stale_cval_v;
+    } else {
+        const struct hv_gic_cpuif *s = hv_gic_cpuif_this();
+
+        if (s == NULL || !s->valid)
+            return true;
+        stale = physical ? s->stale_p : s->stale_v;
+        residue = physical ? s->stale_cval_p : s->stale_cval_v;
+    }
+    if (stale && (physical ? mrs(CNTP_CVAL_EL02) : mrs(CNTV_CVAL_EL02)) == residue)
+        return false;
+    return hv_gic_cpuif_ppi_on(cpu, intid);
 }
 
 /*
@@ -1858,6 +1955,7 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
                 hv_gic_active_set(s, intid);
                 s->running = hv_gic_cpuif_priority(intid);
                 gic_cpuif_ack_count[cpu]++;
+                hv_gic_cpuif_note_clock(cpu, intid);
                 hv_gic_cpuif_sync_vi();
                 /*
                  * First acknowledgement per core only.  The clock ticks

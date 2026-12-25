@@ -1,16 +1,20 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "fb.h"
-#include "hv_platform.h"
-#include "hv_exc_internal.h"
-#include "hv_sw_vel2.h"
-#include "hv_borealis_j804.h"
 #include "hv_ane_j804.h"
 #include "hv_avd_j804.h"
 #include "hv_ave_j804.h"
+#include "hv_borealis_j804.h"
+#include "hv_exc_internal.h"
 #include "hv_isp_j804.h"
+#include "hv_platform.h"
+#include "hv_s2r.h"
+#include "hv_s2r_cpu.h"
 #include "hv_secboot.h"
 #include "hv_sep_j804.h"
+#include "hv_sleep.h"
+#include "hv_soc_sleep.h"
+#include "hv_sw_vel2.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
@@ -144,6 +148,7 @@ void hv_bhl_release_for_slow_op(void)
 void hv_bhl_reacquire_for_slow_op(void)
 {
     u64 lock_started = hv_host_counter();
+    hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
 }
@@ -298,14 +303,17 @@ static unsigned int hv_timer_diag_source(bool physical)
     return physical ? 0 : 1;
 }
 
+u64 hv_timer_skew;
+
+/* What the CVAL of this core's EL02 timer compares with. */
 static u64 hv_guest_timer_counter(bool physical)
 {
     if (physical)
-        return hv_host_counter();
+        return hv_host_counter() - hv_timer_skew;
     /* CNTVOFF and stolen_time use architectural ticks. Avoid the frozen
      * T8142 CNTVCT view while retaining the guest's virtual timer epoch. */
     if (chip_id == T8142)
-        return hv_host_counter() - mrs(CNTVOFF_EL2);
+        return hv_host_counter() - hv_timer_skew - mrs(CNTVOFF_EL2);
     return mrs(CNTVCT_EL0);
 }
 
@@ -391,6 +399,7 @@ void hv_reset_stolen_time(void)
     msr(CNTVOFF_EL2, 0);
 }
 extern u64 hv_cpus_in_guest;
+extern u64 hv_cpus_idle_el2;
 extern u64 hv_rendezvous_pending;
 extern int hv_pinned_cpu;
 extern int hv_want_cpu;
@@ -1008,6 +1017,11 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
     int from_el = FIELD_GET(SPSR_M, ctx->spsr) >> 2;
 
     hv_wdt_breadcrumb('P');
+    /* A standalone session ends below: note why before anything else can stall. */
+    bool serror = reason == START_EXCEPTION_LOWER && type == EXC_SERROR;
+    hv_windows_exit_fault(
+        serror ? HV_EXIT_GUEST_SERROR : HV_EXIT_GUEST_SYNC, ctx->elr, ctx->esr,
+        serror ? ctx->afsr1 : hv_exit_abort_ipa(ctx->esr, ctx->far, mrs(HPFAR_EL2)), ctx->spsr);
 
     /*
      * Get all the CPUs into the HV before running the proxy, to make sure they all exit to
@@ -2193,6 +2207,7 @@ static void hv_guest_diag_note_sync(struct exc_info *ctx, u32 ec)
             d->dabort++;
             if (hv_fb_shadow_contains(ipa))
                 d->dabort_fb++;
+            hv_soc_sleep_note_trap(ctx->elr, ipa);
             break;
         }
         default:
@@ -2535,6 +2550,7 @@ static void hv_rendezvous_quiesce(void)
 {
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     u64 lock_started = hv_host_counter();
+    hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
     hv_el2_lock_released();
@@ -2551,6 +2567,7 @@ static void hv_exc_entry(void)
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     u64 lock_started = hv_host_counter();
+    hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
     hv_wdt_breadcrumb('X');
@@ -2666,14 +2683,23 @@ void hv_guest_idle_wait(void)
         /* Unlocked idle path, same as the slice above: this is where most of
          * the change detection actually happens, because an idle guest exits
          * here constantly and a busy one does not need watching as closely. */
-        if (hv_sleep_is_prepared() && chip_id != T8152) {
+        hv_arm_wfi_wake();
+        if (hv_nv2_cpu_in_vm())
+            hv_nv2_child_sync_tick();
+        /* Before the idle mark, so sampling never widens the idle window. */
+        hv_soc_sleep_sample();
+        /* The SoC slept in there: the guest looks around before it waits again. */
+        if (hv_s2r_idle())
+            return;
+        /* Quiet for hv_soc_sleep_query() only for the wait itself. */
+        __atomic_or_fetch(&hv_cpus_idle_el2, BIT(smp_id()), __ATOMIC_RELEASE);
+        /* AURASLP's own wait, but where a deep sleep gathers the cores: that one is bounded. */
+        if (hv_sleep_is_prepared() && chip_id != T8152 && !hv_s2r_gathers())
             hv_sleep_idle_standby();
-        } else {
-            hv_arm_wfi_wake();
-            if (hv_nv2_cpu_in_vm())
-                hv_nv2_child_sync_tick();
+        else
             cpu_wfi_stateless();
-        }
+        __atomic_and_fetch(&hv_cpus_idle_el2, ~BIT(smp_id()), __ATOMIC_RELEASE);
+        hv_s2r_cpu_waited();
     }
 }
 
@@ -2764,6 +2790,7 @@ void hv_exc_sync(struct exc_info *ctx)
                     (hv_get_spsr() & 1)) {
                     u64 vec_va = hv_get_elr() - sizeof(u32);
                     msr(SP_EL1, mrs(SP_EL1) - ((hv_undef_trap_vector_insn(imm) >> 10) & 0xfff));
+                    hv_windows_trial_note_trap(esr, vec_va, 0, hv_get_spsr());
                     hv_el2_cause(HV_EL2_VEC);
                     if ((vec_va & 0x7ff) == 0x400)
                         el0_sync_pass_cpu[smp_id()]++;
@@ -2774,6 +2801,7 @@ void hv_exc_sync(struct exc_info *ctx)
                 }
             } else if (hv_undef_trap_site_insn(imm) && hv_gic_cpuif_active()) {
                 ctx->elr = hv_get_elr();
+                hv_windows_trial_note_trap(esr, ctx->elr, 0, hv_get_spsr());
                 if (hv_handle_t8142_pmu_site(ctx, imm)) {
                     hv_update_fiq(NULL);
                     hv_wdt_breadcrumb('s');
@@ -2844,6 +2872,7 @@ void hv_exc_sync(struct exc_info *ctx)
 
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_SYNC, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+    hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
 
     /*
      * Keep the absent-register redirect current from here rather than only
@@ -3534,6 +3563,7 @@ void hv_exc_fiq(struct exc_info *ctx)
     bool tick = false;
 
     hv_guest_diag_note_fiq();
+    hv_windows_trial_watch();
     hv_maybe_exit();
 
     /*
@@ -3650,6 +3680,7 @@ void hv_exc_fiq(struct exc_info *ctx)
         // Non-interruptible CPU and it was just a timer tick / GIC SGI (or spurious), so just update FIQs
         hv_get_context(ctx);
         hv_fatal_note_trap(HV_FATAL_TRAP_FIQ_FAST, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+        hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
         hv_update_fiq(ctx);
         /* G6-S: one bounded band of a flip in flight, unlocked (two loads when there is none). */
         hv_scanout_work(HV_SCANOUT_FAST_ROWS);
@@ -3664,6 +3695,7 @@ void hv_exc_fiq(struct exc_info *ctx)
     hv_wdt_breadcrumb('F');
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_FIQ, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+    hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
     hv_windows_update_carrier_readiness(ctx);
     hv_exc_entry();
 
@@ -3796,6 +3828,7 @@ void hv_exc_serr(struct exc_info *ctx)
     hv_fatal_trap_snapshot(&prev);
     hv_get_context(ctx);
     hv_fatal_note_trap(HV_FATAL_TRAP_SERROR, ctx->esr, ctx->elr, ctx->spsr, ctx->far);
+    hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
     hv_exc_entry();
     /*
      * G5b C-3: the console never waits for the host, except for this report: up to 2 s in all

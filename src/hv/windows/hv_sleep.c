@@ -11,6 +11,7 @@
 #include "hv.h"
 #include "hv_exc_internal.h"
 #include "hv_platform.h"
+#include "hv_s2r.h"
 #include "mcc.h"
 #include "memory.h"
 #include "soc.h"
@@ -957,9 +958,14 @@ static void hv_sleep_slc_ways_on_locked(const struct hv_sleep_soc_desc *desc)
     }
     sysop("dsb sy");
 
+    /* One that does not come up stays out of use, as in Linux: it only makes things faster */
     for (u32 p = 0; p < nr_planes; p++) {
         u64 pbase = desc->slc_base + (u64)p * desc->slc_plane_stride;
-        hv_sleep_poll_ways_power(pbase + HV_MCC_CACHE_POWER, ways, HV_SLEEP_SLC_TIMEOUT_US);
+        if (!hv_sleep_poll_ways_power(pbase + HV_MCC_CACHE_POWER, ways, HV_SLEEP_SLC_TIMEOUT_US)) {
+            hv_sleep_slc_diag =
+                0x8300000000000000ULL | ((u64)p << 32) | read32(pbase + HV_MCC_CACHE_POWER);
+            return;
+        }
     }
 
     for (u32 p = 0; p < nr_planes; p++) {
@@ -1363,7 +1369,11 @@ static u64 hv_sleep_enter_idle(void)
 #ifdef HV_SLEEP_HOST_TEST
         hv_sleep_host_el2_wfi_hook();
 #else
-        hv_el2_wfi_fp_safe();
+        /* A deep sleep gathers the cores in the common wait (hv_s2r.h, 14). */
+        if (hv_s2r_gathers())
+            hv_guest_idle_wait();
+        else
+            hv_el2_wfi_fp_safe();
 #endif
     } else {
         return 0;
@@ -1404,7 +1414,8 @@ void hv_sleep_idle_standby(void)
     __atomic_fetch_add(&hv_sleep_wfi3_entries, 1, __ATOMIC_RELAXED);
 }
 
-static u64 hv_sleep_resume(void)
+/* @keep_slc: the cache stays off, for a sleep of the SoC right after */
+static u64 hv_sleep_resume_from(bool keep_slc)
 {
     const struct hv_sleep_soc_desc *desc = hv_sleep_soc_desc_get();
 
@@ -1416,7 +1427,7 @@ static u64 hv_sleep_resume(void)
 
     __atomic_store_n(&hv_sleep_prepared, false, __ATOMIC_RELEASE);
 
-    if (desc && hv_sleep_slc_was_off) {
+    if (desc && hv_sleep_slc_was_off && !keep_slc) {
         if (desc->slc_mode == HV_SLC_WAYS_OFF)
             hv_sleep_slc_ways_on_locked(desc);
         else if (desc->slc_mode == HV_SLC_RETAINED_MCAST)
@@ -1468,6 +1479,11 @@ static u64 hv_sleep_resume(void)
     return 1;
 }
 
+static u64 hv_sleep_resume(void)
+{
+    return hv_sleep_resume_from(false);
+}
+
 u64 hv_sleep_ctl(u64 op)
 {
     switch (op) {
@@ -1484,4 +1500,57 @@ u64 hv_sleep_ctl(u64 op)
         default:
             return 0;
     }
+}
+
+/*
+ * Around a sleep of the whole SoC (hv_s2r_soc.c), with every other core held.  What AURASLP
+ * changed in the CPM and AON words goes back first, and is asked for again after.
+ *
+ * The SLC loses its power in that sleep.  As the Linux driver (drivers/soc/apple/mcc.c), it is
+ * written back and its ways are off before the first step, and it gets the ways and the
+ * allocation back after the wake, before any other core runs: its registers read 0 by then, so
+ * nothing later would know them.  @slc_off is false if it did not go off: no sleep then, what it
+ * holds would be lost.  Every return is followed by hv_sleep_post_s2r().
+ */
+bool hv_sleep_pre_s2r(bool *slc_off)
+{
+    const struct hv_sleep_soc_desc *desc = hv_sleep_soc_desc_get();
+    bool was_prepared = hv_sleep_is_prepared();
+
+    *slc_off = false;
+    if (was_prepared)
+        hv_sleep_resume_from(true);
+    if (!desc || desc->slc_mode != HV_SLC_WAYS_OFF || !desc->slc_base)
+        return was_prepared;
+
+    spin_lock(&hv_sleep_lock);
+    if (!hv_sleep_slc_was_off)
+        hv_sleep_slc_ways_off_locked(desc);
+    *slc_off = !(read32(desc->slc_base + HV_MCC_CACHE_WAYS) & HV_MCC_CACHE_WAYS_MASK);
+    spin_unlock(&hv_sleep_lock);
+    return was_prepared;
+}
+
+void hv_sleep_post_s2r(bool was_prepared)
+{
+    const struct hv_sleep_soc_desc *desc = hv_sleep_soc_desc_get();
+
+    spin_lock(&hv_sleep_lock);
+    if (desc && desc->slc_mode == HV_SLC_WAYS_OFF && hv_sleep_slc_was_off) {
+        u32 lost = read32(desc->slc_base + HV_MCC_ALLOC_DISABLE);
+
+        hv_sleep_slc_ways_on_locked(desc);
+        hv_sleep_slc_was_off = false;
+#ifndef HV_SLEEP_HOST_TEST
+        printf("HV sleep: SLC back: ways 0x%x power 0x%x alloc_dis 0x%x (was 0x%x) diag 0x%lx\n",
+               read32(desc->slc_base + HV_MCC_CACHE_WAYS),
+               read32(desc->slc_base + HV_MCC_CACHE_POWER),
+               read32(desc->slc_base + HV_MCC_ALLOC_DISABLE), lost, hv_sleep_slc_diag);
+#else
+        UNUSED(lost);
+#endif
+    }
+    spin_unlock(&hv_sleep_lock);
+    if (was_prepared)
+        hv_sleep_prepare();
 }

@@ -403,3 +403,16 @@ def test_gpu_stop(harness):
     out = subprocess.run([str(harness)], capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+def test_order_in_the_commit():
+    """After the last step that can refuse, before the PMP and the SSD stop."""
+    body = (WIN / "hv_s2r_soc.c").read_text()
+    down = body[body.index("static u64 s2r_soc_down("):body.index("static void s2r_soc_early(")]
+    assert down.count("soc_gpu_stop(s)") == 1
+    stop = down.index("soc_gpu_stop(s)")
+    assert down.rindex("return 0;") < stop
+    assert down.index("hv_sep_soc_stop(") < stop < down.index("soc_pmp_stop(s)")
+    # 13: nothing of aura's raises the domain after the sleep
+    up = body[body.index("static void s2r_soc_up("):body.index("static bool soc_backs_off(")]
+    assert not re.search(r"gpu", up)

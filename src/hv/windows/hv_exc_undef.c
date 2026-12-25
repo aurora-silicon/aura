@@ -646,6 +646,7 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
 
     if (adopted) {
         spin_unlock(&t8142_vec_lock);
+        hv_windows_trial_note_adopted();
         printf("HV: %s: guest undef vector 0x%lx (+0x%lx) at pa 0x%lx was redirected before "
                "(displaced 0x%08x)\n",
                hv_absent_pmu_chip(), va, slot, pa, orig);
@@ -1242,6 +1243,7 @@ bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
     if (((insn & 0xffe00000U) == 0xd5200000U) && rt < 31) /* MRS Xt, sysreg */
         ctx->regs[rt] = out;
     hv_el2_site_cause(insn);
+    hv_windows_trial_note_site(insn, out);
 
     static u64 site_emulated;
     static u32 callee_saved_emulated;
@@ -2030,6 +2032,42 @@ static bool t8142_bugcheck_seen;
 static void hv_bugstack_ensure_modules(void);
 static const char *hv_bugstack_lookup(u64 value, u64 *offset);
 
+/*
+ * The exit record has room for two of a bug check's four parameters. Take the ones that say where
+ * it happened, by the documented meaning of the code; any other code keeps its first two.
+ */
+static void hv_bugcheck_place(u64 code, u64 p1, u64 p2, u64 p3, u64 p4, u64 *where, u64 *what)
+{
+    u32 operation = ~0u;
+
+    switch (code) {
+        case 0x0a: /* IRQL_NOT_LESS_OR_EQUAL: the address, the instruction */
+        case 0xd1: /* DRIVER_IRQL_NOT_LESS_OR_EQUAL */
+            *where = p4;
+            *what = p1;
+            break;
+        case 0x50: /* PAGE_FAULT_IN_NONPAGED_AREA: the address, the instruction */
+            *where = p3;
+            *what = p1;
+            break;
+        case 0x1e: /* KMODE_EXCEPTION_NOT_HANDLED: the exception, the instruction */
+        case 0x3b: /* SYSTEM_SERVICE_EXCEPTION */
+        case 0x7e: /* SYSTEM_THREAD_EXCEPTION_NOT_HANDLED */
+            *where = p2;
+            *what = p1;
+            break;
+        case 0x10e: /* VIDEO_MEMORY_MANAGEMENT_INTERNAL */
+            if (p1 != 0xb)
+                break;
+            /* a paging operation the display driver refused: its arguments, its status */
+            if (p2 >= 0xffff000000000000UL && !(p2 & 3))
+                hv_read_guest32(p2 + 28, &operation); /* DXGKARG_BUILDPAGINGBUFFER.Operation */
+            *where = p1 << 40 | (u32)p3;
+            *what = operation;
+            break;
+    }
+}
+
 void hv_check_t8142_bugcheck(void)
 {
     static bool reported;
@@ -2069,6 +2107,9 @@ void hv_check_t8142_bugcheck(void)
 
     reported = true;
     u64 p1 = read64(pa + 8), p2 = read64(pa + 16), p3 = read64(pa + 24), p4 = read64(pa + 32);
+    u64 where = p1, what = p2;
+    hv_bugcheck_place(code, p1, p2, p3, p4, &where, &what);
+    hv_windows_exit_bugcheck(code, where, what);
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
     printf("HV: %s: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", hv_absent_pmu_chip(),
            code, p1, p2, p3, p4);

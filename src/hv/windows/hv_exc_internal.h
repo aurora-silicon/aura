@@ -17,6 +17,7 @@
 #include "guest_diag.h"
 #include "hv_aic_alias.h"
 #include "hv_el2_acct.h"
+#include "hv_exit_record.h"
 #include "hv_fatal.h"
 #include "hv_gic_cpuif.h"
 #include "hv_platform.h"
@@ -435,6 +436,7 @@ void hv_update_fiq(struct exc_info *ctx);
 extern struct hv_gic_cpuif gic_cpuif[MAX_CPUS];
 extern bool gic_cpuif_aic_logged[MAX_CPUS];
 extern u32 gic_cpuif_ack_count[MAX_CPUS];
+extern u64 gic_cpuif_clocked; /* cores whose guest took a clock tick since a sleep's wake */
 extern u32 gic_cpuif_eoi_count[MAX_CPUS];
 extern struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
 
@@ -461,6 +463,8 @@ int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);
 void hv_gic_cpuif_set_pending(u32 intid);
 void hv_gic_cpuif_timer_pend(bool physical);
+bool hv_gic_cpuif_timer_reaches_guest(bool physical);
+bool hv_gic_cpuif_timer_inherited(int cpu, u64 cval);
 void hv_gic_cpuif_clear_pending(u32 intid);
 void hv_gic_cpuif_send_sgi(u64 val);
 void hv_gic_cpuif_sync_vi(void);

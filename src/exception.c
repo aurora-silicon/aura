@@ -19,6 +19,7 @@
 #include "nv2.h"
 #endif
 #ifdef AURA_WINDOWS
+#include "hv/windows/hv_exit_record.h"
 #include "hv/windows/hv_fatal.h"
 #endif
 
@@ -447,6 +448,7 @@ void exc_sync(u64 *regs)
         case GUARD_OFF:
         default:
 #ifdef AURA_WINDOWS
+            hv_windows_exit_fault(HV_EXIT_OWN_SYNC, elr, esr, mrs(FAR_EL2), spsr);
             hv_windows_fatal_report(regs, "EL2 synchronous exception", par_at_entry, "at entry");
 #endif
             printf("Unhandled exception, rebooting...\n");
@@ -636,6 +638,8 @@ void exc_serr(u64 *regs)
 
     if ((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
 #ifdef AURA_WINDOWS
+        hv_windows_exit_fault(HV_EXIT_OWN_SERROR, mrs(ELR_EL2), mrs(ESR_EL2), mrs(AFSR1_EL2),
+                              mrs(SPSR_EL2));
         hv_windows_fatal_report(regs, "SError at EL2", par_at_entry, "at entry");
 #endif
         printf("Unhandled exception, rebooting...\n");

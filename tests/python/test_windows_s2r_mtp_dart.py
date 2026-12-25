@@ -307,3 +307,41 @@ def test_registers_are_the_handoffs():
         a = re.search(rf"#define {theirs}\s+(0x[0-9a-f]+)", handoff)
         b = re.search(rf"#define HV_S2R_MTP_DART_{name}\s+(0x[0-9a-f]+)", ours)
         assert a and b and int(a[1], 16) == int(b[1], 16), name
+
+
+def test_handoff_glue():
+    handoff = _code("mtp_handoff.c")
+    # 1: the guest's wish is read again, not taken from the word
+    rests = _body(handoff, "static bool mtp_rests(void)")
+    assert "&mtp.ap_word" in rests and "&mtp.ap_want" in rests
+    save = _body(handoff, "bool hv_windows_mtp_soc_save(void)")
+    assert "mtp_rests()" in save and "&mtp.busy" in save and "mtp.board->dart_sid" in save
+    woke = _body(handoff, "bool hv_windows_mtp_soc_woke(void)")
+    # 5: both look at the faults since they began, with the guard on and given back
+    for fn, call in ((save, "hv_s2r_mtp_dart_save("), (woke, "hv_s2r_mtp_dart_woke(")):
+        assert fn.index("exc_guard = GUARD_MARK | GUARD_SILENT") < fn.index(
+            "mtp.kept_exc = exc_count") < fn.index(call) < fn.index("exc_guard = saved")
+    # 6: given up without the failure that aborts the guest
+    assert "&mtp.ready, false" in woke and "mtp.failed" not in woke
+    # 11: before the MTP is looked at, so whatever that says
+    assert woke.index("&mtp.next_poll, 0") < woke.index("hv_s2r_mtp_dart_woke(")
+
+
+def test_handoff_glue_reads_what_it_says():
+    """3, 5, 9, 10: the functions behind the io, and what the save hands back."""
+    code = _code("mtp_handoff.c")
+    assert "return exc_count != mtp.kept_exc;" in _body(code, "static bool mtp_kept_faulted(")
+    assert "return asc_can_recv(mtp.asc);" in _body(code, "static bool mtp_kept_message(")
+    assert "return asc_cpu_running(mtp.asc);" in _body(code, "static bool mtp_kept_running(")
+    save = _body(code, "bool hv_windows_mtp_soc_save(void)")
+    assert save.rstrip().rstrip("}").rstrip().endswith("return r == HV_S2R_MTP_SAVE_OK;")
+    none = save[save.index("!mtp.rtkit"):save.index("return true;")]
+    assert "mtp.kept.taken = false;" in none
+
+
+def test_query_lets_an_idle_mtp_pass():
+    """1: the query's EL2_USER goes only for an MTP at rest; one aura does not run never held."""
+    holds = _body(_code("mtp_handoff.c"), "bool hv_windows_mtp_holds_soc(void)")
+    assert "hv_windows_mtp_active() && !mtp_rests()" in holds
+    query = _code("hv_soc_sleep.c")
+    assert "s.el2_user = hv_windows_mtp_holds_soc() || hv_fb_shadow_running();" in query

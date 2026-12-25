@@ -55,6 +55,7 @@ struct hv_soc_caps {
     bool supports_mtp_handoff;      /* Supports Windows MTP handoff */
     bool supports_deep_wfi_cap;     /* Advertises HV_AURA_CAP_DEEP_WFI */
     bool supports_standby_wake;     /* Advertises HV_AURA_CAP_STANDBY_WAKE (real timers + Fast IPI) */
+    bool supports_soc_sleep_query;  /* Advertises HV_AURA_CAP_SOC_SLEEP_QUERY (AURASTBY op 3) */
     bool supports_sysreg_fastpath;  /* Assembly PMCCNTR/MMFR0 fastpath in _v_hv_sync */
 
     /* Platform & peripheral handoff */

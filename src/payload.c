@@ -13,8 +13,11 @@
 #include "heapblock.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_s2r.h"
+#include "hv/windows/hv_s2r_test.h"
 #include "hv/windows/hv_secboot.h"
 #include "hv/windows/hv_sep_j804.h"
+#include "hv/windows/hv_trial.h"
 #endif
 #include "nvme.h"
 #include "secboot.h"
@@ -361,6 +364,7 @@ static const char *const config_names[] = {
     "hib=",       "dcp.afk-live=",
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
     "winmu=",     "winsleep=",         "winhib=",
+    "wintrial=",  "wins2rtest=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -471,11 +475,17 @@ static bool check_var(u8 **p, size_t size)
         if (!winmu_spec)
             winmu_spec = val;
     } else if (IS_VAR("winsleep=")) {
-        /* winsleep=1 offers Windows Modern Standby (hv_windows_set_s0ix()); anything else, off. */
-        hv_windows_set_s0ix(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
+        /* Windows Modern Standby and the steps past it (hv_s2r.h); anything else, off. */
+        hv_s2r_set_mode(hv_s2r_parse_mode(val));
     } else if (IS_VAR("winhib=")) {
         /* winhib=1 prepares a Windows hibernation (S4) boot (hv_windows_set_hib()); else off. */
         hv_windows_set_hib(val[0] == '1' && (val[1] == '\0' || val[1] == '\n'));
+    } else if (IS_VAR("wintrial=")) {
+        /* wintrial=<seconds>[,<one sleep's>] bounds Windows in an aura-try boot (hv_trial.h). */
+        hv_windows_set_trial(hv_trial_parse(val), hv_trial_parse_sleep(val));
+    } else if (IS_VAR("wins2rtest=")) {
+        /* wins2rtest=<seconds>[:<steps>]: such a trial's test of standby (hv_s2r_test.h). */
+        hv_s2r_test_set(val);
 #endif
 #endif
 #ifdef SPTM_VIRT_ESP
@@ -937,6 +947,8 @@ int payload_run(void)
             printf("Payload: Touch ID xART snapshot unavailable (non-fatal)\n");
 #endif
 
+        /* From here the PMU note says how far the start got. */
+        pmu_set_win_note(PMU_WIN_START_STORAGE);
         if (!nvme_shutdown()) {
             rust_free_image(mu_img, mu_alloc_size);
             return -1;

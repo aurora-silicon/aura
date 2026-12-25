@@ -4,6 +4,7 @@
 #include "adt.h"
 #include "aic.h"
 #include "assert.h"
+#include "boot_options.h"
 #include "cpu_regs.h"
 #include "cpufreq.h"
 #include "ctxr_exec.h"
@@ -19,12 +20,14 @@
 #include "hv_ahci_nvme.h"
 #include "hv_aic_alias.h"
 #include "hv_ctxr.h"
+#include "hv_exit_record.h"
 #include "hv_fatal.h"
 #include "hv_audio_j813.h"
 #include "hv_sep_j804.h"
 #include "hv_borealis_j804.h"
 #include "hv_sdxc_j804.h"
 #include "hv_pmp_j804.h"
+#include "hv_sleep.h"
 #include "hv_cppc.h"
 #include "hv_hib_layout.h"
 #include "hv_logstrip.h"
@@ -33,6 +36,7 @@
 #include "hv_power.h"
 #include "hv_scanout.h"
 #include "hv_secboot.h"
+#include "hv_trial.h"
 #include "windows_gpu_fw.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -51,6 +55,12 @@
 #include "usb.h"
 #include "utils.h"
 #include "wdt.h"
+#include "hv_s2r.h"
+#include "hv_s2r_cpu.h"
+#include "hv_s2r_test.h"
+#include "hv_s2r_mtp.h"
+#include "hv_s2r_soc.h"
+#include "hv_soc_sleep.h"
 #include "xnuboot.h"
 
 /* hv_vuart.c: guest serial bytes the secondary CDC could not take (the G5b status block). */
@@ -100,9 +110,10 @@ u64 hv_tick_interval;
 u64 hv_secondary_tick_interval;
 u64 hv_wfi_wake_interval; /* written under hv_standby_lock at run time; read it atomically */
 static DECLARE_SPINLOCK(hv_standby_lock);
-static u32 hv_standby_active;
+static u32 hv_standby_active;  /* the guest's epoch, HV_STANDBY_CTL_ENTER to EXIT */
+static u64 hv_standby_left_at; /* the wakes so far when the guest last left standby */
 static u32 hv_standby_entries;
-static u32 hv_standby_clients;
+static u32 hv_standby_clients; /* who asks for the slow pacing (HV_STANDBY_CLIENT_*) */
 static u64 hv_standby_saved_tick_interval;
 static bool hv_standby_tick_lowered;
 
@@ -129,6 +140,8 @@ static bool hv_has_ecv;
 static bool hv_should_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
 u64 hv_cpus_in_guest;
+/* Cores waiting at EL2 for the guest (hv_guest_idle_wait()), read by hv_soc_sleep_query(). */
+u64 hv_cpus_idle_el2;
 
 /* The common clock uses the qualified T8142 alias in architectural timer
  * units, including the epoch used by the physical timer comparators. */
@@ -345,6 +358,7 @@ void hv_kick_cpu(int cpu)
  */
 void hv_safe_reset(const char *why)
 {
+    hv_windows_exit_fault(HV_EXIT_RESET, (u64)__builtin_return_address(0), 0, 0, 0);
     if (hv_standalone_mu_active()) {
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
         fb_set_active(true);
@@ -358,9 +372,12 @@ void hv_safe_reset(const char *why)
                    mrs(SYS_IMP_APL_L2C_ERR_STS), mrs(SYS_IMP_APL_L2C_ERR_ADR),
                    mrs(SYS_IMP_APL_L2C_ERR_INF));
         }
-        printf("HV: pausing 10s before reset...\n");
-        iodev_console_flush();
-        mdelay(10000);
+        /* Nobody reads the screen of an unattended trial, and its watchdog is running. */
+        if (!hv_windows_trial_running()) {
+            printf("HV: pausing 10s before reset...\n");
+            iodev_console_flush();
+            mdelay(10000);
+        }
     } else {
         printf("HV: reset requested: %s (NVMe shutdown first, else park)\n", why);
     }
@@ -595,7 +612,9 @@ bool hv_windows_guest_entered(void)
 }
 
 static bool hv_windows_hib_requested;
+/* The framebuffer's fixed slot; 0 if this boot has no hibernation (hv_hib_layout.h). */
 static u64 hv_windows_hib_fb;
+static int hv_windows_exit_once;
 
 bool hv_guest_nvme_reset_close(void)
 {
@@ -1025,6 +1044,21 @@ static void hv_trap_smc_chicken(void)
     sysop("isb");
 }
 
+/* Where the session is, for its exit record: a host tick stage, then the exit note's step. */
+static u8 hv_exit_where;
+
+static void hv_exit_step(u8 step)
+{
+    hv_exit_where = step;
+    pmu_set_win_note(step);
+}
+
+/* A standalone start only: a tethered host sees where hv_init() stops. */
+static void hv_start_step(u8 step)
+{
+    if (hv_standalone_mu_active())
+        hv_exit_step(step);
+}
 static void hv_rtc_reset_hook(void);
 
 int hv_init(void)
@@ -1058,6 +1092,7 @@ int hv_init(void)
     hv_windows_initialized = true;
     /* Peripheral handoffs are selected explicitly by the Windows profile. */
 
+    hv_start_step(PMU_WIN_START_BUSES);
     if (chip_id == T8103)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
@@ -1119,6 +1154,7 @@ int hv_init(void)
         usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     hv_windows_log_boot_ctxr();
     hv_sleep_init();
+    hv_start_step(PMU_WIN_START_CPUS);
     if (smp_start_secondaries() < 0)
         return -1;
     if (!hv_windows_check_el2_ctxr()) {
@@ -1671,19 +1707,19 @@ static void hv_windows_standalone_power_off(void)
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
      * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
-    pmu_set_win_note(PMU_WIN_OFF);
+    hv_exit_step(PMU_WIN_OFF);
     bool ahci_down = hv_ahci_nvme_reset_close();
     bool guest_down = hv_guest_nvme_reset_close();
     bool nvme_down = ahci_down && guest_down;
     if (!nvme_down) {
-        pmu_set_win_note(PMU_WIN_OFF_NVME);
+        hv_exit_step(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
         return;
     }
     /* Adopt the SMC session the guest's SMC driver left running, with bounded 2 s waits. */
     smc_dev_t *smc = smc_init_adopt_timed(2 * USEC_PER_SEC);
     if (!smc) {
-        pmu_set_win_note(PMU_WIN_OFF_NO_SMC);
+        hv_exit_step(PMU_WIN_OFF_NO_SMC);
         printf("HV: standalone power-off skipped: SMC unavailable\n");
         return;
     }
@@ -1695,14 +1731,14 @@ static void hv_windows_standalone_power_off(void)
 #ifdef ESP_STAGE2
     hv_fb_logstrip_refresh();
 #endif
-    pmu_set_win_note(PMU_WIN_OFF1);
+    hv_exit_step(PMU_WIN_OFF1);
     if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_OFF1)) {
         printf("HV: standalone power-off: MBSE = off1 failed\n");
     } else {
         /* Give SMC up to 2 s to cut rails before assuming power-off did not take. */
         mdelay(2000);
     }
-    pmu_set_win_note(PMU_WIN_OFF_FAILED);
+    hv_exit_step(PMU_WIN_OFF_FAILED);
     printf("HV: standalone power-off: still running after off1, clearing PMU flag and restarting\n");
     pmu_prepare_shutdown(false);
     /* The SMC must stay awake for the reset that follows, see hv_windows_standalone_restart(). */
@@ -1725,7 +1761,7 @@ static void hv_windows_standalone_restart(void)
 {
     int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
     reboot_set_guest_restart();
-    pmu_set_win_note(PMU_WIN_RESET);
+    hv_exit_step(PMU_WIN_RESET);
     printf("HV: standalone restart: watchdog %s\n",
            armed > 0 ? "armed" : armed == 0 ? "armed, not read back" : "not available");
 
@@ -1743,19 +1779,368 @@ static void hv_windows_standalone_restart(void)
     bool guest_nvme_down = hv_guest_nvme_reset_close();
     bool own_nvme_down = hv_ahci_nvme_reset_close();
     bool nvme_down = own_nvme_down && guest_nvme_down;
-    pmu_set_win_note(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
+    hv_exit_step(nvme_down ? PMU_WIN_NVME_CLOSED : PMU_WIN_NVME_OPEN);
     /* flush_and_reboot() tries a close of aura's own session that failed once more. */
     wdt_arm_backstop(own_nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
 
     if (smc && guest_nvme_down) {
-        pmu_set_win_note(PMU_WIN_PHRA);
+        hv_exit_step(PMU_WIN_PHRA);
         if (smc_write_u32(smc, SMC_KEY_MBSE, SMC_MBSE_PHRA))
             printf("HV: standalone restart: MBSE = phra failed\n");
         else
             mdelay(1000);
         smc_detach(smc);
     }
-    pmu_set_win_note(PMU_WIN_WDT);
+    hv_exit_step(PMU_WIN_WDT);
+}
+
+/* A bounded trial (hv_trial.h). The tick owner steps it, the CPU that ends the session stops it. */
+static u32 hv_windows_trial_seconds, hv_windows_trial_sleep_s = HV_TRIAL_SLEEP_S;
+static struct hv_trial hv_windows_trial;
+
+void hv_windows_set_trial(u32 seconds, u32 sleep_seconds)
+{
+    hv_windows_trial_seconds = seconds;
+    hv_windows_trial_sleep_s = sleep_seconds;
+}
+
+/* Right before the guest: true if the watchdog stays on. */
+static bool hv_windows_trial_start(void)
+{
+    if (!hv_windows_trial_seconds)
+        return false;
+    if (!aura_trial_enabled()) {
+        printf("HV: wintrial ignored: not a trial boot\n");
+        return false;
+    }
+    int armed = wdt_arm_backstop(HV_TRIAL_WDT_S);
+    if (armed < 0) {
+        printf("HV: wintrial ignored: no watchdog to arm\n");
+        return false;
+    }
+    if (armed)
+        pmu_win_note_flags(PMU_WIN_FLAG_TRIAL);
+    hv_trial_begin(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0), hv_windows_trial_seconds);
+    printf("HV: trial: this Windows session ends in a restart after %u s at the latest, one sleep "
+           "of the SoC after %u s%s\n",
+           hv_windows_trial_seconds, hv_windows_trial_sleep_s,
+           armed ? "" : " (watchdog not read back)");
+    hv_s2r_test_start(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
+    return true;
+}
+
+bool hv_windows_trial_running(void)
+{
+    return hv_windows_trial.active;
+}
+
+/* The exit record (hv_exit_record.h). A fault is written once and nothing replaces it. */
+static u32 hv_exit_faulted;
+/* A standby step's attempt is under way: its mark must outlive what the other CPUs see of it. */
+static u32 hv_exit_marked;
+
+static void hv_windows_exit_record(const struct hv_exit_record *r)
+{
+    u8 raw[HV_EXIT_RECORD_LEN];
+    if (!hv_exit_kind_is_fault(r->kind) &&
+        (__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE) ||
+         (r->kind != HV_EXIT_S2R && __atomic_load_n(&hv_exit_marked, __ATOMIC_ACQUIRE))))
+        return;
+    hv_exit_record_encode(r, raw);
+    pmu_set_win_detail(0, raw, sizeof(raw));
+}
+
+/*
+ * The rest of an SError's record. Reading the L2's error registers can fault, so the record is in
+ * the PMU by now; their values stay as they are.
+ */
+static void hv_windows_exit_serror(struct hv_exit_record *r)
+{
+    u64 elr = mrs(ELR_EL2), spsr = mrs(SPSR_EL2), esr = mrs(ESR_EL2), far = mrs(FAR_EL2);
+    struct hv_exit_s2r_serror s = {.results = hv_s2r_test_results()};
+    const char *name;
+    u8 raw[HV_EXIT_RECORD_LEN];
+
+    s.l2c =
+        hv_fatal_apl_err_read(0, &name, &s.l2c_sts) && hv_fatal_apl_err_read(1, &name, &s.l2c_adr);
+    msr(ELR_EL2, elr);
+    msr(SPSR_EL2, spsr);
+    msr(ESR_EL2, esr);
+    msr(FAR_EL2, far);
+
+    hv_s2r_cpu_fault(&s);
+    if (!(r->esr & HV_EXIT_SERROR_ISS) && (s.attempts || hv_s2r_test_started())) {
+        r->kind = HV_EXIT_S2R_SERROR;
+        r->esr = hv_exit_s2r_serror_word(&s);
+        r->addr = s.l2c_adr;
+        r->spsr &= ~(u64)hv_exit_s2r_passed(~0u / 3);
+    } else if (!r->addr) {
+        r->addr = s.l2c_adr;
+    }
+    hv_exit_record_encode(r, raw);
+    pmu_set_win_detail(0, raw, sizeof(raw));
+}
+
+void hv_windows_exit_fault(u8 kind, u64 pc, u64 esr, u64 addr, u64 spsr)
+{
+    if (!standalone_mu_active || !hv_windows_entered ||
+        __atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
+        return;
+    bool own = kind != HV_EXIT_GUEST_SYNC && kind != HV_EXIT_GUEST_SERROR;
+    struct hv_exit_record r = {
+        .kind = kind,
+        .cpu = smp_id(),
+        .where = hv_exit_where,
+        .pc = own ? pc - (u64)_base : pc,
+        .esr = esr,
+        .addr = addr,
+        .spsr = spsr | hv_exit_s2r_passed(hv_s2r_test_results()),
+    };
+    hv_windows_exit_record(&r);
+    pmu_set_win_note(own ? PMU_WIN_OWN_FAULT : PMU_WIN_GUEST_FAULT);
+    if (hv_windows_trial.active) {
+        __atomic_store_n(&hv_windows_trial.ending, true, __ATOMIC_RELEASE);
+        wdt_arm_backstop(HV_TRIAL_FAULT_S);
+    }
+    if (kind == HV_EXIT_GUEST_SERROR || kind == HV_EXIT_OWN_SERROR)
+        hv_windows_exit_serror(&r);
+}
+
+void hv_windows_exit_bugcheck(u64 code, u64 where, u64 what)
+{
+    if (!standalone_mu_active || !hv_windows_entered ||
+        __atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
+        return;
+    hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_BUGCHECK,
+                                                    .cpu = smp_id(),
+                                                    .where = hv_exit_where,
+                                                    .pc = where,
+                                                    .esr = code,
+                                                    .addr = what,
+                                                    .spsr = (u64)hv_gic_cpuif_active_intid()});
+}
+
+/* A trial's own observers: each CPU's last trap, the time of the last host tick. */
+static struct {
+    u64 esr, elr, addr, spsr;
+} hv_trial_trap[MAX_CPUS];
+static u64 hv_trial_last_tick;
+static u32 hv_trial_adopted, hv_trial_seen;
+
+void hv_windows_trial_note_adopted(void)
+{
+    __atomic_fetch_add(&hv_trial_adopted, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_trial_seen, 0, __ATOMIC_RELAXED);
+}
+
+void hv_windows_trial_note_site(u32 insn, u64 out)
+{
+    if (!hv_windows_trial.active)
+        return;
+    u32 bit = hv_exit_seen_bit(insn, out);
+    if ((__atomic_load_n(&hv_trial_seen, __ATOMIC_RELAXED) & bit) != bit)
+        __atomic_fetch_or(&hv_trial_seen, bit, __ATOMIC_RELAXED);
+}
+
+void hv_windows_trial_note_trap(u64 esr, u64 elr, u64 far, u64 spsr)
+{
+    if (!hv_windows_trial.active)
+        return;
+    int cpu = smp_id();
+    hv_trial_trap[cpu].esr = esr;
+    hv_trial_trap[cpu].elr = elr;
+    hv_trial_trap[cpu].addr = hv_exit_abort_ipa(esr, far, mrs(HPFAR_EL2));
+    hv_trial_trap[cpu].spsr = spsr;
+}
+
+static void hv_windows_trial_stuck(u8 kind, int cpu)
+{
+    static u32 once;
+    if (cpu < 0 || cpu >= MAX_CPUS || __atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL))
+        return;
+    struct hv_exit_record r = {
+        .kind = kind,
+        .cpu = cpu,
+        .where = hv_exit_where,
+        .pc = hv_trial_trap[cpu].elr,
+        .esr = hv_trial_trap[cpu].esr,
+        .addr = hv_trial_trap[cpu].addr ? hv_trial_trap[cpu].addr : hv_wdt_breadcrumbs_read(cpu),
+        .spsr = hv_trial_trap[cpu].spsr,
+    };
+    hv_windows_exit_record(&r);
+}
+
+static bool hv_windows_trial_observing(void)
+{
+    return hv_windows_trial.active && !__atomic_load_n(&hv_windows_trial.ending, __ATOMIC_ACQUIRE);
+}
+
+/* hv_s2r_test.h: the boot core's attempts, in any standby of a trial. */
+void hv_windows_s2r_mark(u32 step, int cpu, u64 cores, u32 attempt)
+{
+    if (!hv_windows_trial_observing())
+        return;
+    hv_exit_where = hv_s2r_test_where(step, HV_S2R_PHASE_ASK);
+    __atomic_store_n(&hv_exit_marked, 1, __ATOMIC_RELEASE);
+    hv_windows_exit_record(&(struct hv_exit_record){
+        .kind = HV_EXIT_S2R, .cpu = cpu, .where = hv_exit_where, .pc = cores, .esr = attempt});
+}
+
+bool hv_windows_s2r_where(u32 step, u32 phase, u8 *where)
+{
+    if (!__atomic_load_n(&hv_exit_marked, __ATOMIC_ACQUIRE))
+        return false;
+    *where = hv_exit_where = hv_s2r_test_where(step, phase);
+    return !__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE);
+}
+
+void hv_windows_s2r_phase(u32 step, u32 phase)
+{
+    u8 where;
+
+    if (hv_windows_s2r_where(step, phase, &where))
+        pmu_set_win_detail(1, &where, 1);
+}
+
+void hv_windows_trial_slept(u64 moved)
+{
+    if (__atomic_load_n(&hv_trial_last_tick, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
+    /* No other core runs the guest or a tick yet. */
+    hv_trial_slept(&hv_windows_trial, moved, mrs(CNTFRQ_EL0));
+}
+
+u32 hv_windows_trial_sleep_limit(void)
+{
+    return hv_windows_trial.active ? hv_windows_trial_sleep_s : 0;
+}
+
+void hv_windows_s2r_mark_end(void)
+{
+    __atomic_store_n(&hv_exit_marked, 0, __ATOMIC_RELEASE);
+}
+
+/* The guest misses a core: for the next host tick, which ends the session. */
+static bool hv_windows_core_lost;
+
+void hv_windows_s2r_fail(int cpu, u32 word, u64 was, u64 is, bool lost)
+{
+    if (hv_windows_trial.active ? !hv_windows_trial_observing() : !lost || !standalone_mu_active)
+        return;
+    if (!__atomic_exchange_n(&hv_exit_faulted, 1, __ATOMIC_ACQ_REL))
+        hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_S2R_FAIL,
+                                                        .cpu = cpu,
+                                                        .where = hv_exit_where,
+                                                        .pc = was,
+                                                        .esr = word,
+                                                        .addr = is});
+    if (lost && hv_windows_trial.active)
+        __atomic_store_n(&hv_windows_trial.deadline, 0, __ATOMIC_RELEASE);
+    else if (lost)
+        __atomic_store_n(&hv_windows_core_lost, true, __ATOMIC_RELEASE);
+}
+
+void hv_windows_trial_lock_wait(void)
+{
+    if (!hv_windows_trial_observing())
+        return;
+    u64 limit = mrs(CNTPCT_EL0) + HV_TRIAL_STUCK_S * mrs(CNTFRQ_EL0);
+    s64 owner = __atomic_load_n(&bhl.lock, __ATOMIC_ACQUIRE), first = owner;
+    if (owner == smp_id())
+        return;
+    while (owner != -1 && mrs(CNTPCT_EL0) < limit)
+        owner = __atomic_load_n(&bhl.lock, __ATOMIC_ACQUIRE);
+    /* The same holder at both ends: a lock that only stays busy has many. */
+    if (owner != -1 && owner == first)
+        hv_windows_trial_stuck(HV_EXIT_LOCK, owner);
+}
+
+void hv_windows_trial_watch(void)
+{
+    u64 last = __atomic_load_n(&hv_trial_last_tick, __ATOMIC_ACQUIRE);
+    if (!last || !hv_windows_trial_observing())
+        return;
+    u64 now = mrs(CNTPCT_EL0);
+    if (now > last && now - last > HV_TRIAL_STUCK_S * mrs(CNTFRQ_EL0))
+        hv_windows_trial_stuck(HV_EXIT_NO_TICK, hv_tick_owner());
+}
+
+/*
+ * CPUs in the guest look after the host tick when they trap. Until the guest has started one -- and
+ * a resume from hibernation is that long on the boot CPU alone -- a CPU of aura's spin table does.
+ */
+static int hv_trial_watcher = -1;
+static bool hv_trial_watcher_stop;
+
+static void hv_windows_trial_watcher(void)
+{
+    while (!__atomic_load_n(&hv_trial_watcher_stop, __ATOMIC_ACQUIRE) &&
+           hv_windows_trial_observing()) {
+        hv_windows_trial_watch();
+        mdelay(100);
+    }
+}
+
+static void hv_windows_trial_watcher_start(void)
+{
+    int cpu = MAX_CPUS - 1;
+    if (!hv_windows_trial_observing())
+        return;
+    while (cpu >= 0 && (cpu == boot_cpu_idx || !smp_is_alive(cpu)))
+        cpu--;
+    if (cpu < 0 || mmu_init_secondary(cpu))
+        return;
+    __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
+    __atomic_store_n(&hv_trial_watcher_stop, false, __ATOMIC_RELEASE);
+    if (!smp_call0(cpu, hv_windows_trial_watcher))
+        hv_trial_watcher = cpu;
+}
+
+/* Before a CPU gets other work: true if it was the watcher, whose MMU is on already. */
+static bool hv_windows_trial_watcher_end(int cpu)
+{
+    if (cpu < 0 || cpu != hv_trial_watcher)
+        return false;
+    __atomic_store_n(&hv_trial_watcher_stop, true, __ATOMIC_RELEASE);
+    hv_trial_watcher = -1;
+    return true;
+}
+
+/* An hv_tick() stage boundary, for the fatal report and in a trial for the exit record. */
+static void hv_tick_stage(u64 stage)
+{
+    hv_fatal_stage(stage);
+    hv_exit_where = stage;
+    if (hv_windows_trial_observing() && !__atomic_load_n(&hv_exit_faulted, __ATOMIC_ACQUIRE))
+        pmu_set_win_detail(1, &hv_exit_where, 1);
+}
+
+/* PSCI SYSTEM_RESET (2) restarts, SYSTEM_OFF (1) powers off (restarting if that fails). */
+static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
+{
+    /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
+     * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
+     * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+#ifdef ESP_STAGE2
+    hv_logstrip_clean_exit();
+#endif
+    if (status == 2) {
+        printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", status);
+        hv_windows_standalone_restart();
+    } else if (hv_windows_trial.active) {
+        /* Nobody is there to turn the Mac on again: everything but the power-off itself. */
+        printf("\nHV: STANDALONE SYSTEM_OFF in a trial: restarting instead\n");
+        pmu_win_note_flags(PMU_WIN_FLAG_TRIAL_OFF);
+        hv_windows_standalone_restart();
+    } else {
+        printf("\nHV: STANDALONE SYSTEM_OFF (ret=%d)\n", status);
+        hv_windows_standalone_power_off();
+    }
+    flush_and_reboot();
+    while (1)
+        sysop("wfe");
 }
 
 bool hv_windows_rtc_hvc(u64 *regs)
@@ -2032,19 +2417,12 @@ void hv_rtc_guest_entered(void)
 /*
  * Sleep contract with Mu (all supported M-series chips). HV_WINDOWS_PSCI_SUSPEND_PROPERTY is
  * always published: this aura answers PSCI CPU_SUSPEND (hv_psci_suspend_cpu()), so firmware may
- * describe _LPI states that use it. HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=1:
- * Mu then sets the FADT LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern Standby.
- * Without it Windows has no sleep state, as before.
+ * describe _LPI states that use it. HV_WINDOWS_S0IX_PROPERTY is published only for winsleep=
+ * (hv_s2r.h): Mu then sets the FADT LOW_POWER_S0_IDLE_CAPABLE flag and Windows offers Modern
+ * Standby. Without it Windows has no sleep state, as before.
  */
 #define HV_WINDOWS_PSCI_SUSPEND_PROPERTY "aura,windows-psci-suspend-v1"
 #define HV_WINDOWS_S0IX_PROPERTY         "aura,windows-s0ix-v1"
-
-static bool hv_windows_s0ix_requested;
-
-void hv_windows_set_s0ix(bool on)
-{
-    hv_windows_s0ix_requested = on;
-}
 
 /*
  * Windows hibernation (S4), T8142, opt-in with winhib=1.  Three things change on such a boot:
@@ -2289,6 +2667,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
 
+    hv_start_step(PMU_WIN_START_MMIO);
     if (chip_id == T8152) {
         /*
          * T8152 stage 2 is an allowlist: map only the AIC here; unified direct MMIO
@@ -2323,16 +2702,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     }
 #ifdef WINDOWS_AUDIO
+    hv_start_step(PMU_WIN_START_AUDIO);
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
     if (hv_audio_j813_prepare() < 0)
         printf("HV: standalone audio setup failed (non-fatal)\n");
 #endif
 #ifdef WINDOWS_TOUCHID
+    hv_start_step(PMU_WIN_START_TOUCHID);
     /* Touch ID (hv_sep_j804.c): SEP mailbox/GPIO aliases, RO handoff, and dart-sep SID 0 arena. */
     if (chip_id != T8152 && hv_sep_j804_board_supported() && hv_sep_j804_prepare() < 0)
         printf("HV: standalone Touch ID setup failed (non-fatal)\n");
 #endif
 
+    hv_start_step(PMU_WIN_START_LAYOUT);
     /*
      * Isolate Aura's own code/data/heap (including hv_fb_shadow, secondary EL2
      * stacks, and Stage-2 page tables) strictly below the guest RAM window,
@@ -2454,10 +2836,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                                           HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
             printf("HV: standalone failed to insert /chosen/%s\n",
                    HV_WINDOWS_PSCI_SUSPEND_PROPERTY);
-        if (hv_windows_s0ix_requested) {
+        if (hv_s2r_standby_wanted()) {
             if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                              HV_WINDOWS_S0IX_PROPERTY, &one, sizeof(one)))
-                printf("HV: Modern Standby offered to the guest (winsleep=1)\n");
+                printf("HV: Modern Standby offered to the guest (winsleep)\n");
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
@@ -2489,6 +2871,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                     printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");
             }
         }
+    }
+    if (chip_id == T8142) {
+        hv_s2r_soc_tag_init(); /* hv_s2r_soc.h 17: hibernation needs it, winsleep or not */
+        hv_soc_sleep_init();
+        hv_s2r_init();
     }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;
@@ -2529,6 +2916,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     sysop("dsb ish");
     sysop("isb");
 
+    hv_start_step(PMU_WIN_START_RAM);
     if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;
@@ -2626,7 +3014,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 
     wdt_disarm_boot();
-    wdt_disable();
+    if (!hv_windows_trial_start())
+        wdt_disable();
 
     u64 regs[4] = {(u64)guest_ba, 0, 0, 0};
     printf("HV: standalone Windows Aura booting Mu at %p (guest RAM [0x%lx, 0x%lx), boot_args=%p, "
@@ -2635,31 +3024,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 #ifdef ESP_STAGE2
     hv_logstrip_start();
 #endif
-    pmu_set_win_note(PMU_WIN_RUNNING);
+    hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_START, .cpu = smp_id()});
+    hv_exit_step(PMU_WIN_RUNNING);
     int ret = hv_start(mu_base, regs);
-    /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
-     * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
-     * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
-    if (hv_sleep_is_prepared())
-        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
-    if (ret == 2) {
-#ifdef ESP_STAGE2
-        hv_logstrip_clean_exit();
-#endif
-        printf("\nHV: STANDALONE SYSTEM_RESET (ret=%d)\n", ret);
-        hv_windows_standalone_restart();
-        flush_and_reboot();
-        return ret;
-    }
-    if (ret == 1) {
-#ifdef ESP_STAGE2
-        hv_logstrip_clean_exit();
-#endif
-        printf("\nHV: STANDALONE SYSTEM_OFF (ret=%d)\n", ret);
-        hv_windows_standalone_power_off();
-        flush_and_reboot();
-        return ret;
-    }
+    if (ret == 1 || ret == 2)
+        hv_windows_standalone_end(ret);
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
     fb_set_active(true);
     printf("\nHV: STANDALONE EXIT ret=%d win_active=%d win_ready=%d uart_bytes=%u\n",
@@ -2705,6 +3074,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      * framebuffer before the guest sees it.
      */
     hv_windows_entered = true;
+    __atomic_store_n(&hv_windows_exit_once, 0, __ATOMIC_RELEASE);
     if (!hv_windows_check_guest_ctxr((const struct boot_args *)regs[0]) ||
         !hv_windows_mtp_map_guest() || !hv_fb_init((struct boot_args *)regs[0])) {
         hv_windows_mtp_stop();
@@ -3007,6 +3377,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_status_guest_entered(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0));
     hv_nv2_cpu_arm();
     hv_refresh_pmccntr_fastpath();
+    hv_windows_trial_watcher_start();
     if (hv_standalone_mu_active()) {
         if (cpu_features->apple_sysregs_unlocked) {
             u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
@@ -3031,6 +3402,7 @@ static int hv_start_session(void *entry, u64 regs[4])
 
     hv_started_cpus[boot_cpu_idx] = false;
     spin_unlock(&bhl);
+    hv_windows_trial_watcher_end(hv_trial_watcher);
     int result = hv_join_cpus();
     if (!result) {
         if (!hv_windows_mtp_stop()) {
@@ -3181,6 +3553,13 @@ static void hv_prepare_secondary_stack(int cpu)
     hv_secondary_stacks[cpu] = stack;
 }
 
+/* Where a secondary's EL2 stack in the guest begins. */
+u64 hv_secondary_stack_top(int cpu)
+{
+    return hv_secondary_stacks[cpu] ? (u64)hv_secondary_stacks[cpu] + HV_SECONDARY_STACK_SIZE
+                                    : (u64)smp_secondary_stack(cpu) + SECONDARY_STACK_SIZE;
+}
+
 static void hv_enter_secondary(void *entry, u64 regs[4])
 {
     u8 *stack = hv_secondary_stacks[smp_id()];
@@ -3228,12 +3607,13 @@ int hv_start_secondary(int cpu, void *entry, u64 regs[4])
      * A core that the guest turned off with PSCI CPU_OFF may still be on its
      * way out of hv_enter_secondary(); join that call before the next one.
      */
+    bool watcher = hv_windows_trial_watcher_end(cpu);
     u64 ignored;
     if (smp_wait_timed(cpu, &ignored, 1000) == SMP_TIMEOUT)
         return SMP_TIMEOUT;
 
     hv_setup_pending[cpu] = true;
-    int ret = mmu_init_secondary(cpu);
+    int ret = watcher ? 0 : mmu_init_secondary(cpu);
     if (ret)
         goto setup_failed;
     iodev_console_flush();
@@ -3248,8 +3628,7 @@ int hv_start_secondary(int cpu, void *entry, u64 regs[4])
 
     hv_prepare_secondary_stack(cpu);
     printf("HV: Entering guest secondary %d at %p (EL2 stack %p)\n", cpu, entry,
-           hv_secondary_stacks[cpu] ? hv_secondary_stacks[cpu] + HV_SECONDARY_STACK_SIZE
-                                    : smp_secondary_stack(cpu) + SECONDARY_STACK_SIZE);
+           (void *)hv_secondary_stack_top(cpu));
     memcpy(hv_secondary_regs[cpu], regs, sizeof(hv_secondary_regs[cpu]));
     hv_started_cpus[cpu] = true;
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(cpu), __ATOMIC_ACQUIRE);
@@ -3312,10 +3691,30 @@ void hv_windows_abort_guest(void)
  * the physical host remains in the proxy for an explicit subsequent boot. */
 void hv_windows_system_exit(bool reset)
 {
+    if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0) {
+        __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQ_REL);
+        hv_exit_guest();
+    }
+    /* From here on the exit path's own watchdog bounds what is left. */
+    __atomic_store_n(&hv_windows_trial.ending, true, __ATOMIC_RELEASE);
+    if (hv_windows_trial.active)
+        wdt_arm_backstop(HV_TRIAL_EXIT_S);
+    /* No idle core starts a sleep from here on. And no PMU note with the sleep state armed: the
+     * PMU's SPMI bus may be off. */
+    hv_s2r_soc_disarm();
+    if (hv_sleep_is_prepared())
+        hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* First of all: an exit that stops while the guest CPUs are collected is not a guest that
-     * never asked for one. Not with the sleep state armed: the PMU's SPMI bus may be off. */
-    if (standalone_mu_active && !hv_sleep_is_prepared())
-        pmu_set_win_note(reset ? PMU_WIN_RESET_CALL : PMU_WIN_OFF_CALL);
+     * never asked for one. */
+    if (standalone_mu_active) {
+        struct hv_exit_record r = {
+            .kind = HV_EXIT_CALL, .cpu = smp_id(), .where = hv_exit_where, .pc = hv_get_elr()};
+        /* The console of a guest that ran is not saved: this is what is left of the test. */
+        if (hv_s2r_test_record(&r.esr, &r.addr))
+            r.spsr = hv_s2r_test_rehearsed();
+        hv_windows_exit_record(&r);
+        hv_exit_step(reset ? PMU_WIN_RESET_CALL : PMU_WIN_OFF_CALL);
+    }
     hv_windows_request_exit(reset ? 2 : 1);
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2
@@ -3328,6 +3727,81 @@ void hv_windows_system_exit(bool reset)
     hv_fb_logstrip_refresh();
 #endif
     hv_exit_guest();
+}
+
+static void hv_standby_enter(void);
+static void hv_standby_leave(void);
+
+/* The epochs of the test of the standby steps (hv_s2r_test.h), which the guest takes no part in. */
+static void hv_windows_s2r_test_tick(void)
+{
+    switch (hv_s2r_test_poll(mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
+        case HV_S2R_TEST_OPEN:
+            hv_standby_enter();
+            break;
+        case HV_S2R_TEST_CLOSE:
+            hv_standby_leave();
+            hv_s2r_test_closed();
+            break;
+        case HV_S2R_TEST_NOTHING:
+            break;
+    }
+}
+
+/*
+ * The guest is ended as by a SYSTEM_RESET it did not ask for. If its CPUs cannot be collected, or
+ * an exit it did ask for is stuck, nothing re-arms the watchdog any more and that one resets the
+ * Mac.
+ */
+static void hv_windows_end_guest(u8 flags, const char *why)
+{
+    if (__atomic_exchange_n(&hv_windows_exit_once, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
+    wdt_arm_backstop(HV_TRIAL_WDT_S);
+    hv_s2r_soc_disarm();
+    pmu_win_note_flags(flags);
+    hv_exit_step(PMU_WIN_RESET_CALL);
+    printf("HV: %s, ending the Windows session\n", why);
+    hv_windows_request_exit(2);
+}
+
+/* From the host tick, under bhl. */
+static void hv_windows_trial_tick(struct exc_info *ctx)
+{
+    if (__atomic_load_n(&hv_windows_core_lost, __ATOMIC_ACQUIRE))
+        hv_windows_end_guest(0, "a core did not come back from a standby step");
+    if (hv_windows_trial_observing()) {
+        __atomic_store_n(&hv_trial_last_tick, mrs(CNTPCT_EL0), __ATOMIC_RELEASE);
+        struct hv_exit_record r = {
+            .kind = HV_EXIT_TICK,
+            .cpu = smp_id(),
+            .pc = ctx->elr,
+            .esr = (u64)(u16)__atomic_load_n(&hv_trial_adopted, __ATOMIC_RELAXED) << 16 |
+                   __atomic_load_n(&hv_trial_seen, __ATOMIC_RELAXED),
+            .addr = hv_trial_trap[smp_id()].elr,
+            .spsr = ctx->spsr};
+        struct hv_exit_slept slept;
+
+        if (hv_s2r_test_record(&r.esr, &r.addr)) {
+            r.kind = HV_EXIT_S2R_TICK;
+        } else if (hv_s2r_soc_slept(&slept)) {
+            slept.standby = __atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE);
+            slept.left = __atomic_load_n(&hv_standby_left_at, __ATOMIC_ACQUIRE) == slept.wakes;
+            hv_exit_slept_encode(&slept, &r.esr, &r.addr);
+        }
+        hv_windows_exit_record(&r);
+        hv_windows_s2r_test_tick();
+    }
+    switch (hv_trial_step(&hv_windows_trial, mrs(CNTPCT_EL0), mrs(CNTFRQ_EL0))) {
+        case HV_TRIAL_FEED:
+            wdt_arm_backstop(HV_TRIAL_WDT_S);
+            break;
+        case HV_TRIAL_DEADLINE:
+            hv_windows_end_guest(PMU_WIN_FLAG_DEADLINE, "trial: deadline reached");
+            break;
+        case HV_TRIAL_NOTHING:
+            break;
+    }
 }
 
 void hv_exit_cpu(int cpu)
@@ -3600,7 +4074,8 @@ void hv_arm_wfi_wake(void)
 {
     u64 wake = __atomic_load_n(&hv_wfi_wake_interval, __ATOMIC_RELAXED);
     int primary = hv_pinned_cpu == -1 ? hv_tick_owner() : hv_pinned_cpu;
-    if (hv_sleep_is_prepared() && smp_id() != primary) {
+    /* Not where the idle cores themselves are what a deeper sleep waits for (hv_s2r.h). */
+    if (hv_sleep_is_prepared() && !hv_s2r_standby_wanted() && smp_id() != primary) {
         u64 slow = mrs(CNTFRQ_EL0) / HV_STANDBY_SECONDARY_WFI_WAKE_RATE;
         if (slow > wake)
             wake = slow;
@@ -3638,15 +4113,13 @@ void hv_arm_wfi_wake(void)
 bool hv_standby_wake_supported(void)
 {
     return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
-           !hv_windows_nested_el2_enabled();
+           !hv_windows_nested_el2_enabled() && !hv_s2r_standby_disabled();
 }
 
 static void hv_standby_apply_enter_locked(u64 standby_interval)
 {
     u64 cur_tick = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
 
-    __atomic_store_n(&hv_standby_active, 1, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&hv_wfi_wake_interval, standby_interval, __ATOMIC_RELEASE);
     if (!hv_soc_caps_get()->slow_primary_tick && cur_tick < standby_interval) {
         hv_standby_saved_tick_interval = cur_tick;
@@ -3657,7 +4130,6 @@ static void hv_standby_apply_enter_locked(u64 standby_interval)
 
 static void hv_standby_apply_exit_locked(u64 active_interval)
 {
-    __atomic_store_n(&hv_standby_active, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&hv_wfi_wake_interval, active_interval, __ATOMIC_RELEASE);
     if (hv_standby_tick_lowered) {
         __atomic_store_n(&hv_tick_interval, hv_standby_saved_tick_interval, __ATOMIC_RELEASE);
@@ -3665,6 +4137,10 @@ static void hv_standby_apply_exit_locked(u64 active_interval)
     }
 }
 
+/*
+ * The slow pacing has two users: the guest's epoch (below) and a display-off sleep state
+ * (hv_sleep.c), which is no epoch: it neither shows in HV_STANDBY_CTL_QUERY nor lets the SoC sleep.
+ */
 void hv_standby_pacing_enter(u32 client)
 {
     u64 cntfrq = mrs(CNTFRQ_EL0);
@@ -3689,34 +4165,61 @@ void hv_standby_pacing_exit(u32 client)
     spin_unlock(&hv_standby_lock);
 }
 
+static void hv_standby_enter(void)
+{
+    if (__atomic_exchange_n(&hv_standby_active, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
+    __atomic_add_fetch(&hv_standby_entries, 1, __ATOMIC_RELAXED);
+    hv_standby_pacing_enter(HV_STANDBY_CLIENT_STBY);
+    printf("HV: standby epoch entered (guest WFI wake %u Hz)\n", HV_STANDBY_WFI_WAKE_RATE);
+}
+
+static void hv_standby_leave(void)
+{
+    if (__atomic_exchange_n(&hv_standby_active, 0, __ATOMIC_ACQ_REL) == 0)
+        return;
+    hv_standby_pacing_exit(HV_STANDBY_CLIENT_STBY);
+    printf("HV: standby epoch left\n");
+    hv_soc_sleep_epoch_end();
+    hv_s2r_epoch_end();
+    __atomic_store_n(&hv_standby_left_at, hv_s2r_soc_generation() & HV_S2R_SOC_GEN_COUNT,
+                     __ATOMIC_RELEASE);
+}
+
 /* HV_STANDBY_CTL_*: see hv.h.  Reached from hv_handle_aura_call() on the unlocked fast path. */
 u64 hv_standby_ctl(u64 op)
 {
-    u64 cntfrq = mrs(CNTFRQ_EL0);
-
     if (op == HV_STANDBY_CTL_QUERY)
         return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
                ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
+    if (op == HV_STANDBY_CTL_GET_CAPS)
+        return hv_s2r_caps_word(hv_windows_hib_fb != 0);
     if (op == HV_STANDBY_CTL_ENTER) {
-        if (!hv_standby_wake_supported())
+        if (!hv_standby_wake_supported() || hv_s2r_standby_disabled() || hv_s2r_test_armed())
             return 0;
-        spin_lock(&hv_standby_lock);
-        u32 prev = hv_standby_clients;
-        hv_standby_clients |= HV_STANDBY_CLIENT_STBY;
-        if (!prev)
-            hv_standby_apply_enter_locked(cntfrq / HV_STANDBY_WFI_WAKE_RATE);
-        spin_unlock(&hv_standby_lock);
+        hv_standby_enter();
         return 1;
     }
+    if (op == HV_STANDBY_CTL_SOC_ALLOW)
+        return __atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) ? hv_s2r_soc_allow(1) : 0;
+    if (op == HV_STANDBY_CTL_SOC_REVOKE)
+        return hv_s2r_soc_allow(0);
+    if (op == HV_STANDBY_CTL_SOC_GENERATION)
+        return hv_s2r_soc_generation();
+    if (op == HV_STANDBY_CTL_SOC_DETAIL)
+        return hv_s2r_soc_detail();
+    if (op == HV_STANDBY_CTL_SOC_WAKE_RECORD)
+        return hv_s2r_soc_wake_record();
     if (op == HV_STANDBY_CTL_EXIT) {
+        /* First: no sleep of the SoC once the guest started to wake its devices. */
+        hv_s2r_soc_allow(0);
+        /* And the MTP's AP on, if the guest idled it and never took it back (hv_s2r_mtp.h, 3). */
+        hv_windows_mtp_ap_power(HV_S2R_MTP_WANT_ON);
         /* Never refused, so the full rate always comes back. */
-        spin_lock(&hv_standby_lock);
-        u32 prev = hv_standby_clients;
-        hv_standby_clients &= ~HV_STANDBY_CLIENT_STBY;
-        if (prev && !hv_standby_clients)
-            hv_standby_apply_exit_locked(cntfrq / HV_WFI_WAKE_RATE);
-        spin_unlock(&hv_standby_lock);
-        return 1;
+        if (!hv_s2r_test_armed())
+            hv_standby_leave();
+        /* 1, or with winsleep=2 and up the last finished epoch (hv_s2r.h, failure mode 8). */
+        return hv_s2r_exit_word();
     }
     return 0;
 }
@@ -3937,6 +4440,7 @@ void hv_tick(struct exc_info *ctx)
      * apart next time.  A no-op on other chips.
      */
     hv_wdt_pet();
+    hv_windows_trial_tick(ctx);
     if (smp_id() != hv_tick_cpu_last) {
         /* SError A/B: the arm is in the log, with the time of each handover. */
         printf("HV: host tick now on CPU %d (requested %d, boot CPU %d)\n", smp_id(),
@@ -3944,7 +4448,7 @@ void hv_tick(struct exc_info *ctx)
         hv_tick_cpu_last = smp_id();
     }
     hv_windows_serial_flush();
-    hv_fatal_stage(HV_FATAL_STAGE_FB);
+    hv_tick_stage(HV_FATAL_STAGE_FB);
     /* G6-S: the vblank clock (5 kHz: edges land within 200 us) and a floor band of a flip. */
     hv_scanout_tick();
     /*
@@ -3956,10 +4460,16 @@ void hv_tick(struct exc_info *ctx)
         hv_fb_convert_tick();
     else
         hv_fb_convert_slice(HV_FB_SLICE_TICK);
-    hv_fatal_stage(HV_FATAL_STAGE_REPORT);
+    hv_tick_stage(HV_FATAL_STAGE_REPORT);
     /* Same budget rationale as the slice above: bounded work on an exit that
      * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */
-    hv_fb_report();
+    /* In a standby epoch once in ten ticks: the lines keep the lock, and the log is a ring. */
+    static u32 standby_ticks;
+    bool report =
+        !__atomic_load_n(&hv_standby_active, __ATOMIC_RELAXED) || ++standby_ticks % 10 == 0;
+
+    if (report)
+        hv_fb_report();
     /* G5b: once a minute of guest run, on the tick owner only (this function). */
     hv_status_tick();
 #ifdef ENABLE_GUEST_PC_SAMPLER
@@ -3970,7 +4480,7 @@ void hv_tick(struct exc_info *ctx)
      * has wedged itself, so it is where an absent-system-register hang has to
      * be unwedged.  Costs one guest-PC read per tick when nothing is stuck.
      */
-    hv_fatal_stage(HV_FATAL_STAGE_TRACK);
+    hv_tick_stage(HV_FATAL_STAGE_TRACK);
     hv_track_t8142_undef_vector(ctx);
     /*
      * A redirect can be invalidated without VBAR_EL1 ever changing -- a guest
@@ -3979,26 +4489,28 @@ void hv_tick(struct exc_info *ctx)
      * VBAR alone cannot see that.  Re-assert the redirects here, where the cost
      * is per tick rather than per trap.
      */
-    hv_fatal_stage(HV_FATAL_STAGE_VERIFY);
+    hv_tick_stage(HV_FATAL_STAGE_VERIFY);
     hv_verify_t8142_undef_vectors();
-    hv_fatal_stage(HV_FATAL_STAGE_MODULES);
+    hv_tick_stage(HV_FATAL_STAGE_MODULES);
     hv_scan_t8142_guest_modules();
-    hv_fatal_stage(HV_FATAL_STAGE_PROCESS);
+    hv_tick_stage(HV_FATAL_STAGE_PROCESS);
     hv_report_t8142_process(ctx);
-    hv_report_t8142_gic_activity();
-    hv_report_t8142_el2_acct();
+    if (report) {
+        hv_report_t8142_gic_activity();
+        hv_report_t8142_el2_acct();
+    }
     hv_nv2_report();
     /* Bounded, non-allocating mailbox fallback for a guest that never idles.
      * The primary servicer runs in the unlocked WFI path. */
-    hv_fatal_stage(HV_FATAL_STAGE_MTP);
+    hv_tick_stage(HV_FATAL_STAGE_MTP);
     hv_windows_mtp_poll();
     hv_windows_mtp_report();
-    hv_fatal_stage(HV_FATAL_STAGE_BUGCHECK);
+    hv_tick_stage(HV_FATAL_STAGE_BUGCHECK);
     hv_check_t8142_bugcheck();
     hv_dump_t8142_bugcheck_stack(ctx);
-    hv_fatal_stage(HV_FATAL_STAGE_RECOVER);
+    hv_tick_stage(HV_FATAL_STAGE_RECOVER);
     hv_recover_t8142_sysreg_undef(ctx);
-    hv_fatal_stage(HV_FATAL_STAGE_IO);
+    hv_tick_stage(HV_FATAL_STAGE_IO);
     hv_tick_host_io(ctx);
     /*
      * I0: the host feed, right after the vUART poll has taken the CDC events: at most
@@ -4008,7 +4520,7 @@ void hv_tick(struct exc_info *ctx)
     hv_input_poll();
     hv_power_poll();
     hv_pmp_j804_poll();
-    hv_fatal_stage(HV_FATAL_STAGE_DONE);
+    hv_tick_stage(HV_FATAL_STAGE_DONE);
     if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());
 }

@@ -993,10 +993,11 @@ def test_hv_sleep_abi_and_wiring():
 def test_standby_ctl_is_locked_silent_and_paces_tick_interval():
     hv = no_comments((WIN / "hv.c").read_text())
     assert "DECLARE_SPINLOCK(hv_standby_lock)" in hv
-    fn = body(hv, "u64 hv_standby_ctl(u64 op)")
-    assert "spin_lock(&hv_standby_lock)" in fn
-    assert "spin_unlock(&hv_standby_lock)" in fn
-    assert "printf(" not in fn
+    for pacing in ("enter", "exit"):
+        fn = body(hv, f"void hv_standby_pacing_{pacing}(u32 client)")
+        assert "spin_lock(&hv_standby_lock)" in fn
+        assert "spin_unlock(&hv_standby_lock)" in fn
+        assert "printf(" not in fn
     # Must lower hv_tick_interval on non-slow_primary_tick chips and restore on exit,
     # without speeding up slow_primary_tick chips.
     assert "hv_tick_interval" in hv[hv.index("hv_standby_lock"):hv.index("void hv_arm_tick")]
@@ -1116,9 +1117,9 @@ def test_universal_chosen_and_nvstore_invariance():
     assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in t8142_blk
     assert "HV_WINDOWS_S0IX_PROPERTY" not in t8142_blk
     assert "HV_WINDOWS_HIBER_WRITE_PROPERTY" not in t8142_blk
-    assert fn.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY") < fn.index("if (hv_windows_s0ix_requested)")
-    assert fn.index("if (hv_windows_s0ix_requested)") < fn.index("HV_WINDOWS_S0IX_PROPERTY")
-    assert fn.index("if (hv_windows_hib_requested)") < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
+    assert fn.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY") < fn.index("if (hv_s2r_standby_wanted())")
+    assert fn.index("if (hv_s2r_standby_wanted())") < fn.index("HV_WINDOWS_S0IX_PROPERTY")
+    assert fn.index("if (hv_windows_hib_fb) {") < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
 
     # hv_guest_nvme_reset_close covers all non-T8152 winhib=1 boots
     gate = body(hv, "bool hv_guest_nvme_reset_close(void)")

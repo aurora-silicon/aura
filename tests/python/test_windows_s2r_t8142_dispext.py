@@ -497,3 +497,22 @@ def test_ports_lowered_and_back(output):
         "/arm-io/dcpext0 0 506e00000 44 4",
         "/arm-io/dcpext1 0 3aae00000 44 4",
     ]
+
+
+def test_commit_order_and_refusal():
+    c = (WIN / "hv_s2r_soc.c").read_text()
+    down = c[c.index("static u64 s2r_soc_down(void *arg)"):c.index("static void s2r_soc_early")]
+    up = c[c.index("static void s2r_soc_up(void *arg)"):c.index("static bool soc_backs_off")]
+    # 24: after the PMP's last check, before the SEP is told, and a refusal undoes it all
+    assert down.index("soc_pmp_check(s, false)") < down.index("hv_s2r_t8142_dispext_down(")
+    assert down.index("hv_s2r_t8142_dispext_down(") < down.index("hv_sep_soc_stop(")
+    refuse = down[down.index("hv_s2r_t8142_dispext_down("):down.index("hv_sep_soc_stop(")]
+    for need in ("hv_s2r_t8142_dispext_back(", "hv_s2r_aic_restore(", "hv_s2r_t8142_finish(",
+                 "HV_S2R_SOC_DISPEXT", "return 0;"):
+        assert need in refuse, need
+    sep = down[down.index("hv_sep_soc_stop("):down.index("soc_pmp_stop(s)")]
+    assert sep.index("hv_s2r_t8142_dispext_back(") < sep.index("hv_s2r_aic_restore(")
+    # back before finish(), so before the PMP's and the extra words', and counted as a domain
+    assert up.index("hv_s2r_t8142_dispext_back(") < up.index("hv_s2r_t8142_finish(")
+    assert "s->x.late" in up[up.index("a.ps_late"):]
+    assert "v == HV_S2R_SOC_DISPEXT" in c[c.index("static bool soc_backs_off"):]
