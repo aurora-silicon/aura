@@ -2313,7 +2313,8 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 						       no_block, no_block_cnt);
 	u64 mon_hib_ttbr1_size = regs_only ? 0ULL :
 				 ((u64)GL2_PT_HIB_TTBR1_PAGES << GL2_PT_PAGE_SHIFT);
-	u64 total_size = ft_size + mon_ttbr0_size + mon_hib_ttbr1_size;
+	u64 sep_sks_mon_size = regs_only ? 0ULL : (2ULL * GL2_PT_PAGE_SIZE);
+	u64 total_size = ft_size + mon_ttbr0_size + mon_hib_ttbr1_size + sep_sks_mon_size;
 
 	if ((!regs_only && !ft_size) || !mon_ttbr0_size || total_size < ft_size) {
 		printf("GL2-PTMon: bad RAM geometry 0x%lx +0x%lx\n", dram_base, dram_size);
@@ -2344,11 +2345,13 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	u64 ft_pa = regs_only ? 0ULL : aux_pa;
 	u64 mon_ttbr0_pa = aux_pa + ft_size;
 	u64 mon_hib_ttbr1_pa = regs_only ? 0ULL : (mon_ttbr0_pa + mon_ttbr0_size);
+	u64 sep_sks_mon_pa = regs_only ? 0ULL : (mon_hib_ttbr1_pa + mon_hib_ttbr1_size);
 
 	if (!regs_only) {
-		/* Zero frame table and hibernation scratch TTBR1 pages */
+		/* Zero frame table, hibernation scratch TTBR1, and SKS inspection pages */
 		memset(region, 0, ft_size);
-		memset(region + ft_size + mon_ttbr0_size, 0, mon_hib_ttbr1_size);
+		memset(region + ft_size + mon_ttbr0_size, 0,
+		       mon_hib_ttbr1_size + sep_sks_mon_size);
 	}
 
 	int rc = gl2_pt_build_mon_ttbr0_ex(region + ft_size, mon_ttbr0_pa, mon_ttbr0_size,
@@ -2473,6 +2476,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 			pt->dma.sep_dart_pa = sep_info->sep_dart_pa;
 			pt->dma.sep_sks_stage_pa = sep_info->sks_stage_pa;
 			pt->dma.sep_sks_hw_in_pa = sep_info->sks_hw_in_pa;
+			pt->dma.sep_sks_mon_pa = sep_sks_mon_pa;
 			pt->dma.sep_sks_in_iova = sep_info->sks_in_dart_iova;
 		}
 #endif

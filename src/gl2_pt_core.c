@@ -21,6 +21,12 @@
 
 #include "gl2_pt_core.h"
 
+#ifdef GL2_PTMON_BLOB
+#define GL2_PT_NOINLINE static __attribute__((noinline))
+#else
+#define GL2_PT_NOINLINE static inline
+#endif
+
 #ifndef GL2_PT_LOADER
 #include "gl2_pt_dma.h"
 
@@ -44,12 +50,6 @@ static inline void gl2_pt_cpu_relax(void)
  * start and deep-sleep wake paths polling STATE in DRAM observe updates before
  * enabling the MMU.
  */
-#ifdef GL2_PTMON_BLOB
-#define GL2_PT_NOINLINE static __attribute__((noinline))
-#else
-#define GL2_PT_NOINLINE static inline
-#endif
-
 GL2_PT_NOINLINE void gl2_pt_clean_poc(const void *addr, size_t len)
 {
 #ifdef GL2_PT_HOST
@@ -350,9 +350,10 @@ static inline void gl2_pt_write_pan(struct gl2_pt_state *pt, uint64_t pan)
 #endif
 }
 
-static inline void gl2_pt_temp_reg_save(struct gl2_pt_cpu_state *cpu,
-					uint32_t bit, uint64_t *slot,
-					uint64_t val)
+static inline void
+gl2_pt_temp_reg_save(struct gl2_pt_cpu_state *cpu,
+		     uint32_t bit, uint64_t *slot,
+		     uint64_t val)
 {
 	__atomic_store_n(slot, val, __ATOMIC_RELAXED);
 	__atomic_signal_fence(__ATOMIC_RELEASE);
@@ -362,8 +363,9 @@ static inline void gl2_pt_temp_reg_save(struct gl2_pt_cpu_state *cpu,
 	__atomic_signal_fence(__ATOMIC_RELEASE);
 }
 
-static inline void gl2_pt_temp_reg_clear(struct gl2_pt_cpu_state *cpu,
-					 uint32_t bit)
+static inline void
+gl2_pt_temp_reg_clear(struct gl2_pt_cpu_state *cpu,
+		      uint32_t bit)
 {
 	__atomic_signal_fence(__ATOMIC_ACQ_REL);
 	uint32_t mask = __atomic_load_n(&cpu->temp_reg_restore_mask, __ATOMIC_RELAXED);
@@ -707,7 +709,26 @@ static inline uint64_t *gl2_pt_frames(const struct gl2_pt_state *pt)
 	return (uint64_t *)pt->frame_table_va;
 }
 
-static inline bool gl2_pt_boot_ready(const struct gl2_pt_state *pt)
+#ifdef GL2_PTMON_UNITY
+static GL2_VCAVE(14) int ftpm_is_all_zero(const uint8_t *p, size_t n);
+static inline __attribute__((unused)) bool
+gl2_pt_words_all_zero(const uint64_t *words, uint32_t nwords)
+{
+	return ftpm_is_all_zero((const uint8_t *)words, (size_t)nwords * 8U) != 0;
+}
+#else
+static inline __attribute__((unused)) bool
+gl2_pt_words_all_zero(const uint64_t *words, uint32_t nwords)
+{
+	for (uint32_t i = 0; i < nwords; i++) {
+		if (words[i] != 0ULL)
+			return false;
+	}
+	return true;
+}
+#endif
+
+GL2_PT_NOINLINE bool gl2_pt_boot_ready(const struct gl2_pt_state *pt)
 {
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
 		return false;
@@ -735,8 +756,8 @@ static inline bool gl2_pt_boot_ready(const struct gl2_pt_state *pt)
 	return pt->boot.frame_table_size >= gl2_pt_frame_table_bytes(pt->boot.ram_size);
 }
 
-static inline bool gl2_pt_range_in_ram(const struct gl2_pt_state *pt,
-				       uint64_t pa, uint64_t size)
+GL2_PT_NOINLINE bool gl2_pt_range_in_ram(const struct gl2_pt_state *pt,
+					 uint64_t pa, uint64_t size)
 {
 	if (size == 0 || pa < pt->boot.ram_base)
 		return false;
@@ -745,8 +766,8 @@ static inline bool gl2_pt_range_in_ram(const struct gl2_pt_state *pt,
 	return off <= pt->boot.ram_size && size <= (pt->boot.ram_size - off);
 }
 
-static inline bool gl2_pt_ranges_overlap(uint64_t a_start, uint64_t a_size,
-					 uint64_t b_start, uint64_t b_size)
+GL2_PT_NOINLINE bool gl2_pt_ranges_overlap(uint64_t a_start, uint64_t a_size,
+					   uint64_t b_start, uint64_t b_size)
 {
 	if (a_size == 0 || b_size == 0)
 		return false;
@@ -882,7 +903,12 @@ static inline struct gl2_pt_cpu_state *gl2_pt_cpu(struct gl2_pt_state *pt,
 	return &pt->cpus[cpu_id];
 }
 
-static inline void gl2_pt_adopt_lock_acquire(struct gl2_pt_state *pt, uint32_t cpu_id)
+#ifdef GL2_PTMON_BLOB
+static __attribute__((noinline)) void
+#else
+static inline void
+#endif
+gl2_pt_adopt_lock_acquire(struct gl2_pt_state *pt, uint32_t cpu_id)
 {
 	uint32_t token = cpu_id + 1U;
 
@@ -896,7 +922,12 @@ static inline void gl2_pt_adopt_lock_acquire(struct gl2_pt_state *pt, uint32_t c
 	}
 }
 
-static inline void gl2_pt_adopt_lock_release(struct gl2_pt_state *pt)
+#ifdef GL2_PTMON_BLOB
+static GL2_VCAVE(3) void
+#else
+static inline void
+#endif
+gl2_pt_adopt_lock_release(struct gl2_pt_state *pt)
 {
 	__atomic_store_n(&pt->adopt_lock, 0U, __ATOMIC_RELEASE);
 }
@@ -966,7 +997,12 @@ static inline __attribute__((always_inline)) uint64_t gl2_pt_lock_type_frame(str
 	}
 }
 
-static inline void gl2_pt_unlock_type_frame(struct gl2_pt_state *pt, uint64_t pfn)
+#ifdef GL2_PTMON_BLOB
+static __attribute__((noinline)) void
+#else
+static inline void
+#endif
+gl2_pt_unlock_type_frame(struct gl2_pt_state *pt, uint64_t pfn)
 {
 	uint64_t *frames = gl2_pt_frames(pt);
 
@@ -1174,8 +1210,8 @@ GL2_UNITY_HELPER void gl2_pt_record_adopt_precond_fail(struct gl2_pt_state *pt, 
 				 GL2_PT_ADOPT_REASON_PRECOND, GL2_PT_ADOPT_LEVEL_NA);
 }
 
-GL2_UNITY_HELPER void gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt,
-			    struct gl2_pt_diag_view *diag)
+GL2_UNITY_HELPER __attribute__((noinline)) void
+gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt, struct gl2_pt_diag_view *diag)
 {
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC ||
 	    !diag || diag->magic != GL2_PT_DIAG_MAGIC)
@@ -1183,6 +1219,11 @@ GL2_UNITY_HELPER void gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt,
 
 	uint64_t seq = __atomic_load_n(&pt->adopt_fail.seq, __ATOMIC_ACQUIRE);
 
+#ifdef GL2_PTMON_UNITY
+	memcpy(&diag->adopt_fail.err, &pt->adopt_fail.err,
+	       sizeof(diag->adopt_fail) - offsetof(struct gl2_pt_adopt_diag, err));
+	diag->adopt_fail.reserved = 0ULL;
+#else
 	__atomic_store_n(&diag->adopt_fail.err,
 			 __atomic_load_n(&pt->adopt_fail.err, __ATOMIC_RELAXED),
 			 __ATOMIC_RELAXED);
@@ -1208,6 +1249,7 @@ GL2_UNITY_HELPER void gl2_pt_diag_sync_adopt(const struct gl2_pt_state *pt,
 			 __atomic_load_n(&pt->adopt_fail.level, __ATOMIC_RELAXED),
 			 __ATOMIC_RELAXED);
 	__atomic_store_n(&diag->adopt_fail.reserved, 0ULL, __ATOMIC_RELAXED);
+#endif
 	__atomic_store_n(&diag->adopt_fail.seq, seq, __ATOMIC_RELEASE);
 	gl2_pt_diag_sync_uat_scan(pt, diag);
 }
@@ -2495,28 +2537,43 @@ GL2_UNITY_HELPER void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t
 	}
 }
 
+GL2_PT_NOINLINE int gl2_pt_resolve_diag_cpu(const struct gl2_pt_state *pt,
+					    struct gl2_pt_diag_view *diag,
+					    uint32_t cpu_id, uint64_t target_cpu,
+					    uint64_t flags, uint64_t allowed_flags,
+					    uint64_t *val_out,
+					    struct gl2_pt_cpu_diag **out)
+{
+	if (val_out)
+		*val_out = 0;
+	if (!pt || pt->magic != GL2_PT_STATE_MAGIC ||
+	    !diag || diag->magic != GL2_PT_DIAG_MAGIC)
+		return GL2_PT_ERR_IO;
+	if ((flags & ~allowed_flags) != 0)
+		return GL2_PT_ERR_INVAL;
+
+	uint32_t target = (target_cpu == GL2_PT_CPU_SELF) ? cpu_id : (uint32_t)target_cpu;
+
+	if ((target_cpu != GL2_PT_CPU_SELF && target_cpu >= GL2_PT_MAX_CPUS) ||
+	    target >= GL2_PT_MAX_CPUS)
+		return GL2_PT_ERR_INVAL;
+
+	*out = &diag->cpus[target];
+	return GL2_PT_OK;
+}
+
 GL2_UNITY_HELPER int64_t gl2_pt_get_stats(const struct gl2_pt_state *pt,
 			 struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			 uint64_t target_cpu, uint64_t op_sel, uint64_t flags,
 			 uint64_t *val_out)
 {
-	if (val_out)
-		*val_out = 0;
-	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
-		return GL2_PT_ERR_IO;
-	if (!diag || diag->magic != GL2_PT_DIAG_MAGIC)
-		return GL2_PT_ERR_IO;
-	if ((flags & ~GL2_PT_STAT_F_RESET) != 0)
-		return GL2_PT_ERR_INVAL;
+	struct gl2_pt_cpu_diag *c;
+	int rc = gl2_pt_resolve_diag_cpu(pt, diag, cpu_id, target_cpu, flags,
+					 GL2_PT_STAT_F_RESET, val_out, &c);
 
-	uint32_t target = (target_cpu == GL2_PT_CPU_SELF) ? cpu_id : (uint32_t)target_cpu;
+	if (rc != GL2_PT_OK)
+		return rc;
 
-	if (target_cpu != GL2_PT_CPU_SELF && target_cpu >= GL2_PT_MAX_CPUS)
-		return GL2_PT_ERR_INVAL;
-	if (target >= GL2_PT_MAX_CPUS)
-		return GL2_PT_ERR_INVAL;
-
-	struct gl2_pt_cpu_diag *c = &diag->cpus[target];
 	uint64_t val = 0;
 
 	if (op_sel == GL2_PT_STAT_TOTAL_CALLS) {
@@ -2532,8 +2589,12 @@ GL2_UNITY_HELPER int64_t gl2_pt_get_stats(const struct gl2_pt_state *pt,
 	}
 
 	if (flags & GL2_PT_STAT_F_RESET) {
+#ifdef GL2_PTMON_UNITY
+		memset(c->op_counts, 0, sizeof(c->op_counts));
+#else
 		for (uint32_t i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++)
 			__atomic_store_n(&c->op_counts[i], 0ULL, __ATOMIC_RELAXED);
+#endif
 		__atomic_store_n(&c->total_calls, 0ULL, __ATOMIC_RELEASE);
 	}
 
@@ -2547,23 +2608,13 @@ GL2_UNITY_HELPER int64_t gl2_pt_get_last_err(const struct gl2_pt_state *pt,
 			    uint64_t target_cpu, uint64_t field, uint64_t flags,
 			    uint64_t *val_out)
 {
-	if (val_out)
-		*val_out = 0;
-	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
-		return GL2_PT_ERR_IO;
-	if (!diag || diag->magic != GL2_PT_DIAG_MAGIC)
-		return GL2_PT_ERR_IO;
-	if ((flags & ~GL2_PT_ERR_F_CLEAR) != 0)
-		return GL2_PT_ERR_INVAL;
+	struct gl2_pt_cpu_diag *c;
+	int rc = gl2_pt_resolve_diag_cpu(pt, diag, cpu_id, target_cpu, flags,
+					 GL2_PT_ERR_F_CLEAR, val_out, &c);
 
-	uint32_t target = (target_cpu == GL2_PT_CPU_SELF) ? cpu_id : (uint32_t)target_cpu;
+	if (rc != GL2_PT_OK)
+		return rc;
 
-	if (target_cpu != GL2_PT_CPU_SELF && target_cpu >= GL2_PT_MAX_CPUS)
-		return GL2_PT_ERR_INVAL;
-	if (target >= GL2_PT_MAX_CPUS)
-		return GL2_PT_ERR_INVAL;
-
-	struct gl2_pt_cpu_diag *c = &diag->cpus[target];
 	uint64_t seq = __atomic_load_n(&c->last_err_seq, __ATOMIC_ACQUIRE);
 	int64_t err = __atomic_load_n(&c->last_err, __ATOMIC_RELAXED);
 	uint64_t op = __atomic_load_n(&c->last_err_op, __ATOMIC_RELAXED);
@@ -2852,12 +2903,22 @@ GL2_UNITY_HELPER bool gl2_pt_hib_va_is_kernel_exec(const struct gl2_pt_state *pt
 	       gl2_pt_verify_kernel_exec_va(pt, va) == GL2_PT_OK;
 }
 
-GL2_UNITY_HELPER void gl2_pt_hib_adopt_lock(struct gl2_pt_state *pt, uint32_t cpu_id)
+#ifdef GL2_PTMON_UNITY
+static inline __attribute__((always_inline)) void
+#else
+GL2_UNITY_HELPER void
+#endif
+gl2_pt_hib_adopt_lock(struct gl2_pt_state *pt, uint32_t cpu_id)
 {
 	gl2_pt_adopt_lock_acquire(pt, cpu_id);
 }
 
-GL2_UNITY_HELPER void gl2_pt_hib_adopt_unlock(struct gl2_pt_state *pt)
+#ifdef GL2_PTMON_UNITY
+static inline __attribute__((always_inline)) void
+#else
+GL2_UNITY_HELPER void
+#endif
+gl2_pt_hib_adopt_unlock(struct gl2_pt_state *pt)
 {
 	gl2_pt_adopt_lock_release(pt);
 }
@@ -3468,6 +3529,29 @@ gl2_pt_adopt_stage1_tree(struct gl2_pt_state *pt, struct gl2_pt_cpu_state *cpu,
 	return GL2_PT_OK;
 }
 
+GL2_PT_NOINLINE int64_t gl2_pt_fail_adopt_precond(struct gl2_pt_state *pt,
+						  int64_t err, uint64_t root_pa)
+{
+	gl2_pt_record_adopt_precond_fail(pt, err, root_pa);
+	return err;
+}
+
+GL2_PT_NOINLINE void gl2_pt_adopt_abort_rollback(struct gl2_pt_state *pt,
+						 struct gl2_pt_cpu_state *cpu,
+						 uint64_t root_pa, uint32_t root_level,
+						 bool do_leaves)
+{
+	__atomic_store_n(&cpu->adopt_in_progress, 0U, __ATOMIC_RELEASE);
+	if (do_leaves) {
+		pt->frozen_path_count = 0;
+		gl2_pt_adopt_rollback_leaves(pt, root_pa, root_level, cpu->adopt_leaves_done);
+	}
+	gl2_pt_adopt_finish_tables(pt, root_pa, root_level, cpu->adopt_typed_count, true);
+	cpu->adopt_typed_count = 0;
+	cpu->adopt_leaves_done = 0;
+	__atomic_fetch_add(&pt->park_abort, 1U, __ATOMIC_RELEASE);
+}
+
 GL2_UNITY_LOCAL int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint32_t cpu_id,
 				  uint64_t root_pa, uint64_t flags,
 				  uint64_t monitor_va_base)
@@ -3478,27 +3562,17 @@ GL2_UNITY_LOCAL int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint3
 
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC)
 		return GL2_PT_ERR_IO;
-	if (gl2_pt_is_regs_mode(pt)) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_OPNOTSUPP, root_pa);
-		return GL2_PT_ERR_OPNOTSUPP;
-	}
-	if (!gl2_pt_boot_ready(pt)) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_NOSYS, root_pa);
-		return GL2_PT_ERR_NOSYS;
-	}
-	if (!__atomic_load_n(&pt->layout_set, __ATOMIC_ACQUIRE)) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_IO, root_pa);
-		return GL2_PT_ERR_IO;
-	}
-	if (!cpu || (flags & ~known_flags) != 0) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_INVAL, root_pa);
-		return GL2_PT_ERR_INVAL;
-	}
+	if (gl2_pt_is_regs_mode(pt))
+		return gl2_pt_fail_adopt_precond(pt, GL2_PT_ERR_OPNOTSUPP, root_pa);
+	if (!gl2_pt_boot_ready(pt))
+		return gl2_pt_fail_adopt_precond(pt, GL2_PT_ERR_NOSYS, root_pa);
+	if (!__atomic_load_n(&pt->layout_set, __ATOMIC_ACQUIRE))
+		return gl2_pt_fail_adopt_precond(pt, GL2_PT_ERR_IO, root_pa);
+	if (!cpu || (flags & ~known_flags) != 0)
+		return gl2_pt_fail_adopt_precond(pt, GL2_PT_ERR_INVAL, root_pa);
 	/* Post-activation ADOPT is forbidden: new trees are built via RETYPE from zeroed pages */
-	if (__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) != 0) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_BUSY, root_pa);
-		return GL2_PT_ERR_BUSY;
-	}
+	if (__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) != 0)
+		return gl2_pt_fail_adopt_precond(pt, GL2_PT_ERR_BUSY, root_pa);
 
 	uint32_t root_level = (uint32_t)(flags & GL2_PT_ADOPT_LEVEL_MASK);
 
@@ -3516,21 +3590,14 @@ GL2_UNITY_LOCAL int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint3
 
 	gl2_pt_adopt_lock_acquire(pt, cpu_id);
 
-	if (__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) != 0) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_BUSY, root_pa);
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_BUSY;
-	}
-
-	/* Require every other registered online CPU to be parked in GL2_PT_OP_PARK */
 	uint32_t other_cpus = __atomic_load_n(&pt->setup_cpu_mask, __ATOMIC_ACQUIRE) &
 			      ~(1U << cpu_id);
 	uint32_t parked = __atomic_load_n(&pt->parked_cpu_mask, __ATOMIC_ACQUIRE);
 
-	if ((parked & other_cpus) != other_cpus) {
-		gl2_pt_record_adopt_precond_fail(pt, GL2_PT_ERR_BUSY, root_pa);
+	if (__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) != 0 ||
+	    (parked & other_cpus) != other_cpus) {
 		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_BUSY;
+		return gl2_pt_fail_adopt_precond(pt, GL2_PT_ERR_BUSY, root_pa);
 	}
 
 	uint32_t fail_stage = 0U;
@@ -3582,17 +3649,13 @@ GL2_UNITY_LOCAL int64_t gl2_pt_activate_and_adopt(struct gl2_pt_state *pt, uint3
 	return GL2_PT_OK;
 
 fail_pass2:
-	__atomic_store_n(&cpu->adopt_in_progress, 0U, __ATOMIC_RELEASE);
-	pt->frozen_path_count = 0;
-	gl2_pt_adopt_rollback_leaves(pt, root_pa, root_level, cpu->adopt_leaves_done);
+	gl2_pt_adopt_abort_rollback(pt, cpu, root_pa, root_level, true);
+	goto fail_done;
 fail_pass1:
-	__atomic_store_n(&cpu->adopt_in_progress, 0U, __ATOMIC_RELEASE);
-	gl2_pt_adopt_finish_tables(pt, root_pa, root_level, cpu->adopt_typed_count, true);
+	gl2_pt_adopt_abort_rollback(pt, cpu, root_pa, root_level, false);
+fail_done:
 	cpu->adopt_root_pa = 0;
 	cpu->adopt_root_level = 0;
-	cpu->adopt_typed_count = 0;
-	cpu->adopt_leaves_done = 0;
-	__atomic_fetch_add(&pt->park_abort, 1U, __ATOMIC_RELEASE);
 	gl2_pt_adopt_lock_release(pt);
 	return rc;
 }
@@ -3663,12 +3726,10 @@ static __attribute__((noinline)) int gl2_pt_retype_to_user_4k(struct gl2_pt_stat
 		/* Entire 16 KiB frame must be zero-filled when entering USER_4K_PT */
 		const uint64_t *words = (const uint64_t *)gl2_pt_pa_to_va(pt, frame_pa);
 
-		for (uint32_t i = 0; i < GL2_PT_ENTRIES_PER_PAGE; i++) {
-			if (words[i] != 0ULL) {
-				__atomic_fetch_and(&frames[pfn], ~lock_bits, __ATOMIC_RELEASE);
-				cpu->held_lock_count = 0;
-				return GL2_PT_ERR_INVAL;
-			}
+		if (!gl2_pt_words_all_zero(words, GL2_PT_ENTRIES_PER_PAGE)) {
+			__atomic_fetch_and(&frames[pfn], ~lock_bits, __ATOMIC_RELEASE);
+			cpu->held_lock_count = 0;
+			return GL2_PT_ERR_INVAL;
 		}
 
 		uint64_t next = ((uint64_t)GL2_PT_FRAME_USER_4K_PT) << GL2_FR_TYPE_SHIFT;
@@ -3688,12 +3749,10 @@ static __attribute__((noinline)) int gl2_pt_retype_to_user_4k(struct gl2_pt_stat
 
 	const uint64_t *sub_words = (const uint64_t *)gl2_pt_pa_to_va(pt, sub_pa);
 
-	for (uint32_t i = 0; i < GL2_PT_4K_ENTRIES; i++) {
-		if (sub_words[i] != 0ULL) {
-			__atomic_fetch_and(&frames[pfn], ~lock_bits, __ATOMIC_RELEASE);
-			cpu->held_lock_count = 0;
-			return GL2_PT_ERR_INVAL;
-		}
+	if (!gl2_pt_words_all_zero(sub_words, GL2_PT_4K_ENTRIES)) {
+		__atomic_fetch_and(&frames[pfn], ~lock_bits, __ATOMIC_RELEASE);
+		cpu->held_lock_count = 0;
+		return GL2_PT_ERR_INVAL;
 	}
 
 	uint64_t next = gl2_fr_4k_set_sub(cur, sub_idx, (uint32_t)pt_level, is_root);
@@ -3747,14 +3806,12 @@ static __attribute__((noinline)) int gl2_pt_retype_to_user_64k(struct gl2_pt_sta
 
 	const uint64_t *words = (const uint64_t *)gl2_pt_pa_to_va(pt, table_pa);
 
-	for (uint32_t i = 0; i < GL2_PT_64K_ENTRIES; i++) {
-		if (words[i] != 0ULL) {
-			while (cpu->held_lock_count > 0) {
-				cpu->held_lock_count--;
-				gl2_pt_unlock_type_frame(pt, cpu->held_pfns[cpu->held_lock_count]);
-			}
-			return GL2_PT_ERR_INVAL;
+	if (!gl2_pt_words_all_zero(words, GL2_PT_64K_ENTRIES)) {
+		while (cpu->held_lock_count > 0) {
+			cpu->held_lock_count--;
+			gl2_pt_unlock_type_frame(pt, cpu->held_pfns[cpu->held_lock_count]);
 		}
+		return GL2_PT_ERR_INVAL;
 	}
 
 	/* Write tail records first, then head record releasing TYPE_LOCK */
@@ -3782,6 +3839,8 @@ static int64_t gl2_pt_retype_inner(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_IO;
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
+	if (gl2_pt_cpu_is_parked_sleep(cpu))
+		return GL2_PT_ERR_PERM;
 
 	if (new_type == GL2_PT_FRAME_DART_PT)
 		return gl2_pt_dma_retype_to_dart_pt(pt, cpu_id, page_pa, pt_level, pt_flags);
@@ -3854,12 +3913,10 @@ static int64_t gl2_pt_retype_inner(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 		const uint64_t *words = (const uint64_t *)gl2_pt_pa_to_va(pt, page_pa);
 
-		for (uint32_t i = 0; i < GL2_PT_ENTRIES_PER_PAGE; i++) {
-			if (words[i] != 0ULL) {
-				gl2_pt_unlock_type_frame(pt, pfn);
-				cpu->held_lock_count = 0;
-				return GL2_PT_ERR_INVAL;
-			}
+		if (!gl2_pt_words_all_zero(words, GL2_PT_ENTRIES_PER_PAGE)) {
+			gl2_pt_unlock_type_frame(pt, pfn);
+			cpu->held_lock_count = 0;
+			return GL2_PT_ERR_INVAL;
 		}
 
 		uint64_t next = gl2_fr_make((uint32_t)new_type, (uint32_t)pt_level,
@@ -4184,6 +4241,8 @@ gl2_pt_xchg_common(struct gl2_pt_state *pt, uint32_t cpu_id,
 		return GL2_PT_ERR_IO;
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
+	if (gl2_pt_cpu_is_parked_sleep(cpu))
+		return GL2_PT_ERR_PERM;
 	if (is_cmpxchg && __atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
 		gl2_pt_hib_on_mutation(pt);
 	if (expected_level > 3U || (table_pa & GL2_PT_4K_MASK) != 0)
@@ -4381,6 +4440,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_batch(struct gl2_pt_state *pt, uint32_t cpu
 		return GL2_PT_ERR_IO;
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
+	if (gl2_pt_cpu_is_parked_sleep(cpu))
+		return GL2_PT_ERR_PERM;
 	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
 		gl2_pt_hib_on_mutation(pt);
 	if (flags != 0 || count == 0 || count > GL2_PT_MAX_BATCH)
@@ -4405,20 +4466,15 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_batch(struct gl2_pt_state *pt, uint32_t cpu
 	/* Read caller buffer via monitor-owned TTBR0 into private per-CPU STATE scratch */
 	const void *src_va = gl2_pt_pa_to_va(pt, batch_pa);
 
-	if ((batch_pa & 7ULL) == 0ULL) {
-		const uint64_t *src64 = (const uint64_t *)src_va;
-		uint64_t *dst64 = (uint64_t *)cpu->batch_entries;
-		uint64_t nwords = batch_bytes >> 3;
+#ifdef GL2_PTMON_BLOB
+	memcpy(cpu->batch_entries, src_va, (size_t)batch_bytes);
+#else
+	const uint8_t *src = (const uint8_t *)src_va;
+	uint8_t *dst = (uint8_t *)cpu->batch_entries;
 
-		for (uint64_t w = 0; w < nwords; w++)
-			dst64[w] = src64[w];
-	} else {
-		const uint8_t *src = (const uint8_t *)src_va;
-		uint8_t *dst = (uint8_t *)cpu->batch_entries;
-
-		for (uint64_t b = 0; b < batch_bytes; b++)
-			dst[b] = src[b];
-	}
+	for (uint64_t b = 0; b < batch_bytes; b++)
+		dst[b] = src[b];
+#endif
 
 	uint64_t uniq_pfns[GL2_PT_MAX_BATCH];
 	uint64_t uniq_fr[GL2_PT_MAX_BATCH];
@@ -4778,6 +4834,15 @@ static void gl2_pt_release_leaf_ram_frames(struct gl2_pt_state *pt,
 		gl2_pt_release_frame_ref(pt, base_pfn + k);
 }
 
+static inline int64_t gl2_pt_unlock_one_pt_ret(struct gl2_pt_state *pt,
+					       struct gl2_pt_cpu_state *cpu,
+					       uint64_t pfn, int64_t rc)
+{
+	gl2_pt_unlock_pt_frame(pt, pfn);
+	cpu->held_lock_count = 0;
+	return rc;
+}
+
 GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t table_pa, uint64_t start_and_count,
 			   uint64_t arg0, uint64_t arg1,
@@ -4791,10 +4856,12 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 		return GL2_PT_ERR_OPNOTSUPP;
 	if (!pt || !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
-		gl2_pt_hib_on_mutation(pt);
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
+	if (gl2_pt_cpu_is_parked_sleep(cpu))
+		return GL2_PT_ERR_PERM;
+	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
+		gl2_pt_hib_on_mutation(pt);
 
 	if ((level_and_mode & ~(GL2_PT_RANGE_LEVEL_MASK | GL2_PT_RANGE_MODE_MASK)) != 0)
 		return GL2_PT_ERR_INVAL;
@@ -4837,21 +4904,16 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 
 	rc = gl2_pt_table_check_and_info(fr, table_pa, expected_level, &info);
 	if (rc != GL2_PT_OK || start_idx >= info.max_entries ||
-	    count > info.max_entries - start_idx) {
-		gl2_pt_unlock_pt_frame(pt, pfn);
-		cpu->held_lock_count = 0;
-		return GL2_PT_ERR_INVAL;
-	}
+	    count > info.max_entries - start_idx)
+		return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_INVAL);
 
 	if (info.table_type == GL2_PT_FRAME_PT &&
 	    expected_level < 3U && info.root_kind == GL2_PT_ROOT_KERNEL) {
 		for (uint32_t i = 0; i < count; i++) {
 			if (gl2_pt_is_frozen_path_slot(pt, table_pa, start_idx + i)) {
-				gl2_pt_unlock_pt_frame(pt, pfn);
-				cpu->held_lock_count = 0;
 				if (aux_out)
 					*aux_out = i;
-				return GL2_PT_ERR_ACCES;
+				return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_ACCES);
 			}
 		}
 	}
@@ -4864,24 +4926,15 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 		uint64_t oa_mask = 0;
 		uint64_t first_oa = 0;
 
-		if (mode == GL2_PT_RANGE_CLEAR && (first_pte != 0ULL || pa_stride != 0ULL)) {
-			gl2_pt_unlock_pt_frame(pt, pfn);
-			cpu->held_lock_count = 0;
-			return GL2_PT_ERR_INVAL;
-		}
+		if (mode == GL2_PT_RANGE_CLEAR && (first_pte != 0ULL || pa_stride != 0ULL))
+			return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_INVAL);
 		if (!(first_pte & GL2_PTE_VALID)) {
-			if (pa_stride != 0) {
-				gl2_pt_unlock_pt_frame(pt, pfn);
-				cpu->held_lock_count = 0;
-				return GL2_PT_ERR_INVAL;
-			}
+			if (pa_stride != 0)
+				return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_INVAL);
 		} else {
 			if (expected_level < 3U && !(first_pte & GL2_PTE_TYPE_TABLE_PAGE) &&
-			    count > blk_lim) {
-				gl2_pt_unlock_pt_frame(pt, pfn);
-				cpu->held_lock_count = 0;
-				return GL2_PT_ERR_INVAL;
-			}
+			    count > blk_lim)
+				return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_INVAL);
 			uint32_t oa_shift = gl2_pt_range_oa_shift(info.table_type, expected_level,
 								  first_pte);
 			uint64_t oa_step_mask = (1ULL << oa_shift) - 1ULL;
@@ -4892,11 +4945,9 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 				uint64_t oa_limit = (1ULL << 48) - (1ULL << oa_shift);
 
 				if ((pa_stride & oa_step_mask) != 0 ||
-				    (uint64_t)(count - 1U) > (oa_limit - first_oa) / pa_stride) {
-					gl2_pt_unlock_pt_frame(pt, pfn);
-					cpu->held_lock_count = 0;
-					return GL2_PT_ERR_INVAL;
-				}
+				    (uint64_t)(count - 1U) > (oa_limit - first_oa) / pa_stride)
+					return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn,
+									GL2_PT_ERR_INVAL);
 			}
 		}
 
@@ -4910,11 +4961,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 				if ((op & GL2_PTE_VALID) && !(op & GL2_PTE_TYPE_TABLE_PAGE))
 					old_blocks++;
 			}
-			if (old_blocks > blk_lim) {
-				gl2_pt_unlock_pt_frame(pt, pfn);
-				cpu->held_lock_count = 0;
-				return GL2_PT_ERR_INVAL;
-			}
+			if (old_blocks > blk_lim)
+				return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_INVAL);
 		}
 
 		/* Phase 1: validate and acquire all new_ptes before mutating any slot */
@@ -4938,11 +4986,9 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 						gl2_pt_release_entry(pt, info.table_type,
 								     expected_level, pte_j);
 					}
-					gl2_pt_unlock_pt_frame(pt, pfn);
-					cpu->held_lock_count = 0;
 					if (aux_out)
 						*aux_out = i;
-					return rc;
+					return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, rc);
 				}
 			}
 		}
@@ -4955,6 +5001,9 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 		for (uint32_t i = 0; i < count; i++) {
 			uint32_t idx = start_idx + i;
 
+			if (i + 2U < count)
+				gl2_pt_prefetch_pte_target(
+					pt, __atomic_load_n(&tbl[idx + 2U], __ATOMIC_RELAXED));
 			if (first_pte == 0ULL &&
 			    __atomic_load_n(&tbl[idx], __ATOMIC_RELAXED) == 0ULL)
 				continue;
@@ -5002,11 +5051,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu
 	uint64_t clear_mask = arg0;
 	uint64_t set_mask = arg1;
 
-	if (((clear_mask | set_mask) & GL2_PTE_CHPROT_FORBIDDEN_MASK) != 0) {
-		gl2_pt_unlock_pt_frame(pt, pfn);
-		cpu->held_lock_count = 0;
-		return GL2_PT_ERR_INVAL;
-	}
+	if (((clear_mask | set_mask) & GL2_PTE_CHPROT_FORBIDDEN_MASK) != 0)
+		return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, GL2_PT_ERR_INVAL);
 
 	/*
 	 * Phase 1: check no table descriptors, bound blocks, acquire new refs
@@ -5053,11 +5099,9 @@ chprot_rollback:
 								       expected_level, op);
 				}
 			}
-			gl2_pt_unlock_pt_frame(pt, pfn);
-			cpu->held_lock_count = 0;
 			if (aux_out)
 				*aux_out = i;
-			return rc;
+			return gl2_pt_unlock_one_pt_ret(pt, cpu, pfn, rc);
 		}
 		if (gl2_pt_leaf_holds_ram_ref(pt, info.table_type, expected_level, new_pte))
 			p1_ref_mask[i >> 6] |= (1ULL << (i & 63U));
@@ -5075,6 +5119,9 @@ chprot_rollback:
 		uint32_t idx = start_idx + i;
 		uint64_t cur = __atomic_load_n(&tbl[idx], __ATOMIC_RELAXED);
 
+		if (i + 2U < count)
+			gl2_pt_prefetch_pte_target(
+				pt, __atomic_load_n(&tbl[idx + 2U], __ATOMIC_RELAXED));
 		if (!(cur & GL2_PTE_VALID))
 			continue;
 
@@ -5711,10 +5758,12 @@ GL2_LEAN_LOCAL int64_t gl2_pt_approve_exec(struct gl2_pt_state *pt, uint32_t cpu
 		return GL2_PT_ERR_OPNOTSUPP;
 	if (!pt || !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
-		gl2_pt_hib_on_mutation(pt);
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
+	if (gl2_pt_cpu_is_parked_sleep(cpu))
+		return GL2_PT_ERR_PERM;
+	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
+		gl2_pt_hib_on_mutation(pt);
 	if (flags != 0 || page_count == 0 || (start_pa & GL2_PT_PAGE_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
 	if (!scan_fn)
@@ -5810,7 +5859,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_park(struct gl2_pt_state *pt, uint32_t cpu_id)
 
 /* --- Operations 0x010C..0x0114: ARM_CPU, register ops, Stage-2 world switch --- */
 
-static GL2_VCAVE(2) GL2_LEAN_NOOUTLINE bool gl2_pt_t0sz_valid_for_level(uint32_t level, uint32_t t0sz)
+static GL2_VCAVE(2) GL2_LEAN_OPT_NOOUTLINE bool gl2_pt_t0sz_valid_for_level(uint32_t level, uint32_t t0sz)
 {
 	switch (level) {
 	case 0U:
@@ -5928,6 +5977,12 @@ static inline bool gl2_pt_vbar_va_well_formed(uint64_t vbar)
 	return vbar != 0ULL && (vbar & 0x7FFULL) == 0ULL && (vbar >> 48) == 0xFFFFULL;
 }
 
+GL2_PT_NOINLINE int64_t gl2_pt_adopt_unlock_ret(struct gl2_pt_state *pt, int64_t rc)
+{
+	gl2_pt_adopt_lock_release(pt);
+	return rc;
+}
+
 GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		       uint64_t arm_flags, const struct gl2_pt_arm_regs *cur_regs,
 		       gl2_pt_arm_hw_fn arm_hw_fn, void *arm_hw_opaque)
@@ -5951,19 +6006,14 @@ GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 
 	uint32_t st = __atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE);
 
-	if (gl2_pt_cpu_state_is_armed(st)) {
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_BUSY;
-	}
+	if (gl2_pt_cpu_state_is_armed(st))
+		return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_BUSY);
 	if (arm_flags == GL2_PT_ARM_REARM) {
 		if (!__atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE) ||
-		    st != GL2_PT_CPU_PARKED_SLEEP) {
-			gl2_pt_adopt_lock_release(pt);
-			return GL2_PT_ERR_INVAL;
-		}
+		    st != GL2_PT_CPU_PARKED_SLEEP)
+			return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_INVAL);
 	} else if (st != GL2_PT_CPU_NEVER_STARTED) {
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_INVAL;
+		return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_INVAL);
 	}
 
 	bool has_baseline = __atomic_load_n(&pt->host_baseline_captured, __ATOMIC_ACQUIRE) != 0;
@@ -5982,25 +6032,19 @@ GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	    !(cur_regs->sctlr_el1 & GL2_SCTLR_M) ||
 	    !(cur_regs->hcr_el2 & GL2_HCR_E2H) ||
 	    !(cur_regs->hcr_el2 & GL2_HCR_TGE) ||
-	    (cur_regs->hcr_el2 & GL2_HCR_VM)) {
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_ACCES;
-	}
+	    (cur_regs->hcr_el2 & GL2_HCR_VM))
+		return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_ACCES);
 
 	if (!gl2_pt_is_regs_mode(pt) &&
-	    gl2_pt_verify_kernel_exec_va(pt, cur_regs->vbar_el1) != GL2_PT_OK) {
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_ACCES;
-	}
+	    gl2_pt_verify_kernel_exec_va(pt, cur_regs->vbar_el1) != GL2_PT_OK)
+		return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_ACCES);
 
 	if (pt->mon_ttbr0 != 0) {
 		uint32_t asid = pt->asid_in_ttbr1 ?
 				(uint32_t)(cur_regs->ttbr1_el1 >> 48) :
 				(uint32_t)(cur_regs->ttbr0_el1 >> 48);
-		if (asid == pt->boot.mon_asid) {
-			gl2_pt_adopt_lock_release(pt);
-			return GL2_PT_ERR_ACCES;
-		}
+		if (asid == pt->boot.mon_asid)
+			return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_ACCES);
 	}
 
 	uint64_t tcr = cur_regs->tcr_el1;
@@ -6013,10 +6057,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 	    (tcr & GL2_TCR_DS) != 0 ||
 	    a1 != pt->asid_in_ttbr1 ||
 	    !gl2_pt_t0sz_valid_for_level(pt->boot.kernel_root_level, t1sz) ||
-	    !gl2_pt_tcr_t0sz_ok(pt, tcr)) {
-		gl2_pt_adopt_lock_release(pt);
-		return GL2_PT_ERR_ACCES;
-	}
+	    !gl2_pt_tcr_t0sz_ok(pt, tcr))
+		return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_ACCES);
 
 	uint64_t next_tcr_latched = 0;
 	uint64_t next_sctlr_latched = 0;
@@ -6042,10 +6084,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 					     pt->sctlr_set_only_mask,
 					     pt->sctlr_clr_only_mask,
 					     cur_sctlr_latched,
-					     &next_sctlr_latched)) {
-			gl2_pt_adopt_lock_release(pt);
-			return GL2_PT_ERR_ACCES;
-		}
+					     &next_sctlr_latched))
+			return gl2_pt_adopt_unlock_ret(pt, GL2_PT_ERR_ACCES);
 	} else {
 		next_tcr_latched = gl2_pt_reg_oneway_initial(cur_regs->tcr_el1,
 							     pt->tcr_set_only_mask,
@@ -6066,25 +6106,25 @@ GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		if (!gl2_pt_is_regs_mode(pt)) {
 			int rc = gl2_pt_pin_user_root(pt, ttbr0_pa);
 
-			if (rc != GL2_PT_OK) {
-				gl2_pt_adopt_lock_release(pt);
-				return rc;
-			}
+			if (rc != GL2_PT_OK)
+				return gl2_pt_adopt_unlock_ret(pt, rc);
 		}
 		armed_user_root = ttbr0_pa;
 	}
 
-	if (!has_baseline) {
-		if (!gl2_pt_is_regs_mode(pt)) {
-			int vrc = gl2_pt_pin_kernel_exec_va(pt, cur_regs->vbar_el1);
+	if (!gl2_pt_is_regs_mode(pt) &&
+	    (!has_baseline || (cpu->host_vbar_el1 == 0 &&
+			       cur_regs->vbar_el1 != pt->host_vbar_el1))) {
+		int vrc = gl2_pt_pin_kernel_exec_va(pt, cur_regs->vbar_el1);
 
-			if (vrc != GL2_PT_OK) {
-				if (armed_user_root != 0)
-					gl2_pt_unpin_root(pt, armed_user_root);
-				gl2_pt_adopt_lock_release(pt);
-				return vrc;
-			}
+		if (vrc != GL2_PT_OK) {
+			if (armed_user_root != 0)
+				gl2_pt_unpin_root(pt, armed_user_root);
+			return gl2_pt_adopt_unlock_ret(pt, vrc);
 		}
+	}
+
+	if (!has_baseline) {
 		if (gl2_pt_is_regs_mode(pt))
 			pt->kernel_root_pa = cur_kroot;
 		pt->host_ttbr1_cnp = cur_kroot_cnp;
@@ -6100,16 +6140,6 @@ GL2_UNITY_LOCAL int64_t gl2_pt_arm_cpu(struct gl2_pt_state *pt, uint32_t cpu_id,
 		pt->hw_has_hcx = gl2_pt_hw_probe_hcx() ? 2U : 1U;
 		__atomic_store_n(&pt->host_baseline_captured, 1U, __ATOMIC_RELEASE);
 		gl2_pt_clean_poc(pt, offsetof(struct gl2_pt_state, cpus));
-	} else if (!gl2_pt_is_regs_mode(pt) && cpu->host_vbar_el1 == 0 &&
-		   cur_regs->vbar_el1 != pt->host_vbar_el1) {
-		int vrc = gl2_pt_pin_kernel_exec_va(pt, cur_regs->vbar_el1);
-
-		if (vrc != GL2_PT_OK) {
-			if (armed_user_root != 0)
-				gl2_pt_unpin_root(pt, armed_user_root);
-			gl2_pt_adopt_lock_release(pt);
-			return vrc;
-		}
 	}
 
 	/* Ensure no stale Stage-2 root remains installed before locking GXF */
@@ -7547,37 +7577,29 @@ GL2_UNITY_LOCAL int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_
 		return GL2_PT_ERR_OPNOTSUPP;
 	if (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE))
 		return GL2_PT_ERR_IO;
-	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
-		gl2_pt_hib_on_mutation(pt);
 
 	struct gl2_pt_cpu_state *cpu = gl2_pt_cpu(pt, cpu_id);
 
 	if (!cpu)
 		return GL2_PT_ERR_INVAL;
+	if (gl2_pt_cpu_is_parked_sleep(cpu))
+		return GL2_PT_ERR_PERM;
+	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
+		gl2_pt_hib_on_mutation(pt);
 	if ((flags & ~GL2_PT_PATCH_FLAGS_MASK) != 0)
 		return GL2_PT_ERR_INVAL;
 	/* At most one mode flag may be set */
 	if ((flags & (flags - 1ULL)) != 0)
 		return GL2_PT_ERR_INVAL;
-	if ((target_va >> 48) != 0xFFFFULL)
+	if ((target_va >> 48) != 0xFFFFULL || (target_va & 3ULL) != 0 ||
+	    word_count == 0 || word_count > GL2_PT_MAX_PATCH_WORDS)
 		return GL2_PT_ERR_INVAL;
-
-	if (flags == 0ULL) {
-		if ((target_va & 3ULL) != 0 || word_count != 1ULL ||
-		    (insn_or_buf_pa >> 32) != 0)
-			return GL2_PT_ERR_INVAL;
-	} else if (flags == GL2_PT_PATCH_F_RANGE) {
-		if ((target_va & 3ULL) != 0 || word_count == 0 ||
-		    word_count > GL2_PT_MAX_PATCH_WORDS || (insn_or_buf_pa & 3ULL) != 0)
-			return GL2_PT_ERR_INVAL;
-	} else if (flags == GL2_PT_PATCH_F_FILL) {
-		if ((target_va & 3ULL) != 0 || word_count == 0 ||
-		    word_count > GL2_PT_MAX_PATCH_WORDS || (insn_or_buf_pa >> 32) != 0)
-			return GL2_PT_ERR_INVAL;
-	} else { /* GL2_PT_PATCH_F_LITERAL64 */
-		if ((target_va & 7ULL) != 0 || word_count != 2ULL)
-			return GL2_PT_ERR_INVAL;
-	}
+	if ((flags == 0ULL && (word_count != 1ULL || (insn_or_buf_pa >> 32) != 0)) ||
+	    (flags == GL2_PT_PATCH_F_RANGE && (insn_or_buf_pa & 3ULL) != 0) ||
+	    (flags == GL2_PT_PATCH_F_FILL && (insn_or_buf_pa >> 32) != 0) ||
+	    (flags == GL2_PT_PATCH_F_LITERAL64 &&
+	     ((target_va & 7ULL) != 0 || word_count != 2ULL)))
+		return GL2_PT_ERR_INVAL;
 
 	uint64_t byte_len = word_count * 4ULL;
 	uint64_t page_off = target_va & GL2_PT_PAGE_MASK;
@@ -7588,9 +7610,7 @@ GL2_UNITY_LOCAL int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_
 	/* Stage into private stack buffer before scanning (eliminates TOCTOU on RANGE) */
 	uint32_t words[GL2_PT_MAX_PATCH_WORDS];
 
-	if (flags == 0ULL) {
-		words[0] = (uint32_t)insn_or_buf_pa;
-	} else if (flags == GL2_PT_PATCH_F_FILL) {
+	if (flags == 0ULL || flags == GL2_PT_PATCH_F_FILL) {
 		uint32_t fill = (uint32_t)insn_or_buf_pa;
 
 		for (uint64_t i = 0; i < word_count; i++)
@@ -7615,8 +7635,12 @@ GL2_UNITY_LOCAL int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_
 
 		const uint32_t *src = (const uint32_t *)gl2_pt_pa_to_va(pt, insn_or_buf_pa);
 
+#ifdef GL2_PTMON_UNITY
+		memcpy(words, src, (size_t)byte_len);
+#else
 		for (uint64_t i = 0; i < word_count; i++)
 			words[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+#endif
 	}
 
 	size_t fail_idx = 0;
@@ -7894,18 +7918,9 @@ GL2_UNITY_HELPER void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu
 
 	if (pt->frame_table_va != 0) {
 		/* Roll back an in-progress ADOPT completely (Pass 2 leaves + Pass 1 tables) */
-		if (__atomic_exchange_n(&cpu->adopt_in_progress, 0U, __ATOMIC_ACQ_REL) != 0) {
-			pt->frozen_path_count = 0;
-			gl2_pt_adopt_rollback_leaves(pt, cpu->adopt_root_pa,
-						     cpu->adopt_root_level,
-						     cpu->adopt_leaves_done);
-			gl2_pt_adopt_finish_tables(pt, cpu->adopt_root_pa,
-						   cpu->adopt_root_level,
-						   cpu->adopt_typed_count, true);
-			cpu->adopt_typed_count = 0;
-			cpu->adopt_leaves_done = 0;
-			__atomic_fetch_add(&pt->park_abort, 1U, __ATOMIC_RELEASE);
-		}
+		if (__atomic_exchange_n(&cpu->adopt_in_progress, 0U, __ATOMIC_ACQ_REL) != 0)
+			gl2_pt_adopt_abort_rollback(pt, cpu, cpu->adopt_root_pa,
+						    cpu->adopt_root_level, true);
 
 		uint64_t *frames = gl2_pt_frames(pt);
 

@@ -1198,27 +1198,23 @@ ftpm_tpm2_ecdh_keygen(struct gl2_ftpm_state *st, uint32_t handle,
 	if (!ftpm_get_ecc_pub(st, handle, 0, 0, &px, &py, NULL))
 		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
 
-	uint8_t seed[32], eph_priv[32], pub_x[32], pub_y[32], zx[32], zy[32];
+	uint8_t w[4][32], pub_x[32], pub_y[32];
 
-	ftpm_drbg_bytes(st, seed, 32);
-	int rc = ftpm_p256_keygen(seed, eph_priv, pub_x, pub_y);
+	ftpm_drbg_bytes(st, w[0], 32);
+	int rc = ftpm_p256_keygen(w[0], w[1], pub_x, pub_y);
 
-	ftpm_zero(seed, sizeof(seed));
 	if (!rc)
-		rc = ftpm_p256_ecdh(eph_priv, px, py, zx, zy);
-	ftpm_zero(eph_priv, sizeof(eph_priv));
+		rc = ftpm_p256_ecdh(w[1], px, py, w[2], w[3]);
 	if (rc) {
-		ftpm_zero(zx, sizeof(zx));
-		ftpm_zero(zy, sizeof(zy));
+		ftpm_zero(w, sizeof(w));
 		return ftpm_tpm2_err(resp, TPM2_RC_FAILURE);
 	}
 
 	uint32_t pos = 10;
 
-	pos += ftpm_put_ecc_point(resp + pos, zx, zy);
+	pos += ftpm_put_ecc_point(resp + pos, w[2], w[3]);
 	pos += ftpm_put_ecc_point(resp + pos, pub_x, pub_y);
-	ftpm_zero(zx, sizeof(zx));
-	ftpm_zero(zy, sizeof(zy));
+	ftpm_zero(w, sizeof(w));
 	return ftpm_reply_nosess(resp, pos);
 }
 
@@ -1246,19 +1242,17 @@ ftpm_tpm2_ecdh_zgen(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro
 	if (!ftpm_take_be32_pair(&pr, px, py))
 		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
 
-	uint8_t zx[32], zy[32];
-	int rc = ftpm_p256_ecdh(obj->secret, px, py, zx, zy);
+	uint8_t z[2][32];
+	int rc = ftpm_p256_ecdh(obj->secret, px, py, z[0], z[1]);
 
 	if (rc) {
-		ftpm_zero(zx, sizeof(zx));
-		ftpm_zero(zy, sizeof(zy));
+		ftpm_zero(z, sizeof(z));
 		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
 	}
 
-	uint32_t pos = 14 + ftpm_put_ecc_point(resp + 14, zx, zy);
+	uint32_t pos = 14 + ftpm_put_ecc_point(resp + 14, z[0], z[1]);
 
-	ftpm_zero(zx, sizeof(zx));
-	ftpm_zero(zy, sizeof(zy));
+	ftpm_zero(z, sizeof(z));
 	return ftpm_finish_sess_reply(st, resp, TPM2_CC_ECDH_ZGEN, 14, pos, &auth, NULL);
 }
 
@@ -1517,6 +1511,20 @@ err:
 }
 
 static __attribute__((noinline)) void
+ftpm_hash_pcrs_raw(const struct gl2_ftpm_state *st, uint32_t mask,
+		   uint8_t out[32])
+{
+	struct ftpm_sha256_ctx ctx;
+
+	ftpm_sha256_init(&ctx);
+	for (uint32_t p = 0; p < GL2_FTPM_PCR_COUNT; p++) {
+		if (mask & (1U << p))
+			ftpm_sha256_update(&ctx, st->pcrs[p], 32);
+	}
+	ftpm_sha256_final(&ctx, out);
+}
+
+static __attribute__((noinline)) void
 ftpm_policy_extend(struct gl2_ftpm_session *sess, uint32_t cc,
 		   const uint8_t *d1, uint32_t l1,
 		   const uint8_t *d2, uint32_t l2)
@@ -1631,15 +1639,12 @@ ftpm_policy(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		    r.p[6] != 3 || ftpm_is_all_zero(r.p + 7, 3))
 			goto err;
 		const uint8_t *pcr_mask = r.p + 7;
+		uint32_t mask_bits = (uint32_t)pcr_mask[0] |
+				     ((uint32_t)pcr_mask[1] << 8) |
+				     ((uint32_t)pcr_mask[2] << 16);
 		uint8_t live_pcr_digest[32];
-		struct ftpm_sha256_ctx ctx;
 
-		ftpm_sha256_init(&ctx);
-		for (uint32_t p = 0; p < GL2_FTPM_PCR_COUNT; p++) {
-			if (pcr_mask[p >> 3] & (1U << (p & 7)))
-				ftpm_sha256_update(&ctx, st->pcrs[p], 32);
-		}
-		ftpm_sha256_final(&ctx, live_pcr_digest);
+		ftpm_hash_pcrs_raw(st, mask_bits, live_pcr_digest);
 
 		const uint8_t *used_digest = live_pcr_digest;
 

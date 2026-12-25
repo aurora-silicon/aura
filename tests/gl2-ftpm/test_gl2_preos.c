@@ -239,9 +239,28 @@ int main(void)
 			assert(cap_seq.rc == 0 && cap_seq.val == 1ULL);
 			assert(cap_rev.rc == 0 && cap_rev.val == 42ULL);
 
-			/* Export at 41 < 42 now fails; export at 45 succeeds (nv_seq == 2) */
+			/* Export at 41 < 42 now fails; UINT64_MAX fails; export at 45 succeeds (nv_seq == 2) */
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 UINT64_MAX, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
+			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
+
+			/* Active hibernation is immediately aborted by EXPORT_NV or EvictControl */
+			pt->hib.in_progress = 1U;
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
+			assert(pt->hib.in_progress == 0U);
+			st->nv_seq = 2ULL;
+			pt->nv_seq_floor = 2ULL;
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
+			st->nv_seq = 2ULL;
+			pt->nv_seq_floor = 2ULL;
+			/* Re-export with nv_seq == 2 at rev == 45 */
+			st->nv_seq = 1ULL;
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
 			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
@@ -284,6 +303,10 @@ int main(void)
 			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 46ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == -13);
 
+			/* 4b) Forged/ahead NV blob revision above live xART (45 > 42) refused */
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 42ULL, expect_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -13);
+
 			/* 5) SEP xART attach refused */
 			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
 						    true, &saved_blob, sizeof(saved_blob)) == -13);
@@ -292,23 +315,27 @@ int main(void)
 			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_REGS, 45ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == -95);
 
-			/* 7) Valid cold-boot decrypt & load (live_xart = 42 <= blob 45) */
+			/* 7) Valid cold-boot decrypt & load (live_xart == 45 == blob 45) */
 			memset(st->objects, 0, sizeof(st->objects));
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 42ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == 1);
 			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
 			assert(st->persist[0].used == 1U && st->persist[0].handle == 0x81000000U);
 			assert(st->persist[1].used == 0U && st->persist[2].used == 0U);
 			assert(st->persist[3].used == 1U && st->persist[3].handle == 0x81000003U);
 
-			/* Verify TPM2_ReadPublic succeeds on restored 0x81000000 and 0x81000003 */
-			ftpm_put_be32(read_pub + 10, 0x81000000U);
-			memcpy(mb->cmd_buf, read_pub, sizeof(read_pub));
+			/* EvictControl (evict 0x81000003) while hib.in_progress != 0 aborts hibernation */
+			pt->hib.in_progress = 1U;
+			ftpm_put_be32(evict_cmd + 14, 0x81000003U);
+			ftpm_put_be32(evict_cmd + 31, 0x81000003U);
+			memcpy(mb->cmd_buf, evict_cmd, sizeof(evict_cmd));
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
-						 sizeof(read_pub), 0, 0, 0, 0, ctx).rc > 14);
+						 sizeof(evict_cmd), 0, 0, 0, 0, ctx).rc >= 15);
 			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
+			assert(pt->hib.in_progress == 0U);
 
-			ftpm_put_be32(read_pub + 10, 0x81000003U);
+			/* Verify TPM2_ReadPublic succeeds on restored 0x81000000 */
+			ftpm_put_be32(read_pub + 10, 0x81000000U);
 			memcpy(mb->cmd_buf, read_pub, sizeof(read_pub));
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_SUBMIT_TPM2,
 						 sizeof(read_pub), 0, 0, 0, 0, ctx).rc > 14);
