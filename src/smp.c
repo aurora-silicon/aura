@@ -638,6 +638,25 @@ bool smp_resets_return_here(void)
 }
 
 /*
+ * smp_resets_return_here() without its writes, for a caller that only asks: a hypervisor
+ * deciding whether a guest's sleep could come back. Where RVBAR is not locked it would have to
+ * be pointed here first, which is the commit's job, so the answer is no. Otherwise it reads the
+ * locked RVBAR of a running secondary, as the original does, and leaves everything as it was.
+ */
+bool smp_resets_would_return_here(void)
+{
+    if (boot_cpu_idx < 0 || cpu_features->apple_sysregs_unlocked)
+        return false;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (i == boot_cpu_idx || !cpu_info[i].valid || !smp_is_alive(i))
+            continue;
+        u64 rvbar = read64(cpu_info[i].impl_reg);
+        return (rvbar & RVBAR_LOCK) && smp_rvbar_reaches_here(rvbar & RVBAR_ADDR);
+    }
+    return false;
+}
+
+/*
  * An OS at EL2 powers cores off and suspends itself, and the locked RVBAR brings every
  * core back here. A secondary needs only its spin table entry, which still holds the
  * OS's release target. The boot core takes resume_pa. Linux reads this layout in
@@ -1152,6 +1171,121 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     _reset_stack = dummy_stack + DUMMY_STACK_SIZE;
     _reset_stack_el1 = dummy_stack_el1 + DUMMY_STACK_SIZE;
     return i >= 2000 ? -1 : 0;
+}
+
+/* Read with the MMU off in smp_cycle_wake(), written by the boot core only. */
+static struct {
+    void (*fn)(void *arg);
+    void *arg;
+} smp_cycle[MAX_CPUS] SMP_SHARED;
+
+static u64 smp_cycle_start_base(int cpu)
+{
+    return cpu_start_base + cpu_info[cpu].die * pmgr_die_stride();
+}
+
+bool smp_cycle_arm(int cpu, void *stack_top, void (*fn)(void *arg), void *arg)
+{
+    if (chip_id != T8142 || !smp_cpu_valid(cpu) || cpu == boot_cpu_idx || !smp_is_alive(cpu))
+        return false;
+
+    smp_reset_stacks[cpu].stack = (u64)stack_top;
+    smp_cycle[cpu].arg = arg;
+    sysop("dsb sy");
+    smp_cycle[cpu].fn = fn;
+    sysop("dsb sy");
+    return true;
+}
+
+void smp_cycle_disarm(int cpu)
+{
+    smp_cycle[cpu].fn = NULL;
+    sysop("dsb sy");
+    smp_reset_stacks[cpu].stack = secondary_stack_top(cpu);
+    sysop("dsb sy");
+}
+
+void smp_cycle_stop_self(int cpu)
+{
+    write32(smp_cycle_start_base(cpu) + 0x0, cpu_start_bit(cpu, &cpu_info[cpu]));
+    sysop("dsb sy");
+}
+
+/* T8142's power manager: a power-state word per core, the first cluster's six and then the
+ * second's, with the state it is in at bits 7:4. */
+#define T8142_PS_CORE(cluster, core) (0x30 * (cluster) + 8 * (core))
+
+bool smp_cycle_pmgr_off(int cpu)
+{
+    u64 pmgr = smp_cycle_start_base(cpu) - CPU_START_OFF_T8112;
+
+    return !(read32(pmgr + T8142_PS_CORE(cpu_info[cpu].cluster, cpu_info[cpu].core)) & 0xf0);
+}
+
+/*
+ * Three writes a core, both cluster words each time, and nothing waited for in between, as the
+ * Linux driver does it: started one after the other, only the first core of each cluster came back.
+ */
+void smp_cycle_start(u64 cores)
+{
+    sysop("dsb sy");
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (!(cores & BIT(i)) || !smp_cpu_valid(i))
+            continue;
+
+        u64 base = smp_cycle_start_base(i);
+        u32 bit = BIT(cpu_info[i].core);
+
+        write32(base + 0x4, cpu_start_bit(i, &cpu_info[i]));
+        write32(base + 0x8, cpu_info[i].cluster == 0 ? bit : 0);
+        write32(base + 0xc, cpu_info[i].cluster == 1 ? bit : 0);
+    }
+    sysop("dsb sy");
+}
+
+bool smp_cycle_arm_boot(void *stack_top, void (*fn)(void *arg), void *arg)
+{
+    if (chip_id != T8142 || !smp_cpu_valid(boot_cpu_idx))
+        return false;
+    smp_reset_stacks[boot_cpu_idx].stack = (u64)stack_top;
+    smp_cycle[boot_cpu_idx].arg = arg;
+    sysop("dsb sy");
+    smp_cycle[boot_cpu_idx].fn = fn;
+    dc_cvac_range(&smp_reset_stacks[boot_cpu_idx], sizeof(smp_reset_stacks[0]));
+    dc_cvac_range(&smp_cycle[boot_cpu_idx], sizeof(smp_cycle[0]));
+    sysop("dsb sy");
+    return true;
+}
+
+void smp_cycle_disarm_boot(void)
+{
+    if (!smp_cpu_valid(boot_cpu_idx))
+        return;
+    smp_cycle[boot_cpu_idx].fn = NULL;
+    sysop("dsb sy");
+    smp_reset_stacks[boot_cpu_idx].stack = (u64)_stack_bot;
+    dc_cvac_range(&smp_reset_stacks[boot_cpu_idx], sizeof(smp_reset_stacks[0]));
+    dc_cvac_range(&smp_cycle[boot_cpu_idx], sizeof(smp_cycle[0]));
+    sysop("dsb sy");
+}
+
+bool smp_cycle_boot_armed(void)
+{
+    return smp_cpu_valid(boot_cpu_idx) && smp_cycle[boot_cpu_idx].fn;
+}
+
+void smp_cycle_wake(void)
+{
+    u64 mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        if (smp_reset_stacks[i].mpidr != mpidr)
+            continue;
+        if (!smp_cycle[i].fn)
+            return;
+        msr(TPIDR_EL2, i);
+        smp_cycle[i].fn(smp_cycle[i].arg);
+    }
 }
 
 static int smp_stop_cpu(int index, const struct cpu_info *cpu, bool deep_sleep)

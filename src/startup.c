@@ -309,9 +309,11 @@ void _cpu_reset_c(void *stack)
      * console lock and land in the middle of the boot CPU's "Starting CPU n..." line.
      * The boot CPU reports each start (and the MPIDR it saw) once the core checks in,
      * so secondaries stay off the console. Once the S2R mailbox is out, the OS owns
-     * the UART and the display, so the boot CPU stays quiet too.
+     * the UART and the display, so the boot CPU stays quiet too. So does a boot core
+     * back from a sleep of the SoC under the Windows guest (winsleep=5): its MMU is off.
      */
-    bool quiet = !is_boot_cpu() || smp_s2r_published();
+    bool boot_wake = is_boot_cpu() && smp_cycle_boot_armed();
+    bool quiet = !is_boot_cpu() || smp_s2r_published() || boot_wake;
     if (!quiet) {
         uart_puts("RVBAR entry on primary CPU");
 
@@ -329,9 +331,13 @@ void _cpu_reset_c(void *stack)
         return;
     }
 
-    if (!is_boot_cpu())
+    if (!is_boot_cpu()) {
+        smp_cycle_wake();
         smp_secondary_entry();
-    else if (smp_s2r_published())
+    } else if (boot_wake) {
+        smp_cycle_wake(); /* does not return while armed */
+        reboot();
+    } else if (smp_s2r_published())
         smp_s2r_return_to_os();
     else
         aura_main();
