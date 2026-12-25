@@ -15,11 +15,14 @@ from host_compiler import host_cc
 
 PROLOGUE = r'''
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "sep_csr.h"
 #include "sep_xarm.h"
 #include "libfdt/libfdt.h"
@@ -264,13 +267,12 @@ CHOSEN_UUID
 }
 
 /* What Stage 2 does with boot=: attach (or not), load, measure, complete the tree, finish. */
-int main(int argc, char **argv)
+static int run_scenario(const char *name, const char *out_path)
 {
     static u8 payload[32768] ALIGNED(8), tree[65536] ALIGNED(8);
     static const char *const at_once[] = {"at-once", "identity-file-at-once"};
 
-    assert(argc == 3);
-    scenario = argv[1];
+    scenario = name;
     ram_base = (u64)(uintptr_t)ram;
     mem_size_actual = sizeof(ram);
     memset(ram + 0x100, 0x30, 2847); /* the sizes on a J873g */
@@ -337,7 +339,7 @@ int main(int argc, char **argv)
     printf("finish %d, %u sealed, locked %d, %d DART\n", ret, mock.sks_calls, mock.locked, dart_inits);
 
     /* What Linux and the SEP got. */
-    FILE *out = fopen(argv[2], "wb");
+    FILE *out = fopen(out_path, "wb");
     assert(out && !fdt_pack(dt));
     fwrite(dt, 1, fdt_totalsize(dt), out);
     fwrite(mock.sent_msgs, 1, sizeof(mock.sent_msgs), out);
@@ -348,6 +350,37 @@ int main(int argc, char **argv)
         fwrite((void *)stage2_sep.h.xarm_in_pa, 1, stage2_sep.h.xarm_size, out);
     }
     fclose(out);
+    return 0;
+}
+
+/* Fork one child per scenario so every run shares the same &ram address under PIE/ASLR
+ * while starting from pristine static state. */
+int main(int argc, char **argv)
+{
+    if (argc == 3)
+        return run_scenario(argv[1], argv[2]);
+    assert(argc == 2);
+    char name[128];
+    while (fgets(name, sizeof(name), stdin)) {
+        name[strcspn(name, "\r\n")] = '\0';
+        char out[PATH_MAX], log[PATH_MAX];
+        assert(snprintf(out, sizeof(out), "%s/%s.bin", argv[1], name) < (int)sizeof(out));
+        assert(snprintf(log, sizeof(log), "%s/%s.log", argv[1], name) < (int)sizeof(log));
+        unlink(out);
+        fflush(NULL);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            assert(freopen(log, "w", stdout));
+            int rc = run_scenario(name, out);
+            fflush(NULL);
+            _exit(rc);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        printf("%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        fflush(stdout);
+    }
     return 0;
 }
 '''
@@ -384,14 +417,34 @@ def stage2(tmp_path_factory):
         capture_output=True, text=True)
     assert build.returncode == 0, build.stdout + build.stderr
 
-    def run(scenario):
-        out = tmp / f"{scenario}.bin"
-        result = subprocess.run([str(tmp / "stage2"), scenario, str(out)], capture_output=True,
-                                text=True, timeout=60, env={"ASAN_OPTIONS": "detect_leaks=0"})
-        assert result.returncode == 0, result.stdout + result.stderr
-        return result.stdout, out.read_bytes() if out.exists() else b""
+    proc = subprocess.Popen(
+        [str(tmp / "stage2"), str(tmp)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env={"ASAN_OPTIONS": "detect_leaks=0"})
 
-    return run
+    def run(scenario):
+        assert proc.stdin and proc.stdout and proc.stderr
+        proc.stdin.write(f"{scenario}\n")
+        proc.stdin.flush()
+        rc = proc.stdout.readline().strip()
+        log_file = tmp / f"{scenario}.log"
+        out = tmp / f"{scenario}.bin"
+        log = log_file.read_text() if log_file.exists() else ""
+        if rc != "0":
+            err = proc.stderr.read() if proc.poll() is not None else ""
+            pytest.fail(f"{scenario} exited with {rc!r}\n{log}{err}")
+        return log, out.read_bytes() if out.exists() else b""
+
+    try:
+        yield run
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 ESP_LINES = r'''
