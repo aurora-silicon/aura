@@ -100,9 +100,17 @@ MTP_PROFILES = {
     "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
     "j804-v1": {"chip_id": 0x8152, "model": "Mac18,1", "reserved_base": MTP_RESERVED_BASE,
                 "reserved_size": MTP_RESERVED_SIZE_J804},
+    "j714s-v1": {"chip_id": 0x6050, "model": "Mac17,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
     "j613-v1": {"chip_id": 0x8122, "model": "Mac15,12", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j713-v1": {"chip_id": 0x8132, "model": "Mac16,12", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j715-v1": {"chip_id": 0x8132, "model": "Mac16,13", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j604-v1": {"chip_id": 0x8132, "model": "Mac16,1", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j614s-v1": {"chip_id": 0x6040, "model": "Mac16,8", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j616s-v1": {"chip_id": 0x6040, "model": "Mac16,7", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j614c-v1": {"chip_id": 0x6041, "model": "Mac16,6", "reserved_base": MTP_RESERVED_BASE_J516C},
+    "j616c-v1": {"chip_id": 0x6041, "model": "Mac16,5", "reserved_base": MTP_RESERVED_BASE_J516C},
 }
 
 # `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
@@ -112,10 +120,19 @@ USB_ADT_PROFILES = {
     "j815-v1": (0x8142, "Mac17,4"),
     "j704-v1": (0x8142, "Mac17,2"),
     "j804-v1": (0x8152, "Mac18,1"),
+    "j714s-v1": (0x6050, "Mac17,9"),
     "j516c-v1": (0x6031, "Mac15,9"),
     "j514s-v1": (0x6030, "Mac15,6"),
     "j613-v1": (0x8122, "Mac15,12"),
     "j316s-v1": (0x6000, "MacBookPro18,1"),
+    "j713-v1": (0x8132, "Mac16,12"),
+    "j715-v1": (0x8132, "Mac16,13"),
+    "j604-v1": (0x8132, "Mac16,1"),
+    "j773g-v1": (0x8132, "Mac16,10"),
+    "j614s-v1": (0x6040, "Mac16,8"),
+    "j616s-v1": (0x6040, "Mac16,7"),
+    "j614c-v1": (0x6041, "Mac16,6"),
+    "j616c-v1": (0x6041, "Mac16,5"),
 }
 
 
@@ -205,7 +222,41 @@ UNIFIED_DISPLAY_PROFILES = {
     "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
     "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
     "j804-v1": {"chip_id": 0x8152, "board_id": 0x22, "model": "Mac18,1"},
+    "j714s-v1": {"chip_id": 0x6050, "board_id": 0x08, "model": "Mac17,9"},
     "j514s-v1": {"chip_id": 0x6030, "board_id": 0x04, "model": "Mac15,6"},
+    "j713-v1": {"chip_id": 0x8132, "board_id": 0x2c, "model": "Mac16,12"},
+    "j715-v1": {"chip_id": 0x8132, "board_id": 0x2e, "model": "Mac16,13"},
+    "j604-v1": {"chip_id": 0x8132, "board_id": 0x22, "model": "Mac16,1"},
+    "j773g-v1": {"chip_id": 0x8132, "board_id": 0x2a, "model": "Mac16,10"},
+    "j614s-v1": {"chip_id": 0x6040, "board_id": 0x04, "model": "Mac16,8"},
+    "j616s-v1": {"chip_id": 0x6040, "board_id": 0x06, "model": "Mac16,7"},
+    "j614c-v1": {"chip_id": 0x6041, "board_id": 0x04, "model": "Mac16,6"},
+    "j616c-v1": {"chip_id": 0x6041, "board_id": 0x06, "model": "Mac16,5"},
+}
+CPUFREQ_BOOT_PROFILES = {
+    "j516c-boot-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9", "name": "J516c"},
+    "j514s-boot-v1": {"chip_id": 0x6030, "board_id": 0x04, "model": "Mac15,6", "name": "J514s"},
+    "j713-boot-v1": {"chip_id": 0x8132, "board_id": 0x2c, "model": "Mac16,12", "name": "J713"},
+    "j715-boot-v1": {"chip_id": 0x8132, "board_id": 0x2e, "model": "Mac16,13", "name": "J715"},
+    "j604-boot-v1": {"chip_id": 0x8132, "board_id": 0x22, "model": "Mac16,1", "name": "J604"},
+    "j773g-boot-v1": {"chip_id": 0x8132, "board_id": 0x2a, "model": "Mac16,10", "name": "J773g"},
+    "j614s-boot-v1": {"chip_id": 0x6040, "board_id": 0x04, "model": "Mac16,8", "name": "J614s"},
+    "j616s-boot-v1": {"chip_id": 0x6040, "board_id": 0x06, "model": "Mac16,7", "name": "J616s"},
+    "j614c-boot-v1": {"chip_id": 0x6041, "board_id": 0x04, "model": "Mac16,6", "name": "J614c"},
+    "j616c-boot-v1": {"chip_id": 0x6041, "board_id": 0x06, "model": "Mac16,5", "name": "J616c"},
+}
+PCIE_PASSTHROUGH_PROFILES = {
+    "j516c-v1": (0x6031, "Mac15,9"),
+    "j514s-v1": (0x6030, "Mac15,6"),
+    "j316s-v1": (0x6000, "MacBookPro18,1"),
+    "j713-v1": (0x8132, "Mac16,12"),
+    "j715-v1": (0x8132, "Mac16,13"),
+    "j604-v1": (0x8132, "Mac16,1"),
+    "j773g-v1": (0x8132, "Mac16,10"),
+    "j614s-v1": (0x6040, "Mac16,8"),
+    "j616s-v1": (0x6040, "Mac16,7"),
+    "j614c-v1": (0x6041, "Mac16,6"),
+    "j616c-v1": (0x6041, "Mac16,5"),
 }
 T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
@@ -524,11 +575,11 @@ def plan_profile(filename):
     require(framebuffer in ("native", "bgra-shadow"), "unsupported framebuffer policy")
     compatibility = profile.get("guest_compatibility", "none")
     if compatibility == "absent-pmuv3-undef":
-        compatibility = "t8142-experimental" if chip == 0x8142 else (
+        compatibility = "t8142-experimental" if chip in (0x8142, 0x6050) else (
             T8152_PMU_UNDEF if chip == T8152_CHIP else compatibility)
     require(compatibility in GUEST_COMPATIBILITY, "unsupported guest compatibility policy")
-    require(compatibility != "t8142-experimental" or chip == 0x8142,
-            "t8142-experimental compatibility requires chip 0x8142")
+    require(compatibility != "t8142-experimental" or chip in (0x8142, 0x6050),
+            "t8142-experimental compatibility requires chip 0x8142 or 0x6050")
     require(compatibility != T8152_PMU_UNDEF or chip == T8152_CHIP,
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
@@ -569,10 +620,10 @@ def plan_profile(filename):
                 f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
-        cpufreq = {(0x6031, "Mac15,9"): "j516c-boot-v1",
-                   (0x6030, "Mac15,6"): "j514s-boot-v1"}.get((chip, model), cpufreq)
+        cpufreq = next((name for name, cfg in CPUFREQ_BOOT_PROFILES.items()
+                        if (cfg["chip_id"], cfg["model"]) == (chip, model)), cpufreq)
     require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
-                        "j516c-boot-v1", "j514s-boot-v1"),
+                        *CPUFREQ_BOOT_PROFILES),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
@@ -580,10 +631,10 @@ def plan_profile(filename):
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
     require(cpufreq != "j804-manual-v1" or (chip == 0x8152 and model == "Mac18,1"),
             "j804-manual-v1 CPU frequency handoff requires chip 0x8152 and model Mac18,1")
-    require(cpufreq != "j516c-boot-v1" or (chip == 0x6031 and model == "Mac15,9"),
-            "j516c-boot-v1 CPU frequency boot policy requires chip 0x6031 and model Mac15,9")
-    require(cpufreq != "j514s-boot-v1" or (chip == 0x6030 and model == "Mac15,6"),
-            "j514s-boot-v1 CPU frequency boot policy requires chip 0x6030 and model Mac15,6")
+    if cpufreq in CPUFREQ_BOOT_PROFILES:
+        expected = CPUFREQ_BOOT_PROFILES[cpufreq]
+        require(chip == expected["chip_id"] and model == expected["model"],
+                f"{cpufreq} CPU frequency boot policy requires chip {expected['chip_id']:#x} and model {expected['model']}")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -636,18 +687,14 @@ def plan_profile(filename):
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
-        pcie = {
-            (0x6031, "Mac15,9"): "j516c-v1",
-            (0x6030, "Mac15,6"): "j514s-v1",
-            (0x6000, "MacBookPro18,1"): "j316s-v1",
-        }.get((chip, model), pcie)
-    require(pcie in ("disabled", "j516c-v1", "j514s-v1", "j316s-v1"), "unsupported PCIe handoff profile")
-    require(pcie != "j516c-v1" or (chip == 0x6031 and model == "Mac15,9"),
-            "j516c-v1 PCIe handoff requires chip 0x6031 and model Mac15,9")
-    require(pcie != "j514s-v1" or (chip == 0x6030 and model == "Mac15,6"),
-            "j514s-v1 PCIe handoff requires chip 0x6030 and model Mac15,6")
-    require(pcie != "j316s-v1" or (chip == 0x6000 and model == "MacBookPro18,1"),
-            "j316s-v1 PCIe handoff requires chip 0x6000 and model MacBookPro18,1")
+        pcie = next((name for name, target in PCIE_PASSTHROUGH_PROFILES.items()
+                     if target == (chip, model)), pcie)
+    require(pcie == "disabled" or pcie in PCIE_PASSTHROUGH_PROFILES,
+            "unsupported PCIe handoff profile")
+    if pcie != "disabled":
+        want_chip, want_model = PCIE_PASSTHROUGH_PROFILES[pcie]
+        require(chip == want_chip and model == want_model,
+                f"{pcie} PCIe handoff requires chip {want_chip:#x} and model {want_model}")
     guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
         profile, chip, framebuffer, compatibility, n1, mtp, declarations)
     on_poweroff = profile.get("on_poweroff", "stay")
@@ -656,7 +703,8 @@ def plan_profile(filename):
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
     require(not nested_el2 or chip in NV2_CHIPS,
-            "nested_el2 requires a supported FEAT_NV2 chip (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034)")
+            "nested_el2 requires a supported FEAT_NV2 chip "
+            "(0x8103, 0x8132, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034, 0x6040, 0x6041, 0x6050)")
     if nested_el2:
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
@@ -680,7 +728,7 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8103, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034)
+NV2_CHIPS = (0x8103, 0x8132, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034, 0x6040, 0x6041, 0x6050)
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)
@@ -936,17 +984,14 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     owner must bound changes to its validated boot-state/thermal limits.
     """
     require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
-                       "j516c-boot-v1", "j514s-boot-v1"),
+                       *CPUFREQ_BOOT_PROFILES),
             "unsupported CPU frequency policy")
     if policy == "disabled":
         return None
-    if policy == "j516c-boot-v1":
-        require((chip, board, model) == (0x6031, 0x46, "Mac15,9"),
-                "j516c-boot-v1 CPU frequency boot policy requires the exact J516c target")
-        return None
-    if policy == "j514s-boot-v1":
-        require((chip, board, model) == (0x6030, 0x04, "Mac15,6"),
-                "j514s-boot-v1 CPU frequency boot policy requires the exact J514s target")
+    if policy in CPUFREQ_BOOT_PROFILES:
+        expected = CPUFREQ_BOOT_PROFILES[policy]
+        require((chip, board, model) == (expected["chip_id"], expected["board_id"], expected["model"]),
+                f"{policy} CPU frequency boot policy requires the exact {expected['name']} target")
         return None
     expected_opps = J813_CPU_OPP_KHZ
     if policy == "j815-manual-v1":

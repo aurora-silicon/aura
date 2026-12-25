@@ -58,6 +58,8 @@ static unsigned writes, disables;
 static int adt_dummy;
 static void *adt = &adt_dummy;
 static void real_wdt_disable(void);
+static void mdelay(u32 ms)
+{ (void)ms; }
 static void wdt_disable(void)
 {
     disables++;
@@ -236,7 +238,6 @@ static int kboot_reserve_usb_dma(void) { return 0; }
 static int display_shutdown(int mode) { (void)mode; return 0; }
 static void fb_set_active(bool active) { (void)active; }
 static bool proxy_fallback(const char *why) { (void)why; return false; }
-static void mdelay(int ms) { (void)ms; }
 static bool aic_init(void) { return true; }
 #define NOOP(name) static void name(void) {}
 NOOP(firmware_init) NOOP(heapblock_init) NOOP(mmu_init) NOOP(mmu_shutdown)

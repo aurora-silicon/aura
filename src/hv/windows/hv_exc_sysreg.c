@@ -291,7 +291,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
         SYSREG_APPLE_PASS(SYS_IMP_APL_CORE_NRG_ACC_DAT);
         SYSREG_APPLE_PASS(SYS_IMP_APL_CORE_SRM_NRG_ACC_DAT);
         case SYSREG_ISS(sys_reg(3, 3, 14, 0, 1)): /* CNTPCT_EL0 */
-            if (!is_read || chip_id != T8142)
+            if (!is_read || !hv_soc_caps_get()->trap_el1_cntpct)
                 return false;
             /* Raw alias ticks run at 24 MHz, while CNTFRQ and physical timer
              * compare values use 1 GHz. Share the qualified host scale/epoch. */
@@ -1175,7 +1175,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             if (is_read)
                 regs[rt] = hv_guest_actlr_read();
             else
-                hv_guest_actlr_write(regs[rt]);
+                hv_guest_actlr_write_sync(regs[rt]);
             return true;
 
         case SYSREG_ISS(SYS_IMP_APL_IPI_SR_EL1):

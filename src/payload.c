@@ -14,6 +14,7 @@
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_secboot.h"
+#include "hv/windows/hv_sep_j804.h"
 #endif
 #include "nvme.h"
 #include "secboot.h"
@@ -31,6 +32,7 @@
 #include "kboot.h"
 #include "mitigations.h"
 #include "payload_profile.h"
+#include "pmu_counter.h"
 
 #include "libfdt/libfdt.h"
 #include "minilzlib/minlzma.h"
@@ -808,6 +810,10 @@ int payload_run(void)
         enum secboot_verdict mu_verdict = SECBOOT_UNSIGNED;
         next_stage.entry = NULL;
         printf("Payload: winmu=%s\n", winmu_spec);
+        u8 last_exit;
+        if (!pmu_take_win_note(&last_exit))
+            printf("Payload: winmu: the last Windows session's exit reached step 0x%x\n",
+                   last_exit);
         if (!nvme_init()) {
             printf("Payload: winmu NVMe init failed\n");
             return -1;
@@ -886,6 +892,11 @@ int payload_run(void)
                 rust_free_image(best_img, best_alloc_size);
             }
         }
+
+#ifdef WINDOWS_TOUCHID
+        if (hv_sep_j804_board_supported() && hv_sep_j804_snapshot_xart_nvme() < 0)
+            printf("Payload: Touch ID xART snapshot unavailable (non-fatal)\n");
+#endif
 
         if (!nvme_shutdown()) {
             rust_free_image(mu_img, mu_alloc_size);

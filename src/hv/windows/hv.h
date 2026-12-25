@@ -100,6 +100,7 @@ bool hv_t8152_native_wfi(void);
 /* The guest's ACTLR_EL1 from EL2. T8152 never touches the implementation-defined alias. */
 u64 hv_guest_actlr_read(void);
 void hv_guest_actlr_write(u64 value);
+void hv_guest_actlr_write_sync(u64 value);
 bool hv_fast_ipi(void);
 bool hv_soft_gic_cpuif(void);
 /*
@@ -373,6 +374,22 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_CSM_CTL_CAP_XFER_READY  BIT(3)
 #define HV_CSM_CTL_PREP_WANT_TSO   BIT(0)
 #define HV_CSM_CTL_PREP_DISARM_NV2 BIT(1)
+
+/*
+ * Vendor HVC for runtime UEFI RealTimeClockLib PMU RTC persistence:
+ *   x0 = AURA_WIN_RTC_HVC_CALL, x1 = op (0 = GET, 1 = SET), x2 = UTC epoch seconds (for SET)
+ *   Returns: x0 = AURA_WIN_RTC_HVC_ACK, x1 = 0 on success (or negative error), x2 = epoch (for GET)
+ */
+#define AURA_WIN_RTC_HVC_CALL 0x4155525254430000ULL /* "AURRTC\0\0" */
+#define AURA_WIN_RTC_HVC_ACK  0x415552524F4B0000ULL /* "AURROK\0\0" */
+#define AURA_RTC_HVC_OP_GET   0ULL
+#define AURA_RTC_HVC_OP_SET   1ULL
+
+#define HV_RTC_BASE 0xf70044000UL
+#define HV_RTC_SIZE 0x4000UL
+
+bool hv_windows_rtc_hvc(u64 *regs);
+void hv_rtc_guest_entered(void);
 
 u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);

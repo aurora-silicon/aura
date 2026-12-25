@@ -207,7 +207,7 @@ static int raw_command(spmi_dev_t *dev, u8 addr, u8 opc, u16 extra, const u8 *da
     }
 
     for (size_t i = 0; i < len_out;) {
-        if (read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask) {
+        if (wait_rx_fifo(dev) < 0) {
             printf("spmi: Reply was shorter than expected\n");
             return -SPMI_ERR_UNKNOWN;
         }

@@ -489,6 +489,201 @@ static const struct hv_aic_alias hv_aic_aliases_t6030[] = {
     {159, 1357}, /* apcie MSI vector 15 */
 };
 
+/*
+ * J714s (T6050) AIC3 aliases for lines above the Windows ARM64 PnP arbiter's
+ * [32, 1024) ceiling, plus < 1024 identity entries granting ownership in
+ * hv_aic_alias_is_owned(). All published GSIVs verified against the live
+ * J714s ADT.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
+    {996, 2338}, /* ans: internal NVMe storage (interrupts[4]) */
+    {997, 1419}, /* usb-drd0: xHCI host (interrupts[0]) */
+    {998, 1451}, /* usb-drd1: xHCI host (interrupts[0]) */
+    {999, 1483}, /* usb-drd2: xHCI host (interrupts[0]) */
+    {660, 660},  /* dockchannel-mtp: keyboard + trackpad */
+    {513, 513},  /* isp0: primary IPC mailbox */
+    {531, 531},  /* dart-isp0: ISP DART fault */
+    {954, 954},  /* ane0: primary IRQ */
+    {967, 967},  /* ane0: secondary IRQ */
+    {955, 955},  /* dart-ane0: ANE DART fault */
+    {579, 579},  /* aop: mailbox */
+    {616, 616},  /* dart-aop: AOP DART fault */
+    {397, 397},  /* pmp0: mailbox */
+    {761, 761},  /* nub-spmi-a0: Ace3 SPMI bus 0 (hpm0, hpm1, hpm5 MagSafe) */
+    {763, 763},  /* nub-spmi-a1: Ace3 SPMI bus 1 (hpm2) */
+    /* USB4 / ACIO / TBT PCIe (Port 1 & Port 2; all published GSIVs verified free in live J714s ADT) */
+    {850, 850},  /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {849, 849},  /* acio-cpu1: ACIO1 RTKit mailbox recv-empty (< 1020 identity) */
+    {991, 1623}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {992, 1611}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {993, 1638}, /* dart-acio1: ACIO1 DART fault */
+    {994, 1437}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {995, 1438}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {976, 1624}, /* acio1: USB4/TBT NHI RX ring 1 */
+    {977, 1612}, /* acio1: USB4/TBT NHI TX ring 1 */
+    {860, 860},  /* acio-cpu2: ACIO2 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {859, 859},  /* acio-cpu2: ACIO2 RTKit mailbox recv-empty (< 1020 identity) */
+    {970, 1655}, /* acio2: USB4/TBT NHI RX ring 0 */
+    {971, 1643}, /* acio2: USB4/TBT NHI TX ring 0 */
+    {972, 1670}, /* dart-acio2: ACIO2 DART fault */
+    {973, 1469}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {974, 1470}, /* dart-apciec2: TBT PCIe2 DART fault */
+    {978, 1656}, /* acio2: USB4/TBT NHI RX ring 1 */
+    {979, 1644}, /* acio2: USB4/TBT NHI TX ring 1 */
+};
+
+/*
+ * T8132 (Apple M4: J713, J773g, J604, J715, J623, J624 — AIC3).
+ *
+ * All 32 aliased lines (physical >= 1024) are bit-identical to Mu's
+ * T8132FamilyPkg/AcpiTables/CSRT.aslc ALI2 tail and Glass's
+ * drivers/AppleAic/aic3_platform.c t8132_aliases[], plus 16 apcie GICv2m PCIe
+ * MSI aliases (160..175 -> 1506..1521, < 256 for PORT_T602X_MSIMAP) and 14
+ * < 1020 identity ownership entries. All published GSIVs are union-free across
+ * live 27.2 J713 and J773g ADTs.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t8132[] = {
+    {980, 1046}, /* uart0: serial console */
+    {981, 1093}, /* dockchannel-mtp: keyboard + trackpad */
+    {982, 1091}, /* dart-mtp: MTP DART fault */
+    {983, 1279}, /* usb-drd0: Type-C port 0 xHCI host */
+    {984, 1341}, /* usb-drd1: Type-C port 1 xHCI host */
+    {985, 1403}, /* usb-drd2: Type-C port 2 xHCI host (J773g/J604/J624) */
+    {986, 1465}, /* usb-drd3: Type-C port 3 xHCI host (J773g/J624) */
+    {987, 1283}, /* dart-usb0: USB0 DART fault */
+    {988, 1345}, /* dart-usb1: USB1 DART fault */
+    {989, 1407}, /* dart-usb2: USB2 DART fault */
+    {991, 1469}, /* dart-usb3: USB3 DART fault */
+    {971, 1317}, /* acio-cpu0: ACIO0 RTKit recv-not-empty */
+    {972, 1316}, /* acio-cpu0: ACIO0 RTKit recv-empty */
+    {973, 1287}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {974, 1299}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {968, 1314}, /* dart-acio0: ACIO0 DART fault */
+    {969, 1267}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {960, 1268}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {961, 1379}, /* acio-cpu1: ACIO1 RTKit recv-not-empty */
+    {962, 1378}, /* acio-cpu1: ACIO1 RTKit recv-empty */
+    {956, 1349}, /* acio1: USB4/TBT NHI TX ring 0 */
+    {957, 1361}, /* acio1: USB4/TBT NHI RX ring 0 */
+    {958, 1376}, /* dart-acio1: ACIO1 DART fault */
+    {959, 1329}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {950, 1330}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {951, 1503}, /* acio-cpu3: ACIO3 RTKit recv-not-empty (J773g) */
+    {952, 1502}, /* acio-cpu3: ACIO3 RTKit recv-empty (J773g) */
+    {953, 1473}, /* acio3: USB4/TBT NHI TX ring 0 (J773g) */
+    {954, 1485}, /* acio3: USB4/TBT NHI RX ring 0 (J773g) */
+    {946, 1500}, /* dart-acio3: ACIO3 DART fault (J773g) */
+    {947, 1453}, /* apciec3: TBT PCIe3 port 0 link/controller (J773g) */
+    {944, 1454}, /* dart-apciec3: TBT PCIe3 DART fault (J773g) */
+    /* apcie GICv2m PCIe MSI vectors (160..175 -> 1506..1521, < 256 for PORT_T602X_MSIMAP) */
+    {160, 1506}, /* apcie MSI vector 0 */
+    {161, 1507}, /* apcie MSI vector 1 */
+    {162, 1508}, /* apcie MSI vector 2 */
+    {163, 1509}, /* apcie MSI vector 3 */
+    {164, 1510}, /* apcie MSI vector 4 */
+    {165, 1511}, /* apcie MSI vector 5 */
+    {166, 1512}, /* apcie MSI vector 6 */
+    {167, 1513}, /* apcie MSI vector 7 */
+    {168, 1514}, /* apcie MSI vector 8 */
+    {169, 1515}, /* apcie MSI vector 9 */
+    {170, 1516}, /* apcie MSI vector 10 */
+    {171, 1517}, /* apcie MSI vector 11 */
+    {172, 1518}, /* apcie MSI vector 12 */
+    {173, 1519}, /* apcie MSI vector 13 */
+    {174, 1520}, /* apcie MSI vector 14 */
+    {175, 1521}, /* apcie MSI vector 15 */
+    /* Identity-mapped < 1020 peripherals owned by Windows */
+    {1018, 1018}, /* ans: internal NVMe storage (< 1020 identity) */
+    {654, 654},   /* dcp: display coprocessor ASC recv-not-empty (< 1020 identity) */
+    {994, 994},   /* gfx-asc: G16G GPU ASC recv-not-empty (< 1020 identity) */
+    {562, 562},   /* smc: SMC mailbox (< 1020 identity) */
+    {434, 434},   /* aop: AOP mailbox (< 1020 identity) */
+    {457, 457},   /* dart-aop: AOP DART fault (< 1020 identity) */
+    {878, 878},   /* pmp: PMP mailbox (< 1020 identity) */
+    {369, 369},   /* isp: ISP mailbox (< 1020 identity) */
+    {387, 387},   /* dart-isp: ISP DART fault (< 1020 identity) */
+    {629, 629},   /* ane: ANE primary IRQ (< 1020 identity) */
+    {642, 642},   /* ane: ANE secondary IRQ (< 1020 identity) */
+    {630, 630},   /* dart-ane: ANE DART fault (< 1020 identity) */
+    {520, 520},   /* nub-spmi-a0: ACE3 SPMI bus 0 (< 1020 identity) */
+    {522, 522},   /* nub-spmi-a1: ACE3 SPMI bus 1 (< 1020 identity) */
+};
+
+/*
+ * T6040 / T6041 (Apple M4 Pro / M4 Max: J614s, J616s, J773s, J614c, J616c, J575c — AIC3).
+ *
+ * All 27 aliased lines (physical >= 1024) are bit-identical to Mu's
+ * T6040FamilyPkg/AcpiTables/CSRT.aslc ALI2 tail and Glass's
+ * drivers/AppleAic/aic3_platform.c t6040_aliases[], plus 16 apcie0 GICv2m PCIe
+ * MSI aliases (144..159 -> 2071..2086, < 256 for PORT_T602X_MSIMAP) and 16
+ * < 1020 identity ownership entries. Lines 996..999 belong to /arm-io/smc and
+ * are never aliased. All published GSIVs are union-free across live 26.6.2
+ * J616s and J616c ADTs.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t6040[] = {
+    {995, 2583}, /* ans: internal NVMe storage (interrupts[4]) */
+    {994, 1619}, /* usb-drd0: Type-C port 0 xHCI host */
+    {993, 1651}, /* usb-drd1: Type-C port 1 xHCI host */
+    {992, 1683}, /* usb-drd2: Type-C port 2 xHCI host */
+    {984, 1144}, /* dcp: display coprocessor ASC recv-not-empty */
+    {983, 1502}, /* gfx-asc: G16S/G16C GPU ASC recv-not-empty */
+    {982, 1559}, /* uart0: serial console */
+    {981, 1623}, /* dart-usb0: USB0 DART fault */
+    {980, 1655}, /* dart-usb1: USB1 DART fault */
+    {979, 1687}, /* dart-usb2: USB2 DART fault */
+    {978, 1054}, /* ane0: ANE primary IRQ */
+    {977, 1055}, /* dart-ane0: ANE DART fault */
+    {976, 1762}, /* acio0: USB4/TBT5 NHI TX ring 0 */
+    {975, 1774}, /* acio0: USB4/TBT5 NHI RX ring 0 */
+    {974, 1789}, /* dart-acio0: ACIO0 DART fault */
+    {973, 1605}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {972, 1606}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {967, 1810}, /* acio1: USB4/TBT5 NHI TX ring 0 */
+    {966, 1822}, /* acio1: USB4/TBT5 NHI RX ring 0 */
+    {965, 1837}, /* dart-acio1: ACIO1 DART fault */
+    {964, 1637}, /* apciec1: TBT PCIe1 port 0 link/controller */
+    {963, 1638}, /* dart-apciec1: TBT PCIe1 DART fault */
+    {962, 1858}, /* acio2: USB4/TBT5 NHI TX ring 0 */
+    {933, 1870}, /* acio2: USB4/TBT5 NHI RX ring 0 */
+    {932, 1885}, /* dart-acio2: ACIO2 DART fault */
+    {931, 1669}, /* apciec2: TBT PCIe2 port 0 link/controller */
+    {930, 1670}, /* dart-apciec2: TBT PCIe2 DART fault */
+    /* apcie0 GICv2m PCIe MSI vectors (144..159 -> 2071..2086, < 256 for PORT_T602X_MSIMAP) */
+    {144, 2071}, /* apcie0 MSI vector 0 */
+    {145, 2072}, /* apcie0 MSI vector 1 */
+    {146, 2073}, /* apcie0 MSI vector 2 */
+    {147, 2074}, /* apcie0 MSI vector 3 */
+    {148, 2075}, /* apcie0 MSI vector 4 */
+    {149, 2076}, /* apcie0 MSI vector 5 */
+    {150, 2077}, /* apcie0 MSI vector 6 */
+    {151, 2078}, /* apcie0 MSI vector 7 */
+    {152, 2079}, /* apcie0 MSI vector 8 */
+    {153, 2080}, /* apcie0 MSI vector 9 */
+    {154, 2081}, /* apcie0 MSI vector 10 */
+    {155, 2082}, /* apcie0 MSI vector 11 */
+    {156, 2083}, /* apcie0 MSI vector 12 */
+    {157, 2084}, /* apcie0 MSI vector 13 */
+    {158, 2085}, /* apcie0 MSI vector 14 */
+    {159, 2086}, /* apcie0 MSI vector 15 */
+    /* Identity-mapped < 1020 peripherals owned by Windows */
+    {776, 776}, /* dockchannel-mtp: keyboard + trackpad (< 1020 identity) */
+    {775, 775}, /* dart-mtp: MTP DART fault (< 1020 identity) */
+    {997, 997}, /* smc: SMC mailbox (< 1020 identity) */
+    {711, 711}, /* aop: AOP mailbox (< 1020 identity) */
+    {734, 734}, /* dart-aop: AOP DART fault (< 1020 identity) */
+    {415, 415}, /* pmp: PMP mailbox (< 1020 identity) */
+    {646, 646}, /* isp0: ISP0 mailbox (< 1020 identity) */
+    {664, 664}, /* dart-isp0: ISP0 DART fault (< 1020 identity) */
+    {866, 866}, /* nub-spmi-a0: ACE3 SPMI bus 0 (< 1020 identity) */
+    {868, 868}, /* nub-spmi-a1: ACE3 SPMI bus 1 (< 1020 identity) */
+    {935, 935}, /* acio-cpu0: ACIO0 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {934, 934}, /* acio-cpu0: ACIO0 RTKit mailbox recv-empty (< 1020 identity) */
+    {945, 945}, /* acio-cpu1: ACIO1 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {944, 944}, /* acio-cpu1: ACIO1 RTKit mailbox recv-empty (< 1020 identity) */
+    {955, 955}, /* acio-cpu2: ACIO2 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {954, 954}, /* acio-cpu2: ACIO2 RTKit mailbox recv-empty (< 1020 identity) */
+};
+
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
 {
     /*
@@ -499,6 +694,10 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
     if (chip_id == T8142) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8142);
         return hv_aic_aliases_t8142;
+    }
+    if (chip_id == T6050) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t6050);
+        return hv_aic_aliases_t6050;
     }
     /*
      * T8152 (J804) publishes only what a milestone attached: D4's USB lines while hv_usb.c
@@ -527,6 +726,16 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
     if (chip_id == T8122) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8122);
         return hv_aic_aliases_t8122;
+    }
+
+    if (chip_id == T8132) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t8132);
+        return hv_aic_aliases_t8132;
+    }
+
+    if (chip_id == T6040 || chip_id == T6041) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t6040);
+        return hv_aic_aliases_t6040;
     }
 
     if (chip_id == T6031 || chip_id == T6034) {

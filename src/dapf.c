@@ -601,24 +601,6 @@ int dapf_t8110_replay_ranges(const char *path, u64 base, u64 size, struct dapf_w
 }
 #endif
 
-static bool dapf_is_j614s(void)
-{
-    return chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP");
-}
-
-static bool j614s_aop_ready;
-static bool j614s_isp_ready;
-
-bool dapf_j614s_aop_ready(void)
-{
-    return j614s_aop_ready;
-}
-
-bool dapf_j614s_isp_ready(void)
-{
-    return j614s_isp_ready;
-}
-
 int dapf_init(const char *path, int index)
 {
     int ret = -1;
@@ -753,6 +735,16 @@ static bool dapf_listed(const char *const *paths, unsigned int n, const char *pa
 bool dapf_programmed(const char *path)
 {
     return dapf_listed(dapf_programmed_paths, dapf_nprogrammed, path);
+}
+
+bool dapf_j614s_aop_ready(void)
+{
+    return dapf_programmed("/arm-io/dart-aop");
+}
+
+bool dapf_j614s_isp_ready(void)
+{
+    return dapf_programmed("/arm-io/dart-isp0");
 }
 
 /* dapf_init_fdt() tried to program the filter of the DART at @path on this boot and failed. */
@@ -901,8 +893,6 @@ static int dapf_init_j713(void *dt)
  */
 static int dapf_init_entries(const void *fdt, bool encoders)
 {
-    j614s_aop_ready = false;
-    j614s_isp_ready = false;
     dapf_nprogrammed = dapf_nfailed = 0;
     if (chip_id == T8132) {
         /*
@@ -957,10 +947,6 @@ static int dapf_init_entries(const void *fdt, bool encoders)
         } else {
             if (dapf_nprogrammed < sizeof(dapf_programmed_paths) / sizeof(dapf_programmed_paths[0]))
                 dapf_programmed_paths[dapf_nprogrammed++] = entry->path;
-            if (dapf_is_j614s() && !strcmp(entry->path, "/arm-io/dart-aop"))
-                j614s_aop_ready = true;
-            else if (dapf_is_j614s() && !strcmp(entry->path, "/arm-io/dart-isp0"))
-                j614s_isp_ready = true;
         }
         entry++;
         count += 1;

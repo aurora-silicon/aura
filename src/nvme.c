@@ -878,6 +878,8 @@ static bool nvme_ans_power_on(void)
         return false;
     }
     nvme_boot_ticks = get_ticks();
+    /* ANS is running now; only a power-off retains a SART snapshot. */
+    nvme_sart_saved_cnt = 0;
     printf("nvme: ANS started from off\n");
     return true;
 }
@@ -1157,8 +1159,9 @@ bool nvme_init(void)
          * iBoot leaves its session running before the one-time RTKit handshake, with none of the
          * queue setup an aura stage leaves. An older aura stage passed its session on running.
          */
-        earlier = running && (nvme_read64_lo_hi(nvmmu_base + NVMMU_ASQ_BASE) ||
-                              read32(nvme_qreg(NVME_MAX_PEND_CMDS_CTRL)));
+        earlier = running && (read32(nvme_base + NVME_CC) & NVME_CC_EN) &&
+                  (nvme_read64_lo_hi(nvmmu_base + NVMMU_ASQ_BASE) ||
+                   read32(nvme_qreg(NVME_MAX_PEND_CMDS_CTRL)));
         /*
          * T6050: adopt a healthy session as it is. Left 16 s (an ESP Stage 2 behind its host
          * window), its firmware no longer acknowledged the idle, and ANS didn't start from off.
@@ -1822,11 +1825,24 @@ bool nvme_set_sart_var(const char *val)
  * is, -1: unknown. */
 static int nvme_t8142_storage_gate_off(void)
 {
+    if (chip_id == T8132) {
+        if (nvme_sart_saved_cnt)
+            return 1;
+        int st = pmgr_name_is_powered(0, "APCIE_ST");
+        int sys_st = pmgr_name_is_powered(0, "APCIE_SYS_ST");
+        if (st == 0 || sys_st == 0)
+            return 1;
+        if (st == 1 && sys_st == 1)
+            return 0;
+        return -1;
+    }
+
     int count = pmgr_device_count();
 
     for (int i = 0; i < count; i++) {
         struct pmgr_gate g;
-        if (pmgr_device_at(i, &g) || g.virt || !g.psreg || strncmp(g.name, "ST0_AUS5", 16))
+        if (pmgr_device_at(i, &g) || g.virt || !g.psreg ||
+            (strncmp(g.name, "ST0_AUS5", 16) && strncmp(g.name, "APHY_ST0_AUS5", 16)))
             continue;
         return FIELD_GET(GENMASK(7, 4), read32(g.psreg)) != PMGR_PS_ACTIVE;
     }
@@ -1835,7 +1851,7 @@ static int nvme_t8142_storage_gate_off(void)
 
 int nvme_prepare_wake_handoff(void)
 {
-    if (chip_id != T8142 || !nvme_post_m4())
+    if ((chip_id != T8132 && chip_id != T8142 && chip_id != T6050) || !nvme_post_m4())
         return 0;
     if (nvme_reboot_required) {
         printf("nvme: wake handoff: an earlier setup failure holds ANS; not touching it\n");
@@ -1845,6 +1861,24 @@ int nvme_prepare_wake_handoff(void)
         nvme_quiesce_for_next = true;
         nvme_request_normal_shutdown();
         return nvme_shutdown() ? 0 : -1;
+    }
+
+    /*
+     * Capture the storage PHY gate state before touching ANS power. On T6050, pmgr_init() can
+     * leave ANS itself powered off after Stage 1's pcie_ans_power_off(), and reading ASC status
+     * on an unpowered ANS aborts at EL2h.
+     */
+    int gate_off = nvme_t8142_storage_gate_off();
+    int ans_powered = pmgr_name_is_powered(0, "ANS");
+    if (ans_powered < 0)
+        ans_powered = pmgr_name_is_powered(0, "ANS2");
+    if (ans_powered == 0) {
+        printf("nvme: wake handoff: ANS power domain is off; powering storage gates on\n");
+        if (pcie_ans_power_on()) {
+            printf("nvme: wake handoff: couldn't power ANS back on\n");
+            return -1;
+        }
+        gate_off = 1;
     }
 
     asc_dev_t *asc = asc_init("/arm-io/ans");
@@ -1861,7 +1895,6 @@ int nvme_prepare_wake_handoff(void)
      * Stopped with its storage power on: a stage handed it on reset for a cold start (the winmu
      * ESP Stage 2's nvme_cold_handoff()). Its firmware isn't resuming a power-off; leave it.
      */
-    int gate_off = nvme_t8142_storage_gate_off();
     if (gate_off != 1) {
         printf("nvme: wake handoff: ANS stopped (CPU status 0x%x), ST0_AUS5 %s; left for a cold "
                "start\n",
