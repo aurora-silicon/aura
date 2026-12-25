@@ -317,7 +317,7 @@ def glue_replay(tmp_path_factory):
         (out / name).write_text(text)
     for name in ("hv_usb.c", "hv_usb.h", "hv_usb_dart.c", "hv_usb_dart.h"):
         shutil.copy2(WIN / name, out / name)
-    shutil.copy2(REPO / "src/t8152_board.h", out / "t8152_board.h")
+    shutil.copy2(REPO / "src/bringup_t8152.h", out / "bringup_t8152.h")
     binary = out / "usb-glue-host"
     build = subprocess.run([cc, *CFLAGS, "-DHV_USB_HOST_TEST", "-iquote", str(out),
                             str(out / "hv_usb.c"),
@@ -898,7 +898,7 @@ def test_drd0_is_never_reachable():
         "DRD0_", "")
     assert re.search(r"#define HV_USB_PORTS\s+\(HV_USB_PORT_DRD1 \| HV_USB_PORT_DRD3\)",
                      source("hv_usb.h"))
-    t8152_board = (REPO / "src/t8152_board.c").read_text()
+    t8152_board = (REPO / "src/bringup_t8152.c").read_text()
     state = function_body(t8152_board, "int t8152_usb_port_state(int port, struct t8152_usb_port *out)")
     assert "(port != 1 && port != 3)" in state and "write" not in state and "mask32" not in state
     policy = source("hv_t8152.c")
@@ -922,7 +922,7 @@ def test_streams_and_dart_registers_match_the_design():
     assert "#define USB_DART_TCR_ON         (USB_DART_TCR_TRANSLATE | USB_DART_TCR_FOUR_LEVEL)" in hdr
     dart = (REPO / "src/dart.c").read_text()
     tlbi = function_body(dart, "int dart_gen3_tlbi_adt(const char *path, int instance, int device)")
-    assert "dart_gen3_stream_adt(path, instance, device, &d)" in tlbi
+    assert "dart_gen3_stream_adt(path, instance, device, false, &d)" in tlbi
     assert "dart_gen3_tlb_invalidate(&d);" in tlbi
     # No TLBI while the guest runs: only commit and quiesce call it.
     assert usb.count("tlbi_stream(p, i,") == 2

@@ -36,6 +36,13 @@ int secboot_check_payloads(u8 *p, u8 **next);
  */
 u8 *secboot_payload_next(u8 *p);
 
+/*
+ * Verdict for a payload whose source bytes [src, src + len) were parsed from this stage's
+ * payloads: SECBOOT_VERIFIED when wholly within a verified aura_sig record, SECBOOT_TEST_KEY when
+ * covered by the published test key, and SECBOOT_MEASURED otherwise.
+ */
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len);
+
 /* Whether a payload kind this stage cannot verify (ESP boot= files) may still run. */
 bool secboot_allow_unverified(const char *what);
 

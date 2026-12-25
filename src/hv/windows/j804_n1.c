@@ -18,7 +18,7 @@
 #include "hv.h"
 #include "hv_audio_j804.h"
 #include "hv_t8152.h"
-#include "t8152_board.h"
+#include "bringup_t8152.h"
 #include "smc.h"
 #include "smp.h"
 #include "soc.h"
@@ -600,13 +600,13 @@ int hv_j804_n1_prepare(void *descriptor, size_t size)
     if (j804_n1_gpio_hold())
         goto fail;
 
-    phase = "j873_pcie_prep";
-    if (j873_pcie_prep())
+    phase = "t8152_pcie_prep";
+    if (t8152_pcie_prep())
         goto fail;
 
-    /* Pre-guest only: EL2 owns SMC before Windows boots; j873_n1_power() calls smc_shutdown(). */
-    phase = "j873_n1_power";
-    if (j873_n1_power())
+    /* Pre-guest only: EL2 owns SMC before Windows boots; t8152_n1_power() calls smc_shutdown(). */
+    phase = "t8152_n1_power";
+    if (t8152_n1_power())
         goto fail;
     mdelay(100);
 

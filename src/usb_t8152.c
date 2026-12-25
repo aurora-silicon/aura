@@ -166,15 +166,15 @@ void usb_t8152_handoff(void)
 dwc3_dev_t *usb_t8152_init(void (*set_step)(unsigned step))
 {
     int phy = adt_path_offset(adt, "/arm-io/atc-phy0");
-    /* J804 (board 0x22) matches this layout except dart-usb0 reg[1]'s size, 0x20000 rather
-     * than 0xc000; its base is the same. */
-    bool j804 = board_id == 0x22;
-    if (chip_id != T8152 || (board_id != 0x24 && !j804) ||
+    /* J804 matches this layout except dart-usb0 reg[1]'s size, 0x20000 rather than 0xc000;
+     * its base is the same. */
+    bool dart_20k = reg_is("/arm-io/dart-usb0", "dart,gen3", 1, 0x403040000ULL, 0x20000);
+    if (!usb_cdc_t8152_usb2() || phy < 0 ||
         !reg_is("/arm-io/usb-drd0", "usb-drd,t8152", 0, USB0_DWC, 0x11800) ||
         !reg_is("/arm-io/usb-drd0", "usb-drd,t8152", 3, USB0_PIPE, 0x4000) ||
         !reg_is("/arm-io/atc-phy0", "atc-phy,t8152", 0, USB0_PHY, 0x4000) ||
         !reg_is("/arm-io/atc-phy0", "atc-phy,t8152", 1, USB0_EVT, 0x4000) ||
-        !reg_is("/arm-io/dart-usb0", "dart,gen3", 1, 0x403040000ULL, j804 ? 0x20000 : 0xc000) ||
+        (!dart_20k && !reg_is("/arm-io/dart-usb0", "dart,gen3", 1, 0x403040000ULL, 0xc000)) ||
         !power_layout() || phy_tuning(phy, "tunable_USB2PHY_DFLT", false) ||
         phy_tuning(phy, "tunable_USB2PHY_DEV", false)) {
         printf("USB0: unsupported T8152 ADT layout\n");
@@ -185,7 +185,7 @@ dwc3_dev_t *usb_t8152_init(void (*set_step)(unsigned step))
      * which leaves USB up on T8152. Stop the device controller, return its DART stream to idle
      * and reinitialize both; power and PHY bring-up were already done.
      */
-    if (j804 && (read32(USB0_AON) & 0xff) == 0xff && (read32(USB0_GATE) & 0xff) == 0xff &&
+    if (dart_20k && (read32(USB0_AON) & 0xff) == 0xff && (read32(USB0_GATE) & 0xff) == 0xff &&
         (read32(USB0_PSD + 0x80) & 7) == 0) {
         printf("USB0: warm, taking over from the previous stage\n");
         /* Clear DCTL.RUN_STOP and wait for DSTS.DEVCTRLHLT */
