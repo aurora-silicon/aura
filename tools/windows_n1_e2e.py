@@ -44,7 +44,7 @@ SOURCES = (
     "src/hv/windows/windows_n1_scope.h", "src/hv/windows/windows_n1_dart.h",
     ".github/aurora/AGENTS.md", "docs/windows-n1-acquire.md", "src/proxy.c", "src/proxy.h",
     "src/pmgr.c", "src/hv/windows/windows_n1.c", "src/hv/windows/windows_n1.h",
-    "src/hv/windows/hv.h", "src/hv/windows/hv_nv2.h", "src/hv/windows/hv_exc.c", "src/j813_n1.c", "src/j813_n1.h",
+    "src/hv/windows/hv.h", "src/hv/windows/hv_nv2.h", "src/hv/windows/hv_exc.c", "src/pcie_t8142.c", "src/pcie_t8142.h", "src/pcie_port.h",
     "src/smp.h", "src/pmgr.h",
     "src/adt.h", "sysinc/string.h", "src/types.h", "src/utils.h", "src/exception.h",
     "tests/e2e/windows_n1/producer_host.c", "tests/e2e/windows_n1/failure-model.md",
@@ -98,6 +98,8 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
             report["sources"][relative] = digest(target)
+        (snapshot / "build").mkdir(parents=True, exist_ok=True)
+        (snapshot / "build/build_cfg.h").write_text("/* host replay build_cfg stub */\n")
         compiler = shutil.which(args.cc)
         if not compiler:
             raise RuntimeError(f"compiler not found: {args.cc}")

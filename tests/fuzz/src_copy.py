@@ -69,6 +69,14 @@ static enum fw_version firmware_os_components(void)
 static char expect_compatible[256] = "apple,j000";
 static void *fdt;
 static int fdt_rank;
+enum secboot_verdict { SECBOOT_MEASURED = 6 };
+static enum secboot_verdict fdt_verdict = SECBOOT_MEASURED;
+static enum secboot_verdict payload_source_verdict(const void *p, size_t len)
+{
+    (void)p;
+    (void)len;
+    return SECBOOT_MEASURED;
+}
 static void payload_scan_stopped(void)
 {
 }

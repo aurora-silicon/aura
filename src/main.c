@@ -8,6 +8,7 @@
 #include "adt.h"
 #include "aic.h"
 #include "boot_options.h"
+#include "bringup_t8152.h"
 #include "chainload.h"
 #include "cpufreq.h"
 #include "debugport.h"
@@ -18,7 +19,6 @@
 #include "firmware.h"
 #include "gxf.h"
 #include "heapblock.h"
-#include "t8152_board.h"
 #include "kboot.h"
 #include "malloc.h"
 #include "mcc.h"
@@ -84,12 +84,12 @@ void get_device_info(void)
     /*
      * A production ESP Stage 2 boot publishes the layout by default on chips
      * where default-on hibernation is enabled (currently T6040 and T8142), and
-     * on T8103 when the target device tree declares hibernation support
-     * (apple,wd1-hibernation-backstop on an enabled watchdog node), so Linux
-     * can hibernate without a test payload line; hib=0 in the payload always
-     * turns it off. Opt-in chips (such as T6041) require hib=1 in the payload.
-     * The layout is still refused later if this chip or this placement cannot
-     * have it. Stage 1 keeps its policy: no layout unless asked.
+     * on T8103 and T8112 when the target device tree declares hibernation
+     * support (apple,wd1-hibernation-backstop on an enabled watchdog node), so
+     * Linux can hibernate without a test payload line; hib=0 in the payload
+     * always turns it off. Opt-in chips (T6041 and T8132) require hib=1 in the
+     * payload. The layout is still refused later if this chip or this placement
+     * cannot have it. Stage 1 keeps its policy: no layout unless asked.
      */
     kboot_request_hibernate_layout_default();
 #endif
@@ -225,6 +225,34 @@ bool stage1_recovery_window(void)
 }
 #endif
 
+/* Shown on the panel: this is where a user without a USB host ends up. */
+static void stage1_explain_failure(const char *file)
+{
+    printf("\nStage 1: could not start the configured Stage 2 from the EFI partition.\n"
+           "  Check that %s exists on its EFI partition.\n"
+           "  Hold the power button to shut down, then hold it again to choose another "
+           "system.\n",
+           file);
+    if (wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
+        printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
+               WDT_BOOT_SECONDS);
+}
+
+/*
+ * Shown on the panel. No proxy: a host could run anything through it. Never stop here: nobody may
+ * be at the Mac. A Stage 1 reboots into the same check (the owner can choose another system at
+ * startup); a Stage 2 reboots to Stage 1, which boots its configured image.
+ */
+static void reboot_without_next_stage(void)
+{
+    printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
+           "  Rebooting in 10 s. To stop, hold the power button and choose another\n"
+           "  system; then reinstall %sStage 2.\n",
+           secboot_enforcing() ? "a signed " : "");
+    mdelay(10000);
+    flush_and_reboot();
+}
+
 void run_actions(void)
 {
     bool usb_up = false;
@@ -310,32 +338,13 @@ void run_actions(void)
 
     printf("No valid payload found\n");
     if (stage1_config_target())
-        /* Shown on the panel: this is where a user without a USB host ends up. */
-        printf("\nStage 1: could not start the configured Stage 2 from the EFI partition.\n"
-               "  Check that the file this Stage 1 names exists on its EFI partition.\n"
-               "  Hold the power button to shut down, then hold it again to choose another "
-               "system.\n");
-    if (stage1_config_target() && wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
-        printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
-               WDT_BOOT_SECONDS);
+        stage1_explain_failure("the file this Stage 1 names");
 
     if (payload_action == STAGE1_PAYLOAD_HALT)
         panic("Stage 1: no safe proxy carrier after CDC failure\n");
 
-    if (!secboot_unrequested_proxy_allowed()) {
-        /*
-         * Shown on the panel. No proxy: a host could run anything through it. Never stop here:
-         * nobody may be at the Mac. A Stage 1 reboots into the same check (the owner can choose
-         * another system at startup); a Stage 2 reboots to Stage 1, which boots its configured
-         * image.
-         */
-        printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
-               "  Rebooting in 10 s. To stop, hold the power button and choose another\n"
-               "  system; then reinstall %sStage 2.\n",
-               secboot_enforcing() ? "a signed " : "");
-        mdelay(10000);
-        flush_and_reboot();
-    }
+    if (!secboot_unrequested_proxy_allowed())
+        reboot_without_next_stage();
 
     /*
      * An aura-try trial reboots after a bounded wait for a host instead of stopping here
@@ -363,18 +372,37 @@ void run_actions(void)
 }
 
 /*
- * Late, on the way out: loading a payload covers the port controllers' settle time. The check
- * leaves every port controller asleep, so wake the USB hosts' ones again, as j873_usb_prep() did.
+ * Only on the way into the proxy, which a host reaches through the debug port alone. The check
+ * takes every port controller out of its boot power state, and a kernel expects to find them in
+ * it (t8152_usb_handoff()), so a boot that goes straight to a payload does not run it.
  */
-static void j873g_debugport_check(void)
+static void t8152_debugport_check(void)
 {
+    debugport_powerup();
     debugport_check();
-#ifndef STAGE1
-    j873_usb_wake_hpms();
-#endif
 }
 
-static void j873g_run_proxy(void)
+#if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
+/*
+ * No next stage started: light a display to show why. Its bring-up logs more than a screen holds,
+ * so repeat what was printed before it.
+ */
+static void t8152_show_failure(void)
+{
+    static char text[1024];
+    size_t len = iodev_console_snapshot(text, sizeof(text)), start = 0;
+
+    if (display_init_last_stage() < 0)
+        printf("display: initialization failed, continuing with firmware framebuffer\n");
+    /* From the first whole line on */
+    while (start < len && text[start++] != '\n')
+        ;
+    printf("\nBefore the display came up:\n");
+    iodev_console_write(text + start, len - start);
+}
+#endif
+
+static void t8152_run_proxy(void)
 {
     /* Adopt firmware power and USB state. Only the qualified display route
      * may be initialized here; secondary CPUs remain parked for the proxy. */
@@ -383,8 +411,6 @@ static void j873g_run_proxy(void)
     watchdog_init();
     if (smp_init() < 0)
         panic("Unsupported T8152 CPU topology\n");
-    /* Its SPMI port controllers need time in S0 before j873g_debugport_check() reads them. */
-    debugport_powerup();
     /* The DCPEXT0/DPTX_PHY power gates are PMGR2 devices; without this the
      * HDMI phy stays gated and the first register access aborts. */
     pmgr_init();
@@ -393,14 +419,19 @@ static void j873g_run_proxy(void)
         printf("display: initialization failed, continuing with firmware framebuffer\n");
     fb_init(false);
     fb_display_logo();
+#ifdef FB_SILENT_MODE
+    /* Drawing a line takes 5.5 ms at 4K. A failure below brings the log to the screen. */
+    fb_set_active(!cur_boot_args.video.display);
+#else
     fb_set_active(true);
+#endif
 #endif
 #ifndef STAGE1
     /* What the T8152 Linux device trees expect the loader to have done. */
-    j873_usb_prep();
-    j873_n1_power();
-    j873_sdreader_power();
-    j873_pcie_prep();
+    t8152_usb_prep();
+    t8152_n1_power();
+    t8152_sdreader_power();
+    t8152_pcie_prep();
 #endif
     printf("Initialization complete.\n");
 
@@ -413,18 +444,26 @@ static void j873g_run_proxy(void)
         printf("Checking for payloads...\n");
         if (payload_run() == 0) {
             printf("Valid payload found\n");
-            j873g_debugport_check();
             return;
         }
         printf("No valid payload found\n");
     }
-    if (!proxy_request && !secboot_unrequested_proxy_allowed()) {
-        printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
-               "  Rebooting in 10 s.\n");
-        mdelay(10000);
-        flush_and_reboot();
+    /* No return to the boot from here on: show the log, also what it holds already. */
+    fb_set_active(true);
+#if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
+    t8152_show_failure();
+#endif
+    if (!proxy_request) {
+        const char *target = stage1_config_target();
+        if (target)
+            stage1_explain_failure(strchr(target, ';') + 1);
+        if (!secboot_unrequested_proxy_allowed())
+            reboot_without_next_stage();
     }
-    j873g_debugport_check();
+    t8152_debugport_check();
+    /* A failed trial with no host should return to the configured image before WD2 fires. */
+    if (!proxy_request && aura_trial_enabled())
+        proxy_fallback("no payload could be started");
     printf("Running proxy...\n");
     uartproxy_run(NULL);
 }
@@ -499,14 +538,14 @@ static void j804_run_proxy(void)
     if (pmgr_init())
         printf("J804: pmgr init failed\n");
 #ifndef STAGE1
-    /* Left-rear (usb-drd1) and right (usb-drd3) USB-C ports as USB2 hosts, as j873_usb_prep()
-     * does for J873; Linux describes them as DWC3 hosts. */
-    j804_usb_prep();
+    /* Left-rear (usb-drd1) and right (usb-drd3) USB-C ports as USB2 hosts, as t8152_usb_prep()
+     * does for T8152; Linux describes them as DWC3 hosts. */
+    t8152_usb_prep();
     /* apcie as on J873g: port 0 is the N1 (Wi-Fi/BT, SMC-held reset), port 2 the SD reader.
      * Same ADT layout; pcie-apple trains the ports. */
-    j873_n1_power();
-    j804_sdreader_power();
-    j873_pcie_prep();
+    t8152_n1_power();
+    t8152_sdreader_power();
+    t8152_pcie_prep();
 #endif
     printf("Initialization complete.\n");
     /*
@@ -556,7 +595,7 @@ void aura_main(void)
         goto next_stage;
     }
     if (chip_id == T8152) {
-        j873g_run_proxy();
+        t8152_run_proxy();
         goto next_stage;
     }
 
@@ -644,6 +683,10 @@ next_stage:
         printf("NVMe handoff failed; returning to proxy\n");
         if (!secboot_unrequested_proxy_allowed())
             flush_and_reboot();
+        /* The T8152 handoff has put the port controllers back in their boot power state, where
+         * the debug port takes no host: wake them for the proxy, as on the way into it above. */
+        if (chip_id == T8152)
+            t8152_debugport_check();
         proxy_fallback("NVMe handoff failed");
         uartproxy_run(NULL);
         panic("NVMe handoff failed\n");

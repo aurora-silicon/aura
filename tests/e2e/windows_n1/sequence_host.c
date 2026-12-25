@@ -20,6 +20,7 @@ typedef uint64_t u64;
 #define T8142         0x8142
 #define BIT(n)        (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define USEC_PER_SEC  1000000U
 static u32 chip_id = T8142, board_id = 0x24;
 static void *adt;
 enum exc_guard_t { GUARD_OFF, GUARD_MARK = 2, GUARD_SILENT = 0x100 };
@@ -200,6 +201,18 @@ static smc_dev_t *smc_init(void)
     puts("smc init");
     return &smc;
 }
+static smc_dev_t *smc_init_adopt_timed(u32 timeout_us)
+{
+    (void)timeout_us;
+    assert(!prefix);
+    puts("smc init");
+    return &smc;
+}
+static void smc_detach(smc_dev_t *s)
+{
+    assert(s == &smc);
+    puts("smc shutdown");
+}
 static __attribute__((unused)) int smc_write_u32(smc_dev_t *s, u32 k, u32 v)
 {
     assert(s == &smc && !prefix);
@@ -236,12 +249,12 @@ static int fdt_setprop_string(void *d, int off, const char *k, const char *v)
     assert(false);
     return -1;
 }
-#include "../../../src/j813_n1.c"
+#include "../../../src/pcie_t8142.c"
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "linux")) {
-        assert(j813_n1_prepare(NULL) == 0 && resets == 2);
+        assert(t8142_radio_prepare(NULL) == 0 && resets == 2);
     } else {
 #ifndef BASELINE
         assert(!j813_n1_validate_windows() && validations == 8 && !writes && !resets);

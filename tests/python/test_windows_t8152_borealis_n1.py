@@ -218,10 +218,10 @@ extern volatile int exc_count;
 #pragma once
 int dart_gen3_tlbi_adt(const char *path, int instance, int device);
 """,
-    "t8152_board.h": """
+    "bringup_t8152.h": """
 #pragma once
-int j873_pcie_prep(void);
-int j873_n1_power(void);
+int t8152_pcie_prep(void);
+int t8152_n1_power(void);
 """,
     "hv_audio_j804.h": """
 #pragma once
@@ -301,7 +301,7 @@ N1_HARNESS = r"""
 #include "hv.h"
 #include "hv_t8152.h"
 #include "j804_n1.h"
-#include "t8152_board.h"
+#include "bringup_t8152.h"
 #include "smp.h"
 #include "soc.h"
 #include "tunables.h"
@@ -408,8 +408,8 @@ int hv_map_hook(u64 from, hv_hook_t *hook, u64 size)
     return 0;
 }
 
-int j873_pcie_prep(void) { pcie_prep_calls++; return fail_pcie_prep ? -1 : 0; }
-int j873_n1_power(void) { n1_power_calls++; return 0; }
+int t8152_pcie_prep(void) { pcie_prep_calls++; return fail_pcie_prep ? -1 : 0; }
+int t8152_n1_power(void) { n1_power_calls++; return 0; }
 int smc_adt_function_reset_keep_awake(const char *path, u32 settle_ms) { (void)path; (void)settle_ms; return 0; }
 int dart_gen3_tlbi_adt(const char *path, int instance, int device)
 {

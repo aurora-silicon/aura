@@ -44,9 +44,6 @@ Repository links for these source revisions are
 * M1/M2 retain their existing paths. T600x transitions only an exact
   `disabled\0` route status, together with its owner on a scratch FDT.
   Missing, enabled, reserved, failed and malformed route statuses are preserved.
-* J514S native publication requires its matched DT's `apple,j514s-native-piodma`.
-  The panel and each external-controller transaction are atomic. The optional
-  native path is not exercised by a J516S boot using the legacy handoff.
 * T6031 GPU probing requires the exact chosen string `asahi,t6031-gpu=1`.
   On J516C, `dt_set_m3_defaults()` sets it unless a config line set it, as it
   already did on main. The J514C gets no GPU default: like the J516C's, its

@@ -235,9 +235,9 @@ def test_dcp_pins_equal_facts():
 def test_dcp_pins_in_initializers_are_release_checked():
     sites = [s for p in gen.DCP_SOURCES for s in gen.pin_sites(DCP[p])]
     gated = [s for s in sites if s[2]]
-    # every dcp_fw and t6050_images row (under #ifdef too) names its release; kboot.c's J613 pins are code-gated
+    # every dcp_fw and t6050_images row (under #ifdef too) names its release; kboot_ext26.inc's J613 pins are code-gated
     assert len(gated) >= 13 and any(s[2] == {'V27_3B'} for s in gated), sites
-    assert [s[2] for s in gen.pin_sites(DCP['src/kboot.c']) if s[1].startswith('C042')] == [None, None]
+    assert [s[2] for s in gen.pin_sites(DCP['src/kboot_ext26.inc']) if s[1].startswith('C042')] == [None, None]
 
 
 def test_dcp_macro_pins_are_followed():
@@ -282,6 +282,7 @@ def test_dcp_notes_name_unpinned_point_release():
 
 # A pin is found by its context, not its syntax: a malformed value is a failure, never a dropped pin.
 KBOOT = 'src/kboot.c'
+EXT26 = 'src/kboot_ext26.inc'
 MALFORMED = {
     'field-short': (HANDOFF, T6030_27_2, T6030_27_2[:-2] + '"'),
     'field-nonhex': (HANDOFF, T6030_27_2, '"Z' + T6030_27_2[2:]),
@@ -289,11 +290,12 @@ MALFORMED = {
     'array-nonhex': (HANDOFF, '"C51FB0C8-C45D-39B0-85BC-520E600FC950"', '"C51FB0C8-C45D-39B0-85BC-520E600FC95G"'),
     'macro-short': (HANDOFF, '#define DCP6_UUID "DDF38191-93B3-324A-BC8F-643006F5AC82"',
                     '#define DCP6_UUID "DDF38191-93B3-324A-BC8F-643006F5AC8"'),
-    'code-nonhex': (KBOOT, 'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"',
+    'code-nonhex': (EXT26, 'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"',
                     'memcmp(uuid, "C042E95C-B9D8-3F0E-94B3-582A08AA6FDX"'),
-    'code-short': (KBOOT, 'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FDD")',
+    'code-short': (EXT26, 'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FDD")',
                    'loaded != sizeof("C042E95C-B9D8-3F0E-94B3-582A08AA6FD")'),
-    'list-short': (KBOOT, '    "DDF38191-93B3-324A-BC8F-643006F5AC82",\n};', '    "DDF38191-93B3-324A-BC8F-643006F5AC8",\n};'),
+    'list-short': (KBOOT, '    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9E"},\n};',
+                   '    {V27_2, "0C885956-0484-36CA-97D6-0255FA2D4F9"},\n};'),
 }
 
 

@@ -24,7 +24,9 @@
 #define ATC_CLKSW_PCLK1_EN   BIT(1)
 #define ATC_TIMEOUT          10000
 #define ATC_ALT_MODE_TIMEOUT 2000000
-#define ATC_SAVED_MAX        192
+/* From waking the port controllers to a plug in their status: it took 244 ms on the J873g. */
+#define ATC_PLUG_TIMEOUT 500000
+#define ATC_SAVED_MAX    192
 
 struct atc_port_desc {
     u32 index;
@@ -93,6 +95,7 @@ struct atc_phy {
     u32 saved_clock;
     u32 link_rate;
     unsigned int gates;
+    bool usb_aon_on; /* gate 0 was on already, for the USB of this port */
     unsigned int saved_count;
     struct atc_saved saved[ATC_SAVED_MAX];
 };
@@ -115,6 +118,7 @@ static const struct atc_tunable tunables[] = {
 };
 
 static const u32 gate_idle[] = {0x300, 6, 0x244, 0x244};
+#define GATE_ON 0x3ff
 
 static int atc_tunable_check(atc_phy_t *phy, unsigned int index, bool apply);
 static int atc_dp_stop(atc_phy_t *phy);
@@ -298,6 +302,8 @@ static int atc_gates_restore(atc_phy_t *phy)
     const u64 *gate_addr = phy->desc->gates;
     while (phy->gates) {
         unsigned int i = --phy->gates;
+        if (!i && phy->usb_aon_on)
+            continue;
         if (i == 1) {
             write32(gate_addr[1] + 0x90, gate_idle[i]);
             if (atc_psd_wait(gate_addr[1], gate_idle[i])) {
@@ -326,9 +332,14 @@ static int atc_gates_restore(atc_phy_t *phy)
 static int atc_gates_enable(atc_phy_t *phy)
 {
     const u64 *gate_addr = phy->desc->gates;
+    /* Stage 1 brings up USB on this port, for a keyboard, and leaves USB_AON on for Stage 2.
+     * The display shares it then, and does not switch it off. */
+    phy->usb_aon_on = read32(gate_addr[0]) == GATE_ON;
     /* Qualified cold state only. Never take ownership of an active port. */
     for (unsigned int i = 0; i < 4; i++) {
         u32 value = i == 1 ? read32(gate_addr[1] + 0x80) & 7 : read32(gate_addr[i]);
+        if (!i && phy->usb_aon_on)
+            continue;
         if (value != gate_idle[i]) {
             printf("ATC%u: power dependency %u is not idle (%#x)\n", phy->desc->index, i, value);
             return -1;
@@ -336,6 +347,8 @@ static int atc_gates_enable(atc_phy_t *phy)
     }
     for (unsigned int i = 0; i < 4; i++) {
         phy->gates++;
+        if (!i && phy->usb_aon_on)
+            continue;
         if (i == 1) {
             write32(gate_addr[1] + 0x90, 0);
             if (atc_psd_wait(gate_addr[1], 0))
@@ -354,14 +367,42 @@ fail:
 
 static bool atc_data_is_dp_sink(u32 data_status)
 {
-    return (data_status & TPS6598X_DATA_DP_CONNECTION) &&
+    return (data_status & TPS6598X_DATA_DP_CONNECTION) && (data_status & TPS6598X_DATA_HPD_LEVEL) &&
            !(data_status & (TPS6598X_DATA_USB4_CONNECTION | TPS6598X_DATA_TBT_CONNECTION |
                             TPS6598X_DATA_DP_SINK));
 }
 
+static bool atc_port_matches_adt(const struct atc_port_desc *desc, int pmgr, int *node_out,
+                                 u64 *base_out, u64 *dp_clock_out)
+{
+    int trace[8];
+    int node = adt_path_offset_trace(adt, desc->phy_path, trace);
+    u64 base, size;
+    u32 len = 0;
+
+    if (node < 0 || !adt_is_compatible(adt, node, "atc-phy,t8152") ||
+        adt_get_reg(adt, trace, "reg", 2, &base, &size) || base != desc->base || size != 0x84000)
+        return false;
+    if (!adt_getprop(adt, node, "service-gates", &len) || len != 4 * sizeof(u32))
+        return false;
+    u64 dp_clock = atc_dp_clock(pmgr, desc->index);
+    if (!dp_clock || !atc_crossbar_check(desc))
+        return false;
+    if (node_out)
+        *node_out = node;
+    if (base_out)
+        *base_out = base;
+    if (dp_clock_out)
+        *dp_clock_out = dp_clock;
+    return true;
+}
+
 const char *atc_phy_find_port(void)
 {
-    if (chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP"))
+    if (chip_id != T8152 || !adt)
+        return NULL;
+    int pmgr = adt_path_offset(adt, "/arm-io/pmgr-child");
+    if (pmgr < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152"))
         return NULL;
 
     spmi_dev_t *spmi_buses[2] = {NULL, NULL};
@@ -373,6 +414,8 @@ const char *atc_phy_find_port(void)
 
     for (size_t i = 0; i < ARRAY_SIZE(atc_ports); i++) {
         char bus[32], hpm_path[48];
+        if (!atc_port_matches_adt(&atc_ports[i], pmgr, NULL, NULL, NULL))
+            continue;
         if (!atc_hpm_find(atc_ports[i].index, bus, sizeof(bus), hpm_path, sizeof(hpm_path),
                           &spmi_addr[i]))
             continue;
@@ -393,12 +436,14 @@ const char *atc_phy_find_port(void)
 
     int found = -1;
     u64 deadline = timeout_calculate(ATC_ALT_MODE_TIMEOUT);
+    u64 plug_deadline = timeout_calculate(ATC_PLUG_TIMEOUT);
     for (;;) {
         bool any_active = false;
+        /* Taken before the status is read, so that every port is read once after it. */
+        bool plugs_known = timeout_expired(plug_deadline);
         for (size_t i = 0; i < ARRAY_SIZE(atc_ports); i++) {
             if (!active[i])
                 continue;
-            any_active = true;
             u8 mode[4], status[8], data[8];
             memset(status, 0, sizeof(status));
             memset(data, 0, sizeof(data));
@@ -413,6 +458,10 @@ const char *atc_phy_find_port(void)
                 active[i] = false;
                 continue;
             }
+            if (!(status[0] & TPS6598X_STATUS_PLUG_PRESENT) && plugs_known) {
+                active[i] = false;
+                continue;
+            }
             if ((status[0] & TPS6598X_STATUS_PLUG_PRESENT) && atc_data_is_dp_sink(data_status)) {
                 found = (int)i;
                 break;
@@ -422,6 +471,7 @@ const char *atc_phy_find_port(void)
                                 TPS6598X_DATA_DP_SINK))) {
                 active[i] = false;
             }
+            any_active |= active[i];
         }
         if (found >= 0 || !any_active || timeout_expired(deadline))
             break;
@@ -447,18 +497,11 @@ const char *atc_phy_find_port(void)
 atc_phy_t *atc_phy_init(const char *path)
 {
     const struct atc_port_desc *desc = atc_port_by_path(path);
-    int trace[8];
-    int node = desc ? adt_path_offset_trace(adt, path, trace) : -1;
-    int pmgr = adt_path_offset(adt, "/arm-io/pmgr-child");
-    u64 base, size;
-    u32 len = 0;
-    if (!desc || chip_id != T8152 || board_id != 0x24 || !adt_is_compatible(adt, 0, "J873gAP") ||
-        node < 0 || pmgr < 0 || !adt_is_compatible(adt, node, "atc-phy,t8152") ||
-        !adt_is_compatible(adt, pmgr, "pmgr2,t8152") ||
-        adt_get_reg(adt, trace, "reg", 2, &base, &size) || base != desc->base || size != 0x84000)
-        return NULL;
-    const void *gates = adt_getprop(adt, node, "service-gates", &len);
-    if (!gates || len != 4 * sizeof(u32))
+    int pmgr = adt ? adt_path_offset(adt, "/arm-io/pmgr-child") : -1;
+    int node = -1;
+    u64 base = 0, dp_clock = 0;
+    if (!desc || chip_id != T8152 || pmgr < 0 || !adt_is_compatible(adt, pmgr, "pmgr2,t8152") ||
+        !atc_port_matches_adt(desc, pmgr, &node, &base, &dp_clock))
         return NULL;
 
     char bus[32], hpm_path[48];
@@ -495,8 +538,7 @@ atc_phy_t *atc_phy_init(const char *path)
         if (d >= 4)
             memcpy(&data_status, data, sizeof(data_status));
         if (m != 4 || memcmp(mode, "APP ", 4) || s < 4 || d < 4 ||
-            ((status[0] & TPS6598X_STATUS_PLUG_PRESENT) &&
-             (data_status & TPS6598X_DATA_DP_CONNECTION)) ||
+            ((status[0] & TPS6598X_STATUS_PLUG_PRESENT) && atc_data_is_dp_sink(data_status)) ||
             timeout_expired(deadline))
             break;
         mdelay(50);
@@ -525,11 +567,7 @@ atc_phy_t *atc_phy_init(const char *path)
     phy->base = base;
     phy->swap = !!(status[0] & TPS6598X_STATUS_PLUG_UPSIDE_DOWN);
     phy->lanes = (data_status & TPS6598X_DATA_USB3_CONNECTION) ? 2 : 4;
-    phy->dp_clock = atc_dp_clock(pmgr, desc->index);
-    if (!phy->dp_clock || !atc_crossbar_check(desc)) {
-        free(phy);
-        return NULL;
-    }
+    phy->dp_clock = dp_clock;
     for (unsigned int i = 0; i < ARRAY_SIZE(tunables); i++) {
         if (atc_tunable_check(phy, i, false)) {
             printf("ATC%u: unsupported tuning table %s\n", desc->index, tunables[i].name);

@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_native26_admission(tmp_path):
-    src = (ROOT / 'src/kboot.c').read_text()
+    src = (ROOT / 'src/kboot.c').read_text() + (ROOT / 'src/kboot_ext26.inc').read_text()
 
     def function(name, kind):
         start = src.index('static ' + kind + ' ' + name + '(')
@@ -128,8 +128,8 @@ int main(void) {
 
 
 def test_native26_reservation_reuse(tmp_path):
-    src = (ROOT / 'src/kboot.c').read_text()
-    start = src.index('static int dt_ext26_existing_reservation(')
+    src = (ROOT / 'src/kboot.c').read_text() + (ROOT / 'src/kboot_ext26.inc').read_text()
+    start = src.index('static int dt_dcpext_existing_reservation(')
     helper = src[start:src.index('\n}', start) + 2]
     run_c(tmp_path, 'native26-reservation-reuse', r'''
 #include <assert.h>
@@ -154,15 +154,15 @@ int main(void) {
  reserve("data", 0x200000, 0x4000, true);
  reserve("mapped", 0x300000, 0x4000, false);
  /* Shared text reuses the exact internal reservation. */
- int text = dt_ext26_existing_reservation(0x100000, 0x8000, true);
+ int text = dt_dcpext_existing_reservation(0x100000, 0x8000, true);
  assert(text == fdt_path_offset(dt, "/reserved-memory/text"));
  /* Writable data or heap with an exact match is still refused. */
- assert(dt_ext26_existing_reservation(0x200000, 0x4000, false) == -FDT_ERR_INTERNAL);
+ assert(dt_dcpext_existing_reservation(0x200000, 0x4000, false) == -FDT_ERR_INTERNAL);
  /* Partial overlaps and mapped reservations are refused even when shared. */
- assert(dt_ext26_existing_reservation(0x104000, 0x8000, true) == -FDT_ERR_INTERNAL);
- assert(dt_ext26_existing_reservation(0x300000, 0x4000, true) == -FDT_ERR_INTERNAL);
+ assert(dt_dcpext_existing_reservation(0x104000, 0x8000, true) == -FDT_ERR_INTERNAL);
+ assert(dt_dcpext_existing_reservation(0x300000, 0x4000, true) == -FDT_ERR_INTERNAL);
  /* No overlap leaves the caller to add its own reservation. */
- assert(dt_ext26_existing_reservation(0x400000, 0x4000, false) == -FDT_ERR_NOTFOUND);
+ assert(dt_dcpext_existing_reservation(0x400000, 0x4000, false) == -FDT_ERR_NOTFOUND);
  return 0;
 }
 ''')

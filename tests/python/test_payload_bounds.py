@@ -44,6 +44,7 @@ struct kernel_header;
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt);
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
+void boot_storage_log_payload_rejection(const char *uuid);
 """,
     "chainload.h": """
 #pragma once
@@ -134,9 +135,10 @@ int payload_profile_rank(const void *fdt, bool is_26_6_2);
     "secboot.h": """
 #pragma once
 #include "types.h"
-enum secboot_verdict { SECBOOT_MEASURED = 6 };
+enum secboot_verdict { SECBOOT_VERIFIED = 0, SECBOOT_MEASURED = 6, SECBOOT_TEST_KEY = 7 };
 int secboot_check_payloads(u8 *p, u8 **next);
 u8 *secboot_payload_next(u8 *p);
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len);
 void secboot_note_chosen(const char *line);
 void secboot_measure(const char *comp, const void *data, size_t len, enum secboot_verdict v);
 """,
@@ -248,7 +250,9 @@ static size_t heap_off;
 
 void *heapblock_alloc_aligned(size_t size, size_t align)
 {
-    size_t pos = (heap_off + align - 1) & ~(align - 1);
+    uintptr_t base = (uintptr_t)aligned_heap;
+    uintptr_t aligned = ((base + heap_off) + align - 1) & ~(align - 1);
+    size_t pos = aligned - base;
     assert(pos + size <= sizeof(aligned_heap));
     heap_off = pos + size;
     return aligned_heap + pos;
@@ -289,9 +293,12 @@ int pmu_take_win_note(u8 *step) { (void)step; return -1; }
 bool nvme_shutdown(void) { return true; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 void boot_storage_clear_esp_log(void) {}
+void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
 int payload_profile_rank(const void *f, bool is_26_6_2) { (void)f; (void)is_26_6_2; return 1; }
 int secboot_check_payloads(u8 *p, u8 **next) { *next = p; return 0; }
 u8 *secboot_payload_next(u8 *p) { return p; }
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{ (void)src; (void)len; return SECBOOT_MEASURED; }
 void secboot_note_chosen(const char *l) { (void)l; }
 void secboot_measure(const char *c, const void *d, size_t l, enum secboot_verdict v)
 { (void)c; (void)d; (void)l; (void)v; }
@@ -349,6 +356,10 @@ static void reset_state(void)
     kernel_payload_size = 0;
     fdt = NULL;
     fdt_rank = 0;
+    fdt_verdict = SECBOOT_MEASURED;
+    kernel_verdict = SECBOOT_MEASURED;
+    stream_verdict = SECBOOT_MEASURED;
+    decompress_depth = 0;
     config_lost = false;
     config_seen = false;
     gz_calls = 0;

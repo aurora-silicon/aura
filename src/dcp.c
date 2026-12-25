@@ -126,8 +126,9 @@ bool dcp_init_left_quiesced(void)
  * means "no sink" only when the 5 V was already on before this stage switched it on; when this
  * stage has just turned it on, or its state could not be read, wait briefly for HPD to rise
  * before telling the DCP firmware to probe the link, and treat a remaining low level as unknown.
+ * With another display lit, this one is not needed: a sink that is slower still is left to the OS.
  */
-int dcp_hdmi_hpd_level(dcp_dev_t *dcp)
+int dcp_hdmi_hpd_level(dcp_dev_t *dcp, bool needed)
 {
     u32 cfg;
 
@@ -149,7 +150,7 @@ int dcp_hdmi_hpd_level(dcp_dev_t *dcp)
     }
     printf("dcp: HPD pin 0x%08x: %s, HDMI 5 V %s\n", cfg, level ? "asserted" : "not asserted",
            dcp->hdmi_5v_was_on ? "on before this stage" : "switched on by this stage");
-    if (!level && !dcp->hdmi_5v_was_on)
+    if (!level && !dcp->hdmi_5v_was_on && needed)
         return -1;
     return level;
 }

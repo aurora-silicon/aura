@@ -111,6 +111,7 @@ typedef int64_t s64;
 #define T8122 0x8122
 #define T6030 0x6030
 #define T6031 0x6031
+#define T6034 0x6034
 #define T8132 0x8132
 #define T6040 0x6040
 #define T6041 0x6041
@@ -393,7 +394,7 @@ int main(void)
     /* 1. Verify all 16 M1-M6 SoC descriptors exist with expected tiers & addresses */
     static const u32 all_chips[] = {
         T8103, T6000, T6001, T8112, T6020, T6021,
-        T8122, T6030, T6031, T8132, T6040, T6041,
+        T8122, T6030, T6031, T6034, T8132, T6040, T6041,
         T8140, T8142, T6050, T8152,
     };
     for (size_t i = 0; i < ARRAY_SIZE(all_chips); i++) {
@@ -1110,8 +1111,8 @@ def test_universal_chosen_and_nvstore_invariance():
     # Unconditional 512 KiB nvstore_pa reservation when winhib=1
     assert "if (has_nvstore || hv_windows_hib_requested)" in fn
     assert "AURA_AUTHVARS_STORE_SIZE" in fn
-    # Sleep / hib /chosen properties are published outside the T8142-only block
-    t8142_blk = fn[fn.index("if (chip_id == T8142) {"):fn.index("} else if (chip_id == T8152) {")]
+    # Sleep / hib /chosen properties are published outside the T8142/T6050-only block
+    t8142_blk = fn[fn.index("if (chip_id == T8142 || chip_id == T6050) {"):fn.index("} else if (chip_id == T8152) {")]
     assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in t8142_blk
     assert "HV_WINDOWS_S0IX_PROPERTY" not in t8142_blk
     assert "HV_WINDOWS_HIBER_WRITE_PROPERTY" not in t8142_blk
