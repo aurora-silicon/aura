@@ -148,7 +148,8 @@ static inline int gl2_ftpm_nv_try_load(struct gl2_ftpm_state *st,
 			 exp_tag);
 	if (!gl2_ftpm_nv_ct_eq(blob.tag, exp_tag, 32U) ||
 	    !gl2_ftpm_nv_ct_eq(blob.os_uuid, st->os_uuid, 16U) ||
-	    blob.sep_xart_rev_floor < live_xart_kind1_rev) {
+	    blob.sep_xart_rev_floor != live_xart_kind1_rev ||
+	    blob.nv_seq == 0ULL || blob.nv_seq == UINT64_MAX) {
 		rc = -13;
 		goto out;
 	}

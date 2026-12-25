@@ -14,6 +14,7 @@ SECTIONS {
 		*(.text.vcave17)
 		. = 0x600;
 		KEEP(*(.entry.preos))
+		*(.text.vcave18)
 		. = 0x800;
 		KEEP(*(.entry.vec0))  *(.text.vcave0)
 		. = 0x880;

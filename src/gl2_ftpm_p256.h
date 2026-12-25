@@ -89,11 +89,6 @@ static const struct p256_fe ftpm_p256_gy_mont = {
 	},
 };
 
-static const uint64_t ftpm_p256_n_half[4] = {
-	0x79dce5617e3192a8ULL, 0xde737d56d38bcf42ULL,
-	0x7fffffffffffffffULL, 0x7fffffff80000000ULL,
-};
-
 #ifdef GL2_PTMON_BLOB
 static GL2_VCAVE(2) void ftpm_zero(volatile void *dst, size_t n);
 void *memcpy(void *dst, const void *src, size_t n);
@@ -263,20 +258,20 @@ static void p256_mont_mul(struct p256_fe *out, const struct p256_fe *a,
 	*out = res;
 }
 
-static const struct p256_fe ftpm_p256_one = { .v = { 1ULL, 0ULL, 0ULL, 0ULL } };
-
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(8) __attribute__((unused)) void
 p256_to_mont(struct p256_fe *out, const struct p256_fe *a,
 	     const struct p256_mod *mod)
 {
 	p256_mont_mul(out, a, &mod->r2, mod);
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(9) __attribute__((unused)) void
 p256_from_mont(struct p256_fe *out, const struct p256_fe *a,
 	       const struct p256_mod *mod)
 {
-	p256_mont_mul(out, a, &ftpm_p256_one, mod);
+	struct p256_fe one = { .v = { 1ULL, 0ULL, 0ULL, 0ULL } };
+
+	p256_mont_mul(out, a, &one, mod);
 }
 
 static __attribute__((noinline, unused)) void p256_load_g(struct p256_pt *g)
@@ -308,19 +303,19 @@ static void p256_mont_inv(struct p256_fe *out, const struct p256_fe *base_m,
 	p256_wipe(&w, sizeof(w));
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(4) __attribute__((unused)) void
 p256_fp_add(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mod_add(o, a, b, &ftpm_p256_mod_p);
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(0) __attribute__((unused)) void
 p256_fp_sub(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mod_sub(o, a, b, &ftpm_p256_mod_p);
 }
 
-static __attribute__((noinline, unused)) void
+static GL2_VCAVE(5) __attribute__((unused)) void
 p256_fp_mul(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mont_mul(o, a, b, &ftpm_p256_mod_p);
@@ -582,13 +577,13 @@ static __attribute__((noinline, unused)) int ftpm_p256_ecdsa_sign(const uint8_t 
 					p256_mont_mul(&w.sm, &w.kinv_m, &w.tmp, mn);
 					p256_from_mont(&w.s, &w.sm, mn);
 					if (!p256_is_zero(&w.s)) {
-						/* Canonical low-S: if s > n/2, s = n - s */
+						/* Canonical low-S: s > n/2 iff (n - s) < s */
 						uint64_t dummy[4];
-						uint64_t high_s = p256_sub_raw(dummy,
-									       ftpm_p256_n_half,
-									       w.s.v);
 
 						p256_sub_raw(w.neg_s.v, mn->m, w.s.v);
+						uint64_t high_s = p256_sub_raw(dummy,
+									       w.neg_s.v,
+									       w.s.v);
 						p256_cmov(&w.s, &w.neg_s, high_s);
 						p256_to_be(r_out, &w.r);
 						p256_to_be(s_out, &w.s);

@@ -3180,14 +3180,17 @@ static void test_concatenated_stage2_roots_and_sctlr_late_bits(void)
 	assert(gl2_pt_set_stage2(&env.pt, 0, pfn_pa(pfn_s2_base), vmid_meta,
 				 vtcr_l2_16) == GL2_PT_OK);
 	assert(gl2_pt_prepare_sleep(&env.pt, 0, 0) == GL2_PT_OK);
-	for (uint32_t i = 0; i < 16; i++) {
+	for (uint32_t i = 0; i < 16; i++)
 		assert(gl2_fr_aux_cnt(env.frames[pfn_s2_base + i]) == 0U);
-		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
-				     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
-	}
+	assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base),
+			     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_PERM);
 
 	/* Verify concatenated L1 (T0SZ=16 -> 2 pages) and L3 (T0SZ=35 -> 16 pages, T0SZ=48 -> 1) */
 	assert(gl2_pt_arm_cpu(&env.pt, 0, GL2_PT_ARM_REARM, &base, host_arm_hw, &env) == GL2_PT_OK);
+	for (uint32_t i = 0; i < 16; i++) {
+		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
+				     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_OK);
+	}
 	for (uint32_t i = 0; i < 2; i++) {
 		assert(gl2_pt_retype(&env.pt, 0, pfn_pa(pfn_s2_base + i),
 				     GL2_PT_FRAME_S2_PT, 1, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
@@ -14924,8 +14927,18 @@ test_phase31_usb4_cio_gated_adoption_reaudit_and_pwrgate_reap(void)
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(331), 0, 0ULL, 3) == GL2_PT_OK);
 	assert(pt->dma.tlbi_pin_count == 1U && gl2_fr_ref_cnt(env->frames[332]) == 1ULL);
 
+	/* Case A0 (Blocker 2): Merely clock-gated / unstable USB domain (ACTUAL != 0) on an
+	 * already-S_READY DART MUST fail DART_REGISTER_MMIO with -EACCES while KEEPING
+	 * S_READY, root TTBR pins, and queued TLBI pins intact (hardware TTBR is still live)! */
+	ctx.ps_val[0] = 0x3ffU | (1U << 11); /* ACTUAL == 0xf, UNSTABLE == 1 */
+	assert(gl2_pt_dma_dart_register_mmio(pt, 0, usb4_dart_pa, 0x4000ULL,
+					     pt->dma.mmio[0].flags) == GL2_PT_ERR_ACCES);
+	assert((pt->dma.mmio[0].state & GL2_DMA_MMIO_S_READY) != 0U);
+	assert(pt->dma.ttbr_pin_count == 1U && pt->dma.tlbi_pin_count == 1U);
+	assert(gl2_fr_aux_cnt(env->frames[330]) == 1U && gl2_fr_ref_cnt(env->frames[332]) == 1ULL);
+
 	/* Case A: Re-calling DART_REGISTER_MMIO while ALREADY S_READY must NOT blindly return OK!
-	 * 1) If ps_cio gated, must refuse and NOT leave phantom ready access;
+	 * 1) If ps_cio stably power-gated (ACTUAL == 0), reap stale pins and clear S_READY;
 	 * 2) If ps_cio comes back ON after hardware reset (TCR=0, TTBR=0), re-audit purges stale pins! */
 	ctx.ps_val[0] = 0x300; /* PWRGATE */
 	ctx.sid0_tcr[0] = 0U;
@@ -15204,12 +15217,16 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	       (r_ro->state & GL2_DMA_MMIO_S_RO_ONLY) &&
 	       r_ro->reason == GL2_DMA_INV_REASON_RO_SEALED);
 
-	/* Wire live SKS OOL staging (PFN 340..341, ORDINARY) + shadow HW DMA buffer (PFN 342..343, MONITOR) */
+	/* Wire live SKS OOL staging (PFN 340..341, ORDINARY), shadow HW DMA buffer (PFN 342..343, MONITOR),
+	 * and monitor-private SKS inspection buffer (PFN 344..345, MONITOR). */
 	const uint64_t stage_pa = pfn_pa(340);
 	const uint64_t hw_in_pa = pfn_pa(342);
+	const uint64_t mon_in_pa = pfn_pa(344);
 	assert(gl2_pt_mark_monitor_range(pt, hw_in_pa, 2ULL * GL2_PT_PAGE_SIZE) == GL2_PT_OK);
+	assert(gl2_pt_mark_monitor_range(pt, mon_in_pa, 2ULL * GL2_PT_PAGE_SIZE) == GL2_PT_OK);
 	pt->dma.sep_sks_stage_pa = stage_pa;
 	pt->dma.sep_sks_hw_in_pa = hw_in_pa;
+	pt->dma.sep_sks_mon_pa = mon_in_pa;
 	pt->dma.sep_sks_in_iova = sks_iova;
 	pt->dma.sep_flags |= GL2_SEP_F_SKS_OOL_LIVE;
 
@@ -15359,14 +15376,20 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	#define MK_SKS_PERFORM_MSG0(len) \
 		(0x12ULL | (0x22ULL << 8) | ((uint64_t)seq << 16) | ((uint64_t)(len) << 48))
 
-	/* Forbidden ops: osko, osks, oa, osc */
+	/* Forbidden ops: osko, osks, oa, osc — Blocker 7: refused request MUST NEVER touch hw_in! */
+	uint8_t *mon_in = (uint8_t *)pfn_va(env, 344);
 	const char *bad_ops[] = { "osko", "osks", "oa", "osc" };
+	memset(hw_in, 0xEE, 0x8000U);
 	for (size_t i = 0; i < 4; i++) {
 		kp = sep_der_put_kv_str(kvs, "o", bad_ops[i]);
 		img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
 		assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
 						0ULL, attest_digest, &attest_valid) ==
 		       GL2_PT_ERR_ACCES);
+		for (size_t b = 0; b < 0x8000U; b++) {
+			assert(hw_in[b] == 0xEEU);
+			assert(mon_in[b] == 0x00U);
+		}
 	}
 
 	/* Duplicate "o" key denied even if second one is benign "ogd" */
@@ -15521,6 +15544,13 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 	env->pt.sep_rev_floor = 19ULL;
 	memset(pfn_va(env, data0_pfn), 0x5CU, GL2_PT_PAGE_SIZE);
 
+	/* Wire a hardware-frozen SEP DART_PT frame (PFN 270) and secondary CPU 1 */
+	const uint64_t fdart_pfn = 270;
+	env->frames[fdart_pfn] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 2U, 1U, true, 0U, 0U, 0U) |
+				 GL2_FR_FROZEN;
+	gl2_pt_register_cpu(&env->pt, 1);
+	env->pt.cpus[1].cpu_state = GL2_PT_CPU_PARKED_SLEEP;
+
 	struct gl2_pt_hib_begin_req *breq = (struct gl2_pt_hib_begin_req *)pfn_va(env, req_pfn);
 	memset(breq, 0, sizeof(*breq));
 	breq->snap_page_count = 2U;
@@ -15530,16 +15560,38 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
 	       GL2_PT_OK);
 
+	/* Blocker 4: PARKED_SLEEP secondary CPU 1 cannot execute ANY PT/DMA mutation,
+	 * and its refused calls do NOT abort CPU 0's active hibernation snapshot! */
+	assert(gl2_pt_retype(&env->pt, 1, pfn_pa(255), GL2_PT_FRAME_PT, 3, 0) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_write_entry(&env->pt, 1, pfn_pa(l3), 70, 0ULL, 3) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_cmpxchg_entry(&env->pt, 1, pfn_pa(l3), 70, 0ULL, 0ULL, 3, NULL) ==
+	       GL2_PT_ERR_PERM);
+	assert(gl2_pt_write_range(&env->pt, 1, pfn_pa(l3), 70ULL | (1ULL << 32), 0ULL, 0ULL,
+				  3ULL | ((uint64_t)GL2_PT_RANGE_CLEAR << GL2_PT_RANGE_MODE_SHIFT),
+				  NULL) == GL2_PT_ERR_PERM);
+	assert(gl2_pt_dma_retype_to_dart_pt(&env->pt, 1, pfn_pa(255), 3,
+					    GL2_PT_RETYPE_DART2) == GL2_PT_ERR_PERM);
+	assert(env->pt.hib.in_progress == 1U);
+
+	/* Blocker 3a: HIBERNATE_HASH refuses frozen SEP DART_PT as orig_pa or data_pa */
+	struct gl2_pt_hib_hash_entry *hdesc = (struct gl2_pt_hib_hash_entry *)pfn_va(env, desc_pfn);
+	uint64_t total_hashed = 0ULL;
+	hdesc[0].orig_pa = pfn_pa(fdart_pfn);
+	hdesc[0].data_pa = pfn_pa(data0_pfn);
+	assert(gl2_pt_hib_hash(&env->pt, 0, pfn_pa(desc_pfn), 1ULL, &total_hashed) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env->pt.hib.in_progress == 0U);
+
+	/* Blocker 5: Floor mutation between BEGIN and FINALIZE is refused by FINALIZE */
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+	       GL2_PT_OK);
 	uint64_t saved_pfns[] = { l0, l1, l2, l3, kexec_pfn, data0_pfn, snap0_pfn, snap1_pfn };
 	size_t n_saved = sizeof(saved_pfns) / sizeof(saved_pfns[0]);
-	struct gl2_pt_hib_hash_entry *hdesc = (struct gl2_pt_hib_hash_entry *)pfn_va(env, desc_pfn);
 	for (size_t i = 0; i < n_saved; i++) {
 		hdesc[i].orig_pa = pfn_pa(saved_pfns[i]);
 		hdesc[i].data_pa = pfn_pa(saved_pfns[i]);
 	}
-	uint64_t total_hashed = 0ULL;
 	assert(gl2_pt_hib_hash(&env->pt, 0, pfn_pa(desc_pfn), n_saved, &total_hashed) == GL2_PT_OK);
-
 	uint8_t hib_key[32], nonce[16];
 	memset(hib_key, 0x99, sizeof(hib_key));
 	memset(nonce, 0x42, sizeof(nonce));
@@ -15548,8 +15600,28 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 	hdr->target_ttbr1 = pfn_pa(l0);
 	hdr->reenter_va = kexec_va;
 	hdr->reserved_ttbr0 = pfn_pa(250);
+	env->pt.nv_seq_floor = 8ULL; /* Mutated after BEGIN! */
+	assert(gl2_pt_hib_finalize(&env->pt, 0, pfn_pa(hdr_pfn), 0ULL, hib_key, nonce) ==
+	       GL2_PT_ERR_ACCES);
+	assert(env->pt.hib.in_progress == 0U);
+	env->pt.nv_seq_floor = 7ULL;
+
+	/* Re-run clean BEGIN -> HASH -> FINALIZE at nv_seq_floor=7, sep_rev_floor=19 */
+	assert(gl2_pt_hib_begin(&env->pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+	       GL2_PT_OK);
+	for (size_t i = 0; i < n_saved; i++) {
+		hdesc[i].orig_pa = pfn_pa(saved_pfns[i]);
+		hdesc[i].data_pa = pfn_pa(saved_pfns[i]);
+	}
+	assert(gl2_pt_hib_hash(&env->pt, 0, pfn_pa(desc_pfn), n_saved, &total_hashed) == GL2_PT_OK);
+	memset(hdr, 0, sizeof(*hdr));
+	hdr->target_ttbr1 = pfn_pa(l0);
+	hdr->reenter_va = kexec_va;
+	hdr->reserved_ttbr0 = pfn_pa(250);
 	assert(gl2_pt_hib_finalize(&env->pt, 0, pfn_pa(hdr_pfn), 0ULL, hib_key, nonce) == GL2_PT_OK);
 	assert(hdr->nv_seq_floor == 7ULL && hdr->sep_rev_floor == 19ULL);
+	/* Penned secondary CPU 1 for restore checks */
+	env->pt.hib.parked_cpu_mask = (1U << 1);
 
 	memcpy(pfn_va(env, copy_data0_pfn), pfn_va(env, data0_pfn), GL2_PT_PAGE_SIZE);
 	struct gl2_pt_hib_pbe *pbes = (struct gl2_pt_hib_pbe *)pfn_va(env, pbe_pg_pfn);
@@ -15592,6 +15664,32 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
 				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
 	rreq->hdr = *hdr;
+
+	/* Blocker 3b: Forged PBE targeting frozen SEP DART_PT dst_pa -> REJECTED before Phase 2! */
+	env->pt.nv_seq_floor = 5ULL;
+	env->pt.sep_rev_floor = 18ULL;
+	pbes[0].dst_pa = pfn_pa(fdart_pfn);
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
+	pbes[0].dst_pa = pfn_pa(data0_pfn);
+
+	/* Blocker 3c: Forged range covering frozen SEP DART_PT -> REJECTED before Phase 2! */
+	struct gl2_pt_hib_range saved_rg2 = rgs[2];
+	rgs[2] = (struct gl2_pt_hib_range){ pfn_pa(fdart_pfn), 1ULL };
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
+	rgs[2] = saved_rg2;
+
+	/* Blocker 3d: Resuming boot frozen SEP DART_PT mismatch vs snapshot RLE -> REJECTED! */
+	uint64_t saved_fdart = env->frames[fdart_pfn];
+	env->frames[fdart_pfn] = 0ULL;
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
+	env->frames[271] = saved_fdart;
+	env->frames[fdart_pfn] = saved_fdart;
+	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
+	env->frames[271] = 0ULL;
 
 	/* Valid restore when resuming boot floors are <= image floors (advances live floors to max) */
 	env->pt.nv_seq_floor = 5ULL;

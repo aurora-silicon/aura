@@ -14,9 +14,21 @@
 
 #include "gl2_ptmon_abi.h"
 
+#ifdef GL2_PTMON_BLOB
+void *memcpy(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+#endif
+
 #if defined(__clang__) && __has_attribute(no_outline)
+#define GL2_LEAN_OPT_NOOUTLINE __attribute__((no_outline))
 #define GL2_LEAN_NOOUTLINE __attribute__((no_outline))
+#elif defined(__clang__) && defined(GL2_PTMON_BLOB) && defined(__aarch64__) && \
+	!defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+/* Clang < 19 lacks no_outline; an explicit section prevents MachineOutliner. */
+#define GL2_LEAN_OPT_NOOUTLINE
+#define GL2_LEAN_NOOUTLINE __attribute__((section(".text.lean")))
 #else
+#define GL2_LEAN_OPT_NOOUTLINE
 #define GL2_LEAN_NOOUTLINE
 #endif
 
@@ -701,6 +713,7 @@ struct gl2_pt_dma_state {
 	uint64_t sep_dart_pa;
 	uint64_t sep_sks_stage_pa;
 	uint64_t sep_sks_hw_in_pa;
+	uint64_t sep_sks_mon_pa;
 	uint64_t sep_sks_in_iova;
 	struct gl2_pt_dma_nvmmu_status_inv nvmmu_inv_status[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_nvmmu_ctrl nvmmu[GL2_PT_MAX_DMA_NVMMU];
@@ -812,6 +825,12 @@ struct gl2_pt_cpu_state {
 	uint32_t temp_s2_root_pages;
 	uint32_t temp_reg_restore_mask; /* GL2_PT_RESTORE_* */
 };
+
+static inline bool gl2_pt_cpu_is_parked_sleep(const struct gl2_pt_cpu_state *cpu)
+{
+	return cpu &&
+	       __atomic_load_n(&cpu->cpu_state, __ATOMIC_ACQUIRE) == GL2_PT_CPU_PARKED_SLEEP;
+}
 
 struct gl2_pt_hib_sha_state {
 	uint32_t state[8];
