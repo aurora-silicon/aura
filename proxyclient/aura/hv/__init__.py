@@ -1759,8 +1759,8 @@ class HV(Reloadable):
                                    MTP_PROFILES, ecpu_boot_state_khz,
                                    mtp_reserved_base, mtp_reserved_size, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
                                    CONFIG_T8152_WFI, T8152_CHIP, T8152_CPUS, T8152_PMU_UNDEF,
-                                   USB_ADT_PROFILES, NV2_CHIPS, WindowsLaunchRefused,
-                                   validate_capabilities)
+                                   USB_ADT_PROFILES, NV2_CHIPS, CPUFREQ_BOOT_PROFILES,
+                                   WindowsLaunchRefused, validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
             if self.windows_nested_el2:
                 self.windows_gic_cpuif = "software"
@@ -1880,7 +1880,7 @@ class HV(Reloadable):
                 if self.windows_mtp in MTP_PROFILES:
                     flags |= CONFIG_MTP
                 if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
-                                            "j516c-boot-v1", "j514s-boot-v1"):
+                                            *CPUFREQ_BOOT_PROFILES):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
                     flags |= CONFIG_TSO

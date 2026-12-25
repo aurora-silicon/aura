@@ -6,35 +6,79 @@ import zlib
 from .windows import require
 
 _PCIE_PROFILES = {
-    "j516c-v1": {"name": "J516c", "apcie_path": "/arm-io/apcie0"},
-    "j514s-v1": {"name": "J514s", "apcie_path": "/arm-io/apcie"},
+    "j516c-v1": {
+        "name": "J516c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 136,
+    },
+    "j514s-v1": {
+        "name": "J514s", "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
+        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
+    },
+    "j713-v1": {
+        "name": "J713", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
+        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
+    },
+    "j715-v1": {
+        "name": "J715", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
+        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
+    },
+    "j604-v1": {
+        "name": "J604", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
+        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
+    },
+    "j773g-v1": {
+        "name": "J773g", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
+        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
+    },
+    "j614s-v1": {
+        "name": "J614s", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
+    },
+    "j616s-v1": {
+        "name": "J616s", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
+    },
+    "j614c-v1": {
+        "name": "J614c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
+    },
+    "j616c-v1": {
+        "name": "J616c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
+    },
 }
 
 # Register entries the controller lists ahead of its per-port ones, by compatible: the
-# shared_reg_count of src/pcie.c's reg_info (regs_t6031 and regs_t8122, which T6030 uses).
-_APCIE_SHARED_REGS = {"apcie,t6031": 8, "apcie,t6030": 7}
+# shared_reg_count of src/pcie.c's reg_info (regs_t6031, regs_t8122, and regs_t8132).
+_APCIE_SHARED_REGS = {
+    "apcie,t6031": 8,
+    "apcie,t6030": 7,
+    "apcie,t8132": 7,
+    "apcie,t6040": 7,
+}
 # Ports the Wi-Fi/BT + SDXC handoff drives: 0 (BCM4388) and 1 (GL9755).
 _HANDOFF_PORTS = 2
 
 
-def apcie_port_regs(apcie):
-    """The (port, PHY) reg indices of ports 0 and 1, from the controller's ADT geometry.
+def apcie_port_regs(apcie, handoff_ports=_HANDOFF_PORTS):
+    """The (port, PHY) reg indices of the first `handoff_ports` ports, from ADT geometry.
 
     Same rule as pcie_init_controller(): the per-port entry count is what the reg list holds
     after the shared entries, divided by #ports; a port's own registers come first and its PHY
     window is the third entry.
     """
     compat = next((c for c in getattr(apcie, "compatible", []) if c in _APCIE_SHARED_REGS), None)
-    require(compat is not None, "PCIe handoff needs an apcie,t6030 or apcie,t6031 controller")
+    require(compat is not None,
+            "PCIe handoff needs an apcie,t6030, apcie,t6031, apcie,t8132, or apcie,t6040 controller")
     shared = _APCIE_SHARED_REGS[compat]
     ports = apcie.getprop("#ports")
     entries = len(apcie.reg)
-    require(type(ports) is int and _HANDOFF_PORTS <= ports <= 8 and
+    require(type(ports) is int and handoff_ports <= ports <= 8 and
             entries >= shared + 3 * ports and (entries - shared) % ports == 0,
             f"invalid apcie ADT port geometry ({entries} reg entries, #ports {ports!r})")
     per_port = (entries - shared) // ports
     return [(shared + port * per_port, shared + port * per_port + 2)
-            for port in range(_HANDOFF_PORTS)]
+            for port in range(handoff_ports)]
 
 
 def bridge_perst_pin(adt, apcie_path, port):
@@ -66,8 +110,8 @@ def prepare_j516c_pcie_power(hv):
     smc.start()
     try:
         smc.start_ep(0x20)
-        for key in ("gP13", "gP19"):
-            smc.smcep.write(key, struct.pack("<I", 0x01000001))
+        for key, val in _PCIE_PROFILES[pcie_profile]["smc_writes"]:
+            smc.smcep.write(key, struct.pack("<I", val))
     finally:
         smc.stop()
     time.sleep(0.10)  # Tpvperl >= 100 ms
@@ -98,22 +142,30 @@ def prepare_j516c_pcie_handoff(hv):
     apcie = adt[cfg["apcie_path"]]
     ecam = apcie.get_reg(0)[0]
     gpio0 = adt["/arm-io/gpio0"].get_reg(0)[0]
-    (port0_reg, port0_phy_reg), (port1_reg, port1_phy_reg) = apcie_port_regs(apcie)
+    handoff_ports = cfg["handoff_ports"]
+    port_reg_pairs = apcie_port_regs(apcie, handoff_ports=handoff_ports)
+    port0_reg, port0_phy_reg = port_reg_pairs[0]
     port0_base, port0_phy = apcie.get_reg(port0_reg)[0], apcie.get_reg(port0_phy_reg)[0]
-    port1_base, port1_phy = apcie.get_reg(port1_reg)[0], apcie.get_reg(port1_phy_reg)[0]
     port0_perst = bridge_perst_pin(adt, cfg["apcie_path"], 0)
-    port1_perst = bridge_perst_pin(adt, cfg["apcie_path"], 1)
     dart0 = adt["/arm-io/dart-apcie0"]
-    dart1 = adt["/arm-io/dart-apcie1"]
     dart0_base = dart0.get_reg(0)[0]
-    dart1_base = dart1.get_reg(0)[0]
-    # The NWH2 handoff programs both as the same DART generation (TCR/TTBR at 0x1000/0x1400).
-    require(dart0_base and dart1_base and dart0_base != dart1_base and
-            list(getattr(dart0, "compatible", [])) == list(getattr(dart1, "compatible", [])) and
-            list(getattr(dart0, "compatible", [])),
-            f"unexpected {board_name} DARTs: dart0={dart0_base:#x} "
-            f"{list(getattr(dart0, 'compatible', []))} dart1={dart1_base:#x} "
-            f"{list(getattr(dart1, 'compatible', []))}")
+    require(dart0_base and list(getattr(dart0, "compatible", [])),
+            f"unexpected {board_name} dart0={dart0_base:#x} {list(getattr(dart0, 'compatible', []))}")
+    if handoff_ports >= 2:
+        port1_reg, port1_phy_reg = port_reg_pairs[1]
+        port1_base, port1_phy = apcie.get_reg(port1_reg)[0], apcie.get_reg(port1_phy_reg)[0]
+        port1_perst = bridge_perst_pin(adt, cfg["apcie_path"], 1)
+        dart1 = adt["/arm-io/dart-apcie1"]
+        dart1_base = dart1.get_reg(0)[0]
+        # The NWH2 handoff programs both as the same DART generation (TCR/TTBR at 0x1000/0x1400).
+        require(dart1_base and dart0_base != dart1_base and
+                list(getattr(dart0, "compatible", [])) == list(getattr(dart1, "compatible", [])),
+                f"unexpected {board_name} DARTs: dart0={dart0_base:#x} "
+                f"{list(getattr(dart0, 'compatible', []))} dart1={dart1_base:#x} "
+                f"{list(getattr(dart1, 'compatible', []))}")
+    else:
+        port1_reg = port1_phy_reg = port1_base = port1_phy = port1_perst = None
+        dart1_base = 0
 
     # 1. Initialize apcie root complex and PHYs (after hv.init()'s pcie_shutdown()).
     require(p.pcie_init() == 0, f"p.pcie_init() failed for {board_name} {cfg['apcie_path']}")
@@ -125,7 +177,7 @@ def prepare_j516c_pcie_handoff(hv):
 
     use_gicv2m = bool(getattr(hv, "windows_nested_el2", False))
     msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
-    v2m_spi_base = 144 if pcie_profile == "j514s-v1" else 136
+    v2m_spi_base = cfg["v2m_spi_base"]
     v2m_spi_count = 16
 
     def _program_port_msi(pbase):
@@ -151,12 +203,12 @@ def prepare_j516c_pcie_handoff(hv):
                 f"MSICFG enable readback mismatch on port {pbase:#x}")
         p.write32(pbase + 0x100, 0xC0000)  # W1C MSI_ERR (18) | MSI_BAD_DATA (19)
 
-    # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on ports 0 and 1.
+    # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on configured ports.
     port_results = {}
-    for idx, pbase, pphy, pin in (
-        (0, port0_base, port0_phy, port0_perst),
-        (1, port1_base, port1_phy, port1_perst),
-    ):
+    ports_to_train = [(0, port0_base, port0_phy, port0_perst)]
+    if handoff_ports >= 2:
+        ports_to_train.append((1, port1_base, port1_phy, port1_perst))
+    for idx, pbase, pphy, pin in ports_to_train:
         _gpio_set_out(pin, False)
         time.sleep(0.001)
         p.set32(pbase + 0x82c, 1)  # APCIE_T602X_PORT_RESET_DIS
@@ -196,20 +248,21 @@ def prepare_j516c_pcie_handoff(hv):
     require((ep0_cmd & 4) == 0 and (ep1_cmd & 4) == 0,
             f"BCM4388 already bus-mastering: fn0_cmd={ep0_cmd:#x} fn1_cmd={ep1_cmd:#x}")
 
-    # 4. Port 1 (GL9755 SDXC): quiesce dart-apcie1 SID 1 (clear T6031 reset TCR=0x701),
+    # 4. Port 1 (GL9755 SDXC): quiesce dart-apcie1 SID 1 (clear reset TCR=0x701),
     #    program RID2SID[0] for 02:00.0 -> SID 1, and arm MSI decoder.
-    p.write32(dart1_base + 0xc20, 1 << 1)  # DISABLE_STREAMS SID 1
-    p.write32(dart1_base + 0x1004, 0)      # TCR(1) = 0
-    p.write32(dart1_base + 0x1404, 0)      # TTBR(1) = 0
-    p.write32(dart1_base + 0x80, 0x101)    # TLB flush SID 1
-    for _ in range(1000):
-        if (p.read32(dart1_base + 0x80) & 0x80000000) == 0:
-            break
-    require(p.read32(dart1_base + 0x1004) == 0 and p.read32(dart1_base + 0x1404) == 0,
-            "dart-apcie1 SID 1 failed to quiesce")
-    p.write32(port1_base + 0x3000, 0x80010200)  # VALID | SID=1 | RID=02:00.0
-    require(p.read32(port1_base + 0x3000) == 0x80010200, "port 1 RID2SID[0] readback mismatch")
-    _program_port_msi(port1_base)
+    if handoff_ports >= 2:
+        p.write32(dart1_base + 0xc20, 1 << 1)  # DISABLE_STREAMS SID 1
+        p.write32(dart1_base + 0x1004, 0)      # TCR(1) = 0
+        p.write32(dart1_base + 0x1404, 0)      # TTBR(1) = 0
+        p.write32(dart1_base + 0x80, 0x101)    # TLB flush SID 1
+        for _ in range(1000):
+            if (p.read32(dart1_base + 0x80) & 0x80000000) == 0:
+                break
+        require(p.read32(dart1_base + 0x1004) == 0 and p.read32(dart1_base + 0x1404) == 0,
+                "dart-apcie1 SID 1 failed to quiesce")
+        p.write32(port1_base + 0x3000, 0x80010200)  # VALID | SID=1 | RID=02:00.0
+        require(p.read32(port1_base + 0x3000) == 0x80010200, "port 1 RID2SID[0] readback mismatch")
+        _program_port_msi(port1_base)
 
     # 5. Port 0 (BCM4388): derive canonical 64-KiB reservation at top of DRAM, verify free,
     #    install NWH2 ABI v2 page tables + descriptor, flush to DRAM, arm dart-apcie0 SID 1,
@@ -324,15 +377,17 @@ def prepare_j516c_pcie_handoff(hv):
         "guest_top": hex(guest_top),
         "phys_top": hex(phys_top),
         "dart0_base": hex(dart0_base),
-        "dart1_base": hex(dart1_base),
-        "adt_port_regs": [[port0_reg, port0_phy_reg], [port1_reg, port1_phy_reg]],
-        "adt_perst_pins": [port0_perst, port1_perst],
+        "dart1_base": hex(dart1_base) if dart1_base else None,
+        "adt_port_regs": ([[port0_reg, port0_phy_reg], [port1_reg, port1_phy_reg]]
+                          if handoff_ports >= 2 else [[port0_reg, port0_phy_reg]]),
+        "adt_perst_pins": ([port0_perst, port1_perst] if handoff_ports >= 2 else [port0_perst]),
         "descriptor_crc32": hex(desc_crc),
         "ports": port_results,
     }
     hv.windows_pcie_handoff = receipt
+    port1_str = f", port1={port_results['port1']['endpoints']}" if "port1" in port_results else ""
     print(f"{board_name} PCIe handoff: NWH2 v2 installed @ {rsv_base:#x}+{rsv_size:#x}, "
-          f"port0={port_results['port0']['endpoints']}, port1={port_results['port1']['endpoints']}", flush=True)
+          f"port0={port_results['port0']['endpoints']}{port1_str}", flush=True)
     return receipt
 
 

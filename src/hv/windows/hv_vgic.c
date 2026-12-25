@@ -67,8 +67,9 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
     /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
     if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8142 && chip_id != T8152 && chip_id != T8122 && chip_id != T6030 &&
-         chip_id != T6031 && chip_id != T6034 && chip_id != T6050))
+        (chip_id != T8142 && chip_id != T8152 && chip_id != T8122 && chip_id != T8132 &&
+         chip_id != T6030 && chip_id != T6031 && chip_id != T6034 && chip_id != T6040 &&
+         chip_id != T6041 && chip_id != T6050))
         return;
 
     hv_vgic_aic_armed = true;
@@ -2271,13 +2272,20 @@ u64 hv_vgic3_get_igrpen1(void)
 
 #define V2M_BASE_T6031      0x00000000FFFFF000UL
 #define V2M_SPI_BASE_T6031  136U
-/* T6030 error-handler uses AIC lines 135/137/139/141; [142..235] is free. */
+/* T6030 error-handler uses AIC lines 135/137/139/141; [142..235] is free.
+ * T6040/T6041 also map apcie0 MSI vectors 0..15 onto SPIs 144..159. */
 #define V2M_SPI_BASE_T6030  144U
+/* T8132 maps apcie MSI vectors 0..15 (AIC 1506..1521) onto SPIs 160..175. */
+#define V2M_SPI_BASE_T8132  160U
 #define V2M_SPI_COUNT_T6031 16U
 
 static u32 v2m_spi_base(void)
 {
-    return (chip_id == T6030) ? V2M_SPI_BASE_T6030 : V2M_SPI_BASE_T6031;
+    if (chip_id == T8132)
+        return V2M_SPI_BASE_T8132;
+    if (chip_id == T6030 || chip_id == T6040 || chip_id == T6041)
+        return V2M_SPI_BASE_T6030;
+    return V2M_SPI_BASE_T6031;
 }
 
 extern void hv_gic_cpuif_set_pending(u32 intid);
@@ -2511,9 +2519,24 @@ void hv_vgicv3_init(void)
                 printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
                        smp_cpu_count());
             break;
+        case T8132:
+        case T6040:
+        case T6041:
+            /*
+             * Apple M4 family (M4 / M4 Pro / M4 Max): 42-bit GIC bases
+             * (0x5000000000 / 0x5100000000 / 0x5200000000) matching Mu's
+             * T8132FamilyPkg and T6040FamilyPkg. Size carrier redistributors
+             * to live online CPUs (handles binned dies and sparse CPU IDs).
+             */
+            dist_base = DIST_BASE_42_BIT;
+            redist_base = REDIST_BASE_42_BIT;
+            its_base = ITS_BASE_42_BIT;
+            num_cpus = hv_vgic_live_cpu_count();
+            if (num_cpus != (u16)smp_cpu_count())
+                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
+                       smp_cpu_count());
+            break;
         // case 0x6032:
-        // case 0x6040:
-        // case 0x6041:
         //     dist_base = DIST_BASE_42_BIT;
         //     redist_base = REDIST_BASE_42_BIT;
         //     its_base = ITS_BASE_42_BIT;
@@ -2576,7 +2599,8 @@ void hv_vgicv3_init(void)
     hv_map_hook(its_base, handle_vgic_its_access, 0x10000);
 #endif
 
-    if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8152 ||
+    if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
+        chip_id == T6040 || chip_id == T6041 || chip_id == T8152 ||
         (chip_id == T8103 && hv_windows_nested_el2_enabled())) {
         u32 spi_base = v2m_spi_base();
         printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",

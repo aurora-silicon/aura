@@ -47,10 +47,14 @@ def test_j514s_caps_row():
 
 def test_only_j514s_and_j613_claim_the_guest_owns_ans():
     # The flag makes the reset path park unless CC.SHN completes: it must not spread to a board
-    # whose guest never touched ANS (T8152 denies it) without a hardware run.
+    # whose guest never touched ANS (T8152 denies it) without explicit ANS ownership support.
     rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "guest_owns_ans") == "true"]
     assert [(field(r, "chip_id"), field(r, "board_id")) for r in rows] == [
-        ("T6030", "0x04"), ("T8122", "0x30")]
+        ("T6030", "0x04"), ("T8122", "0x30"),
+        ("T8132", "0x2c"), ("T8132", "0x2a"), ("T8132", "0"),
+        ("T6040", "0x06"), ("T6040", "0"),
+        ("T6041", "0x06"), ("T6041", "0"),
+    ]
 
 
 # ---- profile ----------------------------------------------------------------------------------

@@ -422,34 +422,164 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* T8132 (M4) */
+        /*
+         * J713 (Mac16,12 / T8132 M4 MacBook Air 13", board-id 0x2c).
+         * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
+         * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
+         * supports_deep_wfi_cap stays false on M4+ because CYC_OVRD is locked
+         * (apple_sysregs_unlocked == false; M4-M5 use EL2 WFI + AURASLP).
+         */
+        .chip_id = T8132,
+        .board_id = 0x2c,
+        .name = "T8132",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
+        .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /* J773g (Mac16,10 / T8132 M4 Mac mini, board-id 0x2a, desktop: no internal MTP) */
+        .chip_id = T8132,
+        .board_id = 0x2a,
+        .name = "T8132",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = false,
+        .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /*
+         * Generic T8132 (M4) fallback; mtp_boards[] selects supported laptop boards
+         * (J713, J715, J604). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
+         */
         .chip_id = T8132,
         .board_id = 0,
         .name = "T8132",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .preferred_tick_cpu = -1,
     },
     {
-        /* T6040 (M4 Pro) */
+        /*
+         * J616s (Mac16,7 / T6040 M4 Pro MacBook Pro 16", board-id 0x06).
+         * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
+         * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
+         */
+        .chip_id = T6040,
+        .board_id = 0x06,
+        .name = "T6040",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
+        .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /*
+         * Generic T6040 (M4 Pro) fallback; mtp_boards[] selects supported laptop boards
+         * (J614s, J616s). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
+         */
         .chip_id = T6040,
         .board_id = 0,
         .name = "T6040",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .preferred_tick_cpu = -1,
     },
     {
-        /* T6041 (M4 Max) */
+        /*
+         * J616c (Mac16,5 / T6041 M4 Max MacBook Pro 16", board-id 0x06).
+         * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
+         * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
+         */
+        .chip_id = T6041,
+        .board_id = 0x06,
+        .name = "T6041",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
+        .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
+        .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
+        .restore_hpm_irqs = true,
+        .map_el2_adt_alias = true,
+        .preferred_tick_cpu = -1,
+    },
+    {
+        /*
+         * Generic T6041 (M4 Max) fallback; mtp_boards[] selects supported laptop boards
+         * (J614c, J616c). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
+         */
         .chip_id = T6041,
         .board_id = 0,
         .name = "T6041",
+        .gic_timer_p_ppi = 17,
+        .gic_timer_v_ppi = 18,
+        .guest_owns_ans = true,
+        .lower_tick_when_fb_paused = true,
+        .supports_nv2 = true,
+        .supports_cpufreq_hvc = true,
+        .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
+        .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .preferred_tick_cpu = -1,
