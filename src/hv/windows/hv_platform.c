@@ -549,6 +549,8 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
          * PMINTENSET_EL1 are UNDEF at EL1 and at EL2.
          * quiesce_guest_vtimer likewise: exception_initialize() leaves CNTV_CTL 7 with an
          * expired CVAL, which the timer reflection replayed about 128,000 times a second.
+         * soft_gic_cpuif: with the hardware interface, device interrupts are left for the guest
+         * to read from the AIC, and Windows PE without AicHal froze at its first USB interrupt.
          * CNTP/CNTV and ECV work natively there, so those stay at the defaults (like M3).
          * supports_deep_wfi_cap stays false on M4+ because CYC_OVRD is locked
          * (apple_sysregs_unlocked == false; M4-M5 use EL2 WFI + AURASLP).
@@ -558,6 +560,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .name = "T8132",
         .quiesce_guest_vtimer = true,
         .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -580,6 +583,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .name = "T8132",
         .quiesce_guest_vtimer = true,
         .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -605,6 +609,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .name = "T8132",
         .quiesce_guest_vtimer = true,
         .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
