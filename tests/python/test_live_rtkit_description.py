@@ -33,9 +33,11 @@ chained stage's boot.
 """
 from pathlib import Path
 import os
+import shutil
 import subprocess
 
 import pytest
+from host_compiler import require_dtc
 
 SOURCE = Path(os.environ.get("AURA_SOURCE", Path(__file__).resolve().parents[2]))
 
@@ -184,8 +186,9 @@ int main(int argc, char **argv)
     size_t n = fread(in, 1, sizeof(in), f);
     fclose(f);
     (void)n;
-    dt = malloc(1 << 20);
-    if (fdt_open_into(in, dt, 1 << 20))
+    /* The local and chained DTBs are compared byte for byte, including unused space. */
+    dt = calloc(1, 1 << 20);
+    if (!dt || fdt_open_into(in, dt, 1 << 20))
         return 2;
     if (strcmp(argv[5], "-")) /* move the syslog buffer */
         session.buffers[1].phys = strtoull(argv[5], NULL, 0);
@@ -295,9 +298,10 @@ def _undescribed(out):
 
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory):
-    for tool in ("cc", "dtc", "fdtget"):
-        if subprocess.run(["sh", "-c", "command -v " + tool], capture_output=True).returncode:
-            pytest.skip(tool + " not available")
+    if not shutil.which("cc"):
+        pytest.skip("cc not available")
+    require_dtc()
+    require_dtc("fdtget")
     tmp = tmp_path_factory.mktemp("live_rtkit")
     code = tmp / "live.c"
     rtkit_h = (SOURCE / "src/rtkit.h").read_text()

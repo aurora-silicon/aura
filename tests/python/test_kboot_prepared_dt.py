@@ -23,6 +23,12 @@ def proxy_case(proxy, request):
     return case[:case.index("\n        case P_", 1) + 1]
 
 
+def proxy_nvme_cases(proxy):
+    start = proxy.index("        case P_NVME_INIT:\n")
+    end = proxy.index("\n        case P_MCC_GET_CARVEOUTS:", start) + 1
+    return proxy[start:end].replace("request->opcode", "request->type")
+
+
 def prepared_dt_harness(main):
     source = (REPO / "src/kboot.c").read_text()
     # Preparation: its own prologue, then either a failure part way or its own success tail
@@ -34,8 +40,7 @@ def prepared_dt_harness(main):
     boot = function(source, "kboot_boot")
     proxy = (REPO / "src/proxy.c").read_text()
     cases = "".join(proxy_case(proxy, request) for request in (
-        "P_VECTOR", "P_KBOOT_BOOT", "P_KBOOT_PREPARE_DT", "P_KBOOT_BOOT_STORAGE",
-        "P_NVME_INIT", "P_NVME_SHUTDOWN"))
+        "P_VECTOR", "P_KBOOT_BOOT", "P_KBOOT_PREPARE_DT", "P_KBOOT_BOOT_STORAGE")) + proxy_nvme_cases(proxy)
     nvme = (REPO / "src/nvme.c").read_text()
     leaves_ans_live = re.search(
         r"if \((nvme_type == NVME_T8132 && nvme_keep_running_for_linux && [^)]*)\) \{", nvme).group(1)
@@ -60,7 +65,7 @@ typedef uint64_t u64; typedef uint32_t u32;
 #define S_ERROR -2
 enum {
     P_VECTOR = 1, P_KBOOT_BOOT, P_KBOOT_PREPARE_DT, P_KBOOT_BOOT_STORAGE,
-    P_NVME_INIT, P_NVME_SHUTDOWN
+    P_NVME_INIT, P_NVME_SHUTDOWN, P_NVME_READ, P_NVME_FLUSH
 };
 enum { NVME_T8103, NVME_T8132 };
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -83,10 +88,13 @@ static sart_dev_t *nvme_sart;
 static bool tree_ans_off, ans_left_live, ans_powered_off;
 static bool nvme_will_hand_on_live(void) { return false; }
 static bool nvme_post_m4(void) { return nvme_type == NVME_T8132; }
+static bool nvme_ans_is_powered(void) { return true; }
 static sart_dev_t *sart_init(const char *path) { return NULL; }
 static void sart_release(sart_dev_t *sart) {}
 static int sart_get_entries(sart_dev_t *sart, struct sart_entry *entries, int max) { return 1; }
 static bool nvme_init(void) { nvme_initialized = true; return true; }
+static bool nvme_read(u32 nsid, u64 lba, void *buf) { (void)nsid; (void)lba; (void)buf; return false; }
+static bool nvme_flush(u32 nsid) { (void)nsid; return false; }
 /* nvme_shutdown() on a healthy session: test_nvme_adoption.py has the rest */
 static bool nvme_shutdown(void)
 {

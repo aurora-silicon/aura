@@ -73,32 +73,37 @@ int main(void)
     /* 5 V just enabled: sink raises HPD after three 20 ms polls -> asserted (1). */
     const int rises[] = {0, 0, 0, 1};
     reset_samples(rises, 4);
-    assert(dcp_hdmi_hpd_level(&dcp) == 1);
+    assert(dcp_hdmi_hpd_level(&dcp, true) == 1);
     assert(delay_calls == 3 && total_delay_ms == 60);
 
     /* 5 V just enabled: HPD stays low through the 2 s window -> unknown (-1). */
     const int stays_low[] = {0};
     reset_samples(stays_low, 1);
-    assert(dcp_hdmi_hpd_level(&dcp) == -1);
+    assert(dcp_hdmi_hpd_level(&dcp, true) == -1);
     assert(delay_calls == 100 && total_delay_ms == 2000);
+
+    /* The same for a second display that is not needed -> no sink (0). */
+    reset_samples(stays_low, 1);
+    assert(dcp_hdmi_hpd_level(&dcp, false) == 0);
+    assert(delay_calls == 100);
 
     /* 5 V just enabled: HPD already high -> returns immediately without polling. */
     const int already_high[] = {1};
     reset_samples(already_high, 1);
-    assert(dcp_hdmi_hpd_level(&dcp) == 1);
+    assert(dcp_hdmi_hpd_level(&dcp, true) == 1);
     assert(delay_calls == 0);
 
     /* 5 V already on before this stage: low HPD returns 0 immediately (no polling). */
     dcp.hdmi_5v_was_on = true;
     reset_samples(stays_low, 1);
-    assert(dcp_hdmi_hpd_level(&dcp) == 0);
+    assert(dcp_hdmi_hpd_level(&dcp, true) == 0);
     assert(delay_calls == 0);
 
     /* Unreadable pin mid-poll returns -1 without continuing. */
     dcp.hdmi_5v_was_on = false;
     const int fails_mid[] = {0, 0, -1};
     reset_samples(fails_mid, 3);
-    assert(dcp_hdmi_hpd_level(&dcp) == -1);
+    assert(dcp_hdmi_hpd_level(&dcp, true) == -1);
     assert(delay_calls == 2);
 
     puts("ok");
@@ -115,6 +120,6 @@ def test_dcp_hdmi_hpd_level_settle_poll(tmp_path):
                     str(exe)], input=source, text=True, check=True)
     out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
     assert out.count(": asserted, HDMI 5 V switched on by this stage") == 2
-    assert out.count(": not asserted, HDMI 5 V switched on by this stage") == 1
+    assert out.count(": not asserted, HDMI 5 V switched on by this stage") == 2
     assert out.count(": not asserted, HDMI 5 V on before this stage") == 1
     assert out.endswith("ok\n")

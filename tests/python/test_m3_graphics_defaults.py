@@ -165,11 +165,8 @@ int main(void)
     assert(entries() == 2 && defaults() == 2 && chosen_is_default[0] && chosen_is_default[1]);
     assert(slot("aurora,t6031-dcp") == 0 && slot("aurora,t6031-gpu") == 1);
 
-    /* Every other T8122, T6031 and T6034 board gets its SoC's display default only (no board
-       list: the display handoff admits it from the ADT; the GPU power inputs would be
-       stand-ins): the J514C, J514M, J516M, the J433 iMac and boards no table names. The SoC is
-       the tree's root compatible. A T6030 board outside the Pro list, a board without its SoC,
-       M1/M2: untouched */
+    /* The root SoC selects the defaults even without a known model. Other T6031
+       and T6034 trees get only the display default. */
     RESET(J514C); assert(!run()); expect_only(max, 1); assert(entries() == 1);
     RESET(J514M); assert(!run()); expect_only(max14, 1); assert(entries() == 1);
     RESET(J516M); assert(!run()); expect_only(max14, 1); assert(entries() == 1);
@@ -181,11 +178,13 @@ int main(void)
     RESET("apple,j516s\0apple,t6031\0apple,arm-platform"); assert(!run()); expect_only(max, 1);
     RESET("apple,j516c\0apple,t6034\0apple,arm-platform"); assert(!run()); expect_only(max14, 1);
     RESET("apple,j999\0apple,t6034\0apple,arm-platform"); assert(!run()); expect_only(max14, 1);
+    UNTOUCHED("apple,j514s\0apple,arm-platform");
+    UNTOUCHED("apple,j516s\0apple,arm-platform");
     UNTOUCHED("apple,j504\0apple,arm-platform");
-    UNTOUCHED("apple,j504\0apple,t6030\0apple,arm-platform");
+    RESET("apple,j504\0apple,t6030\0apple,arm-platform"); assert(!run()); expect_only(pro, 2);
     UNTOUCHED("apple,j516m\0apple,arm-platform");
     UNTOUCHED("apple,j516c\0apple,arm-platform");
-    UNTOUCHED("apple,j999\0apple,t6030\0apple,arm-platform");
+    RESET("apple,j999\0apple,t6030\0apple,arm-platform"); assert(!run()); expect_only(pro, 2);
     UNTOUCHED("apple,j613\0apple,arm-platform");
     UNTOUCHED(J293);
     UNTOUCHED("apple,j413\0apple,t8112\0apple,arm-platform");
@@ -645,7 +644,7 @@ def test_the_j516c_defaults_are_the_switches_the_t6031_entries_read():
     soc = between(gpu, "static const struct g15_soc g15_soc_t6031 = {", "};")
     assert '.optin = "aurora,t6031-gpu",' in soc
     entry = definition(gpu, "dt_set_gpu_t6031")
-    order = ["t6031_board(dt)", "g15_optin(dt, g15_soc_t6031.optin)", "dt_t6031_gpu_image(dt)",
+    order = ["t6031_board(dt)", "g15c_gpu_wanted(dt, g15_soc_t6031.optin)", "dt_t6031_gpu_image(dt)",
              "t6031_gpu_probe(dt)", "dt_set_gpu_g15(dt, &g15_soc_t6031)"]
     assert [entry.index(s) for s in order] == sorted(entry.index(s) for s in order)
 

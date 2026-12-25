@@ -459,7 +459,7 @@ def test_reset_paths_go_through_the_backend():
     assert "force_reset" in reset and "nvme_has_written()" in reset
     # The close and reset paths wait at least one command timeout (a 10 s flush) for the lock.
     nvme = (REPO / "src/nvme.c").read_text()
-    flush_us = int(re.search(r"#define NVME_FLUSH_TIMEOUT (\d+)", nvme)[1])
+    flush_us = int(re.search(r"#define NVME_FLUSH_TIMEOUT\s+(\d+)", nvme)[1])
     wait_us = int(re.search(r"#define LOCK_WAIT_US\s+(\d+)", glue)[1])
     assert "#define RESET_LOCK_WAIT_US LOCK_WAIT_US" in glue and wait_us > flush_us
     assert "nvme_shutdown_for_reset(false)" in body(glue, "static bool shutdown_without_lock(void)")

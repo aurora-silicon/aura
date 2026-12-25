@@ -5,7 +5,7 @@
 #include "exception.h"
 #include "hv.h"
 #include "hv_nv2.h"
-#include "j813_n1.h"
+#include "pcie_t8142.h"
 #include "pmgr.h"
 #include "smp.h"
 #include "string.h"

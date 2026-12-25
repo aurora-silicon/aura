@@ -438,3 +438,47 @@ def test_v27_connection_layout():
         assert "dptx_v27(service)" in body, sig
     connect = block(src, src.index("int dcp_dptx_connect("))
     assert connect.index("dptxport_validate_connection") < connect.index("dptxport_connect(")
+
+
+DISCONNECT = r'''
+typedef struct { int unused; } afk_epic_service_t;
+typedef struct { struct { afk_epic_service_t *service; } port[2]; } dcp_dptx_if_t;
+static char calls[8];
+static int hpd_ret;
+static int dptxport_set_hpd(afk_epic_service_t *s, bool hpd)
+{
+    assert(s && !hpd);
+    strcat(calls, "h");
+    return hpd_ret;
+}
+static int dptxport_release_display(afk_epic_service_t *s)
+{
+    assert(s);
+    strcat(calls, "r");
+    return 0;
+}
+'''
+
+DISCONNECT_MAIN = r'''
+int main(void)
+{
+    afk_epic_service_t s = {0};
+    dcp_dptx_if_t d = {.port = {{&s}, {NULL}}};
+    assert(dcp_dptx_disconnect(&d, 0) == 0 && !strcmp(calls, "hr"));
+    /* The display is not released with HPD still high. */
+    calls[0] = 0;
+    hpd_ret = -5;
+    assert(dcp_dptx_disconnect(&d, 0) == -5 && !strcmp(calls, "h"));
+    /* A port that is not there. */
+    assert(dcp_dptx_disconnect(&d, 1) == -1 && dcp_dptx_disconnect(&d, 2) == -1);
+    assert(!strcmp(calls, "h"));
+    puts("ok");
+    return 0;
+}
+'''
+
+
+def test_disconnect_lowers_hpd_first(tmp_path):
+    source = PRELUDE + DISCONNECT + function("src/dcp/dptx_port_ep.c", "int dcp_dptx_disconnect(")
+    out = run(tmp_path, "disconnect", source + DISCONNECT_MAIN)
+    assert out.splitlines() == ["ok"], out

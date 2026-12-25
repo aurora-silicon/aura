@@ -619,7 +619,7 @@ def stage1_fdt_source():
                  kboot_function("dt_display_transaction") +
                  kboot_function("dt_get_or_add_reserved_mem") +
                  kboot_function("dt_set_dcp_firmware") +
-                 kboot_function("dt_ext26_existing_reservation") +
+                 kboot_function("dt_dcpext_existing_reservation") +
                  kboot_function("dt_reserve_dcpext_ready") +
                  kboot_function("dt_reserve_j713_dcpext_one") +
                  kboot_function("dt_reserve_j713_dcpext", "static void ") +

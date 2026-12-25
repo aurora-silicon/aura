@@ -857,14 +857,30 @@ int dcp_dptx_hpd(dcp_dptx_if_t *dptx, u32 port, bool hpd)
     return dptxport_set_hpd(dptx->port[port].service, hpd);
 }
 
+int dcp_dptx_sink_irq(dcp_dptx_if_t *dptx, u32 port)
+{
+    u32 status = 0;
+
+    if (port > 1 || !dptx->port[port].service)
+        return -1;
+    /* Only a link at HBR3 can carry what an FRL link is for. */
+    if (dptx->port[port].link_rate != LINK_RATE_HBR3)
+        return 0;
+    int ret =
+        afk_service_call(dptx->port[port].service, 8, 9, NULL, 0, 16, &status, sizeof(status), 12);
+    return ret ? ret : (s32)status;
+}
+
 int dcp_dptx_disconnect(dcp_dptx_if_t *dptx, u32 port)
 {
     if (port > 1 || !dptx->port[port].service)
         return -1;
-    int ret = dptxport_release_display(dptx->port[port].service);
+    /* HPD first, as Linux does: released first, the firmware ends the link with the sink still
+     * reported as there. */
+    int ret = dptxport_set_hpd(dptx->port[port].service, false);
     if (ret)
         return ret;
-    return dptxport_set_hpd(dptx->port[port].service, false);
+    return dptxport_release_display(dptx->port[port].service);
 }
 
 bool dcp_dptx_is_afkv2(const dcp_dptx_if_t *dptx)
