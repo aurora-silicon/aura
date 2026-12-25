@@ -14997,6 +14997,8 @@ struct sep_test_mmio {
 	uint32_t dart_cfg20c;
 	uint32_t other_tcr;
 	uint32_t other_ttbr;
+	uint64_t other_pmgr_ps_pa;
+	uint32_t other_pmgr_ps;
 	uint32_t a2i_ctrl;
 	uint32_t i2a_ctrl;
 };
@@ -15006,6 +15008,8 @@ static uint32_t sep_test_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 	struct sep_test_mmio *m = opaque;
 
 	(void)mmio_va;
+	if (m->other_pmgr_ps_pa != 0ULL && pa == m->other_pmgr_ps_pa)
+		return m->other_pmgr_ps;
 	if (pa == m->mbox_pa + 0x110ULL)
 		return m->a2i_ctrl;
 	if (pa == m->mbox_pa + 0x114ULL)
@@ -15164,9 +15168,26 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	assert(fdt_setprop_u32(fdt, 0, "#address-cells", 2) == 0);
 	assert(fdt_setprop_u32(fdt, 0, "#size-cells", 2) == 0);
 
+	int pmgr = fdt_add_subnode(fdt, 0, "power-management@502280000");
+	assert(pmgr >= 0);
+	assert(fdt_setprop_string(fdt, pmgr, "compatible", "apple,pmgr") == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#address-cells", 1) == 0);
+	assert(fdt_setprop_u32(fdt, pmgr, "#size-cells", 1) == 0);
+	test_dma_fdt_add_reg64(fdt, pmgr, 0x502280000ULL, 0x4000ULL);
+	int ps_oth = fdt_add_subnode(fdt, pmgr, "power-controller@120");
+	assert(ps_oth >= 0);
+	assert(fdt_setprop_string(fdt, ps_oth, "compatible", "apple,pmgr-pwrstate") == 0);
+	assert(fdt_setprop_u32(fdt, ps_oth, "phandle", 0x503U) == 0);
+	assert(fdt_setprop_u32(fdt, ps_oth, "#power-domain-cells", 0) == 0);
+	{
+		fdt32_t ps_reg[2] = { cpu_to_fdt32(0x120U), cpu_to_fdt32(4U) };
+		assert(fdt_setprop(fdt, ps_oth, "reg", ps_reg, sizeof(ps_reg)) == 0);
+	}
+
 	int d_oth = fdt_add_subnode(fdt, 0, "iommu@396000000");
 	assert(d_oth >= 0);
 	assert(fdt_setprop_string(fdt, d_oth, "compatible", "apple,t8110-dart") == 0);
+	assert(fdt_setprop_u32(fdt, d_oth, "power-domains", 0x503U) == 0);
 	test_dma_fdt_add_reg64(fdt, d_oth, oth_dart_pa, 0x4000ULL);
 
 	int d_sep = fdt_add_subnode(fdt, 0, "iommu@395008000");
@@ -15243,6 +15264,8 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 		.mbox_pa = sep_mbox_pa,
 		.dart_pa = sep_dart_pa,
 		.other_dart_pa = oth_dart_pa,
+		.other_pmgr_ps_pa = 0x502280120ULL,
+		.other_pmgr_ps = 0x0f0000ffU,
 		.dart_tcr = 1U,
 		.dart_ttbr = 1U | ((uint32_t)(pfn_pa(350) >> 14) << 2),
 		.dart_cfg20c = 0x800005f7U,
@@ -15489,8 +15512,14 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 	#undef MK_SKS_PERFORM_MSG0
 
-	/* 4. S4 gl2_pt_dma_hib_quiesce keeps live dart-sep TCR/TTBR active while zeroing other DARTs */
+	/* 4. S4 gl2_pt_dma_hib_quiesce keeps live dart-sep TCR/TTBR active while zeroing other DARTs,
+	 *    refuses non-AUTO_ENABLE mid-transition or BUSY domains, and accepts AUTO_ENABLE idle (0x1400024f) */
 	smmio.other_tcr = 1U;
+	smmio.other_pmgr_ps = 0x0000000fU; /* target=0xf, actual=0x0 without AUTO_ENABLE */
+	assert(gl2_pt_dma_hib_quiesce(pt) == GL2_PT_ERR_BUSY);
+	smmio.other_pmgr_ps = 0x1400024fU | GL2_USB_PS_BUSY;
+	assert(gl2_pt_dma_hib_quiesce(pt) == GL2_PT_ERR_BUSY);
+	smmio.other_pmgr_ps = 0x1400024fU; /* AUTO_ENABLE + target=0xf + actual=0x4 (CLKGATE) */
 	assert(gl2_pt_dma_hib_quiesce(pt) == GL2_PT_OK);
 	assert(smmio.dart_tcr == 1U && smmio.dart_ttbr != 0U);
 	assert(smmio.other_tcr == 0U);
