@@ -67,6 +67,8 @@ static bool uartproxy_wait_host(unsigned ms) { waited = ms; return host; }
 #define WDT_TRIAL_SECONDS 178
 static jmp_buf out;
 static bool aura_proxy_enabled(void) { return proxy_arg; }
+static const char *stage1_config_target(void) { return NULL; }
+static bool secboot_enforcing(void) { return false; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
@@ -76,8 +78,10 @@ static _Noreturn void flush_and_reboot(void) { assert(shown); reboots++; longjmp
 
 
 def t8152_source():
+    failure = MAIN.index("static void stage1_explain_failure(")
     start = MAIN.index("static void t8152_debugport_check(void)")
-    return MAIN[start:MAIN.index("void aura_main(void)", start)]
+    return (MAIN[failure:MAIN.index("void run_actions(void)", failure)] +
+            MAIN[start:MAIN.index("void aura_main(void)", start)])
 
 
 def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):
@@ -323,3 +327,76 @@ int main(void)
         input=harness, text=True, check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+def test_a_failed_stage1_says_what_to_do(tmp_path):
+    start = MAIN.index("/* Stage 1 runs at most one proxy window per boot")
+    source = MAIN[start:MAIN.index("void aura_main(void)", start)]
+    harness = STAGE1_STUBS + r'''
+#define STAGE1 1
+#define USE_FB 1
+static unsigned board_id = 0x24;
+static bool nvme_previous_boot_ok;
+static bool nvme_shutdown(void) { return true; }
+static void mmu_init(void) {}
+static void watchdog_init(void) {}
+static int smp_init(void) { return 0; }
+static int pmgr_init(void) { return 0; }
+static void debugport_powerup(void) {}
+static void debugport_check(void) {}
+static void fb_init(bool clear) { (void)clear; }
+static void fb_display_logo(void) {}
+static int display_init(void) { return 0; }
+static int display_init_last_stage(void) { printf("(display on)\n"); return 0; }
+static size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    return snprintf(dst, max_len, "of a cut line\nChainload failed: FileNotFound\n");
+}
+static void iodev_console_write(const void *buf, size_t len) { fwrite(buf, 1, len, stdout); }
+''' + source + r'''
+int main(int argc, char **argv)
+{
+    lab = argc > 2;
+    if (!setjmp(out)) {
+        if (!strcmp(argv[1], "t8152"))
+            t8152_run_proxy();
+        else
+            run_actions();
+    }
+    assert(payloads == 1 && reboots == !lab && proxies == lab);
+    return 0;
+}
+'''
+    binary = tmp_path / "stage1-failure-text"
+    subprocess.run(
+        host_cc() + ["-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                     "-Wno-unused-variable", "-I", str(ROOT / "src"), "-DSTAGE1_PROXY_HOST_TEST",
+                     "-x", "c", "-", "-o", str(binary)],
+        input=harness, text=True, check=True,
+    )
+
+    def text(*args):
+        out = subprocess.run([str(binary), *args], capture_output=True, text=True, check=True)
+        return out.stdout.split("No valid payload found\n")[1]
+
+    def explained(file):
+        return f'''
+Stage 1: could not start the configured Stage 2 from the EFI partition.
+  Check that {file} exists on its EFI partition.
+  Hold the power button to shut down, then hold it again to choose another system.
+'''
+
+    retry = "  Without a host, this Mac restarts by itself within 178 s to try again.\n"
+    reboot = '''
+No next stage could be started, and this build gives no USB host a proxy.
+  Rebooting in 10 s. To stop, hold the power button and choose another
+  system; then reinstall Stage 2.
+'''
+    assert text("other") == explained("the file this Stage 1 names") + reboot
+    assert text("other", "lab") == (explained("the file this Stage 1 names") + retry +
+                                    "Running proxy...\n")
+    # The M6 names the file, below the display's own log and the repeated reason.
+    lit = "(display on)\n\nBefore the display came up:\nChainload failed: FileNotFound\n"
+    assert text("t8152") == lit + explained("aurora/stage2.bin") + reboot
+    assert text("t8152", "lab") == (lit + explained("aurora/stage2.bin") + retry +
+                                    "Running proxy...\n")

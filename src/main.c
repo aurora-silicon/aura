@@ -223,6 +223,34 @@ bool stage1_recovery_window(void)
 }
 #endif
 
+/* Shown on the panel: this is where a user without a USB host ends up. */
+static void stage1_explain_failure(const char *file)
+{
+    printf("\nStage 1: could not start the configured Stage 2 from the EFI partition.\n"
+           "  Check that %s exists on its EFI partition.\n"
+           "  Hold the power button to shut down, then hold it again to choose another "
+           "system.\n",
+           file);
+    if (wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
+        printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
+               WDT_BOOT_SECONDS);
+}
+
+/*
+ * Shown on the panel. No proxy: a host could run anything through it. Never stop here: nobody may
+ * be at the Mac. A Stage 1 reboots into the same check (the owner can choose another system at
+ * startup); a Stage 2 reboots to Stage 1, which boots its configured image.
+ */
+static void reboot_without_next_stage(void)
+{
+    printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
+           "  Rebooting in 10 s. To stop, hold the power button and choose another\n"
+           "  system; then reinstall %sStage 2.\n",
+           secboot_enforcing() ? "a signed " : "");
+    mdelay(10000);
+    flush_and_reboot();
+}
+
 void run_actions(void)
 {
     bool usb_up = false;
@@ -308,32 +336,13 @@ void run_actions(void)
 
     printf("No valid payload found\n");
     if (stage1_config_target())
-        /* Shown on the panel: this is where a user without a USB host ends up. */
-        printf("\nStage 1: could not start the configured Stage 2 from the EFI partition.\n"
-               "  Check that the file this Stage 1 names exists on its EFI partition.\n"
-               "  Hold the power button to shut down, then hold it again to choose another "
-               "system.\n");
-    if (stage1_config_target() && wdt_boot_watchdog_armed() && secboot_unrequested_proxy_allowed())
-        printf("  Without a host, this Mac restarts by itself within %u s to try again.\n",
-               WDT_BOOT_SECONDS);
+        stage1_explain_failure("the file this Stage 1 names");
 
     if (payload_action == STAGE1_PAYLOAD_HALT)
         panic("Stage 1: no safe proxy carrier after CDC failure\n");
 
-    if (!secboot_unrequested_proxy_allowed()) {
-        /*
-         * Shown on the panel. No proxy: a host could run anything through it. Never stop here:
-         * nobody may be at the Mac. A Stage 1 reboots into the same check (the owner can choose
-         * another system at startup); a Stage 2 reboots to Stage 1, which boots its configured
-         * image.
-         */
-        printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
-               "  Rebooting in 10 s. To stop, hold the power button and choose another\n"
-               "  system; then reinstall %sStage 2.\n",
-               secboot_enforcing() ? "a signed " : "");
-        mdelay(10000);
-        flush_and_reboot();
-    }
+    if (!secboot_unrequested_proxy_allowed())
+        reboot_without_next_stage();
 
     /*
      * An aura-try trial reboots after a bounded wait for a host instead of stopping here
@@ -442,11 +451,12 @@ static void t8152_run_proxy(void)
 #if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
     t8152_show_failure();
 #endif
-    if (!proxy_request && !secboot_unrequested_proxy_allowed()) {
-        printf("\nNo next stage could be started, and this build gives no USB host a proxy.\n"
-               "  Rebooting in 10 s.\n");
-        mdelay(10000);
-        flush_and_reboot();
+    if (!proxy_request) {
+        const char *target = stage1_config_target();
+        if (target)
+            stage1_explain_failure(strchr(target, ';') + 1);
+        if (!secboot_unrequested_proxy_allowed())
+            reboot_without_next_stage();
     }
     t8152_debugport_check();
     /* A failed trial with no host should return to the configured image before WD2 fires. */
