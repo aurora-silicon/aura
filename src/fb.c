@@ -47,6 +47,10 @@ static struct {
 
     bool initialized;
     bool active;
+    bool cleared;
+    bool dirty;
+    bool logo_displayed;
+    u32 used_rows;
 } console;
 
 /* The built-in logos come from data/$(BUILTIN_LOGO)_*.bin, see the Makefile */
@@ -130,12 +134,14 @@ struct image orig_logo;
 
 void fb_update(void)
 {
+    if (!fb.ptr || !fb.size)
+        return;
     memcpy128(fb.hwptr, fb.ptr, fb.size);
 }
 
 static void fb_update_rows(u32 y, u32 h)
 {
-    if (y >= fb.height || !h)
+    if (!fb.ptr || y >= fb.height || !h)
         return;
     if (h > fb.height - y)
         h = fb.height - y;
@@ -147,26 +153,113 @@ static void fb_update_rows(u32 y, u32 h)
         memcpy(fb.hwptr + off, fb.ptr + off, bytes);
 }
 
-static void fb_clear_font_row(u32 row)
+static void fb_hw_fill32(u32 c)
 {
-    const u32 row_size = (console.margin.cols + console.cursor.max_col) * console.font.width * 4;
-    const u32 ystart = (console.margin.rows + row) * console.font.height * fb.stride;
+    if (!fb.size)
+        return;
+    if ((fb.size & 7) == 0)
+        memset64(fb.hwptr, ((u64)c << 32) | c, fb.size);
+    else
+        memset32(fb.hwptr, c, fb.size);
+}
 
-    for (u32 y = 0; y < console.font.height; ++y)
-        memset32(fb.ptr + ystart + y * fb.stride, 0, row_size);
+static bool fb_allow_cached_read(void)
+{
+    /*
+     * Copy what is on screen through a cacheable mapping: reading the 30 MB of a 5K panel through
+     * the non-cacheable one takes over a second. Nothing holds a cached copy of the framebuffer
+     * here, and the lines this copy brings in are invalidated before the mapping changes.
+     *
+     * Not in an ESP stage 2 that a proxy vectored in place over a running aura (stage 1 moves
+     * every one it starts, start.S): there the cacheable copy can take an SError on T6050.
+     */
+#ifdef ESP_STAGE2
+    return relocated_from != 0;
+#else
+    return true;
+#endif
+}
+
+static void fb_ensure_shadow(void)
+{
+    if (fb.ptr || !console.initialized || !fb.size)
+        return;
+
+    u64 fb_base = (u64)fb.hwptr;
+    size_t fb_map_size = ALIGN_UP(fb.size, 0x4000);
+    u32 *shadow = malloc(fb.size);
+    if (!shadow)
+        return;
+
+    if (fb_allow_cached_read()) {
+        mmu_rm_mapping(fb_base, fb_map_size);
+        mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL, PERM_RW);
+        dc_ivac_range(fb.hwptr, fb_map_size);
+        sysop("dsb sy");
+        memcpy(shadow, fb.hwptr, fb.size);
+        dc_ivac_range(fb.hwptr, fb_map_size);
+        sysop("dsb sy");
+        mmu_rm_mapping(fb_base, fb_map_size);
+        mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+    } else {
+        memcpy(shadow, fb.hwptr, fb.size);
+    }
+
+    fb.ptr = shadow;
+}
+
+static bool fb_clear_span(u32 *line, u32 x0, u32 x1)
+{
+    for (u32 x = x0; x < x1; ++x) {
+        if (line[x] != 0) {
+            memset32(line + x, 0, (x1 - x) * sizeof(u32));
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fb_clear_font_row_opt(u32 row, bool preserve_logo)
+{
+    const u32 row_pixels = (console.margin.cols + console.cursor.max_col) * console.font.width;
+    const u32 y0 = (console.margin.rows + row) * console.font.height;
+    bool skip_logo = preserve_logo && console.logo_displayed && logo && fb.height >= fb.width &&
+                     fb.width >= logo->width && fb.height >= logo->height;
+    u32 lx = skip_logo ? (fb.width - logo->width) / 2 : 0;
+    u32 ly = skip_logo ? (fb.height - logo->height) / 2 : 0;
+    bool modified = false;
+
+    for (u32 y = 0; y < console.font.height; ++y) {
+        u32 py = y0 + y;
+        u32 *line = fb.ptr + (size_t)py * fb.stride;
+        if (skip_logo && py >= ly && py < ly + logo->height) {
+            if (fb_clear_span(line, 0, min(lx, row_pixels)))
+                modified = true;
+            u32 lx_end = lx + logo->width;
+            if (lx_end < row_pixels && fb_clear_span(line, lx_end, row_pixels))
+                modified = true;
+        } else if (fb_clear_span(line, 0, row_pixels)) {
+            modified = true;
+        }
+    }
+
+    return modified;
+}
+
+static bool fb_clear_font_row(u32 row)
+{
+    return fb_clear_font_row_opt(row, false);
 }
 
 static void fb_move_font_row(u32 dst, u32 src)
 {
     const u32 row_size = (console.margin.cols + console.cursor.max_col) * console.font.width * 4;
-    u32 ysrc = (console.margin.rows + src) * console.font.height;
-    u32 ydst = (console.margin.rows + dst) * console.font.height;
-
-    ysrc *= fb.stride;
-    ydst *= fb.stride;
+    size_t ysrc = (size_t)(console.margin.rows + src) * console.font.height * fb.stride;
+    size_t ydst = (size_t)(console.margin.rows + dst) * console.font.height * fb.stride;
 
     for (u32 y = 0; y < console.font.height; ++y)
-        memcpy32(fb.ptr + ydst + y * fb.stride, fb.ptr + ysrc + y * fb.stride, row_size);
+        memcpy32(fb.ptr + ydst + (size_t)y * fb.stride, fb.ptr + ysrc + (size_t)y * fb.stride,
+                 row_size);
 
     fb_clear_font_row(src);
 }
@@ -209,19 +302,75 @@ static inline rgb_t pixel2rgb(u32 c)
     }
 }
 
-static inline void fb_set_pixel(u32 x, u32 y, rgb_t c)
+static inline void fb_set_pixel_buf(u32 *buf, u32 x, u32 y, rgb_t c)
 {
-    fb.ptr[x + y * fb.stride] = rgb2pixel(c);
+    buf[x + (size_t)y * fb.stride] = rgb2pixel(c);
 }
 
-static inline rgb_t fb_get_pixel(u32 x, u32 y)
+static inline rgb_t fb_get_pixel_buf(const u32 *buf, u32 x, u32 y)
 {
-    return pixel2rgb(fb.ptr[x + y * fb.stride]);
+    return pixel2rgb(buf[x + (size_t)y * fb.stride]);
+}
+
+static inline void fb_set_pixel(u32 x, u32 y, rgb_t c)
+{
+    fb_set_pixel_buf(fb.ptr, x, y, c);
+}
+
+static void fb_unblit_from(const u32 *src, u32 x, u32 y, u32 w, u32 h, void *data, u32 stride)
+{
+    u8 *p = data;
+
+    for (u32 i = 0; i < h; i++) {
+        for (u32 j = 0; j < w; j++) {
+            rgb_t color = fb_get_pixel_buf(src, x + j, y + i);
+            p[(j + i * stride) * 4] = color.r;
+            p[(j + i * stride) * 4 + 1] = color.g;
+            p[(j + i * stride) * 4 + 2] = color.b;
+            p[(j + i * stride) * 4 + 3] = 0xff;
+        }
+    }
+}
+
+static void fb_unblit_hw(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, bool remap_nc)
+{
+    if (!w || !h || y >= fb.height)
+        return;
+
+    u32 rows = min(h, fb.height - y);
+    u64 fb_base = (u64)fb.hwptr;
+    size_t fb_map_size = ALIGN_UP(fb.size, 0x4000);
+    size_t byte_start = (size_t)y * fb.stride * sizeof(u32);
+    size_t byte_end = (size_t)(y + rows) * fb.stride * sizeof(u32);
+    size_t off_start = ALIGN_DOWN(byte_start, 0x4000);
+    size_t off_end = min(ALIGN_UP(byte_end, 0x4000), fb_map_size);
+    u64 map_addr = fb_base + off_start;
+    size_t map_size = off_end - off_start;
+
+    if (fb_allow_cached_read() && map_size) {
+        mmu_rm_mapping(map_addr, map_size);
+        mmu_add_mapping(map_addr, map_addr, map_size, MAIR_IDX_NORMAL, PERM_RW);
+        dc_ivac_range((void *)map_addr, map_size);
+        sysop("dsb sy");
+        fb_unblit_from(fb.hwptr, x, y, w, rows, data, stride);
+        dc_ivac_range((void *)map_addr, map_size);
+        sysop("dsb sy");
+        mmu_rm_mapping(map_addr, map_size);
+        if (remap_nc)
+            mmu_add_mapping(map_addr, map_addr, map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+    } else {
+        fb_unblit_from(fb.hwptr, x, y, w, rows, data, stride);
+    }
 }
 
 void fb_blit(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, pix_fmt_t pix_fmt)
 {
     u8 *p = data;
+
+    if (!console.initialized)
+        return;
+
+    u32 *dst = fb.ptr ? fb.ptr : fb.hwptr;
 
     for (u32 i = 0; i < h; i++) {
         for (u32 j = 0; j < w; j++) {
@@ -239,28 +388,22 @@ void fb_blit(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, pix_fmt_t pix_f
                     color.b = p[(j + i * stride) * 4];
                     break;
             }
-            fb_set_pixel(x + j, y + i, color);
+            fb_set_pixel_buf(dst, x + j, y + i, color);
         }
     }
-    fb_update_rows(y, h);
+    if (fb.ptr)
+        fb_update_rows(y, h);
 }
 
 void fb_unblit(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride)
 {
-    u8 *p = data;
-
     if (!console.initialized)
         return;
 
-    for (u32 i = 0; i < h; i++) {
-        for (u32 j = 0; j < w; j++) {
-            rgb_t color = fb_get_pixel(x + j, y + i);
-            p[(j + i * stride) * 4] = color.r;
-            p[(j + i * stride) * 4 + 1] = color.g;
-            p[(j + i * stride) * 4 + 2] = color.b;
-            p[(j + i * stride) * 4 + 3] = 0xff;
-        }
-    }
+    if (fb.ptr)
+        fb_unblit_from(fb.ptr, x, y, w, h, data, stride);
+    else
+        fb_unblit_hw(x, y, w, h, data, stride, true);
 }
 
 void fb_fill(u32 x, u32 y, u32 w, u32 h, rgb_t color)
@@ -269,9 +412,11 @@ void fb_fill(u32 x, u32 y, u32 w, u32 h, rgb_t color)
         return;
 
     u32 c = rgb2pixel(color);
+    u32 *dst = fb.ptr ? fb.ptr : fb.hwptr;
     for (u32 i = 0; i < h; i++)
-        memset32(&fb.ptr[x + (y + i) * fb.stride], c, w * 4);
-    fb_update_rows(y, h);
+        memset32(&dst[x + (size_t)(y + i) * fb.stride], c, w * 4);
+    if (fb.ptr)
+        fb_update_rows(y, h);
 }
 
 void fb_clear(rgb_t color)
@@ -280,8 +425,19 @@ void fb_clear(rgb_t color)
         return;
 
     u32 c = rgb2pixel(color);
-    memset32(fb.ptr, c, fb.stride * fb.height * 4);
-    fb_update();
+    if (fb.ptr) {
+        memset32(fb.ptr, c, fb.size);
+        fb_update();
+    } else {
+        fb_hw_fill32(c);
+    }
+    if (c == 0) {
+        console.cleared = true;
+        console.dirty = false;
+        console.used_rows = 0;
+    } else {
+        console.cleared = false;
+    }
 }
 
 void fb_blit_image(u32 x, u32 y, const struct image *img)
@@ -315,6 +471,7 @@ void fb_display_logo(void)
 
     printf("fb: display logo\n");
     fb_blit_logo(logo);
+    console.logo_displayed = true;
 }
 
 void fb_restore_logo(void)
@@ -362,18 +519,66 @@ static void fb_putbyte(u8 c)
             fb_set_pixel(x + j, y + i, font_get_pixel(c, j, i));
 }
 
-static void fb_putchar(u8 c)
+static void fb_clear_console_rows(u32 rows, bool preserve_logo)
+{
+    if (!fb.ptr || !rows || !console.cursor.max_row)
+        return;
+    if (rows > console.cursor.max_row)
+        rows = console.cursor.max_row;
+
+    u32 dirty_min = rows;
+    u32 dirty_max = 0;
+
+    for (u32 row = 0; row < rows; ++row) {
+        if (fb_clear_font_row_opt(row, preserve_logo)) {
+            if (row < dirty_min)
+                dirty_min = row;
+            dirty_max = row;
+        }
+    }
+
+    if (dirty_min <= dirty_max)
+        fb_update_rows((console.margin.rows + dirty_min) * console.font.height,
+                       (dirty_max - dirty_min + 1) * console.font.height);
+}
+
+static void fb_clear_console(bool preserve_logo)
+{
+    fb_clear_console_rows(console.cursor.max_row, preserve_logo);
+    console.cursor.col = 0;
+    console.cursor.row = 0;
+    console.used_rows = 0;
+    console.dirty = false;
+}
+
+static bool fb_ensure_console_ready(void)
+{
+    fb_ensure_shadow();
+    if (!fb.ptr)
+        return false;
+    if (!console.cleared) {
+        fb_clear_console(true);
+        console.cleared = true;
+    }
+    return true;
+}
+
+static void fb_putchar(u8 c, u32 *dirty_min, u32 *dirty_max, bool *scrolled)
 {
     if (c == '\r') {
         console.cursor.col = 0;
     } else if (c == '\n') {
         console.cursor.row++;
         console.cursor.col = 0;
-    } else if (c >= 0x20 && c < 0x7f) {
-        fb_putbyte(c);
-        console.cursor.col++;
     } else {
-        fb_putbyte('?');
+        fb_putbyte((c >= 0x20 && c < 0x7f) ? c : '?');
+        if (console.cursor.row < *dirty_min)
+            *dirty_min = console.cursor.row;
+        if (console.cursor.row > *dirty_max)
+            *dirty_max = console.cursor.row;
+        console.dirty = true;
+        if (console.cursor.row + 1 > console.used_rows)
+            console.used_rows = console.cursor.row + 1;
         console.cursor.col++;
     }
 
@@ -382,32 +587,51 @@ static void fb_putchar(u8 c)
         console.cursor.col = 0;
     }
 
-    if (console.cursor.row == console.cursor.max_row)
+    if (console.cursor.row == console.cursor.max_row) {
         fb_console_scroll(1);
+        *scrolled = true;
+    }
 }
 
 void fb_console_scroll(u32 n)
 {
-    if (!console.initialized)
+    if (!console.initialized || !console.cursor.max_row)
+        return;
+
+    n = min(n, console.cursor.row);
+    if (!n)
+        return;
+
+    fb_ensure_shadow();
+    if (!fb.ptr)
         return;
 
     u32 row = 0;
-    n = min(n, console.cursor.row);
     for (; row < console.cursor.max_row - n; ++row)
         fb_move_font_row(row, row + n);
     for (; row < console.cursor.max_row; ++row)
         fb_clear_font_row(row);
     console.cursor.row -= n;
+    if (console.used_rows > n)
+        console.used_rows -= n;
+    else
+        console.used_rows = 0;
 }
 
 void fb_console_reserve_lines(u32 n)
 {
-    if (!console.initialized)
+    if (!console.initialized || !console.active || !console.cursor.max_row)
         return;
 
-    if ((console.cursor.max_row - console.cursor.row) <= n)
-        fb_console_scroll(1 + n - (console.cursor.max_row - console.cursor.row));
-    fb_update();
+    u32 avail = console.cursor.max_row - console.cursor.row;
+    if (avail <= n) {
+        u32 scroll = min(1 + n - avail, console.cursor.row);
+        if (scroll) {
+            fb_console_scroll(scroll);
+            fb_update_rows(console.margin.rows * console.font.height,
+                           console.cursor.max_row * console.font.height);
+        }
+    }
 }
 
 ssize_t fb_console_write(const char *bfr, size_t len)
@@ -417,12 +641,28 @@ ssize_t fb_console_write(const char *bfr, size_t len)
     if (!console.initialized || !console.active)
         return 0;
 
+    if (!len || !console.cursor.max_row || !console.cursor.max_col)
+        return 0;
+
+    if (!fb_ensure_console_ready())
+        return 0;
+
+    u32 dirty_min = console.cursor.max_row;
+    u32 dirty_max = 0;
+    bool scrolled = false;
+
     while (len--) {
-        fb_putchar(*bfr++);
+        fb_putchar(*bfr++, &dirty_min, &dirty_max, &scrolled);
         wrote++;
     }
 
-    fb_update();
+    if (scrolled) {
+        fb_update_rows(console.margin.rows * console.font.height,
+                       console.cursor.max_row * console.font.height);
+    } else if (dirty_min <= dirty_max) {
+        fb_update_rows((console.margin.rows + dirty_min) * console.font.height,
+                       (dirty_max - dirty_min + 1) * console.font.height);
+    }
 
     return wrote;
 }
@@ -450,16 +690,6 @@ struct iodev iodev_fb = {
     .lock = SPINLOCK_INIT,
 };
 
-static void fb_clear_console(void)
-{
-    for (u32 row = 0; row < console.cursor.max_row; ++row)
-        fb_clear_font_row(row);
-
-    console.cursor.col = 0;
-    console.cursor.row = 0;
-    fb_update();
-}
-
 void fb_clear_direct(void)
 {
     size_t fb_size = cur_boot_args.video.stride * cur_boot_args.video.height;
@@ -473,6 +703,12 @@ void fb_clear_direct(void)
 void fb_init(bool clear)
 {
     void *custom_128, *custom_256;
+
+    console.active = false;
+    console.initialized = false;
+    free(fb.ptr);
+    fb.ptr = NULL;
+
     fb.hwptr = (void *)cur_boot_args.video.base;
     fb.stride = cur_boot_args.video.stride / 4;
     fb.width = cur_boot_args.video.width;
@@ -480,35 +716,6 @@ void fb_init(bool clear)
     fb.depth = cur_boot_args.video.depth & FB_DEPTH_MASK;
     fb.size = cur_boot_args.video.stride * cur_boot_args.video.height;
     printf("fb init: %dx%d (%d) [s=%d] @%p\n", fb.width, fb.height, fb.depth, fb.stride, fb.hwptr);
-
-    u64 fb_base = cur_boot_args.video.base;
-    size_t fb_map_size = ALIGN_UP(fb.size, 0x4000);
-
-    fb.ptr = malloc(fb.size);
-
-    /*
-     * Copy what is on screen through a cacheable mapping: reading the 30 MB of a 5K panel through
-     * the non-cacheable one takes over a second. Nothing holds a cached copy of the framebuffer
-     * here, and the lines this copy brings in are invalidated before the mapping changes.
-     *
-     * Not in an ESP stage 2 that a proxy vectored in place over a running aura (stage 1 moves
-     * every one it starts, start.S): there the cacheable copy can take an SError on T6050.
-     */
-    bool cached = true;
-#ifdef ESP_STAGE2
-    cached = relocated_from != 0;
-#endif
-    if (cached) {
-        mmu_rm_mapping(fb_base, fb_map_size);
-        mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL, PERM_RW);
-        dc_ivac_range(fb.hwptr, fb_map_size);
-        memcpy(fb.ptr, fb.hwptr, fb.size);
-        dc_ivac_range(fb.hwptr, fb_map_size);
-        mmu_rm_mapping(fb_base, fb_map_size);
-    }
-    mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
-    if (!cached)
-        memcpy(fb.ptr, fb.hwptr, fb.size);
 
     // This is the touchbar, make everything tiny
     if (chip_id == T8012) {
@@ -532,6 +739,9 @@ void fb_init(bool clear)
     console.margin.cols = 4;
     console.cursor.col = 0;
     console.cursor.row = 0;
+    console.used_rows = 0;
+    console.dirty = false;
+    console.logo_displayed = false;
 
     if (fb.height < fb.width) {
         console.cursor.max_row = (fb.height / console.font.height) - 2 * console.margin.rows;
@@ -544,15 +754,42 @@ void fb_init(bool clear)
         console.margin.cols = 0;
     }
 
-    console.initialized = true;
-    console.active = false;
+    u64 fb_base = cur_boot_args.video.base;
+    size_t fb_map_size = ALIGN_UP(fb.size, 0x4000);
+    bool save_orig = !orig_logo.ptr && fb.width >= logo->width && fb.height >= logo->height;
+    u32 lx = 0, ly = 0;
 
-    if (!orig_logo.ptr) {
+    if (save_orig) {
         orig_logo = *logo;
         orig_logo.ptr = malloc(orig_logo.width * orig_logo.height * 4);
-        fb_unblit_image((fb.width - orig_logo.width) / 2, (fb.height - orig_logo.height) / 2,
-                        &orig_logo);
+        if (orig_logo.ptr) {
+            lx = (fb.width - orig_logo.width) / 2;
+            ly = (fb.height - orig_logo.height) / 2;
+        } else {
+            save_orig = false;
+        }
     }
+
+    bool cached = fb_allow_cached_read();
+    if (save_orig && cached)
+        fb_unblit_hw(lx, ly, orig_logo.width, orig_logo.height, orig_logo.ptr, orig_logo.width,
+                     false);
+    else if (!save_orig && cached && fb_map_size) {
+        /*
+         * fb_reinit() can land on a freshly cleared framebuffer that is still mapped cacheable
+         * (e.g. display_configure_second()). Clean and invalidate any dirty cache lines before
+         * switching the range to non-cacheable so later evictions cannot overwrite the logo.
+         */
+        dc_civac_range(fb.hwptr, fb_map_size);
+        sysop("dsb sy");
+    }
+
+    if (fb_map_size)
+        mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+
+    if (save_orig && !cached)
+        fb_unblit_from(fb.hwptr, lx, ly, orig_logo.width, orig_logo.height, orig_logo.ptr,
+                       orig_logo.width);
 
     if (payload_logo(&custom_128, &custom_256)) {
         custom_logo = *logo;
@@ -568,13 +805,15 @@ void fb_init(bool clear)
     }
 
     if (clear) {
-        memset32(fb.ptr, 0, fb.size);
+        fb_hw_fill32(0);
+        console.cleared = true;
     } else {
         // Workaround for aura stage 1 framebuffer UAF bug
-        memset32(fb.ptr, 0, min(256, fb.size));
+        memset32(fb.hwptr, 0, min(256U, fb.size));
+        console.cleared = false;
     }
 
-    fb_clear_console();
+    console.initialized = true;
 
     printf("fb console: max rows %d, max cols %d\n", console.cursor.max_row,
            console.cursor.max_col);
@@ -582,6 +821,8 @@ void fb_init(bool clear)
 
 void fb_set_active(bool active)
 {
+    if (active && console.initialized)
+        fb_ensure_console_ready();
     console.active = active;
     if (active)
         iodev_console_kick();
@@ -593,14 +834,20 @@ void fb_shutdown(bool restore_logo)
         return;
 
     console.active = false;
-    fb_clear_console();
+    if (console.dirty && console.used_rows)
+        fb_clear_console_rows(console.used_rows, false);
     if (restore_logo) {
         fb_restore_logo();
         free(orig_logo.ptr);
         orig_logo.ptr = NULL;
     }
     free(fb.ptr);
+    fb.ptr = NULL;
     console.initialized = false;
+    console.cleared = false;
+    console.dirty = false;
+    console.logo_displayed = false;
+    console.used_rows = 0;
 }
 
 void fb_reinit(void)
