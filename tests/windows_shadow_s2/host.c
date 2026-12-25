@@ -32,14 +32,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Count the bytes zeroed by the production code, excluding the host TLB model. */
+static size_t cleared;
+static void *count_clear(void *dst, int c, size_t size)
+{
+    if (c == 0)
+        cleared += size;
+    return memset(dst, c, size);
+}
+
+#define memset count_clear
 #include "hv_shadow_s2.c"
+#undef memset
 
 u64 mock_VTTBR_EL2, mock_ID_AA64MMFR0_EL1 = 3 /* 42-bit PA */, mock_cnt;
 
-#define GiB        (1ULL << 30)
-#define WIN_GB     4ULL
-#define WIN_PAGES  (WIN_GB * GiB >> 12)
-#define CMP_MASK   (GENMASK(47, 12) | BIT(10) | GENMASK(9, 2) | GENMASK(54, 53))
+#define GiB       (1ULL << 30)
+#define WIN_GB    4ULL
+#define WIN_PAGES (WIN_GB * GiB >> 12)
+#define CMP_MASK  (GENMASK(47, 12) | BIT(10) | GENMASK(9, 2) | GENMASK(54, 53))
 
 static u64 rng_state;
 static u64 rnd(void)
@@ -49,13 +60,16 @@ static u64 rnd(void)
     rng_state ^= rng_state << 17;
     return rng_state;
 }
-static u64 rndn(u64 n) { return n ? rnd() % n : 0; }
+static u64 rndn(u64 n)
+{
+    return n ? rnd() % n : 0;
+}
 
 static unsigned long step;
 static u64 *l1_root; /* 1024 entries, 2 concatenated pages: 40-bit IPA, start level 1 */
 static u64 l1_vttbr, l1_vtcr;
-static u64 *tlb_pte;  /* per 4K page of the L2 window: what a hardware TLB may hold (0: nothing) */
-static u8 *tlb_blk;   /* the TLB entry is a 2M block entry */
+static u64 *tlb_pte; /* per 4K page of the L2 window: what a hardware TLB may hold (0: nothing) */
+static u8 *tlb_blk;  /* the TLB entry is a 2M block entry */
 static unsigned long n_fault[4], n_inv, n_full;
 
 static void fail(const char *what, u64 ipa, u64 got, u64 want)
@@ -66,7 +80,11 @@ static void fail(const char *what, u64 ipa, u64 got, u64 want)
 }
 
 /* ---- L0 mock (Aura's stage-2, L1 IPA -> PA) ---- */
-bool hv_pt_is_ram(u64 ipa) { UNUSED(ipa); return true; }
+bool hv_pt_is_ram(u64 ipa)
+{
+    UNUSED(ipa);
+    return true;
+}
 bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *o)
 {
     o->pa = 0, o->span_size = 0, o->memattr = 0xf, o->writable = false, o->is_hw = false,
@@ -183,7 +201,8 @@ static void tlb_fill_slot(u64 ipa)
         if (!e)
             continue;
         if (tlb_pte[p] && (tlb_pte[p] & CMP_MASK) != (e & CMP_MASK))
-            fail("live shadow entry rewritten without a TLBI (F8)", base + (k << 12), e, tlb_pte[p]);
+            fail("live shadow entry rewritten without a TLBI (F8)", base + (k << 12), e,
+                 tlb_pte[p]);
         tlb_pte[p] = e;
         tlb_blk[p] = blk;
     }
@@ -289,7 +308,8 @@ static u64 rnd_attrs(void)
 /* A random L1 IPA for a leaf of `size`, inside the L0 mock's interesting regions. */
 static u64 rnd_oa(u64 size)
 {
-    static const u64 lo[] = {0, 3 * GiB, 4 * GiB, 4 * GiB + GiB / 2, 5 * GiB, 5 * GiB + (64ULL << 20)};
+    static const u64 lo[] = {
+        0, 3 * GiB, 4 * GiB, 4 * GiB + GiB / 2, 5 * GiB, 5 * GiB + (64ULL << 20)};
     static const u64 len[] = {3 * GiB, 64ULL << 20, GiB / 2, GiB / 2, 64ULL << 20, 64ULL << 20};
     u32 i = (u32)rndn(ARRAY_SIZE(lo));
     if (size > len[i])
@@ -341,7 +361,10 @@ static void build_l1(void)
 }
 
 /* ---- the operations ---- */
-static u64 rnd_ipa(void) { return rndn(WIN_GB) * GiB + rndn(GiB); }
+static u64 rnd_ipa(void)
+{
+    return rndn(WIN_GB) * GiB + rndn(GiB);
+}
 
 static void do_fault(void)
 {
@@ -421,8 +444,8 @@ static void do_modify(void)
     }
     /* Invalid somewhere: make it valid (no TLBI needed for invalid -> valid). */
     if (!(l1_root[ipa >> 30] & 1)) {
-        l1_root[ipa >> 30] = rndn(4) ? ((u64)new_l2() | 3)
-                                     : ((rndn(3) * GiB) | rnd_attrs() | BIT(10) | 1);
+        l1_root[ipa >> 30] =
+            rndn(4) ? ((u64)new_l2() | 3) : ((rndn(3) * GiB) | rnd_attrs() | BIT(10) | 1);
         return;
     }
     u64 *l2 = (u64 *)(l1_root[ipa >> 30] & GENMASK(47, 12));
@@ -512,9 +535,9 @@ static void do_range(void)
         n = 512 - i;
     for (u64 k = 0; k < n; k++)
         if (l3[i + k] & 1)
-            l3[i + k] = rndn(4) ? ((l3[i + k] & ~(GENMASK(9, 2) | GENMASK(54, 53) | BIT(10))) |
-                                   rnd_attrs())
-                                : 0;
+            l3[i + k] =
+                rndn(4) ? ((l3[i + k] & ~(GENMASK(9, 2) | GENMASK(54, 53) | BIT(10))) | rnd_attrs())
+                        : 0;
     n_inv++;
     u64 base = ipa & ~4095ULL;
     hv_shadow_s2_inv_ipa_range(l1_vttbr, base, n);
@@ -568,6 +591,62 @@ static void check_decode(void)
     printf("PASS decode_ipa_tlbi\n");
 }
 
+static void map_slot(struct shadow_root *r, u64 slot)
+{
+    bool replaced;
+    if (!shadow_map_leaf_locked(r, slot * GiB, 0, SZ_2M, shadow_sw_leaf(SZ_2M), &replaced, NULL))
+        fail("map root slot", slot * GiB, 0, 1);
+}
+
+static void check_empty(struct shadow_root *r)
+{
+    for (u64 i = 0; i < shadow_l1_entries; i++)
+        if (r->l1_table[i])
+            fail("stale root descriptor", i * GiB, r->l1_table[i], 0);
+}
+
+static void check_root_clears(void)
+{
+    struct shadow_root *a = shadow_find_or_alloc_locked(1ULL << 48);
+    struct shadow_root *b = shadow_find_or_alloc_locked(2ULL << 48);
+    map_slot(a, 4);
+    map_slot(a, 2);
+    map_slot(a, 5);
+    map_slot(b, shadow_l1_entries - 1);
+    cleared = 0;
+    hv_shadow_s2_inv_vm(a->l1_vttbr);
+    check_empty(a);
+    if (cleared > 4 * sizeof(u64))
+        fail("VM clear bytes", 0, cleared, 4 * sizeof(u64));
+    if (!b->l1_table[shadow_l1_entries - 1])
+        fail("unrelated VM lost mapping", 0, 0, 1);
+
+    map_slot(a, 0);
+    cleared = 0;
+    hv_shadow_s2_inv_all();
+    check_empty(a);
+    check_empty(b);
+    if (cleared > 2 * sizeof(u64))
+        fail("global clear bytes", 0, cleared, 2 * sizeof(u64));
+    cleared = 0;
+    hv_shadow_s2_inv_all();
+    if (cleared)
+        fail("empty clear bytes", 0, cleared, 0);
+
+    /* Fill the remaining slots and evict the oldest binding. */
+    map_slot(a, shadow_l1_entries - 1);
+    for (u64 i = 3; i <= SHADOW_MAX_ROOTS; i++)
+        shadow_find_or_alloc_locked(i << 48);
+    cleared = 0;
+    struct shadow_root *next = shadow_find_or_alloc_locked((SHADOW_MAX_ROOTS + 1ULL) << 48);
+    if (next != a)
+        fail("unexpected eviction", 0, next->hw_vmid, a->hw_vmid);
+    check_empty(next);
+    if (cleared > sizeof(u64))
+        fail("eviction clear bytes", 0, cleared, sizeof(u64));
+    printf("PASS root_clears\n");
+}
+
 int main(int argc, char **argv)
 {
     unsigned long steps = argc > 1 ? strtoul(argv[1], NULL, 0) : 20000;
@@ -578,6 +657,7 @@ int main(int argc, char **argv)
     check_range_edges();
     check_decode();
     hv_shadow_s2_init();
+    check_root_clears();
     for (unsigned s = 0; s < seeds; s++) {
         rng_state = 0x243f6a8885a308d3ULL * (s + 1);
         hv_shadow_s2_inv_all();
@@ -614,8 +694,8 @@ int main(int argc, char **argv)
     hv_shadow_s2_stats(&used, &total, &flushes, &roots);
     printf("RESULT ok steps=%lu seeds=%u mapped=%lu emul=%lu inject=%lu unmapped=%lu inv=%lu "
            "full_checks=%lu pool=%llu/%llu flushes=%llu\n",
-           steps, seeds, n_fault[HV_S2_MAPPED], n_fault[HV_S2_EMULATE_L0],
-           n_fault[HV_S2_INJECT_L1], n_fault[HV_S2_UNMAPPED_L0], n_inv, n_full,
-           (unsigned long long)used, (unsigned long long)total, (unsigned long long)flushes);
+           steps, seeds, n_fault[HV_S2_MAPPED], n_fault[HV_S2_EMULATE_L0], n_fault[HV_S2_INJECT_L1],
+           n_fault[HV_S2_UNMAPPED_L0], n_inv, n_full, (unsigned long long)used,
+           (unsigned long long)total, (unsigned long long)flushes);
     return 0;
 }
