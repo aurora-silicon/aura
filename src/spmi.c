@@ -160,21 +160,10 @@ static int raw_command(spmi_dev_t *dev, u8 addr, u8 opc, u16 extra, const u8 *da
         return -SPMI_ERR_INVALID_PARAM;
     }
 
-    // ensure FIFOs are in the correct state (wait briefly for TX drain, flush stale RX)
-    u64 tx_timeout = timeout_calculate(10000);
-    while (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_tx_empty_mask)) {
-        if (timeout_expired(tx_timeout)) {
-            printf("spmi: TX FIFO has unsent commands\n");
-            return -SPMI_ERR_UNKNOWN;
-        }
-        udelay(10);
-    }
-
-    for (unsigned int drain = 0;
-         drain < 64 &&
-         !(read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask);
-         drain++) {
-        (void)read32(dev->base + dev->regs->reply_offset);
+    // ensure FIFOs are in the correct state
+    if (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_tx_empty_mask)) {
+        printf("spmi: TX FIFO has unsent commands\n");
+        return -SPMI_ERR_UNKNOWN;
     }
 
     if (!(read32(dev->base + dev->regs->status_offset) & dev->regs->status_rx_empty_mask)) {
