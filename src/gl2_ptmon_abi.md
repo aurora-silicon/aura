@@ -27,11 +27,14 @@ frame-table access and does not depend on OS-private PTE encodings.
 
 ### Boot selection, discovery, and mode levels
 
-Mode may be selected either on the iBoot command line (`aura-ptmon[=off|regs|on|full]`)
-or via a one-shot trial payload variable (`ptmon=off|regs|on|full`, built only
-when `GL2_PTMON=1`). Both share the same value parser (`aura_ptmon_parse_value()`);
-if both are present, the command line wins. An unknown value in either source is
-treated as `off` and logged.
+Mode may be selected on the iBoot command line (`aura-ptmon[=off|regs|on|full]`),
+via a payload variable (`ptmon=off|regs|on|full`, built only when `GL2_PTMON=1`),
+or via the build-time default `GL2_PTMON_DEFAULT=off|regs|full` (default `off`).
+The command line and payload variable share the same value parser
+(`aura_ptmon_parse_value()`); precedence is iBoot command line > payload variable >
+build-time default, so an explicit `aura-ptmon=off` on the iBoot command line
+always disables the monitor even on a `GL2_PTMON_DEFAULT=full` build. An unknown
+value in either runtime source is treated as `off` and logged.
 
 | Boot option / payload variable | `GL2_PT_CAP_MODE` | DT `aurora,mode` | `GL2_PT_FEAT_REGS_MODE` | Semantics |
 | --- | ---: | --- | :---: | --- |

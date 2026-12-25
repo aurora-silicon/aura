@@ -2906,6 +2906,7 @@ static void test_ptmon_mode_parser_and_precedence(void)
 	assert(!aura_ptmon_parse_value(NULL, 0, &mode) && mode == AURA_PTMON_OFF);
 
 	/* Payload variable alone (no command-line option) */
+	assert(aura_ptmon_default_mode() == AURA_PTMON_OFF);
 	boot_options_init_ptmon("quiet splash", 13);
 	assert(aura_ptmon_mode() == AURA_PTMON_OFF && !aura_ptmon_enabled());
 	assert(!aura_ptmon_cmdline_invalid());
