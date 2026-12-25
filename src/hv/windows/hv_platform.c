@@ -545,14 +545,16 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     {
         /*
          * J713 (Mac16,12 / T8132 M4 MacBook Air 13", board-id 0x2c).
-         * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
-         * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
+         * absent_pmuv3 on every T8132 row: read on a J773g, PMCR_EL0, PMCCNTR_EL0 and
+         * PMINTENSET_EL1 are UNDEF at EL1 and at EL2.
+         * CNTP/CNTV and ECV work natively there, so those stay at the defaults (like M3).
          * supports_deep_wfi_cap stays false on M4+ because CYC_OVRD is locked
          * (apple_sysregs_unlocked == false; M4-M5 use EL2 WFI + AURASLP).
          */
         .chip_id = T8132,
         .board_id = 0x2c,
         .name = "T8132",
+        .absent_pmuv3 = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -573,6 +575,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .chip_id = T8132,
         .board_id = 0x2a,
         .name = "T8132",
+        .absent_pmuv3 = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -591,11 +594,12 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     {
         /*
          * Generic T8132 (M4) fallback; mtp_boards[] selects supported laptop boards
-         * (J713, J715, J604). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
+         * (J713, J715, J604). CPU rules as on the J713 row.
          */
         .chip_id = T8132,
         .board_id = 0,
         .name = "T8132",
+        .absent_pmuv3 = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
