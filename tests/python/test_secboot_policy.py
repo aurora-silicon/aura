@@ -772,6 +772,7 @@ struct kernel_header;
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt);
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
+void boot_storage_log_payload_rejection(const char *uuid);
 """,
     "chainload.h": r"""
 #pragma once
@@ -933,6 +934,7 @@ int boot_storage_load(const char *s, struct kernel_header **k, void **f)
 { (void)s; (void)k; (void)f; return -1; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 void boot_storage_clear_esp_log(void) {}
+void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
 int chainload_load(const char *s, char **v, size_t *c, size_t cap)
 { (void)s; (void)v; (void)c; (void)cap; return -1; }
 void cpufreq_init(void) {}
