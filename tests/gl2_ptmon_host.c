@@ -15709,16 +15709,59 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
 	rgs[2] = saved_rg2;
 
-	/* Blocker 3d: Resuming boot frozen SEP DART_PT mismatch vs snapshot RLE -> REJECTED! */
+	/*
+	 * Blocker 3d: Saved non-empty frame colliding with a resuming-boot
+	 * hardware-frozen SEP DART_PT frame is REJECTED in Phase 1, and an
+	 * active NVMMU controller on the resuming boot stays registered
+	 * (c->active == 1) across a refused restore so NVMMU_RESET_CTRL recovers
+	 * cleanly without breaking rootfs mount!
+	 */
+	const uint64_t nvmmu_pa = 0x40dce8000ULL;
+	env->mmio_bank_base[0] = nvmmu_pa;
+	test_inv_add(&env->pt, nvmmu_pa, GL2_PT_PAGE_SIZE, GL2_PT_DMA_MMIO_KIND_NVMMU, 0U, false);
+	env->pt.dma.inventory_sealed = 1U;
+	assert(gl2_pt_retype(&env->pt, 0, pfn_pa(260), GL2_PT_FRAME_NVMMU_TCB,
+			     GL2_PT_NVMMU_ROLE_TCB, 0) == GL2_PT_OK);
+	assert(gl2_pt_dma_nvmmu_register_mmio(&env->pt, 0, nvmmu_pa, GL2_PT_PAGE_SIZE,
+					      0ULL, 0ULL) == GL2_PT_OK);
+	assert(gl2_pt_dma_nvmmu_config_queue(&env->pt, 0, nvmmu_pa,
+					     GL2_PT_NVMMU_Q_ASQ | (64ULL << 8),
+					     pfn_pa(260), 0ULL) == GL2_PT_OK);
+
 	uint64_t saved_fdart = env->frames[fdart_pfn];
-	env->frames[fdart_pfn] = 0ULL;
+	uint64_t saved_snap0_fr = env->frames[snap0_pfn];
+	/* Make snap0_pfn carry ref_cnt=1 in live/saved frame? Even better, l0 is tracked PT! */
+	uint64_t saved_l0_fr = env->frames[l0];
+	env->frames[l0] = saved_fdart;
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
 				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
-	env->frames[271] = saved_fdart;
-	env->frames[fdart_pfn] = saved_fdart;
-	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
-				  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
-	env->frames[271] = 0ULL;
+	env->frames[l0] = saved_l0_fr;
+	(void)saved_snap0_fr;
+
+	/* Verify NVMMU controller stays registered and resettable after refused restore! */
+	assert(env->pt.dma.nvmmu[0].active == 1U);
+	assert(env->pt.dma.nvmmu[0].tcb_pa[0] == 0ULL);
+	assert(gl2_pt_dma_nvmmu_reset_ctrl(&env->pt, 0, nvmmu_pa, 0ULL) == GL2_PT_OK);
+	assert(gl2_pt_dma_nvmmu_config_queue(&env->pt, 0, nvmmu_pa,
+					     GL2_PT_NVMMU_Q_ASQ | (64ULL << 8),
+					     pfn_pa(260), 0ULL) == GL2_PT_OK);
+
+	/*
+	 * Cold-S4 cross-boot SEP DART_PT restore:
+	 * Saving desktop boot had fdart_pfn aux_cnt == 0 (after apple_sep.ko
+	 * replaced DART_TTBR(0) with Linux's own DART_PT), while resuming
+	 * initramfs boot still has Stage 2's fdart_pfn pinned (aux_cnt == 1,
+	 * different valid_cnt = 23) plus an extra cold-SEP frozen L3 leaf at
+	 * PFN 271. Restore succeeds, reconciles fdart_pfn aux_cnt to 0 to match
+	 * restored ttbr_pins[], and preserves resuming boot's frozen L2/L3 tables!
+	 */
+	uint64_t resume_fdart_l2 = gl2_fr_make(GL2_PT_FRAME_DART_PT, 2U, 1U, true, 0U, 2U, 1U) |
+				   GL2_FR_FROZEN;
+	uint64_t resume_fdart_l3 = gl2_fr_make(GL2_PT_FRAME_DART_PT, 3U, 1U, false,
+					       1U | ((uint32_t)fdart_pfn << 1), 23U, 0U) |
+				   GL2_FR_FROZEN;
+	env->frames[fdart_pfn] = resume_fdart_l2;
+	env->frames[271] = resume_fdart_l3;
 
 	/* Valid restore when resuming boot floors are <= image floors (advances live floors to max) */
 	env->pt.nv_seq_floor = 5ULL;
@@ -15726,6 +15769,9 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 	assert(gl2_pt_hib_restore(&env->pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
 				  NULL, 0U, NULL) == GL2_PT_OK);
 	assert(env->pt.nv_seq_floor == 7ULL && env->pt.sep_rev_floor == 19ULL);
+	assert(env->frames[fdart_pfn] == (resume_fdart_l2 & ~GL2_FR_AUX_MASK));
+	assert(env->frames[271] == resume_fdart_l3);
+	assert(env->pt.dma.nvmmu_count == 0U);
 
 	env_destroy(env);
 	free(env);

@@ -139,18 +139,6 @@
 #define GL2_NVMMU_SLOT_NPRPS_MASK	0xFFFULL
 #define GL2_NVMMU_SLOT_PRP_PFN_SHIFT	32U
 
-/* Packed ttbr_pins[] encoding: [63:32]=pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
-#define GL2_TTBR_PIN_USED		(1ULL << 0)
-#define GL2_TTBR_PIN_ZOMBIE		(1ULL << 1)
-#define GL2_TTBR_PIN_IDX_SHIFT		8U
-#define GL2_TTBR_PIN_IDX_MASK		(0xFFULL << 8)
-#define GL2_TTBR_PIN_OFF_SHIFT		16U
-#define GL2_TTBR_PIN_OFF_MASK		(0xFFFFULL << 16)
-#define GL2_TTBR_PIN_PFN_SHIFT		32U
-#define GL2_TTBR_PIN_KEY_MASK		(GL2_TTBR_PIN_USED | \
-					 GL2_TTBR_PIN_IDX_MASK | \
-					 GL2_TTBR_PIN_OFF_MASK)
-
 /* Packed uat.tlbi_pins[] bits */
 #define GL2_UAT_TLBI_PIN_AUX		(1U << 31)
 #define GL2_UAT_TLBI_PIN_PFN_MASK	0x3FFFFFFFU
@@ -7976,6 +7964,8 @@ GL2_UNITY_HELPER __attribute__((noinline)) int gl2_pt_dma_hib_quiesce(struct gl2
 
 	/* 2. Disable and unpin every live mediated DART TTBR and flush IOTLB/CTC */
 	uint64_t dart_flush[2] = { 0ULL, 0ULL };
+	uint64_t sep_pa = (pt->dma.sep_flags & GL2_SEP_F_SKS_OOL_LIVE) ?
+			  pt->dma.sep_dart_pa : 0ULL;
 	uint32_t kept_ttbr_pins = 0U;
 
 	for (uint32_t s = 0; s < GL2_PT_MAX_DMA_TTBR_PINS; s++) {
@@ -7985,10 +7975,8 @@ GL2_UNITY_HELPER __attribute__((noinline)) int gl2_pt_dma_hib_quiesce(struct gl2
 			continue;
 		uint32_t midx = (uint32_t)((pin & GL2_TTBR_PIN_IDX_MASK) >> GL2_TTBR_PIN_IDX_SHIFT);
 
-		if ((pt->dma.sep_flags & GL2_SEP_F_SKS_OOL_LIVE) &&
-		    pt->dma.sep_dart_pa != 0ULL &&
-		    midx < pt->dma.mmio_count &&
-		    pt->dma.mmio[midx].pa_base == pt->dma.sep_dart_pa) {
+		if (sep_pa != 0ULL && midx < pt->dma.mmio_count &&
+		    pt->dma.mmio[midx].pa_base == sep_pa) {
 			if (!(pin & GL2_TTBR_PIN_ZOMBIE))
 				kept_ttbr_pins++;
 			continue;
@@ -8014,9 +8002,7 @@ GL2_UNITY_HELPER __attribute__((noinline)) int gl2_pt_dma_hib_quiesce(struct gl2
 		r->stream_select = 0ULL;
 		r->remap_targets = 0ULL;
 		r->tlbi_pending = 0U;
-		if ((pt->dma.sep_flags & GL2_SEP_F_SKS_OOL_LIVE) &&
-		    pt->dma.sep_dart_pa != 0ULL &&
-		    r->pa_base == pt->dma.sep_dart_pa)
+		if (sep_pa != 0ULL && r->pa_base == sep_pa)
 			continue;
 		if (dart_flush[midx >> 6] & (1ULL << (midx & 63U))) {
 			bool hw_locked = false;
@@ -8069,7 +8055,12 @@ GL2_UNITY_HELPER __attribute__((noinline)) int gl2_pt_dma_hib_quiesce(struct gl2
 			pt->dma.sart_pin_count--;
 	}
 
-	/* 4. Quiesce and unpin all active NVMMU controllers (keep status slot metadata) */
+	/*
+	 * 4. Quiesce and unpin all active NVMMU queue TCB bases while keeping
+	 * controller registration (c->active) and status MMIO metadata intact
+	 * so an aborted Phase 1 restore can still recover via NVMMU_RESET_CTRL
+	 * + NVMMU_CONFIG_QUEUE in the resuming kernel's thaw path.
+	 */
 	for (uint32_t n = 0; n < pt->dma.nvmmu_count && n < GL2_PT_MAX_DMA_NVMMU; n++) {
 		struct gl2_pt_dma_nvmmu_ctrl *c = &pt->dma.nvmmu[n];
 		bool pwr = false;
@@ -8081,7 +8072,6 @@ GL2_UNITY_HELPER __attribute__((noinline)) int gl2_pt_dma_hib_quiesce(struct gl2
 		const struct gl2_pt_dma_mmio_range *r =
 			(c->mmio_idx < pt->dma.mmio_count) ? &pt->dma.mmio[c->mmio_idx] : NULL;
 		(void)gl2_dma_nvmmu_quiesce_ctrl_locked(pt, r, c, true, pwr, true);
-		c->active = 0U;
 	}
 
 	/* 5. Unpin any non-firmware GPU UAT context TTBAT slots */

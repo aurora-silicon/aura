@@ -35,6 +35,18 @@
 					 GL2_DART2_TCR_REMAP_EN | \
 					 (GL2_DART2_TCR_REMAP_MASK << GL2_DART2_TCR_REMAP_SHIFT))
 
+/* Packed ttbr_pins[] encoding: [63:32]=pfn, [31:16]=reg_off, [15:8]=mmio_idx, [1]=zombie, [0]=used */
+#define GL2_TTBR_PIN_USED		(1ULL << 0)
+#define GL2_TTBR_PIN_ZOMBIE		(1ULL << 1)
+#define GL2_TTBR_PIN_IDX_SHIFT		8U
+#define GL2_TTBR_PIN_IDX_MASK		(0xFFULL << 8)
+#define GL2_TTBR_PIN_OFF_SHIFT		16U
+#define GL2_TTBR_PIN_OFF_MASK		(0xFFFFULL << 16)
+#define GL2_TTBR_PIN_PFN_SHIFT		32U
+#define GL2_TTBR_PIN_KEY_MASK		(GL2_TTBR_PIN_USED | \
+					 GL2_TTBR_PIN_IDX_MASK | \
+					 GL2_TTBR_PIN_OFF_MASK)
+
 /* Lock-free overlap checks used by Stage-1/Stage-2 leaf validators and RETYPE */
 GL2_UNITY_HELPER bool gl2_pt_dma_mmio_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 GL2_UNITY_HELPER bool gl2_pt_dma_sart_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
