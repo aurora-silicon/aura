@@ -18,6 +18,7 @@ typedef enum _dcp_shutdown_mode {
 extern bool display_is_external;
 
 int display_init(void);
+int display_init_last_stage(void);
 int display_start_dcp(void);
 int display_configure(const char *config);
 int display_configure_second(const char *config);

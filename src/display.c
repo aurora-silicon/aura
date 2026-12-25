@@ -1235,6 +1235,11 @@ int display_configure_second(const char *config)
     return ret;
 }
 
+#ifdef STAGE1
+/* No next stage started, so this one has to show why (display_init_last_stage()). */
+static bool display_last_stage;
+#endif
+
 static int display_init_t8152(void)
 {
     /* A real firmware framebuffer already has a working transport. Adopt it
@@ -1249,6 +1254,15 @@ static int display_init_t8152(void)
 
 #ifdef NO_DISPLAY
     return 0;
+#endif
+
+#ifdef STAGE1
+    /* The ESP stage brings the displays up. Of those lit here it could adopt only the first, so a
+     * second one would get no boot menu, and it would not know that DCPEXT0 runs. */
+    if (!display_last_stage) {
+        printf("display: left to the next stage\n");
+        return 0;
+    }
 #endif
 
     /* Probe J873g's rear USB-C ports (ATC3, ATC1, ATC0) before any PHY writes.
@@ -1484,6 +1498,15 @@ int display_init(void)
         return 0;
     }
 }
+
+#ifdef STAGE1
+/* T8152: the display bring-up that display_init() leaves to the next stage, when none started. */
+int display_init_last_stage(void)
+{
+    display_last_stage = true;
+    return display_init();
+}
+#endif
 
 /*
  * Hand one T8152 display controller over with its AFK endpoints stopped and RTKit running, while

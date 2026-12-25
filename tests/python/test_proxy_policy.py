@@ -139,6 +139,65 @@ int main(void)
     build_and_run(tmp_path, "j873g-proxy-policy", harness)
 
 
+
+def test_t8152_stage1_lights_a_display_only_without_a_next_stage(tmp_path):
+    stubs = J873G_STUBS + r'''
+#define STAGE1 1
+#define USE_FB 1
+static int inits, last_inits;
+static int display_init(void) { inits++; return 0; }
+static int display_init_last_stage(void) { assert(!proxies && !reboots); last_inits++; return 0; }
+/* The console: a cut line, then the reason. It is repeated once the display is up. */
+static const char console[] = "of a cut line\nChainload failed: FileNotFound\nNo valid payload found\n";
+static char repeated[128];
+static size_t iodev_console_snapshot(char *dst, size_t max_len)
+{
+    assert(!last_inits && sizeof(console) - 1 <= max_len);
+    memcpy(dst, console, sizeof(console) - 1);
+    return sizeof(console) - 1;
+}
+static void iodev_console_write(const void *buf, size_t length)
+{
+    assert(last_inits == 1 && length < sizeof(repeated));
+    memcpy(repeated, buf, length);
+    repeated[length] = 0;
+}
+static void fb_init(bool clear) { (void)clear; }
+static void fb_display_logo(void) {}
+static bool proxy_fallback(const char *why) { (void)why; return false; }
+'''
+    harness = stubs + t8152_source() + r'''
+static void boot(bool arg, bool may, bool ok)
+{
+    proxy_arg = arg;
+    allowed = unrequested_allowed = may;
+    payload_ok = ok;
+    payloads = proxies = reboots = inits = last_inits = repeated[0] = 0;
+    if (!setjmp(out))
+        t8152_run_proxy();
+    assert(inits == 1);
+}
+
+int main(void)
+{
+    (void)trial; (void)host; (void)waited;
+    /* The next stage runs: the displays are its own. */
+    boot(false, true, true);
+    assert(payloads == 1 && !last_inits && !repeated[0]);
+    /* None does, or a proxy was asked for: a display shows why, before the proxy or the reboot. */
+    boot(false, true, false);
+    assert(last_inits == 1 && proxies == 1);
+    assert(!strcmp(repeated, "Chainload failed: FileNotFound\nNo valid payload found\n"));
+    boot(false, false, false);
+    assert(last_inits == 1 && reboots == 1);
+    boot(true, true, true);
+    assert(!payloads && last_inits == 1 && proxies == 1);
+    return 0;
+}
+'''
+    build_and_run(tmp_path, "t8152-stage1-display", harness)
+
+
 STAGE1_STUBS = r'''
 #include <assert.h>
 #include <setjmp.h>
