@@ -531,7 +531,7 @@ void hv_windows_disable_nested_el2(void)
      * Per-chip ADT reg geometry:
      *   T6030:       /arm-io/apcie,  7 shared + 4/port -> ports 0,1 at reg[7], reg[11]
      *   T6031/T6034: /arm-io/apcie0, 8 shared + 5/port -> ports 0,1 at reg[8], reg[13]
-     *   T8132:       /arm-io/apcie,  7 shared + 8/port -> ports 0,1 at reg[7], reg[15]
+     *   T8132:       /arm-io/apcie,  7 shared + 8/port -> ports 0,1,2 at reg[7], reg[15], reg[23]
      *   T6040/T6041: /arm-io/apcie0, 7 shared + 7/port -> ports 0,1 at reg[7], reg[14]
      */
     if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
@@ -539,17 +539,20 @@ void hv_windows_disable_nested_el2(void)
         adt) {
         const char *apcie_path =
             (chip_id == T6030 || chip_id == T8132) ? "/arm-io/apcie" : "/arm-io/apcie0";
-        const int port_reg_idx[2] = {
+        const int port_reg_idx[3] = {
             (chip_id == T6031 || chip_id == T6034) ? 8 : 7,
             (chip_id == T6030) ? 11
             : (chip_id == T6031 || chip_id == T6034) ? 13
             : (chip_id == T8132) ? 15
                                  : 14,
+            (chip_id == T8132) ? 23 : -1,
         };
         int path[8];
         if (adt_path_offset_trace(adt, apcie_path, path) >= 0) {
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < 3; i++) {
                 u64 pbase = 0, psize = 0;
+                if (port_reg_idx[i] < 0)
+                    continue;
                 if (adt_get_reg(adt, path, "reg", port_reg_idx[i], &pbase, &psize) == 0 &&
                     psize >= 0x200 && (read32(pbase + 0x124) & 1u) != 0 &&
                     read32(pbase + 0x16c) == 0xfffff040u) {
@@ -2085,7 +2088,20 @@ static bool hv_j313_overlaps_mcc_carveout(u64 base, u64 size)
 }
 
 /*
- * Validate J313 (T8103 / board 0x26, G13G macOS 27.2 26B131) preloaded iBoot
+ * T8103 laptop check (J313 13" MacBook Air and J293 13" MacBook Pro): both carry an
+ * internal panel backlight and built-in SPI3 keyboard/trackpad, whereas headless J274
+ * (Mac mini) has neither and J456/J457 (iMac) lack SPI3.
+ */
+static bool hv_t8103_laptop_panel(void)
+{
+    if (chip_id != T8103 || !adt)
+        return false;
+    return adt_path_offset(adt, "/arm-io/backlight") >= 0 &&
+           adt_path_offset(adt, "/arm-io/spi3") >= 0;
+}
+
+/*
+ * Validate T8103 laptop (J313/J293, G13G macOS 27.2/27.3) preloaded iBoot
  * GPU firmware and UAT carveouts before injecting the unified display marker
  * or mapping high-DRAM UAT carveouts into Stage-2 for standalone Mu boots.
  * Region order mirrors AURA6031 / AURA8101:
@@ -2109,7 +2125,7 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     };
     static const char seg_layout[] = "__TEXT;__DATA;__DATA_SHARED_RO";
 
-    if (!out || chip_id != T8103 || board_id != 0x26)
+    if (!out || !hv_t8103_laptop_panel())
         return false;
     memset(out, 0, sizeof(*out));
 
@@ -2462,7 +2478,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;
-    if (chip_id == T8103 && board_id == 0x26 &&
+    if (hv_t8103_laptop_panel() &&
         hv_windows_j313_gpu_handoff(mem_top, &j313_gpu)) {
         u32 unified_val = 1;
         if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",

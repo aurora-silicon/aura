@@ -233,6 +233,41 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0xa2000,
     },
     {
+        /* Harvested T6031 die (14-core M3 Max: J514m/J516m): 6 active AMCCs / 24 DCS channels
+         * (AMCC6-7 and DCS24-31 are fused off per ADT / Linux t6034.dtsi). */
+        .chip_id = T6034,
+        .name = "T6034",
+        .sleep_arch = HV_SLEEP_ARCH_CYC_DEEP_EL1,
+        .cluster_pwrgate_addrs = {0x292828000ULL, 0x292828040ULL},
+        .cluster_pwrgate_count = 2,
+        .cpm_pwrgate_addrs = {0x292828100ULL, 0x292828108ULL, 0x292828110ULL},
+        .cpm_pwrgate_count = 3,
+        .slc_mode = HV_SLC_RETAINED_MCAST,
+        .slc_base = 0x220000000ULL,
+        .slc_amcc_stride = 0x2000000ULL,
+        .slc_plane_stride = 0x40000ULL,
+        .slc_amcc_count = 6,
+        .slc_planes_per_amcc = 4,
+        .slc_status_on = 0x18c0,
+        .dcs_base = 0x220200000ULL,
+        .dcs_amcc_stride = 0x2000000ULL,
+        .dcs_ch_stride = 0x200000ULL,
+        .dcs_reg_off = 0x20,
+        .dcs_amcc_count = 6,
+        .dcs_ch_per_amcc = 4,
+        .s2idle_aon_auto = {0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x98, 0xc8, 0xf0, 0xf8, 0x100,
+                            0x108},
+        .s2idle_aon_auto_count = 12,
+        .commit_pa = 0x2a05c4000ULL,
+        .wdt_pa = 0x2a02d4000ULL,
+        .wake_pa = 0x2a0004000ULL,
+        .ps_pa = 0x292280000ULL,
+        .ps1_pa = 0x292800000ULL,
+        .ps_aon_pa = 0x2a0280000ULL,
+        .sram_keep_off = 0x58000,
+        .sram_keep_size = 0xa2000,
+    },
+    {
         .chip_id = T8132,
         .name = "T8132",
         .sleep_arch = HV_SLEEP_ARCH_DEEP_EL2,
@@ -750,7 +785,7 @@ static void hv_sleep_pmgr_boot_auto_init(const struct hv_sleep_soc_desc *desc)
                 if (hv_sleep_ps_set_auto(desc->ps_aon_pa + t6030_ps_aon_boot_auto[i]))
                     count++;
         }
-    } else if (desc->chip_id == T6031) {
+    } else if (desc->chip_id == T6031 || desc->chip_id == T6034) {
         if (desc->ps_pa) {
             for (size_t i = 0; i < ARRAY_SIZE(t6031_ps0_boot_auto); i++)
                 if (hv_sleep_ps_set_auto(desc->ps_pa + t6031_ps0_boot_auto[i]))
@@ -813,14 +848,14 @@ void hv_sleep_init(void)
 
     if (desc->chip_id == T6030)
         hv_sleep_t603x_cpm_boot_init(T6030, 2);
-    else if (desc->chip_id == T6031)
-        hv_sleep_t603x_cpm_boot_init(T6031, T6031_CPM_CLUSTER_COUNT);
+    else if (desc->chip_id == T6031 || desc->chip_id == T6034)
+        hv_sleep_t603x_cpm_boot_init(desc->chip_id, T6031_CPM_CLUSTER_COUNT);
 
     hv_sleep_dcs_pg_init(desc);
     hv_sleep_pmgr_boot_auto_init(desc);
 
     /*
-     * On M3/M4 retained-multicast SLC SoCs (T8122, T6030, T6031, T8132), iBoot
+     * On M3/M4 retained-multicast SLC SoCs (T8122, T6030, T6031, T6034, T8132), iBoot
      * leaves the AMCC SLC planes disabled at handoff. Enable the cache before
      * secondary CPUs enter the guest (matching Linux kboot) so Windows gets SLC
      * performance and standby can cleanly power-cycle all planes.

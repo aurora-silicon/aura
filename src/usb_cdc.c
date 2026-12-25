@@ -19,7 +19,7 @@ static bool carrier_owned;
 
 static bool usb2_target(void)
 {
-    return ((chip_id == T8142 || chip_id == T8152) && board_id == 0x24) ||
+    return chip_id == T8142 || (chip_id == T8152 && board_id == 0x24) ||
            usb_cdc_deferred_usb2() || usb_cdc_t6040_usb2();
 }
 

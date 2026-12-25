@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
 /*
- * J813 (T8142, board_id 0x24) AOP audio: the EL2 half of AppleAopAudio's J804 ABI.
+ * T8142 (J813 board_id 0x24: 4 amps; J815 board_id 0x26 & J704 board_id 0x22: 6 amps)
+ * AOP audio: the EL2 half of AppleAopAudio's J804 ABI.
  *
  * Invariants:
  *   - dart-aop (t8110) is iBoot's and its stream configuration is never written: no
@@ -30,7 +31,9 @@
 #include "string.h"
 #include "utils.h"
 
+#define J704_BOARD_ID 0x22
 #define J813_BOARD_ID 0x24
+#define J815_BOARD_ID 0x26
 
 #define J813_DART_AOP_BASE 0x390FC0000UL
 #define T8110_TLB_CMD          0x80UL
@@ -253,7 +256,24 @@ static bool extract_loc0_cal(int node, const char *prop_name, struct j804_aop_ca
     return false;
 }
 
-static void audio_j813_adt_metadata(struct j813_audio_handoff *h)
+static u32 audio_t8142_amp_count(void)
+{
+    int i2c3 = adt_path_offset(adt, "/arm-io/i2c3");
+    if (i2c3 >= 0) {
+        u32 count = 0;
+        int child = i2c3;
+        ADT_FOREACH_CHILD(adt, child)
+        {
+            if (adt_is_compatible(adt, child, "audio-control,sn012776"))
+                count++;
+        }
+        if (count == 4U || count == 6U)
+            return count;
+    }
+    return board_id == J813_BOARD_ID ? 4U : 6U;
+}
+
+static void audio_j813_adt_metadata(struct j813_audio_handoff *h, u32 amp_count)
 {
     struct j804_audio_handoff *b = &h->base;
     int spk = adt_path_offset(adt, "/arm-io/i2c3/audio-speaker");
@@ -265,9 +285,9 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h)
             memcpy(b->bop_config, v, len);
             b->flags |= J804_AUDIO_FLAG_BOP_VALID;
         }
-        /* One 8-byte row per amp in speaker-config order: four on J813. */
+        /* One 8-byte row per amp in speaker-config order: 4 on J813, 6 on J815/J704. */
         v = adt_getprop(adt, spk, "amp-tx-zd-config", &len);
-        if (v && len == 4 * sizeof(b->amp_tx_zd[0]))
+        if (v && len == amp_count * sizeof(b->amp_tx_zd[0]) && len <= sizeof(b->amp_tx_zd))
             memcpy(b->amp_tx_zd, v, len);
         v = adt_getprop(adt, spk, "speaker-config", &len);
         if (v && len > 0 && len <= sizeof(b->speaker_config)) {
@@ -300,7 +320,8 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h)
 
 int hv_audio_j813_prepare(void)
 {
-    if (chip_id != T8142 || board_id != J813_BOARD_ID)
+    if (chip_id != T8142 ||
+        (board_id != J813_BOARD_ID && board_id != J815_BOARD_ID && board_id != J704_BOARD_ID))
         return 0;
     if (audio_j813_prepared)
         return 0;
@@ -348,25 +369,26 @@ int hv_audio_j813_prepare(void)
     b->dva_sid1_base = J813_DVA_SID1;
     b->amp_gain_max = 15U;
     b->dvc_floor = 40U;
-    audio_j813_adt_metadata(h);
+    u32 amp_count = audio_t8142_amp_count();
+    audio_j813_adt_metadata(h, amp_count);
 
     h->ext_magic = J813_AUDIO_EXT_MAGIC;
-    h->ext_board_id = J813_BOARD_ID;
+    h->ext_board_id = board_id;
     h->ext_dva_leap_base = J813_DVA_SID0;
-    h->ext_amp_count = 4;
+    h->ext_amp_count = amp_count;
 
     dc_civac_range(h, HV_AUDIO_HANDOFF_SIZE);
     sysop("dsb sy");
     if (hv_map_hw(HV_AUDIO_ARENA_IPA, (u64)arena, HV_AUDIO_ARENA_SIZE) < 0 ||
         hv_map_hw_ro(HV_AUDIO_HANDOFF_BASE, (u64)h, HV_AUDIO_HANDOFF_SIZE) < 0) {
-        printf("HV: J813 Audio: stage-2 mapping failed; audio disabled\n");
+        printf("HV: T8142 Audio: stage-2 mapping failed; audio disabled\n");
         return -1;
     }
 
     audio_j813_prepared = true;
-    printf("HV: J813 Audio: ready (handoff 0x%lx, arena IPA 0x%lx -> PA 0x%lx, flags 0x%x, "
-           "bop %s, dcblk %s)\n",
-           HV_AUDIO_HANDOFF_BASE, HV_AUDIO_ARENA_IPA, (u64)arena, b->flags,
+    printf("HV: T8142 Audio: ready (board 0x%x, amps %u, handoff 0x%lx, arena IPA 0x%lx -> PA "
+           "0x%lx, flags 0x%x, bop %s, dcblk %s)\n",
+           board_id, amp_count, HV_AUDIO_HANDOFF_BASE, HV_AUDIO_ARENA_IPA, (u64)arena, b->flags,
            (b->flags & J804_AUDIO_FLAG_BOP_VALID) ? "valid" : "absent",
            (b->flags & J813_AUDIO_FLAG_DCBLK_VALID) ? "valid" : "absent");
     return 0;
