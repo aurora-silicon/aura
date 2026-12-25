@@ -49,6 +49,7 @@ SCENARIOS = [
     "wrong-chip",
     "wrong-board-j616s",
     "t6040-j616s-27",
+    "t6040-j614s-27",
     "wrong-os",
     "wrong-uuid",
     "missing-nub",
