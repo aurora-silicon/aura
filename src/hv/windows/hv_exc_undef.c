@@ -9,14 +9,10 @@
  */
 const char *hv_absent_pmu_chip(void)
 {
-    return chip_id == T8152   ? "T8152"
-           : chip_id == T8122 ? "T8122"
-           : chip_id == T8132 ? "T8132"
-           : chip_id == T6040 ? "T6040"
-           : chip_id == T6041 ? "T6041"
-           : chip_id == T6050 ? "T6050"
-           : chip_id == T6051 ? "T6051"
-                              : "T8142";
+    const char *name = hv_soc_caps_get()->name;
+    if (!name || !strcmp(name, "generic"))
+        return "T8142";
+    return name;
 }
 
 /*
@@ -1803,11 +1799,9 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
 
     /*
      * KiBugCheckData is resolved dynamically from ntoskrnl's PE export table
-     * on M4 (T8132/T6040/T6041) and M5 (T8142/T6050/T6051).
+     * on every non-T8152 SoC; T8152 stays excluded.
      */
-    if ((chip_id != T8132 && chip_id != T6040 && chip_id != T6041 && chip_id != T8142 &&
-         chip_id != T6050 && chip_id != T6051) ||
-        reported || !t8142_kernel_base)
+    if (chip_id == T8152 || reported || !t8142_kernel_base)
         return;
 
     if (ctx->elr != prev_pc) {
@@ -2109,10 +2103,11 @@ void hv_check_t8142_bugcheck(void)
             t8142_kernel_base = hv_find_guest_pe_base(vbar);
     }
     /*
-     * T8122 runs no absent-PMU image scan, so nothing else names the kernel there.  Keep a base
-     * only if it exports KiBugCheckData, and bound the walk: a miss visits every candidate page.
+     * Other non-T8152 SoCs may not run the absent-PMU image scan, so nothing else names the
+     * kernel there.  Keep a base only if it exports KiBugCheckData, and bound the walk: a miss
+     * visits every candidate page.
      */
-    if (chip_id == T8122 && !reported && !t8142_kernel_base) {
+    if (chip_id != T8142 && chip_id != T8152 && !reported && !t8142_kernel_base) {
         static u32 tries;
         u64 vbar = mrs(VBAR_EL12);
         if (vbar >= 0xffff000000000000UL && tries < 16) {
@@ -2120,7 +2115,7 @@ void hv_check_t8142_bugcheck(void)
             hv_nt_try_resolve_base(hv_find_guest_pe_base(vbar));
         }
     }
-    if ((chip_id != T8142 && chip_id != T8122) || reported || !t8142_kernel_base)
+    if (chip_id == T8152 || reported || !t8142_kernel_base)
         return;
 
     u64 kbc_rva = hv_nt_kibugcheckdata_rva();
@@ -2290,9 +2285,8 @@ void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)
     u64 off, sp, x18;
     const char *name;
 
-    if ((chip_id != T8142 && chip_id != T8122) ||
-        !__atomic_load_n(&t8142_bugcheck_seen, __ATOMIC_ACQUIRE) ||
-        cpu >= 64 || (__atomic_load_n(&bugstack_done_mask, __ATOMIC_ACQUIRE) & BIT(cpu)))
+    if (chip_id == T8152 || !__atomic_load_n(&t8142_bugcheck_seen, __ATOMIC_ACQUIRE) || cpu >= 64 ||
+        (__atomic_load_n(&bugstack_done_mask, __ATOMIC_ACQUIRE) & BIT(cpu)))
         return;
     if (mode != 4 && mode != 5) /* EL1t / EL1h only: user stacks name nothing */
         return;

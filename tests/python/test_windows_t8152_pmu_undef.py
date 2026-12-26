@@ -22,11 +22,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 WIN = REPO / "src/hv/windows"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_windows_t8142_caps import caps_rows, field  # noqa: E402
 
 
 def source(name):
@@ -46,14 +49,21 @@ def code(text):
 def test_one_predicate_names_the_absent_pmuv3_chips():
     hv = source("hv.c")
     body = function_body(hv, "bool hv_absent_pmuv3(void)")
-    assert "return chip_id == T8142 || chip_id == T8152;" in body
+    assert "return hv_soc_caps_get()->absent_pmuv3;" in body
     conf = function_body(hv, "int hv_windows_configure(u64 flags)")
     assert "if ((flags & HV_WINDOWS_GUEST_COMPAT) && !hv_absent_pmuv3())" in conf
-    # MTP and CPUFREQ stay refused on T8152 (admitted only on J813 and J516c).
-    assert ("if ((flags & HV_WINDOWS_CPUFREQ) &&\n"
-            "        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))") in conf
-    assert ("if ((flags & HV_WINDOWS_MTP) &&\n"
-            "        !((chip_id == T8142 && board_id == 0x24) || (chip_id == T6031 && board_id == 0x46)))") in conf
+    assert "if ((flags & HV_WINDOWS_CPUFREQ) && !caps->supports_cpufreq_hvc)" in conf
+    assert "if ((flags & HV_WINDOWS_MTP) && !caps->supports_mtp_handoff)" in conf
+
+    rows = caps_rows(source("hv_platform.c"))
+    absent_chips = {field(r, "chip_id") for r in rows if field(r, "absent_pmuv3") == "true"}
+    assert absent_chips == {"T8142", "T8152", "T6050", "T6051"}
+    # Generic T8152 (board_id == 0) keeps CPUFREQ and MTP off; J804 (board_id == 0x22) enables them.
+    t8152_default = next(
+        r for r in rows if field(r, "chip_id") == "T8152" and field(r, "board_id") == "0"
+    )
+    assert field(t8152_default, "supports_cpufreq_hvc") != "true"
+    assert field(t8152_default, "supports_mtp_handoff") != "true"
 
 
 @pytest.mark.parametrize("signature", [
@@ -71,8 +81,11 @@ def test_recovery_gates_take_t8152(signature):
 
 
 def test_ntsrg_is_served_on_both_chips_without_the_opt_in():
-    body = function_body(source("hv_exc_sysreg.c"), "bool hv_handle_smc(struct exc_info *ctx)")
-    first = body[:body.index("#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH")]
+    sysreg = source("hv_exc_sysreg.c")
+    smc = function_body(sysreg, "bool hv_handle_smc(struct exc_info *ctx)")
+    assert "if (hv_handle_aura_call(ctx))" in smc
+    aura = function_body(sysreg, "bool hv_handle_aura_call(struct exc_info *ctx)")
+    first = aura[:aura.index("#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH")]
     assert "ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()" in first
     assert "hv_windows_guest_compat_enabled" not in first
     assert "ctx->regs[0] = handled;" in first
@@ -83,14 +96,17 @@ def test_build_specific_diagnostics_and_sp_el0_repair_stay_t8142():
     exc = source("hv_exc.c")
     assert "if (chip_id != T8142 || !t8142_kernel_base)" in function_body(
         undef, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
-    # T8122 is admitted here only through a base whose own exports name KiBugCheckData.
+    # Dynamic PE-export bugcheck helpers cover non-T8152 SoCs while keeping T8152 excluded.
     check = function_body(undef, "void hv_check_t8142_bugcheck(void)")
-    assert "if ((chip_id != T8142 && chip_id != T8122) || reported || !t8142_kernel_base)" in check
+    assert "if (chip_id == T8152 || reported || !t8142_kernel_base)" in check
     assert "hv_nt_try_resolve_base(hv_find_guest_pe_base(vbar));" in check
-    # The stuck-PC reporter in the wedge recovery reads the same build-specific RVA and
-    # EPROCESS offsets; the recovery itself runs on T8152, so the reporter needs its own gate.
-    assert "if (chip_id != T8142 || reported || !t8142_kernel_base)" in function_body(
-        undef, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
+    dump = function_body(undef, "void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)")
+    assert "if (chip_id == T8152 ||" in dump
+    # The stuck-PC reporter in the wedge recovery also resolves KiBugCheckData dynamically
+    # and stays excluded on T8152.
+    report = function_body(undef, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
+    assert "if (chip_id == T8152 || reported || !t8142_kernel_base)" in report
+    assert "hv_nt_kibugcheckdata_rva()" in report
     assert "hv_windows_guest_compat_enabled() && chip_id == T8142 && " \
            "hv_native_aic_mu_timer_active()" in exc
 
@@ -122,13 +138,14 @@ def test_t8152_recovery_stays_inside_the_guest_ram_window():
 
 def test_recovery_console_lines_name_the_chip():
     exc = source("hv_exc_undef.c")
-    assert 'return chip_id == T8152 ? "T8152" : chip_id == T8122 ? "T8122" : "T8142";' in function_body(
-        exc, "const char *hv_absent_pmu_chip(void)")
+    chip_fn = function_body(exc, "const char *hv_absent_pmu_chip(void)")
+    assert "hv_soc_caps_get()->name" in chip_fn
+    assert '"generic"' in chip_fn and '"T8142"' in chip_fn
     region = exc[exc.index("static u64 hv_absent_pmu_translate("):
                  exc.index("void hv_report_t8142_gic_activity(void)")]
     assert 'printf("HV: T8142: ' not in region
-    smc = function_body(source("hv_exc_sysreg.c"), "bool hv_handle_smc(struct exc_info *ctx)")
-    assert 'printf("HV: %s: handled forwarded EL1 sysreg instruction 0x%08x at EL2\\n",' in smc
+    aura = function_body(source("hv_exc_sysreg.c"), "bool hv_handle_aura_call(struct exc_info *ctx)")
+    assert 'printf("HV: %s: handled forwarded EL1 sysreg instruction 0x%08x at EL2\\n",' in aura
 
 
 def sysreg_defs():
@@ -172,9 +189,24 @@ def test_bootmgr_pmu_encodings_reach_the_software_pmu(insn):
     pmu = function_body(source("hv_exc_sysreg.c"),
                         "bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, "
                         "u64 regs[32])")
-    assert f"case SYSREG_ISS({name}):" in pmu
-    # The software PMU is live only where the Apple bank is locked; the M6 profile is.
-    assert "if (cpu_features->apple_sysregs_unlocked)\n        return false;" in pmu
+    op0, op1, crn, crm, _op2 = fields
+    in_raz_wi_range = (
+        op0 == 3 and (
+            (op1 == 3 and crn == 9 and 12 <= crm <= 14) or
+            (op1 == 3 and crn == 14 and 8 <= crm <= 15) or
+            (op1 == 0 and crn == 9 and crm == 14)
+        )
+    )
+    if name in ("SYS_PMCCNTR_EL0", "SYS_PMCR_EL0"):
+        assert f"if (reg == SYSREG_ISS({name}))" in pmu
+    else:
+        assert in_raz_wi_range, (name, fields)
+        assert "(op1 == 3 && crn == 9 && crm >= 12 && crm <= 14)" in pmu
+        assert "(op1 == 3 && crn == 14 && crm >= 8 && crm <= 15)" in pmu
+        assert "(op1 == 0 && crn == 9 && crm == 14)" in pmu
+    # The software PMU is live where the Apple bank is locked (M6) or NV2 is enabled.
+    assert ("if (cpu_features->apple_sysregs_unlocked && !hv_windows_nested_el2_enabled())\n"
+            "        return false;") in pmu
 
 
 def test_m6_profile_keeps_the_software_pmu():
@@ -187,13 +219,16 @@ def test_m6_profile_keeps_the_software_pmu():
 def test_t8152_guest_vtimer_starts_disabled_on_every_cpu():
     hv = source("hv.c")
     body = function_body(hv, "static void hv_t8152_quiesce_guest_vtimer(bool primary)")
-    assert "if (chip_id != T8152)\n        return;" in body
+    assert "if (!hv_soc_caps_get()->quiesce_guest_vtimer)\n        return;" in body
     assert "msr(SYS_CNTV_CTL_EL02, 0);" in body
+    t8152_rows = [r for r in caps_rows(source("hv_platform.c")) if field(r, "chip_id") == "T8152"]
+    assert t8152_rows and all(field(r, "quiesce_guest_vtimer") == "true" for r in t8152_rows)
     start = function_body(hv, "static int hv_start_session(void *entry, u64 regs[4])\n{")
     entry = start.index('printf("HV: Entering guest at %p')
     assert start.rindex("hv_t8152_quiesce_guest_vtimer(true);", 0, entry) > \
         start.index("hv_t8152_verify(")
-    secondary = function_body(hv, "static void hv_init_secondary(struct hv_secondary_info_t *info)")
+    secondary = function_body(
+        hv, "static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)")
     assert "hv_t8152_quiesce_guest_vtimer(false);" in secondary
     # The carrier's own startup state is what armed the loop; it must stay ENABLE|IMASK there
     # (aura's own FIQ sources) and be cleared only at guest entry.

@@ -24,6 +24,7 @@
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 #define BIT(x) (1ULL << (x))
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define T8112 0x8112
 #define T8142 0x8142
 #define T6020 0x6020
 #define T6051 0x6051
@@ -69,7 +70,7 @@ static bool running, mapped, pool, sram, early, cleaned, prepared_power;
 static u64 clock_us;
 static u32 tcr, ttbr, enable, tlbi;
 static unsigned char staging[0x200000];
-static u64 heapblock_high_water(void) { return is("heap-overlap") ? model_stage_pa + 0x4000ULL : 0x10018000000ULL; }
+static u64 heapblock_high_water(void) { return is("heap-overlap") ? model_stage_pa + 0x4000ULL : cur_boot_args.phys_base + 0x18000000ULL; }
 static bool hv_windows_mtp_enabled(void) { return !is("disabled"); }
 static void hv_windows_abort_guest(void) { ++aborts; }
 static u64 hv_host_counter(void) { return clock_us += 10000; }
@@ -233,7 +234,7 @@ const void *adt_getprop(const void *tree, int node, const char *name, u32 *lengt
         }
         u64 data[]={model_sram_base,0x1000000,model_sram_base,0x300054000ULL,
                     model_sram_base+0x54000ULL,0x1054000,model_sram_base+0x54000ULL,0x20006c000ULL,
-                    0x100054f4000ULL,0x10c0000,0x100054f4000ULL,0xa00003000ULL};
+                    cur_boot_args.phys_base+0x54f4000ULL,0x10c0000,cur_boot_args.phys_base+0x54f4000ULL,0xa00003000ULL};
         memcpy(segments,data,sizeof(data));
         if(is("segment-overflow")) segments[8]=segments[10]=UINT64_MAX-1;
         if(is("segment-alias")) segments[9]=0x1000000;
@@ -262,7 +263,21 @@ int adt_get_reg(const void *tree, int *path, const char *name, int index, u64 *b
 #undef memset
 int main(int argc, char **argv) {
     assert(argc==2); scenario=argv[1]; memset(staging,0xaa,sizeof(staging));
-    if(is("m2-ascwrap-v4")) {
+    if(is("t8112-ascwrap-v4")) {
+        chip_id=adt_chip_id=T8112; board_id=adt_board_id=0x28;
+        model_str="Mac14,2"; model_mtp_compat="iop,ascwrap-v4"; model_sid=1;
+        model_stage_pa=0x900000000ULL;
+        model_sram_base=0x4ec00000ULL;
+        model_dock_irq=0x4eb14000ULL; model_dock_cfg=0x4eb30000ULL; model_dock_data=0x4eb34000ULL;
+        model_dart_base=0x4e808000ULL; model_dart_size=0x4000;
+        model_dapf_base=0x4e80c000ULL; model_dapf_size=0x4000;
+        model_mtp_base=0x4e400000ULL; model_mtp_size=0x6c000;
+        cur_boot_args.phys_base=0x800000000ULL;
+        cur_boot_args.mem_size=0x200000000ULL; /* 8 GiB: [0x800000000, 0xA00000000) */
+        cur_boot_args.devtree=(void *)0x801000000ULL;
+        cur_boot_args.virt_base=0x800000000ULL;
+        cur_boot_args.top_of_kernel_data=0x810000000ULL;
+    } else if(is("m2-ascwrap-v4")) {
         chip_id=adt_chip_id=T6020; board_id=adt_board_id=0x04;
         model_str="Mac14,9"; model_mtp_compat="iop,ascwrap-v4"; model_sid=1;
         model_stage_pa=0x10020000000ULL;
@@ -294,7 +309,7 @@ int main(int argc, char **argv) {
     if(is("disabled")) {
         assert(result && !reads && !writes && !maps && !starts);
         hv_windows_mtp_poll(); hv_windows_mtp_report(); assert(hv_windows_mtp_stop());
-    } else if(is("success") || is("m2-ascwrap-v4") || is("t6051-ascwrap-v6") ||
+    } else if(is("success") || is("t8112-ascwrap-v4") || is("m2-ascwrap-v4") || is("t6051-ascwrap-v6") ||
               is("runtime-fail") || is("stop-fail") || is("final-map")) {
         assert(result && maps==1 && starts==1 && translations==64 && grants==1 && exc_guard==GUARD_OFF);
         assert(!hv_windows_mtp_prepare());
