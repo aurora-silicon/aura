@@ -1017,6 +1017,16 @@ static const struct adt_tunable_info drd_default_tunables[] = {
     {"tunable_LINK_REGS_DEFAULT", "apple,tunable-link", 0, 0x800, true},
 };
 
+/*
+ * The usb-drdN lists for a controller in host mode: the dwc3 globals and the configuration block
+ * next to the controller. They belong together, so only a controller whose device tree describes
+ * that block (drd-cfg) gets them.
+ */
+static const struct adt_tunable_info drd_host_tunables[] = {
+    {"tunable_DRD_USB31_GBL_HOST", "apple,tunable-gbl-host", 0, 0x600, true},
+    {"tunable_DRD_USB31_CFG_HOST", "apple,tunable-cfg-host", 0, 0x4000, true},
+};
+
 /* The dwc3 node whose first PHY is this ATC PHY node. */
 static int dt_find_atc_controller(void *dt, int phy_node)
 {
@@ -1033,6 +1043,29 @@ static int dt_find_atc_controller(void *dt, int phy_node)
             return node;
     }
     return -1;
+}
+
+/*
+ * Both host mode lists or neither. The controller works without them, as it did before, and one
+ * whose device tree already has either list keeps what it has.
+ */
+static void dt_copy_drd_host_tunables(void *dt, int adt_node, int node, const char *adt_path)
+{
+    if (fdt_stringlist_search(dt, node, "reg-names", "drd-cfg") < 0)
+        return;
+    for (size_t i = 0; i < ARRAY_SIZE(drd_host_tunables); i++)
+        if (fdt_getprop(dt, node, drd_host_tunables[i].fdt_name, NULL))
+            return;
+
+    for (size_t i = 0; i < ARRAY_SIZE(drd_host_tunables); i++) {
+        if (dt_append_atc_tunable(dt, adt_node, node, &drd_host_tunables[i])) {
+            for (size_t j = 0; j < ARRAY_SIZE(drd_host_tunables); j++)
+                fdt_delprop(dt, node, drd_host_tunables[j].fdt_name);
+            printf("FDT: %s host tunables incomplete; none passed\n", adt_path);
+            return;
+        }
+    }
+    printf("FDT: Copied %s host tunables\n", adt_path);
 }
 
 /*
@@ -1072,6 +1105,7 @@ static void dt_copy_drd_default_tunables(void *dt, int port, const char *phy_ali
         }
     }
     printf("FDT: Copied %s controller defaults\n", adt_path);
+    dt_copy_drd_host_tunables(dt, adt_node, node, adt_path);
 }
 
 /* Publish the complete USB3 bundle or none of it, preserving USB2 fallback. */
