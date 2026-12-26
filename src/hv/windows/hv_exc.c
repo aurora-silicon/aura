@@ -1070,7 +1070,8 @@ static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, 
         u64 hpfar = mrs(HPFAR_EL2);
         u64 ipa = (((hpfar >> 4) & GENMASK(43, 0)) << 12) | (ctx->far & 0xfff);
         u32 insn = ctx->elr_phys ? read32(ctx->elr_phys) : 0;
-        printf("\nHV: PROXY TRAP reason=%u type=%u cpu=%d\n", reason, type, smp_id());
+        printf("\nHV: PROXY TRAP reason=%u type=%u cpu=%d isr=0x%lx\n", reason, type, smp_id(),
+               mrs(ISR_EL1));
         printf("HV:   ELR=0x%lx (pa=0x%lx insn=0x%08x) ESR=0x%lx (EC=0x%lx)\n",
                ctx->elr, ctx->elr_phys, insn, ctx->esr, (ctx->esr >> 26) & 0x3f);
         printf("HV:   FAR=0x%lx (pa=0x%lx ipa=0x%lx) AFSR1=0x%lx SPSR=0x%lx\n",
@@ -3101,9 +3102,14 @@ void hv_exc_sync(struct exc_info *ctx)
         if (ec == ESR_EC_BRK)
             hv_native_aic_trace_context(HV_NATIVE_AIC_TRACE_BRK, ctx);
         // VM code can forward a nested SError exception here
-        if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR)
+        if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
+            if (hv_tbt_t6050_try_absorb_serror(ctx->esr, ctx->elr)) {
+                hv_exc_exit(ctx);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
             hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SERROR, NULL);
-        else
+        } else
             hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SYNC, NULL);
     }
 
@@ -3637,6 +3643,11 @@ void hv_exc_serr(struct exc_info *ctx)
                sts, adr, inf);
         iodev_console_flush();
         hv_safe_reset("unrecoverable standalone guest SError");
+    }
+    if (hv_tbt_t6050_try_absorb_serror(ctx->esr, ctx->elr)) {
+        hv_exc_exit(ctx);
+        hv_wdt_breadcrumb('e');
+        return;
     }
     hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SERROR, NULL);
     hv_exc_exit(ctx);

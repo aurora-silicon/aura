@@ -16,6 +16,7 @@
 #include "utils.h"
 #ifdef AURA_WINDOWS
 #include "windows/hv_nv2.h"
+#include "windows/hv_sdxc_t6050.h"
 #endif
 
 extern uint64_t ram_base;
@@ -1772,6 +1773,59 @@ bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
     u64 far = hv_get_far();
     u64 par = 0;
     u64 ipa = hv_translate(far, true, is_write, &par);
+
+#ifdef AURA_WINDOWS
+    /*
+     * Synchronous External Abort (DFSC == 0x10, not on translation table walk):
+     * When a Thunderbolt/USB4 PCIe device is hot-unplugged, Apple Silicon's
+     * apciec bridge returns a Synchronous External Abort (often with FnV=1 and
+     * the faulting BAR IPA in FAR_EL2). Emulate PCIe Unsupported Request (UR)
+     * semantics (all-ones on reads, drop writes) so Windows pci.sys / USBXHCI /
+     * stornvme performs clean surprise removal instead of halting the guest.
+     */
+    if (FIELD_GET(ESR_ISS_DABORT_DFSC, esr) == 0x10u) {
+        u64 ea_ipa = ~0ULL;
+        if (ipa_override != ~0ULL) {
+            ea_ipa = ipa_override;
+        } else if (esr & ESR_ISS_DABORT_FnV) {
+            if (hv_tbt_t6050_is_bar_ipa(far))
+                ea_ipa = far;
+        } else if (!(par & PAR_F)) {
+            ea_ipa = ipa;
+        }
+        if (ea_ipa != ~0ULL && hv_tbt_t6050_is_bar_ipa(ea_ipa)) {
+            hv_tbt_t6050_on_bar_fault();
+            u64 elr = ctx->elr;
+            u64 elr_pa = hv_translate(elr, false, false, NULL);
+            if (!elr_pa && hv_nv2_cpu_in_vm())
+                elr_pa = hv_nv2_translate_l2_insn_sw(elr, (ctx->spsr & 0xc) == 0);
+            if (elr_pa) {
+                u32 insn = read32(elr_pa);
+                u64 width = 0;
+                u64 vaddr = far;
+                u8 val[HV_MAX_RW_SIZE] ALIGNED(HV_MAX_RW_SIZE);
+                bool ok = false;
+                if (is_write) {
+                    memset(val, 0, sizeof(val));
+                    ok = emulate_store(ctx, insn, (u64 *)val, &width, &vaddr);
+                } else if (emulate_load(ctx, insn, NULL, &width, &vaddr)) {
+                    memset(val, 0, sizeof(val));
+                    u64 bytes = 1ULL << width;
+                    if (bytes <= sizeof(val))
+                        memset(val, 0xff, bytes);
+                    ok = emulate_load(ctx, insn, (u64 *)val, &width, &vaddr);
+                }
+                if (ok) {
+                    static u32 ur_count;
+                    if (++ur_count <= 8u || (ur_count & 0xffu) == 0u)
+                        printf("HV: TBT PCIe UR external abort #%u %s IPA 0x%lx at ELR 0x%lx (insn 0x%08x)\n",
+                               ur_count, is_write ? "write" : "read", ea_ipa, elr, insn);
+                    return true;
+                }
+            }
+        }
+    }
+#endif
 
     dprintf("hv_handle_abort(): stage 1 0x%0lx -> 0x%lx\n", far, ipa);
 

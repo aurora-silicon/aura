@@ -25,6 +25,9 @@ void hv_sdxc_t6050_teardown(const char *why);
 
 int hv_tbt_t6050_prepare(void);
 bool hv_tbt_t6050_ready(void);
+bool hv_tbt_t6050_is_bar_ipa(u64 ipa);
+void hv_tbt_t6050_on_bar_fault(void);
+bool hv_tbt_t6050_try_absorb_serror(u64 esr, u64 elr);
 void hv_tbt_t6050_teardown(void);
 
 void hv_t6050_pcie_msi_set_mask(u32 guest_spi, bool mask);

@@ -11,6 +11,7 @@
  */
 
 #include "hv_sdxc_t6050.h"
+#include "smp.h"
 #include "adt.h"
 #include "cpu_regs.h"
 #include "exception.h"
@@ -744,10 +745,62 @@ struct tbt1_trace_entry {
 
 static bool tbt1_ready;
 static bool tbt1_attempted;
+static bool tbt1_bars_direct;
 static u64 tbt1_ecam_base;
 static u64 tbt1_port0_base;
 static struct tbt1_trace_entry tbt1_trace[TBT1_TRACE_RING];
 static u32 tbt1_trace_idx;
+
+static bool tbt1_bar_ur_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{
+    UNUSED(ctx);
+    UNUSED(addr);
+    if (!write && width >= 0 && width <= 6)
+        memset(val, 0xff, 1UL << width);
+    return true;
+}
+
+static bool tbt1_link_is_up(void)
+{
+    u32 ps = 0, sts = 0, linksts = 0;
+    return sdxc_guarded_read32(T6050_PMGR_ATC1_PCIE_PA, &ps) == 0 && (ps & 0xffu) == 0xffu &&
+           sdxc_guarded_read32(tbt1_port0_base + PORT_STATUS, &sts) == 0 &&
+           (sts & BIT(0)) != 0u &&
+           sdxc_guarded_read32(tbt1_port0_base + PORT_LINKSTS, &linksts) == 0 &&
+           (linksts & BIT(0)) != 0u;
+}
+
+/*
+ * Toggle apciec1 BAR64/BAR32 Stage-2 mappings between zero-overhead native
+ * Device-nGnRE pass-through (while the tunneled PCIe link is up) and a pure
+ * PCIe Unsupported-Request (UR) hook (while powered off or link-down). Calling
+ * this before AppleUsb4 drops APPCLK / PMGR_PS_OFF prevents Windows endpoint
+ * drivers (USBXHCI, stornvme, GPU) from touching a power-gated apciec1 BAR and
+ * wedging the AXI fabric. Caller holds bhl.
+ */
+static void tbt1_set_bars_direct(bool direct)
+{
+    if (!tbt1_ready || tbt1_bars_direct == direct)
+        return;
+    if (direct) {
+        if (hv_map_hw_ngnre(HV_TBT1_T6050_BAR64_CPU, HV_TBT1_T6050_BAR64_CPU,
+                            HV_TBT1_T6050_BAR64_SIZE) < 0 ||
+            hv_map_hw_ngnre(HV_TBT1_T6050_BAR32_CPU, HV_TBT1_T6050_BAR32_CPU,
+                            HV_TBT1_T6050_BAR32_SIZE) < 0)
+            return;
+    } else {
+        if (hv_map_hook(HV_TBT1_T6050_BAR64_CPU, tbt1_bar_ur_hook, HV_TBT1_T6050_BAR64_SIZE) < 0 ||
+            hv_map_hook(HV_TBT1_T6050_BAR32_CPU, tbt1_bar_ur_hook, HV_TBT1_T6050_BAR32_SIZE) < 0)
+            return;
+    }
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+    tbt1_bars_direct = direct;
+    printf("HV: T6050 TBT1: BAR64/32 Stage-2 switched to %s\n",
+           direct ? "direct nGnRE" : "UR guard hook");
+}
 
 static void tbt1_trace_push(u32 off, u32 val, bool write, int width, u8 flags)
 {
@@ -789,6 +842,7 @@ static bool tbt1_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
     /* Check PMGR PS_ATC1_PCIE active before touching any apciec1 MMIO/ECAM. */
     u32 ps = 0;
     if (sdxc_guarded_read32(T6050_PMGR_ATC1_PCIE_PA, &ps) < 0 || (ps & 0xffu) != 0xffu) {
+        tbt1_set_bars_direct(false);
         if (!write) {
             val[0] = ~0ULL;
             if (width > 3)
@@ -799,6 +853,7 @@ static bool tbt1_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
 
     u32 sts = 0;
     if (sdxc_guarded_read32(tbt1_port0_base + PORT_STATUS, &sts) < 0 || (sts & BIT(0)) == 0u) {
+        tbt1_set_bars_direct(false);
         if (!write) {
             val[0] = ~0ULL;
             if (width > 3)
@@ -811,6 +866,7 @@ static bool tbt1_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
         u32 linksts = 0;
         if (sdxc_guarded_read32(tbt1_port0_base + PORT_LINKSTS, &linksts) < 0 ||
             (linksts & BIT(0)) == 0u) {
+            tbt1_set_bars_direct(false);
             if (!write) {
                 val[0] = ~0ULL;
                 if (width > 3)
@@ -818,6 +874,12 @@ static bool tbt1_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
             }
             return true;
         }
+        tbt1_set_bars_direct(true);
+    } else if (tbt1_bars_direct) {
+        u32 linksts = 0;
+        if (sdxc_guarded_read32(tbt1_port0_base + PORT_LINKSTS, &linksts) < 0 ||
+            (linksts & BIT(0)) == 0u)
+            tbt1_set_bars_direct(false);
     }
 
     u64 pa = tbt1_ecam_base + off;
@@ -918,20 +980,21 @@ int hv_tbt_t6050_prepare(void)
                     MAIR_IDX_DEVICE_nGnRE, PERM_RW_EL0);
     mmu_flush_own_tlb();
 
-    if (hv_map_hw_ngnre(HV_TBT1_T6050_BAR64_CPU, HV_TBT1_T6050_BAR64_CPU,
-                        HV_TBT1_T6050_BAR64_SIZE) < 0 ||
-        hv_map_hw_ngnre(HV_TBT1_T6050_BAR32_CPU, HV_TBT1_T6050_BAR32_CPU,
-                        HV_TBT1_T6050_BAR32_SIZE) < 0) {
-        printf("HV: T6050 TBT1: BAR stage-2 nGnRE map failed\n");
+    /* Start BAR64/BAR32 under the UR guard hook until a live tunneled PCIe link
+     * comes up in tbt1_ecam_hook(), which switches them to native Device-nGnRE. */
+    if (hv_map_hook(HV_TBT1_T6050_BAR64_CPU, tbt1_bar_ur_hook, HV_TBT1_T6050_BAR64_SIZE) < 0 ||
+        hv_map_hook(HV_TBT1_T6050_BAR32_CPU, tbt1_bar_ur_hook, HV_TBT1_T6050_BAR32_SIZE) < 0) {
+        printf("HV: T6050 TBT1: BAR stage-2 UR guard map failed\n");
         return -1;
     }
+    tbt1_bars_direct = false;
     if (hv_map_hook(HV_TBT1_T6050_ECAM_BASE, tbt1_ecam_hook, HV_TBT1_T6050_ECAM_SIZE) < 0) {
         printf("HV: T6050 TBT1: ECAM hook failed\n");
         return -1;
     }
 
     tbt1_ready = true;
-    printf("HV: T6050 TBT1: ready (guarded nGnRE ECAM 0x%lx +0x%lx, BAR64/32 nGnRE, port0 0x%lx)\n",
+    printf("HV: T6050 TBT1: ready (guarded nGnRE ECAM 0x%lx +0x%lx, dynamic BAR64/32 guard, port0 0x%lx)\n",
            tbt1_ecam_base, HV_TBT1_T6050_ECAM_SIZE, tbt1_port0_base);
     return 0;
 }
@@ -939,6 +1002,80 @@ int hv_tbt_t6050_prepare(void)
 bool hv_tbt_t6050_ready(void)
 {
     return tbt1_ready;
+}
+
+bool hv_tbt_t6050_is_bar_ipa(u64 ipa)
+{
+    if (!tbt1_ready)
+        return false;
+    /* T6050 apciec0..3 BAR64 (8 GiB) + BAR32 (2 GiB) apertures:
+     *   apciec0: 0x0800000000..0x0a80000000
+     *   apciec1: 0x0c00000000..0x0e80000000 (TBT1)
+     *   apciec2: 0x1000000000..0x1280000000
+     *   apciec3: 0x1400000000..0x1680000000
+     */
+    for (u64 base = 0x0800000000ULL; base <= 0x1400000000ULL; base += 0x0400000000ULL) {
+        if (ipa >= base && ipa < base + 0x0280000000ULL)
+            return true;
+    }
+    return false;
+}
+
+void hv_tbt_t6050_on_bar_fault(void)
+{
+    if (chip_id != T6050 || !tbt1_ready)
+        return;
+    if (!tbt1_link_is_up())
+        tbt1_set_bars_direct(false);
+}
+
+/*
+ * On T6050 (M5 Pro), when a tunneled Thunderbolt/USB4 PCIe device loses power,
+ * hot-unplugs, or transitions to D3hot during Windows restart/shutdown, an
+ * in-flight BAR MMIO access on apciec1 raises an asynchronous guest SError
+ * (ESR_EC_SERROR) in addition to synchronous external aborts. Immediately fence
+ * BAR64/BAR32 back to the UR guard hook if the link is down and absorb bounded
+ * bursts once Windows has enumerated TBT1 so Windows completes clean surprise
+ * removal or shutdown instead of halting the guest. Caller holds bhl.
+ */
+bool hv_tbt_t6050_try_absorb_serror(u64 esr, u64 elr)
+{
+    static u64 win_start_ticks;
+    static u32 win_count;
+    static u32 total_absorbed;
+
+    if (chip_id != T6050 || !tbt1_ready || tbt1_trace_idx == 0u)
+        return false;
+    if (FIELD_GET(ESR_EC, esr) != ESR_EC_SERROR)
+        return false;
+
+    bool link_up = tbt1_link_is_up();
+    if (!link_up)
+        tbt1_set_bars_direct(false);
+    else if (elr < 0xffff800000000000ULL)
+        return false;
+
+    u64 now = mrs(CNTPCT_EL0);
+    u64 freq = mrs(CNTFRQ_EL0);
+    u64 two_sec = freq ? (freq * 2ULL) : 48000000ULL;
+    if (win_start_ticks == 0ULL || (now - win_start_ticks) >= two_sec) {
+        win_start_ticks = now;
+        win_count = 0u;
+    }
+    if (win_count >= 256u) {
+        printf("HV: T6050 TBT1: SError storm (%u in 2s); refusing to absorb\n", win_count);
+        return false;
+    }
+
+    win_count++;
+    total_absorbed++;
+
+    if (total_absorbed <= 8u || (total_absorbed & 15u) == 0u) {
+        printf("HV: T6050 TBT1: absorbed guest PCIe UR/hot-unplug SError #%u on cpu%d "
+               "(ELR=0x%lx link=%u)\n",
+               total_absorbed, smp_id(), elr, link_up ? 1u : 0u);
+    }
+    return true;
 }
 
 void hv_tbt_t6050_teardown(void)
@@ -956,6 +1093,7 @@ void hv_tbt_t6050_teardown(void)
                    (e->flags & 1u) ? " FAULT" : "");
         }
     }
+    tbt1_bars_direct = false;
     tbt1_ready = false;
 }
 
