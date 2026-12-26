@@ -12,10 +12,10 @@
 #include "heapblock.h"
 #include "hv.h"
 #ifdef AURA_WINDOWS
+#include "hv_mtp_t8152.h"
 #include "hv_s2r_mtp.h"
 #include "hv_s2r_mtp_dart.h"
 #include "hv_s2r_soc.h"
-#include "hv_mtp_t8152.h"
 #endif
 #include "iova.h"
 #include "memory.h"

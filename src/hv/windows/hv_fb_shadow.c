@@ -2,13 +2,14 @@
 
 #include "hv.h"
 #include "adt.h"
-#include "hv_sleep.h"
 #include "cpu_regs.h"
 #include "exception.h"
 #include "fb_capture.h"
 #include "guest_diag.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
+#include "hv_sleep.h"
+#include "hv_soc_sleep.h"
 #include "malloc.h"
 #include "memory.h"
 #include "smp.h"
@@ -16,7 +17,6 @@
 #include "usb.h"
 #include "utils.h"
 #include "xnuboot.h"
-#include "hv_soc_sleep.h"
 
 extern bool hv_started_cpus[MAX_CPUS];
 extern bool hv_setup_pending[MAX_CPUS];

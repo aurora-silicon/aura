@@ -16,10 +16,10 @@
 #endif
 #include "xnuboot.h"
 #ifdef AURA_WINDOWS
-#include "hv/windows/hv_exit_record.h"
 #include "nvme.h"
 
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_exit_record.h"
 #include "hv/windows/hv_platform.h"
 #endif
 
