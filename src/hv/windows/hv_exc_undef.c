@@ -506,12 +506,10 @@ static void hv_write_guest_insn(u64 pa, u32 insn)
     sysop("isb");
 }
 
-static bool hv_patch_t8142_undef_vector(u64 slot)
+static bool hv_patch_undef_vector_in(u64 vbar, u64 slot)
 {
     if (!hv_windows_guest_compat_enabled())
         return false;
-
-    u64 vbar = mrs(VBAR_EL12);
 
     if (!vbar)
         return false;
@@ -670,6 +668,11 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
     return true;
 }
 
+static bool hv_patch_t8142_undef_vector(u64 slot)
+{
+    return hv_patch_undef_vector_in(mrs(VBAR_EL12), slot);
+}
+
 /*
  * Re-assert every redirect we believe we own.
  *
@@ -694,6 +697,14 @@ void hv_verify_t8142_undef_vectors(void)
 
     if (hv_nv2_cpu_in_vel2() && hv_nv2_cpu_has_vm_state())
         return;
+
+    if (!hv_soc_caps_get()->slow_primary_tick) {
+        static u64 next_verify;
+        u64 now = get_ticks();
+        if (now < next_verify)
+            return;
+        next_verify = now + mrs(CNTFRQ_EL0);
+    }
 
     u64 cur_vttbr = hv_nv2_current_vttbr();
     spin_lock(&t8142_vec_lock);
@@ -1915,6 +1926,14 @@ static void hv_scan_guest_modules(void)
     if (!hv_absent_pmuv3() || !t8142_kernel_base)
         return;
 
+    if (!hv_soc_caps_get()->slow_primary_tick) {
+        static u64 next_scan;
+        u64 now = get_ticks();
+        if (now < next_scan)
+            return;
+        next_scan = now + mrs(CNTFRQ_EL0);
+    }
+
     /* Walk every tick during early boot (first 60 ticks), then every 15 ticks
      * in steady state so bhl housekeeping doesn't stall loaded cores every 1 s. */
     static u32 scan_ticks;
@@ -2339,6 +2358,31 @@ void hv_report_t8142_process(struct exc_info *ctx)
     hv_report_t8142_current_process(ctx);
 }
 
+/*
+ * NT links several vector tables a few pages apart and moves each CPU to one of them seconds
+ * after boot. Each forwards its EL1 entries to the main table with a B. Redirect their EL0
+ * entries together with the main table's: PatchGuard takes its reference copy in between, and a
+ * table changed later is a CRITICAL_STRUCTURE_CORRUPTION (0x109) minutes afterwards.
+ */
+#define NT_VECTOR_TABLE_SIZE    0x800UL
+#define NT_VECTOR_VARIANT_REACH 0x10000UL
+
+static void hv_patch_nt_vector_variants(u64 vbar)
+{
+    for (u64 table = vbar - NT_VECTOR_VARIANT_REACH; table < vbar + NT_VECTOR_VARIANT_REACH;
+         table += NT_VECTOR_TABLE_SIZE) {
+        u32 entry = 0, lower = 0;
+
+        if (table == vbar || !hv_read_guest32(table, &entry) ||
+            (entry & 0xfc000000U) != 0x14000000U ||
+            table + (((s64)((u64)(entry & 0x03ffffffU) << 38)) >> 36) != vbar)
+            continue;
+        if (hv_read_guest32(table + HV_VECTOR_SYNC_LOWER_A64, &lower) &&
+            hv_can_displace_vector_insn(lower))
+            hv_patch_undef_vector_in(table, HV_VECTOR_SYNC_LOWER_A64);
+    }
+}
+
 void hv_track_t8142_undef_vector(struct exc_info *ctx)
 {
     if (!hv_windows_guest_compat_enabled())
@@ -2433,6 +2477,7 @@ void hv_track_t8142_undef_vector(struct exc_info *ctx)
 
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_LOWER_A64);
+            hv_patch_nt_vector_variants(vbar);
         } else {
             /* Non-Windows EL1 kernel (e.g. WSL2 Linux): redirect EL1t, EL1h, and EL0 sync slots. */
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);

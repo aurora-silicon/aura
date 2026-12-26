@@ -82,6 +82,14 @@ static void fw_smc_receive(u64 msg)
     if (!fw.smc_up)
         return;
     if ((msg & 0xff) == SMC_INIT) {
+        if (fw.mode & FW_SMC_GUEST_REPLY) {
+            fw_post(EP_SMC, 0x0000000000013000UL);
+            fw_post(EP_SMC, 0x0000006400013000UL);
+        }
+        if (fw.mode & FW_SMC_BAD_SHMEM_EDGE) {
+            fw_post(EP_SMC, (uintptr_t)smc_shmem + 2);
+            fw_post(EP_SMC, (uintptr_t)smc_shmem + sizeof(smc_shmem) - 4);
+        }
         fw_post(EP_SMC, (uintptr_t)smc_shmem);
     } else if ((msg & 0xff) == SMC_WRITE) {
         fw.smc_key = msg >> 32;
@@ -299,10 +307,12 @@ void asc_free(asc_dev_t *asc)
 {
     (void)asc;
 }
+#define ADT_NODE_SMC_NUB 42
+
 int asc_get_iop_node(asc_dev_t *asc)
 {
     (void)asc;
-    return -1;
+    return (fw.mode & FW_SMC_NO_SRAM_RANGE) ? -1 : ADT_NODE_SMC_NUB;
 }
 
 u64 timeout_calculate(u32 usec)
@@ -337,7 +347,24 @@ int debug_printf(const char *fmt, ...)
 int adt_path_offset(const void *a, const char *path)
 {
     (void)a;
-    (void)path;
+    if (!(fw.mode & FW_SMC_NO_SRAM_RANGE) && !strcmp(path, "/arm-io/smc/iop-smc-nub"))
+        return ADT_NODE_SMC_NUB;
+    return -1;
+}
+int adt_getprop_copy(const void *a, int node, const char *name, void *out, size_t len)
+{
+    (void)a;
+    if (node == ADT_NODE_SMC_NUB && len == sizeof(u64)) {
+        u64 val;
+        if (!strcmp(name, "region-base"))
+            val = (uintptr_t)smc_shmem;
+        else if (!strcmp(name, "region-size"))
+            val = sizeof(smc_shmem);
+        else
+            return -1;
+        memcpy(out, &val, sizeof(val));
+        return (int)len;
+    }
     return -1;
 }
 const void *adt_getprop(const void *a, int node, const char *name, u32 *len)

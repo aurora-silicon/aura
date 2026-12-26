@@ -21,6 +21,7 @@
 #include "hv_audio_j813.h"
 #include "hv_ctxr.h"
 #include "hv_dart_gen3_tlbi.h"
+#include "hv_el2_acct.h"
 #include "hv_exit_record.h"
 #include "hv_hib_layout.h"
 #include "hv_logstrip.h"
@@ -153,7 +154,8 @@ u64 hv_host_counter(void)
  * so it can take the slow round trip exactly when one is outstanding.
  */
 u64 hv_rendezvous_pending;
-u64 hv_pmccntr_fastpath_enabled;
+u64 hv_sysreg_fastpath_flags;
+u8 hv_cntpct_fastpath_cpu[MAX_CPUS];
 u64 hv_saved_sp[MAX_CPUS];
 
 struct hv_secondary_info_t {
@@ -261,6 +263,8 @@ bool hv_fast_ipi(void)
 
 void hv_kick_cpu(int cpu)
 {
+    if (hv_ipi_kick_fast(cpu))
+        return;
     smp_send_ipi(cpu);
 }
 
@@ -514,15 +518,41 @@ void hv_windows_disable_nested_el2(void)
         hv_vgic3_set_it_lines(20u);
 }
 
+void hv_refresh_cntpct_fastpath_cpu(void)
+{
+    u32 cpu = smp_id();
+    if (cpu >= MAX_CPUS)
+        return;
+
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    u8 mode = HV_CNTPCT_FASTPATH_OFF;
+    if (caps->supports_sysreg_fastpath && caps->trap_el1_cntpct && hv_nv2_fast_cntpct_allowed()) {
+        mode = __atomic_load_n(&timer_windows_ready, __ATOMIC_ACQUIRE) ? HV_CNTPCT_FASTPATH_ALIAS
+                                                                       : HV_CNTPCT_FASTPATH_DIRECT;
+    }
+    __atomic_store_n(&hv_cntpct_fastpath_cpu[cpu], mode, __ATOMIC_RELEASE);
+}
+
 void hv_refresh_pmccntr_fastpath(void)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
-    __atomic_store_n(&hv_pmccntr_fastpath_enabled,
-                     (caps->supports_sysreg_fastpath && cpu_features->apple_sysregs_unlocked &&
-                      !hv_nv2_cpu_armed())
-                         ? 1
-                         : 0,
-                     __ATOMIC_RELEASE);
+    u64 flags = 0;
+
+    if (caps->supports_sysreg_fastpath && !hv_nv2_cpu_armed()) {
+        flags |= BIT(HV_FASTPATH_CNTVCT_BIT) | BIT(HV_FASTPATH_CNTP_RO_BIT);
+#ifdef ENABLE_VGIC_MODULE
+        flags |= BIT(HV_FASTPATH_ARCH_IDREGS_BIT);
+#endif
+        if (cpu_features->apple_sysregs_unlocked)
+            flags |= BIT(HV_FASTPATH_APPLE_PMC0_BIT);
+        else
+            flags |= BIT(HV_FASTPATH_SW_PMCCNTR_BIT);
+        if (__atomic_load_n(&timer_windows_ready, __ATOMIC_ACQUIRE))
+            flags |= BIT(HV_FASTPATH_TICKS_ALIAS_BIT);
+    }
+
+    __atomic_store_n(&hv_sysreg_fastpath_flags, flags, __ATOMIC_RELEASE);
+    hv_refresh_cntpct_fastpath_cpu();
 }
 
 bool hv_windows_soft_gic_trapall_enabled(void)
@@ -1079,6 +1109,7 @@ int hv_init(void)
     hv_start_step(PMU_WIN_START_CPUS);
     if (smp_start_secondaries() < 0)
         return -1;
+    hv_ipi_map_init();
     if (!hv_windows_check_el2_ctxr()) {
         hv_windows_quarantine();
         return -1;
@@ -1190,15 +1221,15 @@ int hv_init(void)
      * invisible to the guest.  Cores that can set the retention policy keep
      * running WFI natively; this costs them nothing.
      */
-    if (!cpu_features->apple_sysregs_unlocked || caps->require_wfi_wfe_trap) {
+    if (!cpu_features->apple_sysregs_unlocked || caps->require_wfi_trap) {
         hv_write_hcr(mrs(HCR_EL2) | HCR_TWI);
         printf("HV: trapping guest WFI (no CYC_OVRD on this CPU, HCR_EL2=0x%lx)\n", mrs(HCR_EL2));
     }
-    if (caps->require_wfi_wfe_trap && !(mrs(HCR_EL2) & HCR_TWI)) {
+    if (caps->require_wfi_trap && !(mrs(HCR_EL2) & HCR_TWI)) {
         printf("HV: %s: HCR_EL2.TWI did not stick; refusing\n", caps->name);
         return -1;
     }
-    if (caps->require_wfi_wfe_trap) {
+    if (caps->require_wfe_trap) {
         hv_write_hcr(mrs(HCR_EL2) | HCR_TWE);
         if (!(mrs(HCR_EL2) & HCR_TWE)) {
             printf("HV: %s: HCR_EL2.TWE did not stick; refusing\n", caps->name);
@@ -1297,10 +1328,17 @@ int hv_init(void)
     }
 
     if (caps->allows_no_fast_ipi && !hv_fast_ipi()) {
-        /* Polling IPI path: every guest CPU re-enters EL2 at least once a millisecond. */
+        /*
+         * Polling IPI path: no hardware Fast IPI is qualified on this SoC yet,
+         * so cap both primary and secondary host ticks at HV_WFI_WAKE_RATE
+         * (250 Hz) instead of burning 5000 Hz ticks while keeping IPI polling
+         * responsive; lower_tick_when_fb_paused lowers the primary tick further
+         * to HV_WINDOWS_IDLE_TICK_RATE (100 Hz) once direct scanout takes over.
+         */
         u64 poll = mrs(CNTFRQ_EL0) / HV_WFI_WAKE_RATE;
-        if (hv_secondary_tick_interval > poll)
-            hv_secondary_tick_interval = poll;
+        if (hv_tick_interval < poll)
+            hv_tick_interval = poll;
+        hv_secondary_tick_interval = poll;
         printf("HV: %s: no Fast IPI; polling guest IPIs at %u Hz on every CPU\n",
                caps->name, HV_WFI_WAKE_RATE);
     } else if (caps->allows_no_fast_ipi) {
@@ -2566,10 +2604,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 
     hv_standalone_prepare_board();
 
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
     u64 flags = HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30)
         flags |= HV_WINDOWS_FB_SHADOW;
-    if (chip_id == T8152)
+    if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
@@ -2659,18 +2698,23 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     }
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    hv_windows_hib_fb = 0;
     if (hv_windows_hib_requested) {
         struct hv_hib_layout l = hv_hib_layout(ram_base);
+        u64 fb_size = (flags & HV_WINDOWS_FB_SHADOW)
+                          ? hv_hib_fb_size(cur_boot_args.video.stride, cur_boot_args.video.height)
+                          : 0;
         /* guest_phys_base is past aura's heap and any reserved range below it. */
         if (guest_phys_base <= l.fb_slot && l.fb_slot >= cur_boot_args.phys_base &&
-            l.guest_base < mem_top && adt_cap <= HV_WINDOWS_HIB_ADT_CAP) {
+            l.guest_base < mem_top && adt_cap <= HV_WINDOWS_HIB_ADT_CAP &&
+            fb_size <= HV_WINDOWS_HIB_FB_SLOT) {
             guest_phys_base = l.guest_base;
             hv_windows_hib_fb = l.fb_slot;
             adt_cap = HV_WINDOWS_HIB_ADT_CAP;
         } else {
             printf("HV: winhib: no hibernation on this boot (guest RAM could start at 0x%lx, "
-                   "framebuffer slot 0x%lx, device tree 0x%lx)\n",
-                   guest_phys_base, l.fb_slot, adt_cap);
+                   "framebuffer slot 0x%lx, framebuffer size 0x%lx, device tree 0x%lx)\n",
+                   guest_phys_base, l.fb_slot, fb_size, adt_cap);
         }
         printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
                mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
@@ -2722,7 +2766,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
-    if (chip_id == T8152) {
+    if (caps->standalone_cpufreq_marker) {
         u32 one = 1;
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           "aura,windows-cpufreq-v1", &one, sizeof(one))) {
@@ -2986,6 +3030,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
 
     hv_started_cpus[boot_cpu_idx] = true;
+    hv_ipi_map_init();
 
     msr(VBAR_EL1, _hv_vectors_start);
 
@@ -3229,7 +3274,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_arm_tick(false);
     sysop("isb");
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
-    hv_pmccntr_fastpath_enabled = 0;
+    __atomic_store_n(&hv_sysreg_fastpath_flags, 0, __ATOMIC_RELEASE);
+    memset(hv_cntpct_fastpath_cpu, 0, sizeof(hv_cntpct_fastpath_cpu));
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
     spin_lock(&bhl);
@@ -3271,9 +3317,10 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
     //
     hv_write_hcr(info->hcr);
     hv_trap_smc_chicken();
-    if (hv_soc_caps_get()->require_wfi_wfe_trap &&
-        (mrs(HCR_EL2) & (HCR_TWI | HCR_TWE)) != (HCR_TWI | HCR_TWE))
-        hv_safe_reset("secondary without HCR_EL2.TWI/TWE");
+    if (hv_soc_caps_get()->require_wfi_trap && !(mrs(HCR_EL2) & HCR_TWI))
+        hv_safe_reset("secondary without HCR_EL2.TWI");
+    if (hv_soc_caps_get()->require_wfe_trap && !(mrs(HCR_EL2) & HCR_TWE))
+        hv_safe_reset("secondary without HCR_EL2.TWE");
     if (cpu_features->apple_sysregs_unlocked)
         msr(HACR_EL2, info->hacr);
     msr(VTCR_EL2, info->vtcr);
@@ -3333,6 +3380,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
         hv_nv2_cpu_arm();
     else if (hv_sw_vel2_active())
         hv_sw_vel2_enter_nonvm_child();
+    hv_refresh_cntpct_fastpath_cpu();
 }
 
 /*
@@ -3827,8 +3875,11 @@ int hv_tick_owner(void)
 
 void hv_write_hcr(u64 val)
 {
-    if (hv_soc_caps_get()->require_wfi_wfe_trap)
-        val = (val | HCR_TWI | HCR_TWE | HCR_PTW) & ~HCR_FWB;
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    if (caps->require_wfi_trap)
+        val = (val | HCR_TWI | HCR_PTW) & ~HCR_FWB;
+    if (caps->require_wfe_trap)
+        val |= HCR_TWE;
     if (gxf_enabled() && !in_gl12())
         gl2_call(hv_write_hcr, val, 0, 0, 0);
     else

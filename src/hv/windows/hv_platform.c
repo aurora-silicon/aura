@@ -32,6 +32,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
         .supports_soc_sleep_query = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -61,6 +62,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
         .supports_soc_sleep_query = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -99,6 +101,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
         .supports_soc_sleep_query = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -113,6 +116,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
+        .standalone_cpufreq_init = true,
         .supports_t6031_boot_dvfs = true,
         .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
@@ -134,6 +138,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
+        .standalone_cpufreq_init = true,
         .supports_t6031_boot_dvfs = true,
         .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
@@ -155,6 +160,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
+        .standalone_cpufreq_init = true,
         .supports_t6031_boot_dvfs = true,
         .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = true,
@@ -183,6 +189,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
+        .standalone_cpufreq_init = true,
         .supports_mtp_handoff = true,
         .supports_t6031_boot_dvfs = true,
         .supports_deep_wfi_cap = true,
@@ -206,6 +213,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .lower_tick_when_fb_paused = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
+        .standalone_cpufreq_init = true,
         .supports_mtp_handoff = true,
         .supports_t6031_boot_dvfs = true,
         .supports_deep_wfi_cap = true,
@@ -288,12 +296,28 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* Generic T8152 (M6) — unified ADT-driven Windows platform */
+        /*
+         * Generic T8152 (M6) — unified ADT-driven Windows platform.
+         *
+         * Hardware constraints:
+         * - WFI (require_wfi_trap + wfi_wipes_state): hardware WFI wipes GPRs,
+         *   NZCV, and SIMD on E/M/P cores, so HCR_EL2.TWI stays mandatory and
+         *   cpu_wfi_stateless() never executes raw WFI.
+         * - WFE (require_wfe_trap = false): WFE runs natively in smp.c secondary
+         *   wait loops and sptm_virt.c EL1 guests with HCR_EL2.TWE clear, so
+         *   Windows WFE spinlocks do not trap to EL2.
+         * - Fast IPI (allows_no_fast_ipi = true, features_m6.fast_ipi = false):
+         *   hardware Fast-IPI delivery is not yet qualified on M6 silicon, so
+         *   guest IPIs/vSGIs poll at HV_WFI_WAKE_RATE (250 Hz) while
+         *   lower_tick_when_fb_paused drops the primary tick to 100 Hz once
+         *   direct scanout pauses the BGRA shadow.
+         */
         .chip_id = T8152,
         .board_id = 0,
         .name = "T8152",
         .ecv_broken = true,
         .trap_el1_cntp_timer = true,
+        .lower_tick_when_fb_paused = true,
         .quiesce_guest_vtimer = true,
         .absent_pmuv3 = true,
         .soft_gic_cpuif = true,
@@ -301,14 +325,17 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .force_arch_actlr_el12 = true,
-        .require_wfi_wfe_trap = true,
+        .require_wfi_trap = true,
         .wfi_wipes_state = true,
         .allows_no_fast_ipi = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
+        .standalone_cpufreq_init = true,
+        .standalone_cpufreq_marker = true,
         .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = false,
         .supports_standby_wake = false,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .guest_owns_ans = true,
@@ -524,14 +551,22 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     {
         /*
          * J713 (Mac16,12 / T8132 M4 MacBook Air 13", board-id 0x2c).
-         * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
-         * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
+         * absent_pmuv3 on every T8132 row: read on a J773g, PMCR_EL0, PMCCNTR_EL0 and
+         * PMINTENSET_EL1 are UNDEF at EL1 and at EL2.
+         * quiesce_guest_vtimer likewise: exception_initialize() leaves CNTV_CTL 7 with an
+         * expired CVAL, which the timer reflection replayed about 128,000 times a second.
+         * soft_gic_cpuif: with the hardware interface, device interrupts are left for the guest
+         * to read from the AIC, and Windows PE without AicHal froze at its first USB interrupt.
+         * CNTP/CNTV and ECV work natively there, so those stay at the defaults (like M3).
          * supports_deep_wfi_cap stays false on M4+ because CYC_OVRD is locked
          * (apple_sysregs_unlocked == false; M4-M5 use EL2 WFI + AURASLP).
          */
         .chip_id = T8132,
         .board_id = 0x2c,
         .name = "T8132",
+        .quiesce_guest_vtimer = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -552,6 +587,9 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .chip_id = T8132,
         .board_id = 0x2a,
         .name = "T8132",
+        .quiesce_guest_vtimer = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -570,11 +608,14 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     {
         /*
          * Generic T8132 (M4) fallback; mtp_boards[] selects supported laptop boards
-         * (J713, J715, J604). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
+         * (J713, J715, J604). CPU rules as on the J713 row.
          */
         .chip_id = T8132,
         .board_id = 0,
         .name = "T8132",
+        .quiesce_guest_vtimer = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
@@ -723,6 +764,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -749,6 +791,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -775,6 +818,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,

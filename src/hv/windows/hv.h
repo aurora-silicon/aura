@@ -39,6 +39,7 @@ bool hv_windows_nested_el2_enabled(void);
 void hv_windows_disable_nested_el2(void);
 void hv_vgic3_set_it_lines(u32 it_lines);
 void hv_refresh_pmccntr_fastpath(void);
+void hv_refresh_cntpct_fastpath_cpu(void);
 void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);
@@ -96,6 +97,8 @@ void hv_t8152_gic_cpu_start(void);
 void hv_gic_spi_disable(u32 intid);
 void hv_gic_spi_reroute(u32 intid);
 int hv_gic_cpuif_active_intid(void);
+void hv_ipi_map_init(void);
+bool hv_ipi_kick_fast(int cpu);
 void hv_kick_cpu(int cpu);
 /* Reset the machine only after NVMe is shut down; otherwise park (see hv.c). */
 void hv_safe_reset(const char *why) __attribute__((noreturn));
