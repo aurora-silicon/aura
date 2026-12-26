@@ -2,6 +2,7 @@
 
 #include "exception.h"
 #include "hv_el2_acct.h"
+#include "smp_asm.h"
 
 .align 11
 .globl _hv_vectors_start
@@ -111,7 +112,9 @@ _hv_return:
  * and the guest's x19 is already in the frame, reloaded by _hv_return.
  */
 .extern hv_rendezvous_pending
-.extern hv_pmccntr_fastpath_enabled
+.extern hv_sysreg_fastpath_flags
+.extern hv_cntpct_fastpath_cpu
+.extern timer_windows_offset
 
 .globl _v_hv_sync
 .type _v_hv_sync, @function
@@ -152,14 +155,20 @@ _v_hv_sync:
     eret
 
     /*
-     * T6031 non-NV2 read-only sysreg fast path:
-     *   - MRS Xt, PMCCNTR_EL0 (HACR_EL2[56] IMPDEF MSR, AFSR1 ISS = 0x30e41b)
-     *     mapped directly to SYS_IMP_APL_PMC0 (S3_2_C15_C0_0).
-     *   - MRS Xt, ID_AA64MMFR0_EL1 (HCR_EL2.TID3 MSR, ESR = 0x6030000f)
-     *     passed through directly.
+     * Unified M1-M6 zero-GPR-spill read-only sysreg fast path:
+     *   - ESR_EC_IMPDEF (HACR_EL2[56]): MRS Xt, PMCCNTR_EL0 -> SYS_IMP_APL_PMC0
+     *     (M1-M3 unlocked non-NV2, gated by HV_FASTPATH_APPLE_PMC0_BIT).
+     *   - ESR_EC_MSR (op0=3, DIR=1):
+     *     * CNTPCT_EL0 (M5 bare-metal & NV2 L1/allowed-L2, gated per-CPU by
+     *       hv_cntpct_fastpath_cpu[tpidr_el2]): direct CNTPCT_EL0 or T8142
+     *       scaled 24 MHz alias + timer_windows_offset.
+     *     * ID_AA64{PFR0,DFR0,MMFR0}_EL1 (M1-M6 non-NV2, ARCH_IDREGS).
+     *     * PMCCNTR_EL0 -> get_ticks() (M4-M6 locked non-NV2, SW_PMCCNTR).
+     *     * CNTVCT_EL0 -> get_ticks() - CNTVOFF_EL2 (M1-M6 non-NV2, CNTVCT).
+     *     * CNTP_{TVAL,CVAL}_EL0 -> CNTP_{TVAL,CVAL}_EL02 (M1/M5/M6 non-NV2).
      * Completes in registers without spilling x4-x30, DSB+ISB, hv_get_context,
-     * or hv_update_fiq. Falls back to the slow path whenever hv_rendezvous_pending
-     * is non-zero so cross-CPU rendezvous never waits.
+     * or hv_update_fiq. Any write, CNTP_CTL_EL0 (timer_held), or non-zero
+     * hv_rendezvous_pending falls through cleanly to the full C handler.
      */
 1:  bic x0, x0, #0x02000000         // ignore ESR.IL (bit 25)
     eor x1, x0, #0xfc000000         // ESR_EC_IMPDEF (0x3f << 26)
@@ -168,23 +177,148 @@ _v_hv_sync:
     bic x1, x0, #0x3e0              // mask Rt [9:5]
     eor x1, x1, #0x60000000         // ESR_EC_MSR (0x18 << 26)
     eor x1, x1, #0x00300000         // op0 = 3
-    cmp x1, #0x000f                 // op1=0, op2=0, CRn=0, CRm=7, DIR=1 (ID_AA64MMFR0_EL1)
+    tst x1, #0xfff00000             // EC == 0x18 && op0 == 3?
     b.ne 9f
-    adrp x1, hv_pmccntr_fastpath_enabled
-    ldr x1, [x1, :lo12:hv_pmccntr_fastpath_enabled]
-    cbz x1, 9f
-    adrp x1, hv_rendezvous_pending
-    ldr x1, [x1, :lo12:hv_rendezvous_pending]
-    cbnz x1, 9f
+    tbz x1, #0, 9f                  // DIR == 1 (MRS read only)
     stp x2, x3, [sp, #-16]!
-    ubfx x0, x0, #5, #5             // Rt = (ESR >> 5) & 0x1f
+    adrp x2, hv_rendezvous_pending
+    ldr x2, [x2, :lo12:hv_rendezvous_pending]
+    cbnz x2, 8f
+
+    /* Hot path 1: MRS Xt, CNTPCT_EL0 (op2=1, op1=3, CRn=14, CRm=0, DIR=1 -> 0x2f801) */
+    movz x2, #0xf801
+    movk x2, #0x2, lsl #16
+    cmp x1, x2
+    b.eq .Lfast_cntpct
+
+    /* Hot path 2: TID3 Group-3 ID registers (op2=0, op1=0, CRn=0, CRm=4/5/7, DIR=1) */
+    tst x1, #0xffff0
+    b.ne .Lfast_check_timer_pmu
+    adrp x2, hv_sysreg_fastpath_flags
+    ldr x2, [x2, :lo12:hv_sysreg_fastpath_flags]
+    tbz x2, #HV_FASTPATH_ARCH_IDREGS_BIT, 8f
+    cmp x1, #0x0009                 // ID_AA64PFR0_EL1 (CRm=4)
+    b.eq .Lfast_id_pfr0
+    cmp x1, #0x000b                 // ID_AA64DFR0_EL1 (CRm=5)
+    b.eq .Lfast_id_dfr0
+    cmp x1, #0x000f                 // ID_AA64MMFR0_EL1 (CRm=7)
+    b.ne 8f
     mrs x1, id_aa64mmfr0_el1
+    b .Lfast_sr_extract_rt
+
+.Lfast_id_pfr0:
+    mrs x1, id_aa64pfr0_el1
+    orr x1, x1, #(1 << 24)          // advertise GICv3 sysreg interface
+    b .Lfast_sr_extract_rt
+
+.Lfast_id_dfr0:
+    mrs x1, id_aa64dfr0_el1
+    bic x1, x1, #0xf00              // clear PMUVer [11:8]
+    b .Lfast_sr_extract_rt
+
+.Lfast_cntpct:
+    mrs x2, tpidr_el2
+    cmp x2, #MAX_CPUS
+    b.hs 8f
+    adrp x3, hv_cntpct_fastpath_cpu
+    add x3, x3, :lo12:hv_cntpct_fastpath_cpu
+    ldrb w2, [x3, x2]
+    cbz w2, 8f
+    cmp w2, #HV_CNTPCT_FASTPATH_ALIAS
+    b.eq .Lfast_ticks_alias
+    mrs x1, cntpct_el0
+    b .Lfast_sr_extract_rt
+
+.Lfast_check_timer_pmu:
+    adrp x3, hv_sysreg_fastpath_flags
+    ldr x3, [x3, :lo12:hv_sysreg_fastpath_flags]
+
+    /* MRS Xt, PMCCNTR_EL0 (op2=0, op1=3, CRn=9, CRm=13, DIR=1 -> 0x0e41b) */
+    movz x2, #0xe41b
+    cmp x1, x2
+    b.ne .Lfast_check_cntvct
+    tbz x3, #HV_FASTPATH_SW_PMCCNTR_BIT, 8f
+    tbnz x3, #HV_FASTPATH_TICKS_ALIAS_BIT, .Lfast_ticks_alias
+    mrs x1, cntpct_el0
+    b .Lfast_sr_extract_rt
+
+.Lfast_check_cntvct:
+    /* MRS Xt, CNTVCT_EL0 (op2=2, op1=3, CRn=14, CRm=0, DIR=1 -> 0x4f801) */
+    movz x2, #0xf801
+    movk x2, #0x4, lsl #16
+    cmp x1, x2
+    b.ne .Lfast_check_cntp_ro
+    tbz x3, #HV_FASTPATH_CNTVCT_BIT, 8f
+    tbnz x3, #HV_FASTPATH_TICKS_ALIAS_BIT, .Lfast_ticks_alias
+    mrs x1, cntpct_el0
+    mrs x2, cntvoff_el2
+    sub x1, x1, x2
+    b .Lfast_sr_extract_rt
+
+.Lfast_check_cntp_ro:
+    tbz x3, #HV_FASTPATH_CNTP_RO_BIT, 8f
+    /* MRS Xt, CNTP_TVAL_EL0 (0x0f805) / CNTP_CVAL_EL0 (0x4f805) */
+    movz x2, #0xf805
+    cmp x1, x2
+    b.eq .Lfast_cntp_tval
+    movk x2, #0x4, lsl #16
+    cmp x1, x2
+    b.eq .Lfast_cntp_cval
+    /* MRS Xt, CNTV_TVAL_EL0 (0x0f807) / CNTV_CVAL_EL0 (0x4f807) */
+    movz x2, #0xf807
+    cmp x1, x2
+    b.eq .Lfast_cntv_tval
+    movk x2, #0x4, lsl #16
+    cmp x1, x2
+    b.ne 8f
+    mrs x1, S3_5_C14_C3_2           // SYS_CNTV_CVAL_EL02
+    b .Lfast_sr_extract_rt
+
+.Lfast_cntp_cval:
+    mrs x1, S3_5_C14_C2_2           // SYS_CNTP_CVAL_EL02
+    b .Lfast_sr_extract_rt
+
+.Lfast_cntp_tval:
+    mrs x1, S3_5_C14_C2_0           // SYS_CNTP_TVAL_EL02
+    b .Lfast_sr_extract_rt
+
+.Lfast_cntv_tval:
+    mrs x1, S3_5_C14_C3_0           // SYS_CNTV_TVAL_EL02
+    b .Lfast_sr_extract_rt
+
+    /*
+     * T8142 scaled 24 MHz alias -> 1 GHz domain:
+     *   (t / 3) * 125 + ((t % 3) * 125) / 3 + timer_windows_offset
+     * Bit 18 of ESR (op2[1]) is 1 for CNTVCT_EL0 (op2=2) and 0 for both
+     * CNTPCT_EL0 (op2=1) and PMCCNTR_EL0 (op2=0), so CNTVCT_EL0 subtracts
+     * CNTVOFF_EL2 on exit.
+     */
+.Lfast_ticks_alias:
+    mrs x1, S3_4_C15_C10_6          // SYS_IMP_APL_CNTVCT_ALIAS_EL0
+    mov x2, #3
+    udiv x3, x1, x2                 // q = ticks / 3
+    msub x1, x3, x2, x1             // r = ticks % 3 (0, 1, or 2)
+    mov x2, #125
+    mul x3, x3, x2                  // q * 125
+    mul x1, x1, x2                  // r * 125
+    mov x2, #3
+    udiv x1, x1, x2                 // (r * 125) / 3
+    add x1, x3, x1
+    adrp x2, timer_windows_offset
+    ldr x2, [x2, :lo12:timer_windows_offset]
+    add x1, x1, x2
+    tbz x0, #18, .Lfast_sr_extract_rt
+    mrs x2, cntvoff_el2
+    sub x1, x1, x2
+
+.Lfast_sr_extract_rt:
+    ubfx x0, x0, #5, #5             // Rt = (ESR >> 5) & 0x1f
     b .Lfast_sr_write_rt_go
 
 .Lfast_impdef_msr:
-    adrp x1, hv_pmccntr_fastpath_enabled
-    ldr x1, [x1, :lo12:hv_pmccntr_fastpath_enabled]
-    cbz x1, 9f
+    adrp x1, hv_sysreg_fastpath_flags
+    ldr x1, [x1, :lo12:hv_sysreg_fastpath_flags]
+    tbz x1, #HV_FASTPATH_APPLE_PMC0_BIT, 9f
     adrp x1, hv_rendezvous_pending
     ldr x1, [x1, :lo12:hv_rendezvous_pending]
     cbnz x1, 9f
@@ -278,6 +412,7 @@ _v_hv_sync:
     ldp x0, x1, [sp], #16
     eret
 
+8:  ldp x2, x3, [sp], #16
 9:  ldp x0, x1, [sp], #16
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!

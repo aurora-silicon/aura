@@ -10,6 +10,7 @@
 #define FIELD_PREP(mask, v)  ((((u64)(v)) << __builtin_ctzll(mask)) & (mask))
 #define FIELD_GET(mask, v)   ((((u64)(v)) & (mask)) >> __builtin_ctzll(mask))
 #define ARRAY_SIZE(a)        (sizeof(a) / sizeof((a)[0]))
+#define ALIGN_UP(x, a)       (((x) + ((a) - 1)) & ~((a) - 1))
 extern u64 mock_VTTBR_EL2, mock_ID_AA64MMFR0_EL1, mock_cnt;
 #define mock_CNTPCT_EL0 (++mock_cnt)
 #define mrs(reg)        (mock_##reg)
