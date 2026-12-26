@@ -119,7 +119,7 @@ def bridge_perst_pin(adt, apcie_path, port):
 def prepare_j516c_pcie_power(hv):
     """Power on T6031/T6034/T6030/M4 Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
     pcie_profile = getattr(hv, "windows_pcie", "disabled")
-    if pcie_profile == "disabled" or pcie_profile in _T6000_PCIE_PROFILES:
+    if pcie_profile in ("disabled", "passthrough-handoff") or pcie_profile in _T6000_PCIE_PROFILES:
         return None
     require(pcie_profile in _PCIE_PROFILES,
             f"unsupported PCIe handoff profile: {pcie_profile!r}")
@@ -149,7 +149,7 @@ def prepare_j516c_pcie_handoff(hv):
     SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
     """
     pcie_profile = getattr(hv, "windows_pcie", "disabled")
-    if pcie_profile == "disabled" or pcie_profile in _T6000_PCIE_PROFILES:
+    if pcie_profile in ("disabled", "passthrough-handoff") or pcie_profile in _T6000_PCIE_PROFILES:
         return None
     require(pcie_profile in _PCIE_PROFILES,
             f"unsupported PCIe handoff profile: {pcie_profile!r}")

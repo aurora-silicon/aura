@@ -8,11 +8,11 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = """disabled success chip board model sid mapper compatible data-reg
-segment-size segment-overflow segment-alias gates-size ram-outside heap-overlap
-adt-overlap firmware-overlap power-fail power-inactive asc-allocation running locked
-active-root active-stream bypass tlbi-busy mmio-fault dapf dart-allocation
-iova-allocation dart-map translation rtkit-allocation sram-window pool-map
+CASES = """disabled success t8112-ascwrap-v4 m2-ascwrap-v4 t6051-ascwrap-v6 desktop-no-mtp chip board model sid mapper
+compatible dock-compatible data-reg segment-size segment-overflow segment-alias sram-in-dram
+gates-size ram-outside heap-overlap adt-overlap firmware-overlap power-fail power-inactive
+asc-allocation running locked active-root active-stream bypass tlbi-busy mmio-fault dapf
+dart-allocation iova-allocation dart-map translation rtkit-allocation sram-window pool-map
 boot-timeout no-init service-fail service-mmio readiness-mmio stage2-map final-map
 runtime-fail stop-fail""".split()
 
@@ -55,7 +55,7 @@ def main():
             if expected:
                 assert expected in result.stdout, (case, result.stdout)
                 assert "failed; allocations retained" in result.stdout
-            if case in {"success", "runtime-fail", "stop-fail", "final-map"}:
+            if case in {"success", "t8112-ascwrap-v4", "m2-ascwrap-v4", "t6051-ascwrap-v6", "runtime-fail", "stop-fail", "final-map"}:
                 assert "phase7 notifications app=2 debug=1 oslog=3" in result.stdout
             report["cases"].append(case)
         report["result"] = "passed"

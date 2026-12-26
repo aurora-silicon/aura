@@ -1371,9 +1371,10 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
         udelay(10);
 
         /* Park PIPEHANDLER on DUMMY:
-         * - T8142/T6050: CLK[6:4]=4, DATA[1:0]=2 -> 0x42, clear BOOT_HOLD, set DUMMY_PHY_EN
+         * - T8142/T6050/T6051/T8152: CLK[6:4]=4, DATA[1:0]=2 -> 0x42, clear BOOT_HOLD, set
+         * DUMMY_PHY_EN
          * - T603x/T8122/T8132/T604x: CLK[5:3]=4, DATA[2:0]=2 -> 0x22, set DUMMY_PHY_EN */
-        if (chip_id == T8142 || chip_id == T6050) {
+        if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051 || chip_id == T8152) {
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x70, 0);
             udelay(10);
             mask32(pipe + PIPEHANDLER_MUX_CTRL, 0x3, 2);

@@ -365,11 +365,6 @@ static void hv_pt_map_l4(u64 from, u64 to, u64 size, u64 incr)
 int hv_map(u64 from, u64 to, u64 size, u64 incr)
 {
     u64 chunk;
-#ifdef AURA_WINDOWS
-    /* T8152: stage-2 allowlist and denylist, Device-nGnRnE for MMIO (hv_t8152.c). */
-    if (!hv_t8152_map_filter(from, &to, size))
-        return -1;
-#endif
     bool hw = IS_HW(to);
 
     if (from & MASK(VADDR_L4_OFFSET_BITS) || size & MASK(VADDR_L4_OFFSET_BITS))
@@ -997,17 +992,6 @@ u64 hv_translate_el(u64 addr, bool s1, bool w, u64 el, u64 *par_out)
 
     u64 save = mrs(PAR_EL1);
 
-#ifdef AURA_WINDOWS
-    /*
-     * T8152 SError fence (D3 run 1): an SError already pending from earlier EL2 work is taken
-     * here, before the walk, so one taken right after the AT below belongs to the walk.
-     */
-    if (chip_id == T8152) {
-        sysop("dsb sy");
-        sysop("isb");
-    }
-#endif
-
     if (w) {
         if (s1) {
             if (el == 0)
@@ -1034,10 +1018,7 @@ u64 hv_translate_el(u64 addr, bool s1, bool w, u64 el, u64 *par_out)
         }
     }
 
-#ifdef AURA_WINDOWS
-    if (chip_id == T8152 || chip_id == T8142)
-        sysop("isb");
-#endif
+    sysop("isb");
     u64 par = mrs(PAR_EL1);
     if (par_out)
         *par_out = par;

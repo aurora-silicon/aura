@@ -51,32 +51,6 @@ static bool gic_cpuif_eoi_logged[MAX_CPUS];
 static bool gic_cpuif_brought_up[MAX_CPUS];
 static bool gic_cpuif_vi_logged[MAX_CPUS];
 bool gic_cpuif_aic_logged[MAX_CPUS];
-
-/*
- * T8152: hardware lines that reached EL2 without an owned alias (hv_exc_irq).  Each is masked;
- * the first occurrence of each line is logged, and the total is in the USB report.
- */
-#define T8152_UNOWNED_LINES 4096
-static u32 t8152_unowned_seen[T8152_UNOWNED_LINES / 32];
-static u64 t8152_unowned_count;
-
-void t8152_unowned_irq(u32 irq)
-{
-    __atomic_fetch_add(&t8152_unowned_count, 1, __ATOMIC_RELAXED);
-    if (irq >= T8152_UNOWNED_LINES)
-        return;
-    u32 bit = BIT(irq % 32);
-    if (__atomic_fetch_or(&t8152_unowned_seen[irq / 32], bit, __ATOMIC_RELAXED) & bit)
-        return;
-    printf("HV: T8152: AIC line %u reached EL2 on CPU %d with no owned alias; masked, not "
-           "delivered\n",
-           irq, (int)smp_id());
-}
-
-u64 hv_t8152_unowned_irqs(void)
-{
-    return __atomic_load_n(&t8152_unowned_count, __ATOMIC_RELAXED);
-}
 u32 gic_cpuif_ack_count[MAX_CPUS];
 u32 gic_cpuif_eoi_count[MAX_CPUS];
 
@@ -153,8 +127,8 @@ static bool t8152_mu_icc_logged[MAX_CPUS];
 
 bool hv_t8152_gic(void)
 {
-    return (chip_id == T8152 && hv_soft_gic_cpuif()) ||
-           (hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled());
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    return caps->soft_gic_trapall || (caps->supports_nv2 && hv_windows_soft_gic_trapall_enabled());
 }
 
 /*
@@ -237,8 +211,6 @@ void hv_t8152_gic_reset_for_el1(void)
     }
 }
 
-static void hv_t8152_vspi_reapply(u32 intid);
-
 /*
  * ARM GICv3 (IHI 0069): SPI active state lives in the shared distributor, so
  * any PE writing ICC_DIR_EL1, ICC_EOIR1_EL1 (EOImode=0), or deactivating a
@@ -262,8 +234,6 @@ static bool hv_t8152_gic_deactivate_spi_global(u32 intid)
     if (was_active) {
         if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
             aic_set_mask(hv_aic_alias_to_physical(intid), false);
-        if (vdev_spi_is_virtual(intid))
-            hv_t8152_vspi_reapply(intid);
     }
     return was_active;
 }
@@ -354,8 +324,6 @@ void hv_t8152_gic_claim(const char *why)
     printf("HV: T8152: guest OS owns the emulated GICv3 (%s) on CPU %d; ICC_* trapped "
            "(ICH_HCR_EL2 0x%x), delivery by HCR_EL2.VI\n",
            why, (int)smp_id(), HV_T8152_ICH_HCR_TRAPALL);
-    /* D1: a carrier-emulated SPI asserted during the Mu phase is delivered now if enabled. */
-    hv_t8152_vspi_refresh();
 }
 
 bool hv_t8152_gic_enter_cpu(bool os_phase)
@@ -422,14 +390,40 @@ void hv_t8152_gic_raise(u64 cpu, u32 intid)
     gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
 }
 
+#define HV_GIC_IROUTER_IRM      BIT(31)
+#define HV_GIC_IROUTER_AFF_MASK 0x000000ff00ffffffULL
+
+/*
+ * The CPU of `candidates` (bit i: CPU i, whose MPIDR is mpidr[i]) that a GICD_IROUTER<n> value
+ * names: IRM=1 prefers `self`, an affinity match selects the matching PE, and an unmatched route
+ * falls back to the boot CPU (if a candidate) or `self`.
+ */
+static int hv_gic_spi_route_match(u64 route, u64 self, const u64 *mpidr, u64 candidates)
+{
+    int fallback = (boot_cpu_idx >= 0 && boot_cpu_idx < MAX_CPUS &&
+                    (candidates & BIT(boot_cpu_idx)))
+                       ? boot_cpu_idx
+                       : (int)self;
+    if (route & HV_GIC_IROUTER_IRM) {
+        if (self < MAX_CPUS && (candidates & BIT(self)))
+            return (int)self;
+        return fallback;
+    }
+    u64 want = route & HV_GIC_IROUTER_AFF_MASK;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if ((candidates & BIT(cpu)) && (mpidr[cpu] & HV_GIC_IROUTER_AFF_MASK) == want)
+            return cpu;
+    }
+    return fallback;
+}
+
 /*
  * Choose the target CPU for an SPI given a snapshot of GICD_IROUTER<n>.
  * AIC2/3 have no per-line CPU affinity register (aic_set_affinity() is AIC1
- * only), so a hardware SPI can reach EL2 on any core.  Only online CPUs with
- * a usable CPU interface are candidates; an unmatched route falls back to the
- * boot CPU (if a candidate) or `self`, matching vdev_spi_route().
+ * only), so a hardware SPI can reach EL2 on any core.  Only online CPUs are
+ * candidates.
  */
-static int hv_gic_spi_target_for_route(u64 route, u64 self, bool require_valid_carrier)
+static int hv_gic_spi_target_for_route(u64 route, u64 self)
 {
     u64 mpidr[MAX_CPUS] = {0};
     u64 candidates = 0;
@@ -440,17 +434,10 @@ static int hv_gic_spi_target_for_route(u64 route, u64 self, bool require_valid_c
             continue;
         if ((u64)cpu != self && cpu != boot_cpu_idx && !smp_is_alive(cpu))
             continue;
-        if (require_valid_carrier && !gic_cpuif[cpu].valid)
-            continue;
         mpidr[cpu] = smp_get_mpidr(cpu);
         candidates |= BIT(cpu);
     }
-    int fallback = (boot_cpu_idx >= 0 && boot_cpu_idx < MAX_CPUS &&
-                    (candidates & BIT(boot_cpu_idx)))
-                       ? boot_cpu_idx
-                       : (int)self;
-    int target = vdev_spi_route(route, (int)self, fallback, mpidr, candidates, MAX_CPUS);
-    return (target >= 0 && target < MAX_CPUS) ? target : (int)self;
+    return hv_gic_spi_route_match(route, self, mpidr, candidates);
 }
 
 static void hv_t8152_gic_set_pending(u32 intid)
@@ -461,7 +448,7 @@ static void hv_t8152_gic_set_pending(u32 intid)
         return;
     if (intid >= 32) {
         u64 route = hv_vgic3_spi_route(intid);
-        int target = hv_gic_spi_target_for_route(route, self, false);
+        int target = hv_gic_spi_target_for_route(route, self);
         for (int tries = 0; tries < 2; tries++) {
             hv_t8152_gic_raise((u64)target, intid);
             /* Dekker pair with GICD_ICENABLER / GICD_IROUTER SEQ_CST updates. */
@@ -479,7 +466,7 @@ static void hv_t8152_gic_set_pending(u32 intid)
             u64 route2 = hv_vgic3_spi_route(intid);
             if (route2 == route)
                 break;
-            int next = hv_gic_spi_target_for_route(route2, self, false);
+            int next = hv_gic_spi_target_for_route(route2, self);
             route = route2;
             if (next == target)
                 break;
@@ -703,117 +690,7 @@ static void hv_t8152_gic_send_sgi(u64 val)
 }
 
 /*
- * D1: shared peripheral interrupts of devices the carrier emulates (hv_vdev_spi.h; the AHCI
- * disk's 990 and, I0, the input device's 991).  No AIC line is behind them: the device model
- * reports its line level and the interrupt is pending on exactly one CPU interface while that
- * level is high and the guest has enabled it at the distributor (Arm IHI 0069,
- * level-sensitive interrupts).
- *  - routing: GICD_IROUTER<n> (vdev_spi_route: IRM 1 = the CPU whose access changed the
- *    level, else the CPU with that affinity, else the boot CPU);
- *  - one state machine (vdev_spi_plan): raising it on the routing target clears any pending
- *    copy on the other interfaces, and while it is active on one CPU it is pending nowhere
- *    else, so an IRM = 1 re-apply from another CPU cannot run the ISR twice;
- *  - level low: the pending state is cleared on every CPU interface (active state stays);
- *  - deactivation (the EOI path below) clears the pending bit as for every SPI and then
- *    re-applies the level, so a line still high is delivered again;
- *  - before the guest OS owns the GIC (Mu phase) the level is only remembered: Mu's AHCI
- *    driver polls.  hv_t8152_gic_claim() and every distributor write re-apply it.
- * The model's MMIO hook runs under bhl, the EOI path does not: t8152_vspi_lock orders
- * both.  It is a leaf lock (nothing here takes another).
- * Every entry point returns at once unless the INTID's own device is configured
- * (hv_t8152_vspi_live: 990 needs the AHCI flag, 991 the input flag), so a T8152 launch
- * without either runs exactly the pre-D1 GIC code, and an AHCI-only launch runs exactly the
- * D1 code (991 never becomes live).
- */
-static DECLARE_SPINLOCK(t8152_vspi_lock);
-static u32 t8152_vspi_level[GICV3_CPUIF_WORDS];
-
-static bool hv_t8152_vspi_live(u32 intid)
-{
-    u32 devices = (hv_ahci_enabled() ? VDEV_SPI_DEV_AHCI : 0) |
-                  (hv_input_enabled() ? VDEV_SPI_DEV_INPUT : 0) |
-                  (hv_scanout_enabled() ? VDEV_SPI_DEV_SCANOUT : 0);
-    return vdev_spi_live(intid, devices);
-}
-
-static void hv_t8152_vspi_apply(u32 intid)
-{
-    u64 self = smp_id();
-    bool level = t8152_vspi_level[intid / 32] & BIT(intid % 32);
-    bool pend = vdev_spi_should_pend(level, hv_vgic3_spi_enabled(intid));
-    u64 pending = 0, active = 0;
-    int target = -1;
-
-    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        if (gicv3_cpuif_is_pending(&t8152_cpuif[cpu], intid))
-            pending |= BIT(cpu);
-        if (gicv3_cpuif_is_active(&t8152_cpuif[cpu], intid))
-            active |= BIT(cpu);
-    }
-    if (pend && !active) {
-        u64 mpidr[MAX_CPUS] = {0};
-        u64 candidates = 0;
-        for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
-            int cpu = hv_vgic3_cpu_for_frame(frame);
-            if (cpu < 0 || cpu >= MAX_CPUS)
-                continue;
-            mpidr[cpu] = smp_get_mpidr(cpu);
-            candidates |= BIT(cpu);
-        }
-        target = vdev_spi_route(hv_vgic3_spi_route(intid), (int)self, boot_cpu_idx, mpidr,
-                                candidates, MAX_CPUS);
-    }
-
-    /* One pending copy at most, none while active anywhere (hv_vdev_spi.h). */
-    struct vdev_spi_plan plan = vdev_spi_plan(pend, target, pending, active);
-    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        if (!(plan.clear & BIT(cpu)))
-            continue;
-        gicv3_cpuif_clear_pending(&t8152_cpuif[cpu], intid);
-        if ((u64)cpu != self)
-            hv_kick_cpu(cpu);
-    }
-    if (plan.raise >= 0) {
-        hv_t8152_gic_raise((u64)plan.raise, intid);
-        if ((u64)plan.raise != self)
-            hv_kick_cpu(plan.raise);
-    }
-    hv_t8152_gic_sync_vi();
-}
-
-void hv_t8152_gic_spi_level(u32 intid, bool level)
-{
-    if (!hv_t8152_vspi_live(intid) || !hv_t8152_gic() || intid >= GICV3_CPUIF_NR_INTID)
-        return;
-    spin_lock(&t8152_vspi_lock);
-    if (level)
-        t8152_vspi_level[intid / 32] |= BIT(intid % 32);
-    else
-        t8152_vspi_level[intid / 32] &= ~(u32)BIT(intid % 32);
-    if (hv_t8152_gic_owned() && smp_id() < MAX_CPUS)
-        hv_t8152_vspi_apply(intid);
-    spin_unlock(&t8152_vspi_lock);
-}
-
-/* Re-apply every carrier-emulated SPI's level: a GICD write, the claim, or its deactivation. */
-static void hv_t8152_vspi_reapply(u32 intid)
-{
-    /* Without its device's configure flag the SPI does not exist: the pre-D1 path, untouched. */
-    if (!hv_t8152_vspi_live(intid) || !hv_t8152_gic_owned() || smp_id() >= MAX_CPUS)
-        return;
-    spin_lock(&t8152_vspi_lock);
-    hv_t8152_vspi_apply(intid);
-    spin_unlock(&t8152_vspi_lock);
-}
-
-void hv_t8152_vspi_refresh(void)
-{
-    for (int i = 0; i < VDEV_SPI_COUNT; i++)
-        hv_t8152_vspi_reapply(vdev_spi_intids[i]);
-}
-
-/*
- * One trapped ICC_* access on T8152.  Every ICC_* encoding (op0 3, op1 0, CRn
+ * One trapped ICC_* access on T8152 / trap-all GICv3.  Every ICC_* encoding (op0 3, op1 0, CRn
  * 12, CRm 8-12, and ICC_PMR_EL1; Arm DDI 0487 system-register encodings) is
  * answered here and never reaches the proxy.  Other CRn 12 registers (VBAR_EL1,
  * RVBAR/RMR_EL1, ISR_EL1, DISR_EL1) are not GIC registers and are left to the
@@ -916,9 +793,6 @@ bool hv_handle_t8152_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32])
             }
             if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
                 aic_set_mask(hv_aic_alias_to_physical(intid), false);
-            /* D1: a carrier-emulated SPI still asserted is pending again (level-sensitive). */
-            if (vdev_spi_is_virtual(intid))
-                hv_t8152_vspi_reapply(intid);
         }
     } else if (!is_read && (key == GICV3_ICC_DIR || (key == GICV3_ICC_EOIR1 && !c->eoimode))) {
         /* Cross-PE SPI deactivation (acknowledged on another PE). */
@@ -1062,16 +936,18 @@ static inline void hv_gic_pending_set(struct hv_gic_cpuif *s, u32 intid)
     __atomic_fetch_or(&s->pending_words, (u32)BIT(w), __ATOMIC_SEQ_CST);
 }
 
-static inline void hv_gic_pending_clear(struct hv_gic_cpuif *s, u32 intid)
+/* False if it was not pending any more: that CPU acknowledged it, or somebody withdrew it. */
+static inline bool hv_gic_pending_clear(struct hv_gic_cpuif *s, u32 intid)
 {
-    u32 w = intid / 32;
-    u32 after = __atomic_and_fetch(&s->pending[w], ~(u32)BIT(intid % 32), __ATOMIC_SEQ_CST);
-    if (after == 0) {
+    u32 w = intid / 32, bit = (u32)BIT(intid % 32);
+    u32 before = __atomic_fetch_and(&s->pending[w], ~bit, __ATOMIC_SEQ_CST);
+    if ((before & ~bit) == 0) {
         __atomic_fetch_and(&s->pending_words, ~(u32)BIT(w), __ATOMIC_SEQ_CST);
         /* Dekker re-check against concurrent remote SGI pending_set on word w. */
         if (__atomic_load_n(&s->pending[w], __ATOMIC_SEQ_CST) != 0)
             __atomic_fetch_or(&s->pending_words, (u32)BIT(w), __ATOMIC_RELEASE);
     }
+    return before & bit;
 }
 
 static inline void hv_gic_active_set(struct hv_gic_cpuif *s, u32 intid)
@@ -1203,6 +1079,106 @@ void hv_gic_cpuif_sync_vi(void)
     hv_write_hcr(want);
 }
 
+/*
+ * SPIs whose GICD_IROUTER<n> names a CPU that has not enabled its interface yet.  A GIC keeps
+ * such an interrupt pending in the distributor until that CPU is there (Arm IHI 0069).  Giving it
+ * to a running CPU instead hands Windows a vector it connected on another processor, bug check
+ * 0x12.  That is every resume from hibernation: the image's distributor state is back, routes
+ * included, while the boot CPU still runs alone.  AIC EVENT has masked the line, so it stays
+ * quiet meanwhile.
+ */
+static u32 gic_spi_held[HV_GIC_INTID_WORDS];
+
+static bool hv_gic_spi_unhold(u32 intid)
+{
+    u32 bit = (u32)BIT(intid % 32);
+
+    return __atomic_fetch_and(&gic_spi_held[intid / 32], ~bit, __ATOMIC_SEQ_CST) & bit;
+}
+
+/* The CPU to pend an SPI on under this route, or -1 while the one it names is not up. */
+static int hv_gic_spi_target(u64 route, int self)
+{
+    u64 mpidr[MAX_CPUS] = {0};
+    u64 present = 0;
+
+    for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
+        int cpu = hv_vgic3_cpu_for_frame(frame);
+        if (cpu < 0 || cpu >= MAX_CPUS)
+            continue;
+        mpidr[cpu] = smp_get_mpidr(cpu);
+        present |= BIT(cpu);
+    }
+
+    /* A route that names no CPU of this machine keeps going to the boot CPU. */
+    int cpu = hv_gic_spi_route_match(route, self, mpidr, present);
+    if (!__atomic_load_n(&gic_cpuif_brought_up[cpu], __ATOMIC_SEQ_CST))
+        return -1;
+    /* The boot CPU never sets the spin-table alive flag (see hv_gic_cpuif_send_sgi). */
+    return cpu == self || cpu == boot_cpu_idx || smp_is_alive(cpu) ? cpu : -1;
+}
+
+static void hv_gic_spi_notify(int cpu, int self)
+{
+    if (cpu == self)
+        hv_gic_cpuif_sync_vi();
+    else if (cpu >= 0)
+        hv_kick_cpu(cpu);
+}
+
+/*
+ * Pend a hardware SPI on the CPU its route names, or hold it for that CPU.  The re-check pairs
+ * with the SEQ_CST updates of GICD_ICENABLER, GICD_IROUTER and gic_cpuif_brought_up: whoever
+ * comes second sees the other and moves or withdraws the interrupt.
+ */
+static void hv_gic_spi_pend(u32 intid)
+{
+    int self = smp_id();
+
+    while (true) {
+        int target = hv_gic_spi_target(hv_vgic3_spi_route(intid), self);
+
+        if (target >= 0)
+            hv_gic_pending_set(&gic_cpuif[target], intid);
+        else
+            __atomic_fetch_or(&gic_spi_held[intid / 32], (u32)BIT(intid % 32), __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+        bool enabled = hv_vgic3_spi_enabled(intid);
+        if (enabled && hv_gic_spi_target(hv_vgic3_spi_route(intid), self) == target) {
+            hv_gic_spi_notify(target, self);
+            return;
+        }
+
+        bool taken = target >= 0 ? hv_gic_pending_clear(&gic_cpuif[target], intid)
+                                 : hv_gic_spi_unhold(intid);
+        hv_gic_spi_notify(target, self);
+        if (!enabled && hv_aic_alias_is_owned(intid))
+            aic_set_mask(hv_aic_alias_to_physical(intid), true);
+        if (!enabled || !taken)
+            return;
+    }
+}
+
+/* This CPU has just enabled its interface: deliver what waited for it. */
+static void hv_gic_spi_release_held(void)
+{
+    int self = smp_id();
+
+    for (u32 word = 0; word < HV_GIC_INTID_WORDS; word++) {
+        u32 bits = __atomic_load_n(&gic_spi_held[word], __ATOMIC_SEQ_CST);
+        while (bits) {
+            u32 intid = word * 32 + (u32)__builtin_ctz(bits);
+            bits &= bits - 1;
+            int target = hv_gic_spi_target(hv_vgic3_spi_route(intid), self);
+            if (target < 0 || !hv_gic_spi_unhold(intid))
+                continue;
+            printf("HV: soft GIC cpuif: SPI %u waited for CPU %d\n", intid, target);
+            hv_gic_spi_pend(intid);
+        }
+    }
+}
+
 void hv_gic_cpuif_set_pending(u32 intid)
 {
     if (hv_t8152_gic()) {
@@ -1216,39 +1192,7 @@ void hv_gic_cpuif_set_pending(u32 intid)
         return;
 
     if (intid >= 32) {
-        u64 route = hv_vgic3_spi_route(intid);
-        int target = hv_gic_spi_target_for_route(route, self, true);
-        if (!gic_cpuif[target].valid)
-            return;
-        for (int tries = 0; tries < 2; tries++) {
-            hv_gic_pending_set(&gic_cpuif[target], intid);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            if (!hv_vgic3_spi_enabled(intid)) {
-                hv_gic_pending_clear(&gic_cpuif[target], intid);
-                if (hv_aic_alias_is_owned(intid))
-                    aic_set_mask(hv_aic_alias_to_physical(intid), true);
-                if ((u64)target == self)
-                    hv_gic_cpuif_sync_vi();
-                else
-                    hv_kick_cpu(target);
-                return;
-            }
-            u64 route2 = hv_vgic3_spi_route(intid);
-            if (route2 == route)
-                break;
-            int next = hv_gic_spi_target_for_route(route2, self, true);
-            route = route2;
-            if (next == target || !gic_cpuif[next].valid)
-                break;
-            hv_gic_pending_clear(&gic_cpuif[target], intid);
-            if ((u64)target != self)
-                hv_kick_cpu(target);
-            target = next;
-        }
-        if ((u64)target != self)
-            hv_kick_cpu(target);
-        else
-            hv_gic_cpuif_sync_vi();
+        hv_gic_spi_pend(intid);
         return;
     }
 
@@ -1284,6 +1228,8 @@ void hv_gic_spi_disable(u32 intid)
 
     if (intid < 32 || self >= MAX_CPUS)
         return;
+    /* The enable bit is clear: look for the pending copy only after that (Dekker). */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
     if (hv_t8152_gic_owned()) {
         if (intid >= GICV3_CPUIF_NR_INTID)
@@ -1306,6 +1252,7 @@ void hv_gic_spi_disable(u32 intid)
     if (!hv_soft_gic_cpuif() || intid >= HV_GIC_MAX_INTID)
         return;
 
+    hv_gic_spi_unhold(intid);
     for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
         int cpu = hv_vgic3_cpu_for_frame(frame);
         if (cpu < 0 || cpu >= MAX_CPUS || !gic_cpuif[cpu].valid)
@@ -1322,21 +1269,21 @@ void hv_gic_spi_disable(u32 intid)
 
 /*
  * Migrate an already-pending (and inactive) hardware SPI when GICD_IROUTER<n>
- * moves its affinity to another CPU.  Virtual SPIs are handled by
- * hv_t8152_vspi_refresh().
+ * moves its affinity to another CPU.
  */
 void hv_gic_spi_reroute(u32 intid)
 {
     u64 self = smp_id();
 
-    if (intid < 32 || self >= MAX_CPUS || vdev_spi_is_virtual(intid) ||
-        !hv_vgic3_spi_enabled(intid))
+    if (intid < 32 || self >= MAX_CPUS || !hv_vgic3_spi_enabled(intid))
         return;
+    /* As in hv_gic_spi_disable(), after the route's store. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
     if (hv_t8152_gic_owned()) {
         if (intid >= GICV3_CPUIF_NR_INTID)
             return;
-        int target = hv_gic_spi_target_for_route(hv_vgic3_spi_route(intid), self, false);
+        int target = hv_gic_spi_target_for_route(hv_vgic3_spi_route(intid), self);
         bool active = false;
         bool moved = false;
 
@@ -1368,9 +1315,9 @@ void hv_gic_spi_reroute(u32 intid)
     if (!hv_soft_gic_cpuif() || intid >= HV_GIC_MAX_INTID)
         return;
 
-    int target = hv_gic_spi_target_for_route(hv_vgic3_spi_route(intid), self, true);
+    int target = hv_gic_spi_target(hv_vgic3_spi_route(intid), (int)self);
     bool active = false;
-    bool moved = false;
+    bool moved = hv_gic_spi_unhold(intid);
 
     for (u16 frame = 0; frame < hv_vgic3_num_cpus(); frame++) {
         int cpu = hv_vgic3_cpu_for_frame(frame);
@@ -1385,8 +1332,8 @@ void hv_gic_spi_reroute(u32 intid)
             continue;
         if (!hv_gic_bitmap_test(gic_cpuif[cpu].pending, intid))
             continue;
-        hv_gic_pending_clear(&gic_cpuif[cpu], intid);
-        moved = true;
+        if (hv_gic_pending_clear(&gic_cpuif[cpu], intid))
+            moved = true;
         if ((u64)cpu == self)
             hv_gic_cpuif_sync_vi();
         else if (cpu == boot_cpu_idx || smp_is_alive(cpu))
@@ -1680,7 +1627,6 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
                  * guest had already acknowledged but not yet completed.
                  */
                 if (s->igrpen1 && !was && !gic_cpuif_brought_up[cpu]) {
-                    gic_cpuif_brought_up[cpu] = true;
                     /*
                      * The OS is initializing this CPU interface.  Anything
                      * pending or active here predates it and belongs to
@@ -1725,6 +1671,11 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
                            "timer PPIs %d/%d deliverable (inherited expiry p=%d v=%d)\n",
                            (int)cpu, HV_VGIC_TIMER_P_INTID, HV_VGIC_TIMER_V_INTID, s->stale_p,
                            s->stale_v);
+
+                    /* From here on other CPUs may pend SPIs here; before, the reset lost them. */
+                    __atomic_store_n(&gic_cpuif_brought_up[cpu], true, __ATOMIC_SEQ_CST);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    hv_gic_spi_release_held();
                 }
             }
             break;

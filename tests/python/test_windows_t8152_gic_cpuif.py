@@ -91,14 +91,15 @@ def test_model_is_pure():
 def test_t8152_always_uses_the_software_interface():
     hv_c = source("hv.c")
     body = function_body(hv_c, "bool hv_soft_gic_cpuif(void)")
-    assert "return chip_id == T8142 || chip_id == T8152;" in body
-    configure = function_body(hv_c, "int hv_windows_configure(u64 flags)")
-    assert "chip_id == T8152 && !(flags & HV_WINDOWS_T8152_SOFT_GIC)" in configure
-    # The T8142 model never runs on T8152, and T8152's handler runs before every other one.
+    assert "return hv_soc_caps_get()->soft_gic_cpuif;" in body
     gic = source("hv_exc_gic.c")
+    gic_fn = function_body(gic, "bool hv_t8152_gic(void)")
+    assert "caps->soft_gic_trapall" in gic_fn
+    assert "caps->supports_nv2 && hv_windows_soft_gic_trapall_enabled()" in gic_fn
+    # The T8142 model never runs when trap-all software GIC is active, and trap-all runs first.
     sysreg = source("hv_exc_sysreg.c")
     t8142 = function_body(gic, "bool hv_handle_t8142_gic_cpuif(")
-    assert "chip_id == T8152" in t8142.split("\n")[3]
+    assert "hv_t8152_gic()" in t8142
     unlocked = function_body(sysreg, "bool hv_handle_msr_unlocked(")
     assert unlocked.index("hv_handle_t8152_gic_cpuif(") < unlocked.index(
         "hv_handle_t8142_gic_cpuif(")
@@ -116,16 +117,17 @@ def test_t8152_trap_all_configuration_matches_measurement_f():
     route = function_body(gic, "static void hv_t8152_gic_route_cpu(void)")
     assert "msr(ICH_HCR_EL2, HV_T8152_ICH_HCR_TRAPALL)" in route
     assert "HCR_IMO | HCR_FMO" in route
-    # Delivery is HCR_EL2.VI from the model; the T8152 paths never touch a list register.
+    # Delivery is HCR_EL2.VI from the model; the trap-all software GIC code never touches a list register.
     t8152 = gic[gic.index("struct gicv3_cpuif t8152_cpuif"):
                 gic.index("static struct hv_gic_cpuif *hv_gic_cpuif_this(void)")]
+    t8152_code = re.sub(r"/\*.*?\*/", "", t8152, flags=re.S)
     for forbidden in ("ICH_LR", "hv_vgic3_inject_irq", "hv_vgic3_write_lr", "ICH_MISR", "ICH_EISR"):
-        assert forbidden not in t8152, forbidden
+        assert forbidden not in t8152_code, forbidden
     sync = function_body(gic, "static void hv_t8152_gic_sync_vi(void)")
     assert "gicv3_cpuif_deliverable" in sync and "HCR_VI" in sync
-    # The physical IRQ path on T8152 marks the INTID pending before any ICH_MISR/EISR read.
+    # The physical IRQ path marks the INTID pending before any ICH_MISR/EISR read.
     irq = function_body(exc, "void hv_exc_irq(struct exc_info *ctx)")
-    assert irq.index("chip_id == T8152 && hv_t8152_gic_owned()") < irq.index("mrs(ICH_MISR_EL2)")
+    assert irq.index("if (hv_t8152_gic_owned())") < irq.index("mrs(ICH_MISR_EL2)")
 
 
 def test_mu_phase_unchanged_until_the_os_owns_the_gic():
@@ -169,12 +171,12 @@ def test_capability_bit_15():
     import sys
     sys.path.insert(0, str(REPO / "proxyclient"))
     from aura import windows
-    assert windows.T8152_GIC_TRAPALL == 0x1000 and windows.T8152_RULES & windows.T8152_GIC_TRAPALL
+    assert windows.T8152_GIC_TRAPALL == 0x1000 and windows.CAPS2_T8152_GIC_TRAPALL == 0x1000
 
 
 def test_model_built_into_the_windows_resident():
     makefile = (REPO / "Makefile").read_text()
-    assert re.search(r"hv_t8152\.o hv_gic_cpuif\.o", makefile)
+    assert "hv_gic_cpuif.o" in makefile
 
 
 def test_mu_phase_icc_trap_never_claims_the_gic():

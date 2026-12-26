@@ -4,24 +4,21 @@
 #include "arm_cpu_regs.h"
 #include "cpu_regs.h"
 #include "hv.h"
-#include "hv_ane_j804.h"
-#include "hv_avd_j804.h"
-#include "hv_ave_j804.h"
-#include "hv_borealis_j804.h"
+#include "hv_dart_gen3_tlbi.h"
 #include "hv_gic_cpuif.h"
-#include "hv_isp_j804.h"
 #include "hv_platform.h"
 #include "hv_secboot.h"
 #include "hv_sep_j804.h"
 #include "hv_shadow_s2.h"
 #include "hv_sw_vel2.h"
+#include "hv_undef_trap.h"
 #include "hv_vgic.h"
-#include "windows_n1.h"
 #include "malloc.h"
 #include "memory.h"
 #include "smp.h"
 #include "string.h"
 #include "utils.h"
+#include "windows_n1.h"
 
 /*
  * VNCR / AVNCR page offsets (ARM FEAT_NV2 + Apple T8140/T8142 verified in src/nv2.c).
@@ -461,6 +458,7 @@ void hv_nv2_cpu_arm(void)
     c->armed = true;
     if (!has_hw_nv2)
         hv_sw_vel2_cpu_arm(cpu);
+    hv_refresh_cntpct_fastpath_cpu();
     printf("HV NV2: armed CPU %d at virtual EL2 (%s, vncr=0x%lx hcr=0x%lx)\n",
            cpu, has_hw_nv2 ? "hw" : "sw", vncr, hcr);
 }
@@ -494,7 +492,7 @@ bool hv_nv2_cpu_disarm(void)
 
     u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID2 | HCR_TTLB |
                                HCR_VF | HCR_IMO);
-    if (cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_wfe_trap)
+    if (cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_trap)
         hcr &= ~HCR_TWI;
     hv_write_hcr(hcr);
     if (hv_nv2_has_hw_nv2()) {
@@ -1340,6 +1338,7 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
     c->child = true;
     c->vm = vm;
     c->n_entry++;
+    hv_refresh_cntpct_fastpath_cpu();
     hv_nv2_sync_ctx(ctx);
     return true;
 }
@@ -1413,6 +1412,7 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
     c->child = false;
     c->vm = false;
     c->n_exit++;
+    hv_refresh_cntpct_fastpath_cpu();
     hv_nv2_sync_ctx(ctx);
 }
 #undef NV2_WRITE_IF
@@ -1523,7 +1523,7 @@ enum hv_nv2_child_res hv_nv2_handle_child_sync(struct exc_info *ctx, u64 *l1_ipa
         case ESR_EC_HVC: {
             u32 imm = (u32)(esr & 0xffff);
             /* Aura's own absent-PMU trampoline / vendor HVCs stay in L0. */
-            if (imm == 0x4d31 || imm >= 0x4e00)
+            if (hv_undef_trap_is_ours(imm))
                 return HV_NV2_NOT_HANDLED;
             if (imm == 0 && (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC ||
                              ctx->regs[0] == HV_STANDBY_CTL_MAGIC ||
@@ -2719,6 +2719,7 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
                 value = (c->cnthctl & ~shared) | (mrs(NV2_CNTKCTL_EL12) & shared);
             } else {
                 c->cnthctl = value;
+                hv_refresh_cntpct_fastpath_cpu();
                 if (e2h)
                     msr(NV2_CNTKCTL_EL12, value & shared);
             }

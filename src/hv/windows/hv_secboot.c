@@ -19,7 +19,6 @@
 #include "hv_secboot.h"
 #include "hv.h"
 #include "hv_sep_j804.h"
-#include "hv_t8152.h"
 #include "windows_gpu_fw.h"
 
 #include "adt.h"
@@ -368,7 +367,7 @@ static void win_preload_esp_authvars_while_up(void *arg)
 static int win_load_xarm_nvme(struct sep_xarm_store *store)
 {
     if (chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8142 ||
-        chip_id == T6050) {
+        chip_id == T6050 || chip_id == T6051) {
         bool keep = false;
         const struct sep_xarm_nvme_ops ops = {
             .init = nvme_init,
@@ -479,14 +478,14 @@ int hv_windows_secboot_attach_sep(void)
 #endif
     if (sep_owned_by_mesa) {
 #ifdef WINDOWS_TOUCHID
-        if (!hv_standalone_mu_active() && chip_id != T8152 && hv_sep_j804_board_supported()) {
+        if (!hv_standalone_mu_active() && hv_sep_j804_board_supported()) {
             bool started_here = !nvme_session_live();
             if (!started_here || nvme_init()) {
                 win_preload_esp_authvars_while_up(NULL);
                 if (hv_sep_j804_snapshot_xart_nvme() < 0)
                     printf("HV secboot: Touch ID xART snapshot unavailable (non-fatal)\n");
                 if (started_here) {
-                    if (chip_id == T8142 || chip_id == T6050)
+                    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051)
                         (void)win_t8142_nvme_quiesce_shutdown();
                     else
                         (void)nvme_shutdown();
@@ -839,8 +838,7 @@ int hv_windows_secboot_map_stage2(void)
 
     if (win_mbl_buf) {
         u64 pa = (u64)win_mbl_buf;
-        if (hv_t8152_allow(pa, pa, SZ_16K, true, "secboot-mbl") < 0 ||
-            hv_map_hw_ro(pa, pa, SZ_16K) < 0) {
+        if (hv_map_hw_ro(pa, pa, SZ_16K) < 0) {
             printf("HV secboot: failed to map RO MBL page 0x%lx\n", pa);
             return -1;
         }
@@ -848,8 +846,7 @@ int hv_windows_secboot_map_stage2(void)
     if (win_lpol_buf && win_lpol_size) {
         u64 pa = (u64)win_lpol_buf;
         u64 sz = ALIGN_UP((u64)win_lpol_size, SZ_16K);
-        if (hv_t8152_allow(pa, pa, sz, true, "secboot-lpol") < 0 ||
-            hv_map_hw_ro(pa, pa, sz) < 0) {
+        if (hv_map_hw_ro(pa, pa, sz) < 0) {
             printf("HV secboot: failed to map RO lpol 0x%lx+0x%lx\n", pa, sz);
             return -1;
         }

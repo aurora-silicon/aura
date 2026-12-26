@@ -250,8 +250,18 @@ struct iodev iodev_uart = {.ops = &other_ops}, iodev_fb = {.ops = &other_ops},
 #include "../../src/iodev.c"
 struct exc_info;
 #include "../../src/soc.h"
-/* T8152 (J804) identity for the vUART's physical-UART/AIC rule; the replay above runs as T8152. */
+/* T8152 (M6) identity for the vUART's physical-UART/AIC cap; the replay above runs as T8152. */
 u32 chip_id = T8152;
+#define HV_WINDOWS_PLATFORM_H
+struct hv_soc_caps {
+    bool vuart_no_physical_uart;
+};
+static const struct hv_soc_caps *hv_soc_caps_get(void)
+{
+    static struct hv_soc_caps caps;
+    caps.vuart_no_physical_uart = (chip_id == T8152);
+    return &caps;
+}
 static unsigned physical_uart_writes, aic_writes, passthrough_prints;
 static int aic_line = -1;
 static void uart_clear_irqs(void)
@@ -273,11 +283,6 @@ static int hv_map_hook(u64 base, bool (*fn)(struct exc_info *, u64, u64 *, bool,
     (void)fn;
     (void)size;
     return 0;
-}
-/* I0 (hv_input.h): no input device in this replay, so the guest owns the vUART RX. */
-bool hv_input_owns_vuart_rx(void)
-{
-    return false;
 }
 /* The passthrough's console printf reaches the physical uart0 console on hardware. */
 static int count_printf(const char *fmt, ...)

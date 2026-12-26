@@ -10,8 +10,11 @@
 #include "smp.h"
 #include "string.h"
 #include "utils.h"
-#ifdef T8152
-#include "j804_n1.h"
+#ifdef AURA_WINDOWS
+#include "bringup_t8152.h"
+#include "dart.h"
+#include "smc.h"
+#include "tunables.h"
 #endif
 
 #define ECAM 0x1cb0000000ULL
@@ -152,11 +155,25 @@ static bool n1_census_address(u64 address)
             return true;
     return false;
 }
+bool hv_windows_n1_census_hvc(u64 regs[4]);
+#ifdef AURA_WINDOWS
+static bool n1_gen3_prepared;
+static bool n1_gen3_census_hvc(u64 regs[4]);
+static int n1_gen3_prepare(void *descriptor, size_t size);
+static bool n1_gen3_relink_hvc(u64 regs[4]);
+static bool n1_gen3_tlbi_hvc(u64 regs[4]);
+static bool n1_is_gen3_apcie(void)
+{
+    int apcie = adt_path_offset(adt, "/arm-io/apcie");
+    return apcie >= 0 && adt_is_compatible(adt, apcie, "apcie,t8152");
+}
+#endif
+
 bool hv_windows_n1_census_hvc(u64 regs[4])
 {
-#ifdef T8152
-    if (chip_id == T8152)
-        return hv_j804_n1_census_hvc(regs);
+#ifdef AURA_WINDOWS
+    if (n1_gen3_prepared || n1_is_gen3_apcie())
+        return n1_gen3_census_hvc(regs);
 #endif
     if (regs[0] != HV_WINDOWS_N1_READ_CALL)
         return false;
@@ -531,18 +548,18 @@ publish:;
 
 int hv_windows_n1_prepare(void *descriptor, size_t size)
 {
-#ifdef T8152
-    if (chip_id == T8152)
-        return hv_j804_n1_prepare(descriptor, size);
+#ifdef AURA_WINDOWS
+    if (n1_is_gen3_apcie())
+        return n1_gen3_prepare(descriptor, size);
 #endif
     return n1_prepare(descriptor, size, false);
 }
 
 int hv_windows_n1_acquire(void *descriptor, size_t size)
 {
-#ifdef T8152
-    if (chip_id == T8152)
-        return hv_j804_n1_prepare(descriptor, size);
+#ifdef AURA_WINDOWS
+    if (n1_is_gen3_apcie())
+        return n1_gen3_prepare(descriptor, size);
 #endif
     return n1_prepare(descriptor, size, true);
 }
@@ -595,9 +612,9 @@ fail:
 
 bool hv_windows_n1_relink_hvc(u64 regs[4])
 {
-#ifdef T8152
-    if (chip_id == T8152)
-        return hv_j804_n1_relink_hvc(regs);
+#ifdef AURA_WINDOWS
+    if (n1_gen3_prepared || n1_is_gen3_apcie())
+        return n1_gen3_relink_hvc(regs);
 #endif
     if (regs[0] != HV_WINDOWS_N1_RELINK_CALL)
         return false;
@@ -624,9 +641,9 @@ out:
 
 bool hv_windows_n1_tlbi_hvc(u64 regs[4])
 {
-#ifdef T8152
-    if (chip_id == T8152)
-        return hv_j804_n1_tlbi_hvc(regs);
+#ifdef AURA_WINDOWS
+    if (n1_gen3_prepared || n1_is_gen3_apcie())
+        return n1_gen3_tlbi_hvc(regs);
 #endif
     if (regs[0] != HV_WINDOWS_N1_TLBI_CALL)
         return false;
@@ -636,3 +653,651 @@ bool hv_windows_n1_tlbi_hvc(u64 regs[4])
     regs[3] = HV_WINDOWS_N1_TLBI_VERSION;
     return true;
 }
+
+#ifdef AURA_WINDOWS
+/*
+ * Unified ADT-driven apcie,t8152 + dart,gen3 Apple N1 Wi-Fi/BT bring-up,
+ * guarded census, relink, and Gen3 DART TLBI HVC (zero hardcoded board PAs).
+ */
+#define N1_GEN3_APCIE         "/arm-io/apcie"
+#define N1_GEN3_APCIE_PORT    "/arm-io/apcie/pci-bridge0"
+#define N1_GEN3_DART_PATH     "/arm-io/dart-apcie0"
+#define N1_GEN3_ECAM_SIZE     0x200000ULL
+#define N1_GEN3_DART_SIZE     0x20000ULL
+#define N1_GEN3_PORT_SIZE     0x4000ULL
+#define N1_GEN3_PHY_DESC_LEN  0x1000ULL
+#define N1_GEN3_BAR_SIZE      0x600000ULL
+#define N1_GEN3_PORT_LTSSMCTL 0x80
+#define N1_GEN3_PORT_PIPE_STS 0xa8
+#define N1_GEN3_PORT_LINKSTS  0x208
+#define N1_GEN3_PORT_APPCLK   0x800
+#define N1_GEN3_PORT_STATUS   0x804
+#define N1_GEN3_PORT_PERST    0x82c
+#define N1_GEN3_DBI_RO_WR     0x8bc
+#define N1_GEN3_DART_PARAMS3  0x2a2a0300U
+#define N1_GEN3_GPIO_FOURCC   0x4750494fU /* "OIPG" */
+
+struct n1_gen3_hw {
+    u64 ecam;
+    u64 ctrl;
+    u64 dart;
+    u64 port;
+    u64 phy;
+    u64 pad;
+    u64 bar;
+};
+
+static struct n1_gen3_hw n1_gen3_hw;
+static bool n1_gen3_attempted;
+static unsigned n1_gen3_relinks;
+static DECLARE_SPINLOCK(n1_gen3_tlbi_lock);
+
+static int n1_gen3_reg_get(const char *path, int index, u64 min_size, u64 *base_out)
+{
+    int offsets[8];
+    u64 address = 0, size = 0;
+    if (adt_path_offset_trace(adt, path, offsets) < 0 ||
+        adt_get_reg(adt, offsets, "reg", index, &address, &size) < 0 || !address || size < min_size)
+        return -1;
+    *base_out = address;
+    return 0;
+}
+
+static int n1_gen3_discover(struct n1_gen3_hw *hw)
+{
+    memset(hw, 0, sizeof(*hw));
+    int chosen = adt_path_offset(adt, "/chosen");
+    int apcie = adt_path_offset(adt, N1_GEN3_APCIE);
+    int bridge = adt_path_offset(adt, N1_GEN3_APCIE_PORT);
+    int dart = adt_path_offset(adt, N1_GEN3_DART_PATH);
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    u32 val = 0;
+
+    if (chosen < 0 || apcie < 0 || bridge < 0 || dart < 0 || arm_io < 0)
+        return -1;
+    if (n1_property(chosen, "chip-id", &val, 1) || val != chip_id ||
+        n1_property(chosen, "board-id", &val, 1) || val != board_id ||
+        !adt_is_compatible(adt, apcie, "apcie,t8152") || !adt_is_compatible(adt, dart, "dart,gen3"))
+        return -1;
+
+    if (n1_gen3_reg_get(N1_GEN3_APCIE, 0, N1_GEN3_ECAM_SIZE, &hw->ecam) ||
+        n1_gen3_reg_get(N1_GEN3_APCIE, 10, N1_GEN3_PORT_SIZE, &hw->port) ||
+        n1_gen3_reg_get(N1_GEN3_APCIE, 12, N1_GEN3_PHY_DESC_LEN, &hw->phy) ||
+        n1_gen3_reg_get(N1_GEN3_DART_PATH, 0, N1_GEN3_DART_SIZE, &hw->dart)) {
+        printf("Windows N1 (apcie,t8152): ADT reg discovery failed\n");
+        return -1;
+    }
+    hw->ctrl = hw->ecam + 0x100000ULL;
+
+    /* Resolve PERST# GPIO pin & controller base purely from function-perst phandle. */
+    u32 fn[4];
+    if (n1_property(bridge, "function-perst", fn, 4) || fn[1] != N1_GEN3_GPIO_FOURCC) {
+        printf("Windows N1 (apcie,t8152): function-perst missing or invalid\n");
+        return -1;
+    }
+    bool found_gpio = false;
+    int child = arm_io;
+    ADT_FOREACH_CHILD(adt, child)
+    {
+        u32 ph = 0;
+        if (n1_property(child, "AAPL,phandle", &ph, 1) || ph != fn[0])
+            continue;
+        const char *gname = adt_get_name(adt, child);
+        if (!gname)
+            return -1;
+        char gpath[96];
+        snprintf(gpath, sizeof(gpath), "/arm-io/%s", gname);
+        int goff[8];
+        u64 gbase = 0, gsize = 0;
+        if (adt_path_offset_trace(adt, gpath, goff) < 0 ||
+            adt_get_reg(adt, goff, "reg", 0, &gbase, &gsize) < 0 || !gbase ||
+            4ULL * ((u64)fn[2] + 1ULL) > gsize)
+            return -1;
+        hw->pad = gbase + 4ULL * (u64)fn[2];
+        found_gpio = true;
+        break;
+    }
+    if (!found_gpio) {
+        printf("Windows N1 (apcie,t8152): function-perst GPIO phandle not found\n");
+        return -1;
+    }
+
+    u32 len = 0;
+    const u8 *ranges = adt_getprop(adt, apcie, "ranges", &len);
+    if (!ranges || len % 28)
+        return -1;
+    unsigned found_bar = 0;
+    for (u32 off = 0; off < len; off += 28) {
+        if (le32(ranges + off) == 0x02000000 && le64(ranges + off + 4) == 0x80000000ULL &&
+            le64(ranges + off + 20) >= N1_GEN3_BAR_SIZE) {
+            hw->bar = le64(ranges + off + 12);
+            found_bar++;
+        }
+    }
+    return (found_bar == 1 && hw->bar) ? 0 : -1;
+}
+
+static int n1_gen3_tlbi_sid(unsigned sid)
+{
+    int ret;
+    spin_lock(&n1_gen3_tlbi_lock);
+    ret = dart_gen3_tlbi_adt(N1_GEN3_DART_PATH, 0, (int)sid);
+    spin_unlock(&n1_gen3_tlbi_lock);
+    return ret;
+}
+
+static int n1_gen3_apply_optional_tunables(int bridge, const char *prop, u64 base)
+{
+    u32 len = 0;
+    if (!adt_getprop(adt, bridge, prop, &len) || !len)
+        return 0;
+    if (tunables_apply_local_addr(N1_GEN3_APCIE_PORT, prop, base) < 0) {
+        printf("Windows N1 (apcie,t8152): applying %s failed\n", prop);
+        return -1;
+    }
+    return 0;
+}
+
+static int n1_gen3_validate_tunables(void)
+{
+    int bridge = adt_path_offset(adt, N1_GEN3_APCIE_PORT);
+    if (bridge < 0)
+        return -1;
+    if (tunables_validate_local(N1_GEN3_APCIE_PORT, "apcie-config-tunables", 0x8000) ||
+        tunables_validate_local(N1_GEN3_APCIE_PORT, "pcie-rc-tunables", 0x1000))
+        return -1;
+
+    static const char *const shadows[] = {
+        "pcie-rc-gen3-shadow-tunables",
+        "pcie-rc-gen4-shadow-tunables",
+        "pcie-rc-gen5-shadow-tunables",
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(shadows); i++) {
+        u32 len = 0;
+        if (adt_getprop(adt, bridge, shadows[i], &len) && len &&
+            tunables_validate_local(N1_GEN3_APCIE_PORT, shadows[i], 0x1000))
+            return -1;
+    }
+    return 0;
+}
+
+static int n1_gen3_gpio_hold(void)
+{
+    u32 pad;
+    return n1_read(n1_gen3_hw.pad, 4, &pad) || (pad & BIT(21)) ||
+                   n1_checked(n1_gen3_hw.pad, 4, (pad & ~15U) | 2U, 15U)
+               ? -1
+               : 0;
+}
+
+static int n1_gen3_port_train(bool *port_ready)
+{
+    int bridge = adt_path_offset(adt, N1_GEN3_APCIE_PORT);
+    if (bridge < 0)
+        return -1;
+
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+
+    static const u32 port_reset[][2] = {
+        {0x88, 0x110},       {0x148, 0xffffffff}, {0x210, 0xffffffff}, {0x84, 0},
+        {0x104, 0xfffffff0}, {0x124, 0x100},      {0x16c, 0},          {0x13c, 0},
+        {0x800, 0x100100},   {0x808, 0x1001ff},   {0x82c, 0x10000},    {0x130, 0x208},
+        {0x140, 0x10},       {0x144, 0x253770},   {0x834, 0},          {0x83c, 0},
+    };
+    int ret = -1;
+    for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
+        write32(n1_gen3_hw.port + port_reset[i][0], port_reset[i][1]);
+    if (tunables_apply_local_addr(N1_GEN3_APCIE_PORT, "apcie-config-tunables", n1_gen3_hw.port) < 0)
+        goto out;
+    set32(n1_gen3_hw.port + N1_GEN3_PORT_APPCLK, BIT(0));
+
+    set32(n1_gen3_hw.phy, BIT(0));
+    if (poll32(n1_gen3_hw.phy, BIT(2), BIT(2), 100000))
+        goto out;
+    set32(n1_gen3_hw.phy, BIT(1));
+    if (poll32(n1_gen3_hw.phy, BIT(3), BIT(3), 100000))
+        goto out;
+    clear32(n1_gen3_hw.phy, BIT(4));
+    udelay(1000);
+    set32(n1_gen3_hw.phy, BIT(9));
+    set32(n1_gen3_hw.phy, BIT(10));
+    udelay(1000);
+
+    set32(n1_gen3_hw.port + N1_GEN3_PORT_PERST, BIT(0));
+    mask32(n1_gen3_hw.pad, 0xf, 0x3);
+    if (poll32(n1_gen3_hw.port + N1_GEN3_PORT_PIPE_STS, BIT(0), BIT(0), 100000) ||
+        poll32(n1_gen3_hw.port + N1_GEN3_PORT_STATUS, BIT(0), BIT(0), 250000) ||
+        poll32(n1_gen3_hw.port + N1_GEN3_PORT_LINKSTS, BIT(2), 0, 500000))
+        goto out;
+
+    set32(n1_gen3_hw.ecam + N1_GEN3_DBI_RO_WR, BIT(0));
+    if (tunables_apply_local_addr(N1_GEN3_APCIE_PORT, "pcie-rc-tunables", n1_gen3_hw.ecam) < 0 ||
+        n1_gen3_apply_optional_tunables(bridge, "pcie-rc-gen3-shadow-tunables", n1_gen3_hw.ecam) <
+            0 ||
+        n1_gen3_apply_optional_tunables(bridge, "pcie-rc-gen4-shadow-tunables", n1_gen3_hw.ecam) <
+            0 ||
+        n1_gen3_apply_optional_tunables(bridge, "pcie-rc-gen5-shadow-tunables", n1_gen3_hw.ecam) <
+            0) {
+        clear32(n1_gen3_hw.ecam + N1_GEN3_DBI_RO_WR, BIT(0));
+        goto out;
+    }
+    clear32(n1_gen3_hw.ecam + N1_GEN3_DBI_RO_WR, BIT(0));
+
+    sysop("dsb sy");
+    sysop("isb");
+    if (exc_count != before)
+        goto out;
+    if (port_ready)
+        *port_ready = true;
+
+    write32(n1_gen3_hw.port + N1_GEN3_PORT_LTSSMCTL, 1);
+    if (poll32(n1_gen3_hw.port + N1_GEN3_PORT_LINKSTS, BIT(0), BIT(0), 1000000))
+        goto out;
+
+    write32(n1_gen3_hw.ecam + 0x18, 0x00010100);
+    mdelay(100);
+    u32 linksts = read32(n1_gen3_hw.port + N1_GEN3_PORT_LINKSTS);
+    u32 rc_id = read32(n1_gen3_hw.ecam);
+    u32 ep_id = read32(n1_gen3_hw.ctrl);
+    printf("Windows N1 (apcie,t8152): link up (0x%x), RC %04x:%04x, EP %04x:%04x\n", linksts,
+           rc_id & 0xffff, rc_id >> 16, ep_id & 0xffff, ep_id >> 16);
+    sysop("dsb sy");
+    sysop("isb");
+    if ((linksts & BIT(0)) && exc_count == before)
+        ret = 0;
+out:
+    exc_guard = saved;
+    return ret;
+}
+
+static int n1_gen3_endpoints_clean(void)
+{
+    u32 id = 0, command = 0;
+    if (n1_read(n1_gen3_hw.ecam, 4, &id) || (id & 0xffffU) != 0x106bU ||
+        ((id >> 16) & 0xff00U) != 0x1000U)
+        return -1;
+    for (unsigned function = 0; function < 3; function++) {
+        u64 base = n1_gen3_hw.ctrl + function * 0x1000ULL;
+        if (n1_read(base, 4, &id))
+            return -1;
+        if (function && (id & 0xffffU) == 0xffffU)
+            continue;
+        if ((!function && id != 0x1900106bU && id != 0x1901106bU) ||
+            (function && id != (((0x1901U + function) << 16) | 0x106bU)) ||
+            n1_read(base + 4, 2, &command) || (command & 4U))
+            return -1;
+    }
+    return 0;
+}
+
+static int n1_gen3_dart_clean(void)
+{
+    const u32 offsets[] = {0, 8, 12, 0x200, 0x1000, 0x1400};
+    u32 v[ARRAY_SIZE(offsets)];
+    for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
+        if (n1_read(n1_gen3_hw.dart + offsets[i], 4, &v[i]))
+            return -1;
+    }
+    u32 p1 = v[0], p3 = v[1], p4 = v[2], protect = v[3], tcr = v[4], ttbr = v[5];
+    u32 sids = p4 & 0x1ffU;
+    if (((p1 >> 24) & 15U) != 14U || p3 != N1_GEN3_DART_PARAMS3 || !sids || sids > 256U ||
+        (protect & 1U) || tcr || ttbr)
+        return -1;
+    return 0;
+}
+
+static int n1_gen3_dart_acquire(bool allow_stale_ttbr)
+{
+    u32 p1, p3, p4, protect;
+    if (n1_read(n1_gen3_hw.dart, 4, &p1) || n1_read(n1_gen3_hw.dart + 8, 4, &p3) ||
+        n1_read(n1_gen3_hw.dart + 12, 4, &p4) || n1_read(n1_gen3_hw.dart + 0x200, 4, &protect))
+        return -1;
+    u32 sids = p4 & 0x1ffU;
+    if (((p1 >> 24) & 15U) != 14U || p3 != N1_GEN3_DART_PARAMS3 || !sids || sids > 256U ||
+        (protect & 1U))
+        return -1;
+
+    for (unsigned sid = 0; sid < sids; sid++) {
+        u32 tcr, ttbr;
+        if (n1_read(n1_gen3_hw.dart + 0x1000 + 4 * sid, 4, &tcr) ||
+            n1_read(n1_gen3_hw.dart + 0x1400 + 4 * sid, 4, &ttbr))
+            return -1;
+        if (tcr > 1U || (!allow_stale_ttbr && (ttbr & 1U)))
+            return -1;
+    }
+    for (unsigned sid = 0; sid < sids; sid++) {
+        if (n1_checked(n1_gen3_hw.dart + 0x1000 + 4 * sid, 4, 0, ~0U) ||
+            n1_checked(n1_gen3_hw.dart + 0x1400 + 4 * sid, 4, 0, ~0U))
+            return -1;
+    }
+    if (n1_write(n1_gen3_hw.dart + 0xc00, 4, ~0U))
+        return -1;
+
+    u32 pending;
+    if (n1_read(n1_gen3_hw.dart + 0x4000, 4, &pending))
+        return -1;
+    if (pending && n1_write(n1_gen3_hw.dart + 0x4000, 4, pending))
+        return -1;
+    if (n1_read(n1_gen3_hw.dart + 0x4000, 4, &pending) || pending)
+        return -1;
+    if (n1_checked(n1_gen3_hw.dart + 0x104, 4, 0, ~0U))
+        return -1;
+
+    for (unsigned sid = 0; sid < sids; sid++) {
+        if (n1_gen3_tlbi_sid(sid) < 0)
+            return -1;
+    }
+
+    for (unsigned sid = 0; sid < sids; sid++) {
+        u32 tcr, ttbr;
+        if (n1_read(n1_gen3_hw.dart + 0x1000 + 4 * sid, 4, &tcr) ||
+            n1_read(n1_gen3_hw.dart + 0x1400 + 4 * sid, 4, &ttbr) || tcr || ttbr)
+            return -1;
+    }
+    return 0;
+}
+
+static int n1_gen3_assign_control(void)
+{
+    u32 old, high = 0, mask = 0, high_mask = ~0U;
+    if (n1_checked(n1_gen3_hw.ctrl + 4, 2, 0, 7) || n1_read(n1_gen3_hw.ctrl + 0x10, 4, &old))
+        return -1;
+    u32 memory_type = old & 6U;
+    if ((old & 1U) || (memory_type != 0 && memory_type != 4U))
+        return -1;
+    bool wide = (old & 6U) == 4U;
+    if ((wide && n1_read(n1_gen3_hw.ctrl + 0x14, 4, &high)) ||
+        n1_write(n1_gen3_hw.ctrl + 0x10, 4, ~0U) ||
+        (wide && n1_write(n1_gen3_hw.ctrl + 0x14, 4, ~0U)))
+        return -1;
+    int res = n1_read(n1_gen3_hw.ctrl + 0x10, 4, &mask) ||
+              (wide && n1_read(n1_gen3_hw.ctrl + 0x14, 4, &high_mask));
+    if (n1_write(n1_gen3_hw.ctrl + 0x10, 4, old) ||
+        (wide && n1_write(n1_gen3_hw.ctrl + 0x14, 4, high)))
+        return -1;
+    u32 size = ~(mask & ~15U) + 1U;
+    if (res || high_mask != ~0U || (mask & 15U) != (old & 15U) || !size || (size & (size - 1U)) ||
+        size < 0x10000U || size > 0x200000U)
+        return -1;
+    return n1_checked(n1_gen3_hw.ecam + 0x18, 4, 0x00010100U, 0x00ffffffU) ||
+                   n1_checked(n1_gen3_hw.ecam + 0x20, 4, 0x80508000U, 0xfff0fff0U) ||
+                   n1_checked(n1_gen3_hw.ecam + 0x24, 4, 0x0000fff0U, 0xfff0fff0U) ||
+                   n1_checked(n1_gen3_hw.ecam + 4, 2, 2U, 7U) ||
+                   n1_checked(n1_gen3_hw.ctrl + 0x10, 4, 0x80000000U | (old & 15U), ~0U) ||
+                   (wide && n1_checked(n1_gen3_hw.ctrl + 0x14, 4, 0, ~0U)) ||
+                   n1_checked(n1_gen3_hw.ctrl + 4, 2, 2U, 7U)
+               ? -1
+               : 0;
+}
+
+static int n1_gen3_hold(void)
+{
+    u32 pad, value;
+    int failed = 0;
+    if (n1_read(n1_gen3_hw.pad, 4, &pad) || (pad & BIT(21)))
+        return -1;
+    if (n1_read(n1_gen3_hw.port + 0x800, 4, &value) ||
+        n1_write(n1_gen3_hw.port + 0x800, 4, value | 0x100U))
+        failed = 1;
+    if (n1_write(n1_gen3_hw.port + 0x88, 4, 0x11U))
+        failed = 1;
+    (void)n1_poll(n1_gen3_hw.port + 0x88, 1, 0, 500000);
+    if (n1_write(n1_gen3_hw.ecam + 4, 2, 0) || n1_write(n1_gen3_hw.ecam + 0x18, 4, 0))
+        failed = 1;
+    if (n1_read(n1_gen3_hw.phy, 4, &value) || n1_write(n1_gen3_hw.phy, 4, value & ~0x80000000U))
+        failed = 1;
+    if (n1_checked(n1_gen3_hw.pad, 4, (pad & ~15U) | 2U, 15U))
+        failed = 1;
+    if (n1_poll(n1_gen3_hw.port + 0x804, 4, 0, 50000) ||
+        n1_poll(n1_gen3_hw.port + 0x820, 0x1ff, 0, 100000) ||
+        n1_read(n1_gen3_hw.port + 0x13c, 4, &value) ||
+        n1_write(n1_gen3_hw.port + 0x13c, 4, value | 0x100U) ||
+        n1_poll(n1_gen3_hw.ecam + 0x728, 0x3f, 0x14, 200000) ||
+        n1_poll(n1_gen3_hw.port + 0x208, 0x1001, 0, 200000))
+        failed = 1;
+    return failed ? -1 : 0;
+}
+
+static int n1_gen3_prepare(void *descriptor, size_t size)
+{
+    if (!descriptor || size != HV_WINDOWS_N1_DESCRIPTOR_SIZE) {
+        printf("Windows N1 (apcie,t8152): descriptor buffer/size rejected\n");
+        return -1;
+    }
+    memset(descriptor, 0, size);
+    if (!hv_windows_can_prepare_device()) {
+        printf("Windows N1 (apcie,t8152): Windows lifecycle rejected before admission\n");
+        return -1;
+    }
+    if (n1_gen3_attempted) {
+        printf("Windows N1 (apcie,t8152): repeated attempt rejected\n");
+        return -1;
+    }
+    if (n1_gen3_discover(&n1_gen3_hw) || n1_gen3_validate_tunables()) {
+        printf("Windows N1 (apcie,t8152): ADT identity or tunables rejected\n");
+        return -1;
+    }
+    n1_gen3_attempted = true;
+
+    bool port_ready = false;
+    u32 rom_stage = 0;
+    const char *phase = "GPIO clamp";
+    if (n1_gen3_gpio_hold())
+        goto fail;
+
+    phase = "t8152_pcie_prep";
+    if (t8152_pcie_prep())
+        goto fail;
+
+    phase = "t8152_n1_power";
+    if (t8152_n1_power())
+        goto fail;
+    mdelay(100);
+
+    phase = "port/LTSSM training";
+    if (n1_gen3_port_train(&port_ready))
+        goto fail;
+
+    phase = "initial endpoint BME";
+    if (n1_gen3_endpoints_clean())
+        goto fail;
+
+    phase = "Gen3 DART acquire";
+    if (n1_gen3_dart_acquire(false))
+        goto fail;
+
+    phase = "DART before BAR";
+    if (n1_gen3_dart_clean())
+        goto fail;
+
+    phase = "control BAR assign";
+    if (n1_gen3_assign_control())
+        goto fail;
+
+    phase = "DART after BAR";
+    if (n1_gen3_dart_clean())
+        goto fail;
+
+    phase = "final endpoint BME";
+    if (n1_gen3_endpoints_clean())
+        goto fail;
+
+    phase = "control ROM";
+    if (n1_read(n1_gen3_hw.bar + 0x8000, 4, &rom_stage) || rom_stage != 0)
+        goto fail;
+
+    const u64 resources[6][2] = {
+        {n1_gen3_hw.ecam, N1_GEN3_ECAM_SIZE},
+        {n1_gen3_hw.dart, N1_GEN3_DART_SIZE},
+        {n1_gen3_hw.port, N1_GEN3_PORT_SIZE},
+        {n1_gen3_hw.phy, N1_GEN3_PHY_DESC_LEN},
+        {n1_gen3_hw.pad, 4ULL},
+        {n1_gen3_hw.bar, N1_GEN3_BAR_SIZE},
+    };
+    u8 *out = descriptor;
+    put_le(out, 0x4831574eU, 4); /* "NW1H" */
+    put_le(out + 4, 1U, 2);
+    put_le(out + 6, size, 2);
+    put_le(out + 8, 7U, 4);
+    put_le(out + 12, chip_id, 4);
+    put_le(out + 16, board_id, 4);
+    put_le(out + 20, 0x32354776U, 4);
+    for (unsigned i = 0; i < 3; i++)
+        put_le(out + 24 + i * 2, 0x100U + i, 2);
+    for (unsigned i = 0; i < 6; i++) {
+        put_le(out + 32 + i * 16, resources[i][0], 8);
+        put_le(out + 40 + i * 16, resources[i][1], 8);
+    }
+    n1_gen3_prepared = true;
+    printf("Windows N1 (apcie,t8152): NW1H v1 ready; cold ROM, Gen3 DART SID0 clean\n");
+    return 0;
+
+fail:
+    printf("Windows N1 (apcie,t8152): failure at %s (port_ready=%d)\n", phase, port_ready);
+    if (!port_ready) {
+        if (n1_gen3_gpio_hold()) {
+            printf("Windows N1 (apcie,t8152): GPIO PERST clamp failed; quarantining\n");
+            return -2;
+        }
+        return -1;
+    }
+    if (n1_gen3_hold()) {
+        printf("Windows N1 (apcie,t8152): cannot prove PERST/link drain; quarantining\n");
+        return -2;
+    }
+    return -1;
+}
+
+static bool n1_gen3_census_address(u64 address)
+{
+    const u64 addresses[] = {
+        n1_gen3_hw.port + 0x208,  n1_gen3_hw.ecam,          n1_gen3_hw.ctrl,
+        n1_gen3_hw.ctrl + 4,      n1_gen3_hw.ctrl + 0x10,   n1_gen3_hw.ctrl + 0x14,
+        n1_gen3_hw.ctrl + 0x1000, n1_gen3_hw.ctrl + 0x1004, n1_gen3_hw.ctrl + 0x2000,
+        n1_gen3_hw.ctrl + 0x2004, n1_gen3_hw.bar + 0x8000,  n1_gen3_hw.dart,
+        n1_gen3_hw.dart + 8,      n1_gen3_hw.dart + 0xc,    n1_gen3_hw.dart + 0x200,
+        n1_gen3_hw.dart + 0x1000, n1_gen3_hw.dart + 0x1400,
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(addresses); ++i)
+        if (address == addresses[i])
+            return true;
+    return false;
+}
+
+static bool n1_gen3_census_hvc(u64 regs[4])
+{
+    if (regs[0] != HV_WINDOWS_N1_READ_CALL)
+        return false;
+
+    int status = HV_WINDOWS_N1_READ_UNAVAILABLE;
+    u32 value = 0;
+    if (!n1_gen3_prepared || smp_id() != boot_cpu_idx || exc_guard != GUARD_OFF ||
+        (mrs(DAIF) & BIT(8)) || (mrs(ISR_EL1) & BIT(8)))
+        goto out;
+    status = HV_WINDOWS_N1_READ_INVALID;
+    if (regs[1] == HV_WINDOWS_N1_CAPS_ADDRESS && regs[2] == HV_WINDOWS_N1_READ_VERSION &&
+        !regs[3]) {
+        status = HV_WINDOWS_N1_READ_OK;
+        value = HV_WINDOWS_N1_CAP_RELINK | HV_WINDOWS_N1_CAP_TLBI;
+        goto out;
+    }
+    if (regs[2] != HV_WINDOWS_N1_READ_VERSION || regs[3] || !n1_gen3_census_address(regs[1]))
+        goto out;
+    status = n1_read(regs[1], 4, &value) ? HV_WINDOWS_N1_READ_FAULT : HV_WINDOWS_N1_READ_OK;
+out:
+    regs[0] = HV_WINDOWS_N1_READ_ACK;
+    regs[1] = (u64)(long long)status;
+    regs[2] = status == HV_WINDOWS_N1_READ_OK ? value : 0;
+    regs[3] = HV_WINDOWS_N1_READ_VERSION;
+    return true;
+}
+
+static int n1_gen3_relink(u32 *detail)
+{
+    u32 value = 0;
+    bool port_ready = false;
+    if (n1_gen3_relinks >= 8) {
+        *detail = n1_gen3_relinks;
+        return HV_WINDOWS_N1_RELINK_EXHAUSTED;
+    }
+    n1_gen3_relinks++;
+    printf("Windows N1 (apcie,t8152): guest relink %u requested; clamping PERST + SMC reset\n",
+           n1_gen3_relinks);
+    *detail = 1;
+    if (n1_gen3_gpio_hold())
+        goto fail;
+    mdelay(20);
+    if (smc_adt_function_reset_keep_awake(N1_GEN3_APCIE_PORT, 50))
+        goto fail;
+    mdelay(100);
+    *detail = 2;
+    if (n1_gen3_port_train(&port_ready))
+        goto fail;
+    *detail = 3;
+    if (n1_gen3_endpoints_clean())
+        goto fail;
+    if (n1_gen3_dart_clean()) {
+        if (n1_gen3_dart_acquire(true) || n1_gen3_dart_clean())
+            goto fail;
+    }
+    *detail = 4;
+    if (n1_gen3_assign_control())
+        goto fail;
+    *detail = 5;
+    if (n1_gen3_dart_clean() || n1_gen3_endpoints_clean())
+        goto fail;
+    *detail = 6;
+    if (n1_read(n1_gen3_hw.bar + 0x8000, 4, &value) || value != 0)
+        goto fail;
+    *detail = n1_gen3_relinks;
+    printf("Windows N1 (apcie,t8152): guest relink %u complete\n", n1_gen3_relinks);
+    return HV_WINDOWS_N1_RELINK_OK;
+fail:
+    printf("Windows N1 (apcie,t8152): guest relink %u failed at phase %u (port_ready=%d)\n",
+           n1_gen3_relinks, *detail, port_ready);
+    (void)n1_gen3_gpio_hold();
+    return HV_WINDOWS_N1_RELINK_FAILED;
+}
+
+static bool n1_gen3_relink_hvc(u64 regs[4])
+{
+    if (regs[0] != HV_WINDOWS_N1_RELINK_CALL)
+        return false;
+    int status = HV_WINDOWS_N1_RELINK_UNAVAILABLE;
+    u32 detail = 0;
+    if (!n1_gen3_prepared || smp_id() != boot_cpu_idx || exc_guard != GUARD_OFF ||
+        (mrs(DAIF) & BIT(8)) || (mrs(ISR_EL1) & BIT(8)))
+        goto out;
+    status = HV_WINDOWS_N1_RELINK_INVALID;
+    if (regs[1] || regs[2] != HV_WINDOWS_N1_RELINK_VERSION || regs[3])
+        goto out;
+    status = n1_gen3_relink(&detail);
+out:
+    regs[0] = HV_WINDOWS_N1_RELINK_ACK;
+    regs[1] = (u64)(long long)status;
+    regs[2] = detail;
+    regs[3] = HV_WINDOWS_N1_RELINK_VERSION;
+    return true;
+}
+
+static bool n1_gen3_tlbi_hvc(u64 regs[4])
+{
+    if (regs[0] != HV_WINDOWS_N1_TLBI_CALL)
+        return false;
+    int status = HV_WINDOWS_N1_TLBI_UNAVAILABLE;
+    if (!n1_gen3_prepared || smp_id() != boot_cpu_idx)
+        goto out;
+    status = HV_WINDOWS_N1_TLBI_INVALID;
+    if (regs[1] != 0 || regs[2] != HV_WINDOWS_N1_TLBI_VERSION || regs[3] != 0)
+        goto out;
+    status = n1_gen3_tlbi_sid(0) == 0 ? HV_WINDOWS_N1_TLBI_OK : HV_WINDOWS_N1_TLBI_FAILED;
+out:
+    regs[0] = HV_WINDOWS_N1_TLBI_ACK;
+    regs[1] = (u64)(long long)status;
+    regs[2] = 0;
+    regs[3] = HV_WINDOWS_N1_TLBI_VERSION;
+    return true;
+}
+#endif

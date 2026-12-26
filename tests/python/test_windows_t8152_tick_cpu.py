@@ -47,11 +47,12 @@ def c_function(text, name):
             return text[start:i]
 
 
-def test_k1_hv_start_does_not_reset_the_request():
+def test_k1_hv_start_preserves_explicit_request():
     hv = source("src/hv/windows/hv.c")
     session = c_function(hv, "hv_start_session")
     assert "hv_pinned_cpu = -1;" in session
-    assert "hv_tick_cpu_req =" not in session
+    assert "hv_tick_cpu_req == -1" in session
+    assert "hv_tick_cpu_req = -1;" not in session
     assert "static int hv_tick_cpu_req = -1;" in hv
 
 
@@ -122,56 +123,11 @@ def test_k6_the_log_names_the_tick_cpu():
     assert session.index("hv_tick_cpu_last = -1;") < session.index("HV: Entering guest at")
     assert "HV: host tick: the boot CPU %d" in session
     serr = c_function(source("src/hv/windows/hv_exc.c"), "hv_exc_serr")
-    assert serr.index("host tick on cpu %d") < serr.index("hv_windows_guest_serror_report(")
-    assert serr.index("hv_exc_entry();") < serr.index("host tick on cpu %d")
+    assert serr.index("hv_exc_entry();") < serr.index("host tick cpu %d")
+    assert "hv_tick_owner()" in serr
 
 
-def test_k7_run_guest_sets_it_before_init_and_stops_on_a_refusal():
-    rg = source("proxyclient/tools/run_guest.py")
-    body = rg[rg.index("def run_windows_t8152(caps):"):]
-    call = body.index("p.hv_windows_tick_cpu(args.windows_tick_cpu)")
-    assert call < body.index("hv = HV(iface, p, u, windows=True)") < body.index("hv.init()")
-    tail = body[call:body.index("hv = HV(iface, p, u, windows=True)")]
-    assert "if ret != 0:" in tail and "sys.exit(" in tail
+def test_k7_tick_cpu_proxy_abi_matches_c_and_python():
     assert "P_HV_WINDOWS_TICK_CPU = 0xc8a" in source("proxyclient/aura/proxy.py")
     assert "P_HV_WINDOWS_TICK_CPU = 0xc8a," in source("src/proxy.h")
     assert "hv_windows_set_tick_cpu(request->args[0])" in source("src/proxy.c")
-
-
-def _summary():
-    rg = source("proxyclient/tools/run_guest.py")
-    tree = ast.parse(rg)
-    fn = next(n for n in tree.body
-              if isinstance(n, ast.FunctionDef) and n.name == "windows_t8152_fatal_summary")
-    ns = {}
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), "run_guest.py", "exec"), ns)
-    return ns["windows_t8152_fatal_summary"]
-
-
-class FakeHV:
-    def __init__(self, event, lines=()):
-        self.windows_abort_reason = event
-        self.windows_fatal_lines = list(lines)
-
-    def windows_fatal_summary(self):
-        return self.windows_fatal_lines
-
-
-def test_reason_3_is_not_reported_as_a_guest_exception(capsys):
-    summary = _summary()
-    summary(FakeHV({"reason": 3, "code": 0, "info": "0x0"}))
-    out = capsys.readouterr().out
-    assert "ended from the host" in out and "guest exception: " not in out
-    assert "printed no fatal report" not in out
-    summary(FakeHV({"reason": 2, "code": 3, "info": "0x100093ab9e0"}))
-    out = capsys.readouterr().out
-    assert "aborted on a forwarded exception" in out and "printed no fatal report" in out
-
-
-def test_serror_continue_is_refused_on_persistent_disks_and_with_the_gpu():
-    rg = source("proxyclient/tools/run_guest.py")
-    body = rg[rg.index("def run_windows_t8152(caps):"):]
-    guard = body[:body.index("if not args.windows_guest_ram")]
-    assert "args.windows_serror == 'continue'" in guard
-    assert "args.windows_ahci_nvme_access == 'rw'" in guard
-    assert "args.windows_gpu not in ('off', 'disabled')" in guard

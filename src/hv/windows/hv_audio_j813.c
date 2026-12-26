@@ -24,7 +24,6 @@
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_audio_j804.h"
 #include "malloc.h"
 #include "memory.h"
 #include "soc.h"

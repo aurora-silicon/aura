@@ -234,7 +234,7 @@ def test_must_deliver_callers_are_bounded():
         n = p.read_text().count("iodev_console_must_deliver(")
         if n:
             callers[p.name] = n
-    assert callers == {"hv.c": 2, "hv_exc.c": 4}, callers
+    assert callers == {"hv.c": 2, "hv_exc.c": 2}, callers
     for name in callers:
         text = (win / name).read_text()
         assert text.count("iodev_console_must_deliver(2000);") == \
@@ -242,5 +242,5 @@ def test_must_deliver_callers_are_bounded():
     exc = (win / "hv_exc.c").read_text()
     serr = exc.split("void hv_exc_serr(struct exc_info *ctx)\n{", 1)[1].split("\n}\n", 1)[0]
     assert serr.index("iodev_console_must_deliver(2000);") < \
-        serr.index("hv_windows_guest_serror_report(") < \
+        serr.index("HV: fatal: guest SError") < \
         serr.index("iodev_console_must_deliver(0);") < serr.index("hv_exc_proxy(")

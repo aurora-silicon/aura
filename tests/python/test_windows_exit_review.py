@@ -33,17 +33,15 @@ def define(text, name):
 
 def test_nvme_close_has_its_own_watchdog_budget():
     nvme = code("src/nvme.c")
-    ahci = code("src/hv/windows/hv_ahci_nvme.c")
-    lock = int(re.search(r"#define LOCK_WAIT_US\s+(\d+)", ahci).group(1)) // 1000000
     flush = int(re.search(r"#define NVME_WRITE_TIMEOUT\s+(\d+)", nvme).group(1)) // 1000000
-    # lock, flush, two queue commands, two CC.SHN waits, the guest's CC.SHN
-    worst = lock + flush + 2 + 2 * 5 + 5
+    # flush, queue commands, CC.SHN waits, and the guest's CC.SHN
+    worst = flush + 2 + 2 * 5 + 5
     budget = define(HV, "HV_WINDOWS_RESTART_NVME_S")
     assert worst < budget <= 178
     fn = body(HV, "static void hv_windows_standalone_restart(void)")
     in_order(fn, ["wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S)",
                   "wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S)",
-                  "hv_guest_nvme_reset_close()", "hv_ahci_nvme_reset_close()",
+                  "hv_guest_nvme_reset_close()",
                   "wdt_arm_backstop(own_nvme_down ?", "SMC_MBSE_PHRA"])
 
 
@@ -54,7 +52,7 @@ def test_every_exit_step_has_its_own_note():
     for name, _ in steps:
         assert HV.count(name) >= 1, name
     fn = body(HV, "static void hv_windows_standalone_power_off(void)")
-    in_order(fn, ["PMU_WIN_OFF)", "hv_ahci_nvme_reset_close()", "PMU_WIN_OFF_NVME",
+    in_order(fn, ["PMU_WIN_OFF)", "hv_guest_nvme_reset_close()", "PMU_WIN_OFF_NVME",
                   "smc_init_adopt_timed(", "PMU_WIN_OFF_NO_SMC", "SMC_MBSE_OFFW", "PMU_WIN_OFF1",
                   "SMC_MBSE_OFF1", "PMU_WIN_OFF_FAILED"])
     fn = body(HV, "void hv_windows_system_exit(bool reset)")

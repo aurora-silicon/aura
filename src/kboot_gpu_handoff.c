@@ -11,8 +11,6 @@
 #include "utils.h"
 #include "xnuboot.h"
 
-#include "libfdt/libfdt.h"
-
 #define GPU_HANDOFF_SIGNATURE     0x31474741u /* "AGG1" */
 #define GPU_HANDOFF_VERSION       1u
 #define GPU_HANDOFF_STRUCT_SIZE   160u
@@ -108,33 +106,6 @@ static u32 gpu_handoff_rev_id(u32 id_version)
     }
 }
 
-static bool gpu_handoff_adt_in_heap;
-
-static bool gpu_handoff_resv_overlaps(void *dt, u64 base, u64 size)
-{
-    if (!dt)
-        return false;
-    int resv = fdt_path_offset(dt, "/reserved-memory");
-    if (resv < 0)
-        return false;
-
-    u64 end = base + size;
-    int node;
-    fdt_for_each_subnode(node, dt, resv)
-    {
-        int len;
-        const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
-        if (!reg || len != 16)
-            continue;
-        u64 start = fdt64_ld(reg), span = fdt64_ld(reg + 1);
-        if (!span || start > UINT64_MAX - span)
-            continue;
-        if (start < end && base < start + span)
-            return true;
-    }
-    return false;
-}
-
 bool kboot_gpu_handoff_t6000_applies(u32 chip_id, u32 compat_maj, u32 compat_min, size_t data_a_size,
                                      size_t data_b_size, size_t globals_size)
 {
@@ -142,40 +113,6 @@ bool kboot_gpu_handoff_t6000_applies(u32 chip_id, u32 compat_maj, u32 compat_min
            data_a_size == GPU_HANDOFF_T6000_HWDATA_A_SIZE &&
            data_b_size == GPU_HANDOFF_T6000_HWDATA_B_SIZE &&
            globals_size == GPU_HANDOFF_T6000_GLOBALS_SIZE;
-}
-
-int kboot_gpu_handoff_t6000_reserve(void *dt, u64 *base)
-{
-    if (!base || !mem_size_actual || !cur_boot_args.mem_size)
-        return -1;
-
-    /* m1n1 gpu_canonical_reservation_base(): ALIGN_DOWN(phys_base, 4 GiB) + mem_size_actual. */
-    u64 dram_base = cur_boot_args.phys_base & ~(0x100000000ULL - 1);
-    if (dram_base > UINT64_MAX - mem_size_actual)
-        return -1;
-    u64 dram_top = dram_base + mem_size_actual;
-    u64 span = GPU_HANDOFF_T6000_TOP_MARGIN + GPU_HANDOFF_T6000_RESERVATION_SIZE;
-    if (dram_top <= span)
-        return -1;
-
-    u64 candidate = (dram_top - span) & ~(u64)(SZ_16K - 1);
-    if (candidate < dram_base || candidate > UINT64_MAX - GPU_HANDOFF_T6000_RESERVATION_SIZE)
-        return -1;
-    if (candidate + GPU_HANDOFF_T6000_RESERVATION_SIZE > dram_top - GPU_HANDOFF_T6000_TOP_MARGIN)
-        return -1;
-
-    /* Mu's PrePi SystemMemoryTop is the end of this guest window; the handoff must be outside it. */
-    if (cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
-        return -1;
-    u64 guest_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
-    if (candidate < guest_top)
-        return -1;
-
-    if (gpu_handoff_resv_overlaps(dt, candidate, GPU_HANDOFF_T6000_RESERVATION_SIZE))
-        return -1;
-
-    *base = candidate;
-    return 0;
 }
 
 int kboot_gpu_handoff_t6000_reserve_guest_top(u64 *base)
@@ -199,7 +136,6 @@ int kboot_gpu_handoff_t6000_reserve_guest_top(u64 *base)
         memcpy((void *)(uintptr_t)boot_args_addr, &cur_boot_args, sizeof(cur_boot_args));
         dc_civac_range((void *)(uintptr_t)boot_args_addr, sizeof(cur_boot_args));
     }
-    gpu_handoff_adt_in_heap = true;
     *base = candidate;
     return 0;
 }
@@ -380,19 +316,23 @@ static int gpu_handoff_publish_adt(const struct gpu_handoff_adt_prop *props, u32
     size_t new_size = tree_size + extra_bytes;
 
     size_t alloc = ALIGN_UP(new_size, SZ_16K);
-    u64 raw = gpu_handoff_adt_in_heap ? (u64)(uintptr_t)memalign(SZ_16K, alloc)
-                                      : top_of_memory_alloc(alloc);
-    if (!raw)
+    void *buf = memalign(SZ_16K, alloc);
+    if (!buf)
         return -1;
+    u64 raw = (u64)(uintptr_t)buf;
     u64 pa = ALIGN_UP(raw, 16);
-    if (pa > raw + alloc || new_size > raw + alloc - pa)
+    if (pa > raw + alloc || new_size > raw + alloc - pa) {
+        free(buf);
         return -1;
+    }
 
     size_t written;
     if (gpu_handoff_adt_clone(adt, 0, old_size, (u8 *)(uintptr_t)pa, 0, alloc, (size_t)sgx, props,
                               count, &written) ||
-        written != new_size)
+        written != new_size) {
+        free(buf);
         return -1;
+    }
 
     void *old_adt = adt;
     u64 delta = (u64)cur_boot_args.devtree - (u64)(uintptr_t)old_adt;
@@ -417,9 +357,7 @@ static int gpu_handoff_publish_adt(const struct gpu_handoff_adt_prop *props, u32
 #define AGBP_HEADER_SIZE    0x4000
 #define AGBP_DATA_SIZE      0x40000000ULL
 #define AGBP_DATA_SIZE_T6000 0xA0000000ULL
-#define AGBP_RESERVATION_SIZE (AGBP_HEADER_SIZE + AGBP_DATA_SIZE)
 #define AGBP_PAGE_SHIFT     14u
-#define AGBP_PAGE_COUNT     65536u
 #define AGBP_FLAG_RESERVED  BIT(0)
 #define AGBP_FLAG_INSTALLED BIT(1)
 #define AGBP_FLAG_SEALED    BIT(2)
@@ -455,7 +393,7 @@ struct agbp_header {
 
 _Static_assert(sizeof(struct agbp_header) == AGBP_STRUCT_SIZE, "AGBP v1 header size");
 
-u64 kboot_gpu_agbp_t6000_reserve(void *dt, u64 initdata_base, u64 initdata_size)
+u64 kboot_gpu_agbp_t6000_reserve(u64 initdata_base, u64 initdata_size)
 {
     if (!mem_size_actual || !cur_boot_args.mem_size)
         return 0;
@@ -477,8 +415,6 @@ u64 kboot_gpu_agbp_t6000_reserve(void *dt, u64 initdata_base, u64 initdata_size)
         return 0;
     if (initdata_base && (base + resv_size > initdata_base ||
                           initdata_base > UINT64_MAX - initdata_size))
-        return 0;
-    if (gpu_handoff_resv_overlaps(dt, base, resv_size))
         return 0;
     if (cur_boot_args.video.base && cur_boot_args.video.stride && cur_boot_args.video.height &&
         cur_boot_args.video.stride <= UINT64_MAX / cur_boot_args.video.height) {

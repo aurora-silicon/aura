@@ -1493,8 +1493,9 @@ bool nvme_guest_controller_shutdown(void)
     u64 base = 0, size = 0;
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
     /*
-     * M1-M3 keep the NVMe registers in reg[3]; the split secure BAR (T8142) moves them to
-     * reg[9], as nvme_init() reads them.  T8152's secure register layout is not handled.
+     * M1-M3 and T8152 (nvme-secure-reg-layout, where CC/CSTS stay at the standard
+     * offsets in reg[3]) keep the NVMe registers in reg[3]; the split secure BAR
+     * (T8132/T8142/T605x) moves them to reg[9], as nvme_init() reads them.
      */
     u32 secure_len = 0;
     bool split = node >= 0 && adt_getprop(adt, node, "nvme-secure-bar", &secure_len);
@@ -1503,8 +1504,7 @@ bool nvme_guest_controller_shutdown(void)
         printf("nvme: guest controller shutdown: invalid split secure BAR descriptor\n");
         return false;
     }
-    if (node < 0 || adt_get_property(adt, node, "nvme-secure-reg-layout") ||
-        adt_get_reg(adt, adt_path, "reg", split ? 9 : 3, &base, &size) < 0 || !base ||
+    if (node < 0 || adt_get_reg(adt, adt_path, "reg", split ? 9 : 3, &base, &size) < 0 || !base ||
         size < NVME_CSTS + sizeof(u32)) {
         printf("nvme: guest controller shutdown: no ANS NVMe register window in the ADT\n");
         return false;
@@ -1909,7 +1909,9 @@ static int nvme_t8142_storage_gate_off(void)
 
 int nvme_prepare_wake_handoff(void)
 {
-    if ((chip_id != T8132 && chip_id != T8142 && chip_id != T6050) || !nvme_post_m4())
+    if ((chip_id != T8132 && chip_id != T8142 && chip_id != T6050 && chip_id != T6051 &&
+         chip_id != T8152) ||
+        !nvme_post_m4())
         return 0;
     if (nvme_reboot_required) {
         printf("nvme: wake handoff: an earlier setup failure holds ANS; not touching it\n");

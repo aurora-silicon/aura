@@ -18,6 +18,13 @@ HOST = ROOT / "tests/rtkit_boot_host"
 OSLOG_REQUEST = 1 << 1
 OSLOG_COUNTER = 1 << 2
 
+SMC_LIVE = 1 << 13
+SMC_ASLEEP = 1 << 14
+SMC_DEAD = 1 << 15
+SMC_GUEST_REPLY = 1 << 16
+SMC_BAD_SHMEM_EDGE = 1 << 17
+SMC_NO_SRAM_RANGE = 1 << 18
+
 AURA_HEADERS = ("adt.h", "asc.h", "dart.h", "iova.h", "malloc.h", "memory.h", "sart.h", "soc.h",
                 "string.h", "types.h", "utils.h")
 
@@ -32,15 +39,15 @@ def host(tmp_path_factory):
     (tmp / "build").mkdir()
     (tmp / "build/build_cfg.h").write_text("")
     (tmp / "config.h").write_text("")
-    shutil.copy(ROOT / "src/rtkit.c", tmp / "src/rtkit.c")
-    shutil.copy(ROOT / "src/rtkit.h", tmp / "src/rtkit.h")
+    for name in ("rtkit.c", "rtkit.h", "smc.c", "smc.h"):
+        shutil.copy(ROOT / "src" / name, tmp / "src" / name)
     for name in AURA_HEADERS:
         (tmp / "src" / name).write_text('#include "stubs.h"\n')
     binary = tmp / "rtkit-boot-host"
     subprocess.run([cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wno-unused-function",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     "-iquote", str(HOST), "-iquote", str(tmp / "src"),
-                    str(tmp / "src/rtkit.c"), str(HOST / "firmware.c"), str(HOST / "main.c"),
+                    str(tmp / "src/rtkit.c"), str(tmp / "src/smc.c"), str(HOST / "firmware.c"), str(HOST / "main.c"),
                     "-o", str(binary)], check=True)
     return binary
 
@@ -178,3 +185,55 @@ def test_idle_acknowledged_but_cpu_busy_is_not_waited_for(host):
     code, out = run(host, "idle", IDLE_CPU_BUSY)
     assert code == 1, out
     assert "first=0 late=0 asks=1 cpu_running=1 waited_ms=0" in out, out
+
+
+OFFW_WRITTEN = "smc=1 write=1 writes=1 key=4d425345 value=6f666677"
+
+
+def test_live_guest_smc_session_is_taken_over(host):
+    """Windows drove the SMC and left a notification unread: no handshake, and no wait for one."""
+    code, out = run(host, "smc", SMC_LIVE)
+    assert code == 0, out
+    assert OFFW_WRITTEN + " wakes=0 open_ms=0" in out, out
+
+
+@pytest.mark.parametrize("mode", [SMC_ASLEEP, 0], ids=["asleep", "stopped"])
+def test_smc_without_a_guest_session_is_woken(host, mode):
+    """aura#960 review: no Windows SMC driver ran (Windows Setup), so the SMC is as aura's own
+    smc_shutdown() left it: its CPU run bit is set, and it answers only after the handshake."""
+    code, out = run(host, "smc", mode)
+    assert code == 0, out
+    assert OFFW_WRITTEN + " wakes=1 " in out, out
+
+
+def test_dead_smc_gives_up_in_bounded_time(host):
+    code, out = run(host, "smc", SMC_DEAD)
+    assert code == 1, out
+    assert "smc=0 write=0 writes=0" in out, out
+    assert int(out.split("open_ms=")[1].split()[0]) <= 6000, out
+
+
+def test_late_guest_read_reply_is_dropped_before_shmem(host):
+    """aura#960 review: a late guest SMC read answer (result 0, value 100 -> 0x0000006400013000)
+    has bits >= 2^32 and low two bits clear, so it must be rejected against the SMC's ADT SRAM
+    range rather than treated as shmem."""
+    code, out = run(host, "smc", SMC_LIVE | SMC_GUEST_REPLY)
+    assert code == 0, out
+    assert OFFW_WRITTEN + " wakes=0 open_ms=0" in out, out
+    assert "ignoring pre-init msg 0x0000006400013000" in out, out
+
+
+def test_unaligned_or_truncated_shmem_candidates_are_dropped(host):
+    """Candidates inside the SRAM range that are unaligned or lack room for the shmem page are
+    dropped until the valid shmem address arrives."""
+    code, out = run(host, "smc", SMC_LIVE | SMC_BAD_SHMEM_EDGE)
+    assert code == 0, out
+    assert OFFW_WRITTEN + " wakes=0 open_ms=0" in out, out
+
+
+def test_adopted_smc_without_adt_sram_range_refuses_takeover(host):
+    """When adopting a running SMC without a valid ADT SRAM range, fail closed rather than
+    accepting an arbitrary pre-init reply as a writable address."""
+    code, out = run(host, "smc", SMC_LIVE | SMC_GUEST_REPLY | SMC_NO_SRAM_RANGE)
+    assert code == 1, out
+    assert "smc=0 write=0 writes=0" in out, out

@@ -57,13 +57,15 @@ def test_t8142_board_rows_precede_the_chip_default():
 
 
 def test_every_t8142_mtp_board_gets_the_handoff():
-    # mtp_boards[] names the boards; the caps row a board resolves to (its own, else the chip
-    # default: J704 has none) must not refuse HV_WINDOWS_MTP first.
+    # ADT-driven MTP discovery handles any T8142 laptop exposing /arm-io/mtp; every T8142 caps
+    # row (board-specific or chip default) must allow HV_WINDOWS_MTP and match stage_pa.
     rows = {field(r, "board_id"): r for r in caps_rows(PLATFORM.read_text())
             if field(r, "chip_id") == "T8142"}
-    table = MTP.read_text()
-    table = table[table.index("static const struct mtp_board_profile mtp_boards[]"):]
-    boards = [field(r, "board_id") for r in caps_rows(table) if field(r, "chip_id") == "T8142"]
-    assert "0x22" in boards
-    for board in boards:
-        assert field(rows.get(board, rows["0"]), "supports_mtp_handoff") == "true", board
+    assert "0" in rows and "0x24" in rows and "0x26" in rows
+    for board, row in rows.items():
+        assert field(row, "supports_mtp_handoff") == "true", board
+    mtp_src = MTP.read_text()
+    assert "mtp_boards[]" not in mtp_src
+    assert '"iop,ascwrap-v4"' in mtp_src and '"iop,ascwrap-v6"' in mtp_src
+    assert '"dockchannel,t8002"' in mtp_src
+    assert "case T8142:" in mtp_src and "0x10020000000ULL" in mtp_src

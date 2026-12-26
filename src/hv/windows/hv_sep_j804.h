@@ -119,7 +119,7 @@ struct j804_mesa_handoff {
 
 typedef bool (*j804_sep_block_read_fn)(void *opaque, u64 lba, u32 count, void *buf);
 
-/* Called from hv_ahci_nvme_attach() right before nvme_set_fence() is armed. */
+/* Discover the xART .gl store using a caller-provided 4 KiB block reader. */
 void hv_sep_j804_discover_xart_nvme(j804_sep_block_read_fn read_fn, void *opaque, u64 nsze,
                                     u8 *scratch_4k);
 

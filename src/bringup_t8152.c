@@ -612,33 +612,6 @@ int t8152_usb_handoff(const void *fdt)
 }
 
 /*
- * D4 (the Windows carrier's hv_usb.c): the fixed J804 bases of usb-drd1 (port 1) or usb-drd3
- * (port 3) and whether t8152_usb_prep() left that port in host mode.  Read only; usb-drd0, the
- * proxy's port, is not in t8152_usb[] and is refused.
- */
-int t8152_usb_port_state(int port, struct t8152_usb_port *out)
-{
-    if (chip_id != T8152 || (port != 1 && port != 3) || !out)
-        return -1;
-    const struct t8152_usb *u = NULL;
-    for (size_t i = 0; i < ARRAY_SIZE(t8152_usb); i++) {
-        if (t8152_usb[i].id == (u32)port && t8152_usb_described(&t8152_usb[i])) {
-            u = &t8152_usb[i];
-            break;
-        }
-    }
-    if (!u)
-        return -1;
-    out->dwc = u->dwc;
-    out->evt = u->evt;
-    out->dart0 = u->dart0;
-    out->dart1 = u->dart1;
-    out->name = (port == 1) ? "usb-drd1" : "usb-drd3";
-    out->up = t8152_usb_is_up(u);
-    return 0;
-}
-
-/*
  * Internal PCIe (apcie): iBoot leaves the root complex enabled, but the AUS5
  * PHY gated and RC reg 4 (lane configuration) at 0x103, which gives every
  * lane to port 0. Apply the PHY tunables, ungate the PHY, enable PHY common,
