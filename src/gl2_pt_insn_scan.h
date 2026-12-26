@@ -152,15 +152,21 @@ enum gl2_pt_insn_rule_id {
 	GL2_IR_APPLE_VMSA_LOCK_EL12,
 };
 
+#ifdef GL2_PTMON_UNITY
+#define GL2_INSN_UNITY static __attribute__((unused))
+#else
+#define GL2_INSN_UNITY
+#endif
+
 /* Match a single 32-bit A64 instruction against the policy table */
-const struct gl2_pt_insn_rule *gl2_pt_insn_match(uint32_t insn, uint16_t flag_mask);
+GL2_INSN_UNITY const struct gl2_pt_insn_rule *gl2_pt_insn_match(uint32_t insn, uint16_t flag_mask);
 
 /* Scan complete 4-byte little-endian words in [buf, buf + len) */
-bool gl2_pt_insn_scan_buf(const void *buf, size_t len, uint16_t flag_mask,
+GL2_INSN_UNITY bool gl2_pt_insn_scan_buf(const void *buf, size_t len, uint16_t flag_mask,
 			  struct gl2_pt_insn_hit *hit_out);
 
 /* Scan an array of 32-bit little-endian instruction words */
-bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
+GL2_INSN_UNITY bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_mask,
 			    size_t *fail_idx_out, struct gl2_pt_insn_hit *hit_out);
 
 /*
@@ -168,9 +174,9 @@ bool gl2_pt_insn_scan_words(const uint32_t *words, size_t count, uint16_t flag_m
  * Returns GL2_PT_OK if all 4096 words pass GL2_PT_INSN_RULE_FORBID, or
  * GL2_PT_ERR_ACCES if any forbidden instruction is present.
  */
-int gl2_pt_scan_exec_page(uint64_t pa, const void *page_va, void *opaque);
+GL2_INSN_UNITY int gl2_pt_scan_exec_page(uint64_t pa, const void *page_va, void *opaque);
 
 /* Expose the static policy table for host self-tests */
-const struct gl2_pt_insn_rule *gl2_pt_insn_policy_rules(size_t *count_out);
+GL2_INSN_UNITY const struct gl2_pt_insn_rule *gl2_pt_insn_policy_rules(size_t *count_out);
 
 #endif /* __GL2_PT_INSN_SCAN_H__ */

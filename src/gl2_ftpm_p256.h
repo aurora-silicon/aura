@@ -32,8 +32,8 @@ struct p256_pt {
 struct p256_mod {
 	uint64_t m[4];
 	uint64_t m_prime;
-	uint64_t r1[4];
-	uint64_t r2[4];
+	struct p256_fe r1;
+	struct p256_fe r2;
 };
 
 static const struct p256_mod ftpm_p256_mod_p = {
@@ -42,14 +42,14 @@ static const struct p256_mod ftpm_p256_mod_p = {
 		0x0000000000000000ULL, 0xffffffff00000001ULL,
 	},
 	.m_prime = 0x0000000000000001ULL,
-	.r1 = {
+	.r1 = { .v = {
 		0x0000000000000001ULL, 0xffffffff00000000ULL,
 		0xffffffffffffffffULL, 0x00000000fffffffeULL,
-	},
-	.r2 = {
+	} },
+	.r2 = { .v = {
 		0x0000000000000003ULL, 0xfffffffbffffffffULL,
 		0xfffffffffffffffeULL, 0x00000004fffffffdULL,
-	},
+	} },
 };
 
 static const struct p256_mod ftpm_p256_mod_n = {
@@ -58,14 +58,14 @@ static const struct p256_mod ftpm_p256_mod_n = {
 		0xffffffffffffffffULL, 0xffffffff00000000ULL,
 	},
 	.m_prime = 0xccd1c8aaee00bc4fULL,
-	.r1 = {
+	.r1 = { .v = {
 		0x0c46353d039cdaafULL, 0x4319055258e8617bULL,
 		0x0000000000000000ULL, 0x00000000ffffffffULL,
-	},
-	.r2 = {
+	} },
+	.r2 = { .v = {
 		0x83244c95be79eea2ULL, 0x4699799c49bd6fa6ULL,
 		0x2845b2392b6bec59ULL, 0x66e12d94f3d95620ULL,
-	},
+	} },
 };
 
 static const struct p256_fe ftpm_p256_b_mont = {
@@ -89,21 +89,13 @@ static const struct p256_fe ftpm_p256_gy_mont = {
 	},
 };
 
-static const uint64_t ftpm_p256_p_minus_2[4] = {
-	0xfffffffffffffffdULL, 0x00000000ffffffffULL,
-	0x0000000000000000ULL, 0xffffffff00000001ULL,
-};
-
-static const uint64_t ftpm_p256_n_minus_2[4] = {
-	0xf3b9cac2fc63254fULL, 0xbce6faada7179e84ULL,
-	0xffffffffffffffffULL, 0xffffffff00000000ULL,
-};
-
-static const uint64_t ftpm_p256_n_half[4] = {
-	0x79dce5617e3192a8ULL, 0xde737d56d38bcf42ULL,
-	0x7fffffffffffffffULL, 0x7fffffff80000000ULL,
-};
-
+#ifdef GL2_PTMON_BLOB
+static GL2_VCAVE(2) void ftpm_zero(volatile void *dst, size_t n);
+void *memcpy(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+#define p256_wipe(p, n) ftpm_zero((p), (n))
+#define p256_copy32(d, s) ((void)memcpy((d), (s), 32U))
+#else
 static inline void p256_wipe(volatile void *p, size_t n)
 {
 	volatile uint8_t *b = (volatile uint8_t *)p;
@@ -111,8 +103,10 @@ static inline void p256_wipe(volatile void *p, size_t n)
 	while (n--)
 		*b++ = 0;
 }
+#endif
 
-static inline void p256_from_be(struct p256_fe *out, const uint8_t in[32])
+static GL2_VCAVE(11) __attribute__((unused)) void
+p256_from_be(struct p256_fe *out, const uint8_t in[32])
 {
 	for (int i = 0; i < 4; i++) {
 		const uint8_t *p = in + (3 - i) * 8;
@@ -123,7 +117,8 @@ static inline void p256_from_be(struct p256_fe *out, const uint8_t in[32])
 	}
 }
 
-static inline void p256_to_be(uint8_t out[32], const struct p256_fe *in)
+static __attribute__((noinline, unused)) void
+p256_to_be(uint8_t out[32], const struct p256_fe *in)
 {
 	for (int i = 0; i < 4; i++) {
 		uint64_t w = in->v[3 - i];
@@ -156,8 +151,8 @@ static inline void p256_cmov(struct p256_fe *dst, const struct p256_fe *src,
 		dst->v[i] ^= mask & (dst->v[i] ^ src->v[i]);
 }
 
-static inline void p256_pt_cmov(struct p256_pt *dst, const struct p256_pt *src,
-				uint64_t cond)
+static GL2_VCAVE(0) __attribute__((unused)) void
+p256_pt_cmov(struct p256_pt *dst, const struct p256_pt *src, uint64_t cond)
 {
 	p256_cmov(&dst->x, &src->x, cond);
 	p256_cmov(&dst->y, &src->y, cond);
@@ -193,33 +188,29 @@ static inline uint64_t p256_add_raw(uint64_t out[4], const uint64_t a[4],
 }
 
 /* Constant-time (a + b) mod mod->m for a, b in [0, m). */
-static inline void p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
-				const struct p256_fe *b,
-				const struct p256_mod *mod)
+static GL2_VCAVE(9) __attribute__((unused)) void
+p256_mod_add(struct p256_fe *out, const struct p256_fe *a,
+	     const struct p256_fe *b, const struct p256_mod *mod)
 {
-	uint64_t sum[4], red[4];
-	uint64_t carry = p256_add_raw(sum, a->v, b->v);
-	uint64_t borrow = p256_sub_raw(red, sum, mod->m);
-	/* Use reduced value iff carry == 1 or borrow == 0 */
-	uint64_t use_red = carry | (borrow ^ 1ULL);
-	uint64_t mask = p256_barrier(0ULL - use_red);
+	struct p256_fe sum, red;
+	uint64_t carry = p256_add_raw(sum.v, a->v, b->v);
+	uint64_t borrow = p256_sub_raw(red.v, sum.v, mod->m);
 
-	for (int i = 0; i < 4; i++)
-		out->v[i] = (sum[i] & ~mask) | (red[i] & mask);
+	p256_cmov(&sum, &red, carry | (borrow ^ 1ULL));
+	*out = sum;
 }
 
 /* Constant-time (a - b) mod mod->m for a, b in [0, m). */
-static inline void p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
-				const struct p256_fe *b,
-				const struct p256_mod *mod)
+static GL2_VCAVE(10) __attribute__((unused)) void
+p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
+	     const struct p256_fe *b, const struct p256_mod *mod)
 {
-	uint64_t diff[4], fixed[4];
-	uint64_t borrow = p256_sub_raw(diff, a->v, b->v);
-	uint64_t mask = p256_barrier(0ULL - borrow);
+	struct p256_fe diff, fixed;
+	uint64_t borrow = p256_sub_raw(diff.v, a->v, b->v);
 
-	p256_add_raw(fixed, diff, mod->m);
-	for (int i = 0; i < 4; i++)
-		out->v[i] = (diff[i] & ~mask) | (fixed[i] & mask);
+	p256_add_raw(fixed.v, diff.v, mod->m);
+	p256_cmov(&diff, &fixed, borrow);
+	*out = diff;
 }
 
 /* Constant-time 4-limb Montgomery CIOS multiplication: a * b * R^-1 mod m. */
@@ -227,7 +218,6 @@ static void p256_mont_mul(struct p256_fe *out, const struct p256_fe *a,
 			  const struct p256_fe *b, const struct p256_mod *mod)
 {
 	uint64_t t[5] = { 0, 0, 0, 0, 0 };
-	uint64_t red[4];
 
 	for (int i = 0; i < 4; i++) {
 		uint64_t carry = 0;
@@ -259,69 +249,85 @@ static void p256_mont_mul(struct p256_fe *out, const struct p256_fe *a,
 		t[4] = t5 + (uint64_t)(hi >> 64);
 	}
 
-	uint64_t borrow = p256_sub_raw(red, t, mod->m);
-	uint64_t use_red = t[4] | (borrow ^ 1ULL);
-	uint64_t mask = p256_barrier(0ULL - use_red);
+	struct p256_fe res, red;
+	uint64_t borrow = p256_sub_raw(red.v, t, mod->m);
 
 	for (int i = 0; i < 4; i++)
-		out->v[i] = (t[i] & ~mask) | (red[i] & mask);
+		res.v[i] = t[i];
+	p256_cmov(&res, &red, t[4] | (borrow ^ 1ULL));
+	*out = res;
 }
 
-static inline void p256_to_mont(struct p256_fe *out, const struct p256_fe *a,
-				const struct p256_mod *mod)
+static GL2_VCAVE(8) __attribute__((unused)) void
+p256_to_mont(struct p256_fe *out, const struct p256_fe *a,
+	     const struct p256_mod *mod)
 {
-	struct p256_fe r2;
-
-	for (int i = 0; i < 4; i++)
-		r2.v[i] = mod->r2[i];
-	p256_mont_mul(out, a, &r2, mod);
+	p256_mont_mul(out, a, &mod->r2, mod);
 }
 
-static inline void p256_from_mont(struct p256_fe *out, const struct p256_fe *a,
-				  const struct p256_mod *mod)
+static GL2_VCAVE(9) __attribute__((unused)) void
+p256_from_mont(struct p256_fe *out, const struct p256_fe *a,
+	       const struct p256_mod *mod)
 {
 	struct p256_fe one = { .v = { 1ULL, 0ULL, 0ULL, 0ULL } };
 
 	p256_mont_mul(out, a, &one, mod);
 }
 
-/* Constant-time modular exponentiation in Montgomery domain (for Fermat inv). */
-static void p256_mont_pow(struct p256_fe *out, const struct p256_fe *base_m,
-			  const uint64_t exp[4], const struct p256_mod *mod)
+static __attribute__((noinline, unused)) void p256_load_g(struct p256_pt *g)
 {
-	struct p256_fe acc, tmp;
-
-	for (int i = 0; i < 4; i++)
-		acc.v[i] = mod->r1[i];
-
-	for (int bit = 255; bit >= 0; bit--) {
-		p256_mont_mul(&acc, &acc, &acc, mod);
-		p256_mont_mul(&tmp, &acc, base_m, mod);
-		uint64_t b = (exp[bit >> 6] >> (bit & 63)) & 1ULL;
-
-		p256_cmov(&acc, &tmp, b);
-	}
-	*out = acc;
-	p256_wipe(&acc, sizeof(acc));
-	p256_wipe(&tmp, sizeof(tmp));
+	g->x = ftpm_p256_gx_mont;
+	g->y = ftpm_p256_gy_mont;
+	g->z = ftpm_p256_mod_p.r1;
 }
 
-static inline void p256_fp_add(struct p256_fe *o, const struct p256_fe *a,
-			       const struct p256_fe *b)
+/* Constant-time Fermat modular inverse (base_m^(m-2)) in Montgomery domain. */
+static void p256_mont_inv(struct p256_fe *out, const struct p256_fe *base_m,
+			  const struct p256_mod *mod)
+{
+	struct {
+		struct p256_fe acc, tmp;
+	} w;
+	uint64_t exp[4] = { mod->m[0] - 2ULL, mod->m[1], mod->m[2], mod->m[3] };
+
+	w.acc = mod->r1;
+
+	for (int bit = 255; bit >= 0; bit--) {
+		p256_mont_mul(&w.acc, &w.acc, &w.acc, mod);
+		p256_mont_mul(&w.tmp, &w.acc, base_m, mod);
+		uint64_t b = (exp[bit >> 6] >> (bit & 63)) & 1ULL;
+
+		p256_cmov(&w.acc, &w.tmp, b);
+	}
+	*out = w.acc;
+	p256_wipe(&w, sizeof(w));
+}
+
+static GL2_VCAVE(4) __attribute__((unused)) void
+p256_fp_add(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mod_add(o, a, b, &ftpm_p256_mod_p);
 }
 
-static inline void p256_fp_sub(struct p256_fe *o, const struct p256_fe *a,
-			       const struct p256_fe *b)
+static GL2_VCAVE(0) __attribute__((unused)) void
+p256_fp_sub(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mod_sub(o, a, b, &ftpm_p256_mod_p);
 }
 
-static inline void p256_fp_mul(struct p256_fe *o, const struct p256_fe *a,
-			       const struct p256_fe *b)
+static GL2_VCAVE(5) __attribute__((unused)) void
+p256_fp_mul(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mont_mul(o, a, b, &ftpm_p256_mod_p);
+}
+
+static __attribute__((noinline, unused)) void
+p256_fp_mul3(struct p256_fe *o, const struct p256_fe *a)
+{
+	struct p256_fe t;
+
+	p256_fp_add(&t, a, a);
+	p256_fp_add(o, &t, a);
 }
 
 /* Renes-Costello-Batina 2015 Algorithm 4: complete projective addition (a=-3). */
@@ -350,19 +356,15 @@ static void p256_pt_add(struct p256_pt *out, const struct p256_pt *p,
 	p256_fp_sub(&y3, &x3, &y3);
 	p256_fp_mul(&z3, &ftpm_p256_b_mont, &t2);
 	p256_fp_sub(&x3, &y3, &z3);
-	p256_fp_add(&z3, &x3, &x3);
-	p256_fp_add(&x3, &x3, &z3);
+	p256_fp_mul3(&x3, &x3);
 	p256_fp_sub(&z3, &t1, &x3);
 	p256_fp_add(&x3, &t1, &x3);
 	p256_fp_mul(&y3, &ftpm_p256_b_mont, &y3);
-	p256_fp_add(&t1, &t2, &t2);
-	p256_fp_add(&t2, &t1, &t2);
+	p256_fp_mul3(&t2, &t2);
 	p256_fp_sub(&y3, &y3, &t2);
 	p256_fp_sub(&y3, &y3, &t0);
-	p256_fp_add(&t1, &y3, &y3);
-	p256_fp_add(&y3, &t1, &y3);
-	p256_fp_add(&t1, &t0, &t0);
-	p256_fp_add(&t0, &t1, &t0);
+	p256_fp_mul3(&y3, &y3);
+	p256_fp_mul3(&t0, &t0);
 	p256_fp_sub(&t0, &t0, &t2);
 	p256_fp_mul(&t1, &t4, &y3);
 	p256_fp_mul(&t2, &t0, &y3);
@@ -379,73 +381,26 @@ static void p256_pt_add(struct p256_pt *out, const struct p256_pt *p,
 	out->z = z3;
 }
 
-/* Renes-Costello-Batina 2015 Algorithm 6: complete projective doubling (a=-3). */
-static void p256_pt_dbl(struct p256_pt *out, const struct p256_pt *p)
-{
-	struct p256_fe t0, t1, t2, t3, x3, y3, z3;
-
-	p256_fp_mul(&t0, &p->x, &p->x);
-	p256_fp_mul(&t1, &p->y, &p->y);
-	p256_fp_mul(&t2, &p->z, &p->z);
-	p256_fp_mul(&t3, &p->x, &p->y);
-	p256_fp_add(&t3, &t3, &t3);
-	p256_fp_mul(&z3, &p->x, &p->z);
-	p256_fp_add(&z3, &z3, &z3);
-	p256_fp_mul(&y3, &ftpm_p256_b_mont, &t2);
-	p256_fp_sub(&y3, &y3, &z3);
-	p256_fp_add(&x3, &y3, &y3);
-	p256_fp_add(&y3, &x3, &y3);
-	p256_fp_sub(&x3, &t1, &y3);
-	p256_fp_add(&y3, &t1, &y3);
-	p256_fp_mul(&y3, &x3, &y3);
-	p256_fp_mul(&x3, &x3, &t3);
-	p256_fp_add(&t3, &t2, &t2);
-	p256_fp_add(&t2, &t2, &t3);
-	p256_fp_mul(&z3, &ftpm_p256_b_mont, &z3);
-	p256_fp_sub(&z3, &z3, &t2);
-	p256_fp_sub(&z3, &z3, &t0);
-	p256_fp_add(&t3, &z3, &z3);
-	p256_fp_add(&z3, &z3, &t3);
-	p256_fp_add(&t3, &t0, &t0);
-	p256_fp_add(&t0, &t3, &t0);
-	p256_fp_sub(&t0, &t0, &t2);
-	p256_fp_mul(&t0, &t0, &z3);
-	p256_fp_add(&y3, &y3, &t0);
-	p256_fp_mul(&t0, &p->y, &p->z);
-	p256_fp_add(&t0, &t0, &t0);
-	p256_fp_mul(&z3, &t0, &z3);
-	p256_fp_sub(&x3, &x3, &z3);
-	p256_fp_mul(&z3, &t0, &t1);
-	p256_fp_add(&z3, &z3, &z3);
-	p256_fp_add(&z3, &z3, &z3);
-
-	out->x = x3;
-	out->y = y3;
-	out->z = z3;
-}
-
 /* Constant-time projective scalar multiply: out = k * base. */
 static void p256_scalar_mul(struct p256_pt *out, const struct p256_fe *k,
 			    const struct p256_pt *base)
 {
-	struct p256_pt acc, sum;
+	struct {
+		struct p256_pt acc, sum;
+	} w;
 
-	for (int i = 0; i < 4; i++) {
-		acc.x.v[i] = 0;
-		acc.y.v[i] = ftpm_p256_mod_p.r1[i];
-		acc.z.v[i] = 0;
-	}
+	p256_wipe(&w.acc, sizeof(w.acc));
+	w.acc.y = ftpm_p256_mod_p.r1;
 
 	for (int bit = 255; bit >= 0; bit--) {
-		p256_pt_dbl(&acc, &acc);
-		p256_pt_add(&sum, &acc, base);
+		p256_pt_add(&w.acc, &w.acc, &w.acc);
+		p256_pt_add(&w.sum, &w.acc, base);
 		uint64_t b = (k->v[bit >> 6] >> (bit & 63)) & 1ULL;
 
-		p256_pt_cmov(&acc, &sum, b);
+		p256_pt_cmov(&w.acc, &w.sum, b);
 	}
-	*out = acc;
-	p256_wipe(&acc, sizeof(acc));
-	p256_wipe(&sum, sizeof(sum));
+	*out = w.acc;
+	p256_wipe(&w, sizeof(w));
 }
 
 /* Convert projective Montgomery point to affine big-endian (x, y). Returns 0 on success. */
@@ -457,7 +412,7 @@ static int p256_pt_to_affine(uint8_t x_out[32], uint8_t y_out[32],
 	if (p256_is_zero(&pt->z))
 		return -1;
 
-	p256_mont_pow(&zinv, &pt->z, ftpm_p256_p_minus_2, &ftpm_p256_mod_p);
+	p256_mont_inv(&zinv, &pt->z, &ftpm_p256_mod_p);
 	p256_fp_mul(&xm, &pt->x, &zinv);
 	p256_fp_mul(&ym, &pt->y, &zinv);
 	p256_from_mont(&x, &xm, &ftpm_p256_mod_p);
@@ -479,15 +434,22 @@ static inline int p256_scalar_valid(const struct p256_fe *s)
 }
 
 /* Reduce a 256-bit value modulo n (single conditional subtract for values < 2n). */
-static inline void p256_reduce_n_once(struct p256_fe *a)
+static __attribute__((noinline, unused)) void p256_reduce_n_once(struct p256_fe *a)
 {
-	uint64_t red[4];
-	uint64_t borrow = p256_sub_raw(red, a->v, ftpm_p256_mod_n.m);
-	uint64_t mask = p256_barrier(0ULL - (borrow ^ 1ULL));
+	struct p256_fe red;
+	uint64_t borrow = p256_sub_raw(red.v, a->v, ftpm_p256_mod_n.m);
 
-	for (int i = 0; i < 4; i++)
-		a->v[i] = (a->v[i] & ~mask) | (red[i] & mask);
+	p256_cmov(a, &red, borrow ^ 1ULL);
 }
+
+#ifndef GL2_PTMON_BLOB
+static __attribute__((noinline, unused)) void
+p256_copy32(uint8_t *dst, const uint8_t *src)
+{
+	for (int i = 0; i < 32; i++)
+		dst[i] = src[i];
+}
+#endif
 
 /*
  * Derive a valid NIST P-256 private scalar d in [1, n-1] from 32-byte seed and
@@ -496,39 +458,28 @@ static inline void p256_reduce_n_once(struct p256_fe *a)
 static int ftpm_p256_keygen(const uint8_t seed[32], uint8_t priv_out[32],
 			    uint8_t pub_x[32], uint8_t pub_y[32])
 {
-	struct p256_fe d;
-	struct p256_pt g, q;
-	uint8_t ctr_in[36];
-	uint8_t cand[32];
+	struct {
+		struct p256_fe d;
+		struct p256_pt g, q;
+		uint8_t ctr_in[36];
+		uint8_t cand[32];
+	} w;
+	int rc = -1;
 
-	for (int i = 0; i < 4; i++) {
-		g.x.v[i] = ftpm_p256_gx_mont.v[i];
-		g.y.v[i] = ftpm_p256_gy_mont.v[i];
-		g.z.v[i] = ftpm_p256_mod_p.r1[i];
-	}
-
+	p256_load_g(&w.g);
 	for (uint32_t ctr = 0; ctr < 64; ctr++) {
-		for (int i = 0; i < 32; i++)
-			ctr_in[i] = seed[i];
-		ftpm_put_be32(ctr_in + 32, ctr);
-		ftpm_hmac_sha256(seed, ctr_in, sizeof(ctr_in), cand);
-		p256_from_be(&d, cand);
-		if (p256_scalar_valid(&d))
-			goto found;
+		p256_copy32(w.ctr_in, seed);
+		ftpm_put_be32(w.ctr_in + 32, ctr);
+		ftpm_hmac_sha256(seed, w.ctr_in, sizeof(w.ctr_in), w.cand);
+		p256_from_be(&w.d, w.cand);
+		if (p256_scalar_valid(&w.d)) {
+			p256_to_be(priv_out, &w.d);
+			p256_scalar_mul(&w.q, &w.d, &w.g);
+			rc = p256_pt_to_affine(pub_x, pub_y, &w.q);
+			break;
+		}
 	}
-	p256_wipe(ctr_in, sizeof(ctr_in));
-	p256_wipe(cand, sizeof(cand));
-	return -1;
-
-found:
-	p256_to_be(priv_out, &d);
-	p256_scalar_mul(&q, &d, &g);
-	int rc = p256_pt_to_affine(pub_x, pub_y, &q);
-
-	p256_wipe(&d, sizeof(d));
-	p256_wipe(&q, sizeof(q));
-	p256_wipe(ctr_in, sizeof(ctr_in));
-	p256_wipe(cand, sizeof(cand));
+	p256_wipe(&w, sizeof(w));
 	return rc;
 }
 
@@ -550,10 +501,8 @@ static inline void ftpm_p256_encode_spki(const uint8_t pub_x[32],
 
 	for (size_t i = 0; i < sizeof(hdr); i++)
 		spki[i] = hdr[i];
-	for (size_t i = 0; i < 32; i++) {
-		spki[27 + i] = pub_x[i];
-		spki[59 + i] = pub_y[i];
-	}
+	p256_copy32(spki + 27, pub_x);
+	p256_copy32(spki + 59, pub_y);
 }
 
 /*
@@ -566,96 +515,78 @@ static __attribute__((noinline, unused)) int ftpm_p256_ecdsa_sign(const uint8_t 
 				const uint8_t extra_entropy[32],
 				uint8_t r_out[32], uint8_t s_out[32])
 {
-	struct p256_fe d, z, k, r, s;
-	struct p256_fe dm, zm, km, kinv_m, rm, sm, tmp;
-	struct p256_pt g, rpt;
-	uint8_t k_mac[32], v_mac[32];
-	uint8_t seed_buf[32 + 1 + 32 + 32 + 32];
-	uint8_t rx[32], ry[32];
-	size_t seed_len;
+	struct {
+		struct p256_fe d, z, k, r, s;
+		struct p256_fe dm, zm, km, kinv_m, rm, sm, tmp, neg_s;
+		struct p256_pt g, rpt;
+		uint8_t k_mac[32], v_mac[32], h1[32], rx[32], ry[32];
+		uint8_t seed_buf[32 + 1 + 32 + 32 + 32];
+	} w;
+	int ok = 0;
 
-	p256_from_be(&d, priv_bytes);
-	if (!p256_scalar_valid(&d)) {
-		p256_wipe(&d, sizeof(d));
+	p256_from_be(&w.d, priv_bytes);
+	if (!p256_scalar_valid(&w.d)) {
+		p256_wipe(&w.d, sizeof(w.d));
 		return -1;
 	}
 
-	p256_from_be(&z, msg_hash);
-	p256_reduce_n_once(&z);
-
-	for (int i = 0; i < 4; i++) {
-		g.x.v[i] = ftpm_p256_gx_mont.v[i];
-		g.y.v[i] = ftpm_p256_gy_mont.v[i];
-		g.z.v[i] = ftpm_p256_mod_p.r1[i];
-	}
+	p256_from_be(&w.z, msg_hash);
+	p256_reduce_n_once(&w.z);
+	p256_load_g(&w.g);
 
 	/* RFC 6979 Section 3.2 (with optional Section 3.6 additional entropy) */
 	for (int i = 0; i < 32; i++) {
-		v_mac[i] = 0x01;
-		k_mac[i] = 0x00;
+		w.v_mac[i] = 0x01;
+		w.k_mac[i] = 0x00;
 	}
-	uint8_t h1[32];
+	p256_to_be(w.h1, &w.z);
+	p256_copy32(w.seed_buf + 33, priv_bytes);
+	p256_copy32(w.seed_buf + 65, w.h1);
+	size_t seed_len = 97;
 
-	p256_to_be(h1, &z);
-
-	for (int i = 0; i < 32; i++)
-		seed_buf[i] = v_mac[i];
-	seed_buf[32] = 0x00;
-	for (int i = 0; i < 32; i++)
-		seed_buf[33 + i] = priv_bytes[i];
-	for (int i = 0; i < 32; i++)
-		seed_buf[65 + i] = h1[i];
-	seed_len = 97;
 	if (extra_entropy) {
-		for (int i = 0; i < 32; i++)
-			seed_buf[97 + i] = extra_entropy[i];
+		p256_copy32(w.seed_buf + 97, extra_entropy);
 		seed_len = 129;
 	}
-	ftpm_hmac_sha256(k_mac, seed_buf, seed_len, k_mac);
-	ftpm_hmac_sha256(k_mac, v_mac, 32, v_mac);
+	for (uint8_t tag = 0; tag < 2; tag++) {
+		p256_copy32(w.seed_buf, w.v_mac);
+		w.seed_buf[32] = tag;
+		ftpm_hmac_sha256(w.k_mac, w.seed_buf, seed_len, w.k_mac);
+		ftpm_hmac_sha256(w.k_mac, w.v_mac, 32, w.v_mac);
+	}
 
-	for (int i = 0; i < 32; i++)
-		seed_buf[i] = v_mac[i];
-	seed_buf[32] = 0x01;
-	ftpm_hmac_sha256(k_mac, seed_buf, seed_len, k_mac);
-	ftpm_hmac_sha256(k_mac, v_mac, 32, v_mac);
+	const struct p256_mod *mn = &ftpm_p256_mod_n;
 
-	p256_to_mont(&dm, &d, &ftpm_p256_mod_n);
-	p256_to_mont(&zm, &z, &ftpm_p256_mod_n);
-
-	int ok = 0;
+	p256_to_mont(&w.dm, &w.d, mn);
+	p256_to_mont(&w.zm, &w.z, mn);
 
 	for (int attempt = 0; attempt < 32; attempt++) {
-		ftpm_hmac_sha256(k_mac, v_mac, 32, v_mac);
-		p256_from_be(&k, v_mac);
-		if (p256_scalar_valid(&k)) {
-			p256_scalar_mul(&rpt, &k, &g);
-			if (p256_pt_to_affine(rx, ry, &rpt) == 0) {
-				p256_from_be(&r, rx);
-				p256_reduce_n_once(&r);
-				if (!p256_is_zero(&r)) {
-					p256_to_mont(&km, &k, &ftpm_p256_mod_n);
-					p256_mont_pow(&kinv_m, &km,
-						      ftpm_p256_n_minus_2,
-						      &ftpm_p256_mod_n);
-					p256_to_mont(&rm, &r, &ftpm_p256_mod_n);
-					p256_mont_mul(&tmp, &rm, &dm, &ftpm_p256_mod_n);
-					p256_mod_add(&tmp, &tmp, &zm, &ftpm_p256_mod_n);
-					p256_mont_mul(&sm, &kinv_m, &tmp, &ftpm_p256_mod_n);
-					p256_from_mont(&s, &sm, &ftpm_p256_mod_n);
-					if (!p256_is_zero(&s)) {
-						/* Canonical low-S: if s > n/2, s = n - s */
+		ftpm_hmac_sha256(w.k_mac, w.v_mac, 32, w.v_mac);
+		p256_from_be(&w.k, w.v_mac);
+		if (p256_scalar_valid(&w.k)) {
+			p256_scalar_mul(&w.rpt, &w.k, &w.g);
+			if (p256_pt_to_affine(w.rx, w.ry, &w.rpt) == 0) {
+				p256_from_be(&w.r, w.rx);
+				p256_reduce_n_once(&w.r);
+				if (!p256_is_zero(&w.r)) {
+					p256_to_mont(&w.km, &w.k, mn);
+					p256_mont_inv(&w.kinv_m, &w.km, mn);
+					p256_to_mont(&w.rm, &w.r, mn);
+					p256_mont_mul(&w.tmp, &w.rm, &w.dm, mn);
+					p256_mod_add(&w.tmp, &w.tmp, &w.zm, mn);
+					p256_mont_mul(&w.sm, &w.kinv_m, &w.tmp, mn);
+					p256_from_mont(&w.s, &w.sm, mn);
+					if (!p256_is_zero(&w.s)) {
+						/* Canonical low-S: s > n/2 iff (n - s) < s */
 						uint64_t dummy[4];
-						uint64_t high_s = p256_sub_raw(dummy,
-									       ftpm_p256_n_half,
-									       s.v);
-						struct p256_fe neg_s;
 
-						p256_sub_raw(neg_s.v, ftpm_p256_mod_n.m, s.v);
-						p256_cmov(&s, &neg_s, high_s);
-						p256_wipe(&neg_s, sizeof(neg_s));
-						p256_to_be(r_out, &r);
-						p256_to_be(s_out, &s);
+						p256_sub_raw(w.neg_s.v, mn->m, w.s.v);
+						uint64_t high_s = p256_sub_raw(dummy,
+									       w.neg_s.v,
+									       w.s.v);
+						p256_cmov(&w.s, &w.neg_s, high_s);
+						p256_to_be(r_out, &w.r);
+						p256_to_be(s_out, &w.s);
 						ok = 1;
 						break;
 					}
@@ -664,33 +595,116 @@ static __attribute__((noinline, unused)) int ftpm_p256_ecdsa_sign(const uint8_t 
 		}
 
 		/* RFC 6979 step h.3: ratchet K and V */
-		for (int i = 0; i < 32; i++)
-			seed_buf[i] = v_mac[i];
-		seed_buf[32] = 0x00;
-		ftpm_hmac_sha256(k_mac, seed_buf, 33, k_mac);
-		ftpm_hmac_sha256(k_mac, v_mac, 32, v_mac);
+		p256_copy32(w.seed_buf, w.v_mac);
+		w.seed_buf[32] = 0x00;
+		ftpm_hmac_sha256(w.k_mac, w.seed_buf, 33, w.k_mac);
+		ftpm_hmac_sha256(w.k_mac, w.v_mac, 32, w.v_mac);
 	}
 
-	p256_wipe(&d, sizeof(d));
-	p256_wipe(&k, sizeof(k));
-	p256_wipe(&dm, sizeof(dm));
-	p256_wipe(&km, sizeof(km));
-	p256_wipe(&kinv_m, sizeof(kinv_m));
-	p256_wipe(&tmp, sizeof(tmp));
-	p256_wipe(&sm, sizeof(sm));
-	p256_wipe(&rm, sizeof(rm));
-	p256_wipe(&zm, sizeof(zm));
-	p256_wipe(&z, sizeof(z));
-	p256_wipe(&s, sizeof(s));
-	p256_wipe(&r, sizeof(r));
-	p256_wipe(&rpt, sizeof(rpt));
-	p256_wipe(k_mac, sizeof(k_mac));
-	p256_wipe(v_mac, sizeof(v_mac));
-	p256_wipe(seed_buf, sizeof(seed_buf));
-	p256_wipe(rx, sizeof(rx));
-	p256_wipe(ry, sizeof(ry));
-	p256_wipe(h1, sizeof(h1));
+	p256_wipe(&w, sizeof(w));
 	return ok ? 0 : -1;
+}
+
+/* Validate affine (x, y) in F_p and verify y^2 == x^3 - 3x + b (mod p). */
+static int p256_point_from_affine(struct p256_pt *out,
+				  const uint8_t x_be[32],
+				  const uint8_t y_be[32])
+{
+	struct p256_fe x, y, xm, ym, lhs, rhs, t3x, diff;
+	uint64_t dummy[4];
+
+	p256_from_be(&x, x_be);
+	p256_from_be(&y, y_be);
+	if (p256_sub_raw(dummy, x.v, ftpm_p256_mod_p.m) != 1ULL ||
+	    p256_sub_raw(dummy, y.v, ftpm_p256_mod_p.m) != 1ULL)
+		return -1;
+
+	p256_to_mont(&xm, &x, &ftpm_p256_mod_p);
+	p256_to_mont(&ym, &y, &ftpm_p256_mod_p);
+	p256_fp_mul(&lhs, &ym, &ym);
+	p256_fp_mul(&rhs, &xm, &xm);
+	p256_fp_mul(&rhs, &rhs, &xm);
+	p256_fp_mul3(&t3x, &xm);
+	p256_fp_sub(&rhs, &rhs, &t3x);
+	p256_fp_add(&rhs, &rhs, &ftpm_p256_b_mont);
+	p256_fp_sub(&diff, &lhs, &rhs);
+	if (!p256_is_zero(&diff))
+		return -1;
+
+	out->x = xm;
+	out->y = ym;
+	out->z = ftpm_p256_mod_p.r1;
+	return 0;
+}
+
+/* Constant-time NIST P-256 ECDH: (out_x, out_y) = priv * (peer_x, peer_y). */
+static __attribute__((noinline, unused)) int
+ftpm_p256_ecdh(const uint8_t priv_bytes[32],
+	       const uint8_t peer_x[32], const uint8_t peer_y[32],
+	       uint8_t out_x[32], uint8_t out_y[32])
+{
+	struct {
+		struct p256_fe d;
+		struct p256_pt peer, res;
+	} w;
+	int rc = -1;
+
+	p256_from_be(&w.d, priv_bytes);
+	if (p256_scalar_valid(&w.d) &&
+	    p256_point_from_affine(&w.peer, peer_x, peer_y) == 0) {
+		p256_scalar_mul(&w.res, &w.d, &w.peer);
+		rc = p256_pt_to_affine(out_x, out_y, &w.res);
+	}
+	p256_wipe(&w, sizeof(w));
+	return rc;
+}
+
+/* NIST P-256 ECDSA verification over 32-byte digest and raw (r, s). */
+static __attribute__((noinline, unused)) int
+ftpm_p256_ecdsa_verify(const uint8_t pub_x[32], const uint8_t pub_y[32],
+		       const uint8_t msg_hash[32],
+		       const uint8_t r_be[32], const uint8_t s_be[32])
+{
+	struct p256_fe r, s, z, sm, wm, zm, rm, u1m, u2m, u1, u2, rx_fe;
+	struct p256_pt g, q, p1, p2, sum;
+	uint8_t rx[32], ry[32];
+
+	p256_from_be(&r, r_be);
+	p256_from_be(&s, s_be);
+	if (!p256_scalar_valid(&r) || !p256_scalar_valid(&s))
+		return -1;
+	if (p256_point_from_affine(&q, pub_x, pub_y) != 0)
+		return -1;
+
+	p256_load_g(&g);
+
+	p256_from_be(&z, msg_hash);
+	p256_reduce_n_once(&z);
+
+	const struct p256_mod *mn = &ftpm_p256_mod_n;
+
+	p256_to_mont(&sm, &s, mn);
+	p256_mont_inv(&wm, &sm, mn);
+	p256_to_mont(&zm, &z, mn);
+	p256_to_mont(&rm, &r, mn);
+	p256_mont_mul(&u1m, &zm, &wm, mn);
+	p256_mont_mul(&u2m, &rm, &wm, mn);
+	p256_from_mont(&u1, &u1m, mn);
+	p256_from_mont(&u2, &u2m, mn);
+
+	p256_scalar_mul(&p1, &u1, &g);
+	p256_scalar_mul(&p2, &u2, &q);
+	p256_pt_add(&sum, &p1, &p2);
+	if (p256_pt_to_affine(rx, ry, &sum) != 0)
+		return -1;
+
+	p256_from_be(&rx_fe, rx);
+	p256_reduce_n_once(&rx_fe);
+	uint64_t diff = 0;
+
+	for (int i = 0; i < 4; i++)
+		diff |= rx_fe.v[i] ^ r.v[i];
+	return diff == 0ULL ? 0 : -1;
 }
 
 #endif /* __GL2_FTPM_P256_H__ */

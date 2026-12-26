@@ -28,7 +28,7 @@
 #define GL2_FTPM_CODE_SIZE	_GL2_U(0x20000)
 #define GL2_FTPM_STATE_OFF	_GL2_U(0x20000)
 #define GL2_FTPM_STATE_SIZE	_GL2_U(0x20000)
-#define GL2_PT_STATE_SUBOFF	_GL2_U(0x02800) /* sub-offset inside STATE for page-table monitor */
+#define GL2_PT_STATE_SUBOFF	_GL2_U(0x03000) /* sub-offset inside STATE for page-table monitor */
 #define GL2_PT_STATE_OFF	(GL2_FTPM_STATE_OFF + GL2_PT_STATE_SUBOFF)
 #define GL2_FTPM_RO_OFF		_GL2_U(0x40000)
 #define GL2_FTPM_RO_SIZE	_GL2_U(0x10000)
@@ -110,6 +110,13 @@
 #define GL2_FTPM_OP_UNSEAL	5ULL /* x1 = blob_len; sealed blob in cmd_buf */
 
 #define GL2_FTPM_OP_ATTEST_QUOTE 6ULL /* x1 = 0, 32-byte challenge in cmd_buf */
+#define GL2_FTPM_OP_EXPORT_NV 7ULL /* x1 = sep_xart_rev_floor -> resp_buf = struct gl2_ftpm_nv_blob (1120 B) */
+
+/* UID1-sealed fTPM persistent-handle NV export/load wire constants (ABI v1.19) */
+#define GL2_FTPM_NV_MAGIC	0x474c324eU /* "GL2N" */
+#define GL2_FTPM_NV_VERSION	1U
+#define GL2_FTPM_NV_FLAG_FULL_UID1 (1U << 0)
+#define GL2_FTPM_NV_BLOB_SIZE	1120U
 
 /* Event types */
 #define GL2_FTPM_EV_AURA_CODE	1U
@@ -166,26 +173,48 @@ struct gl2_ftpm_ro_view {
 };
 
 /* Private bookkeeping only. A zero public length or session type means free. */
-#define GL2_FTPM_MAX_OBJECTS	3U
-#define GL2_FTPM_MAX_SESSIONS	3U
+#define GL2_FTPM_MAX_OBJECTS	4U
+#define GL2_FTPM_MAX_PERSIST	4U
+#define GL2_FTPM_PERSIST_BASE	0x81000000U
+#define GL2_FTPM_MAX_SESSIONS	4U
 #define GL2_FTPM_SECRET_MAX	48U
+#define GL2_FTPM_AUTH_MAX	32U
+#define GL2_FTPM_PUB_MAX	128U
+
+/* Hardware-rooted secret availability flags in gl2_ftpm_state.hw_root_flags */
+#define GL2_FTPM_HW_FLAG_SLOT1_LOCKED	(1U << 0)
+#define GL2_FTPM_HW_FLAG_SLOT0_ACTIVE	(1U << 1)
+#define GL2_FTPM_HW_FLAG_HMAC_ISOLATED	(1U << 2)
+#define GL2_FTPM_HW_FLAG_UID1_LOCKED	(1U << 3)
 
 struct gl2_ftpm_obj {
 	uint8_t pub_len;
 	uint8_t secret_len;
-	uint8_t pub[90]; /* largest supported TPMT_PUBLIC is the storage primary */
+	uint8_t auth_len;
+	uint8_t kind;
+	uint8_t pub[GL2_FTPM_PUB_MAX];
 	uint8_t secret[GL2_FTPM_SECRET_MAX];
+	uint8_t auth[GL2_FTPM_AUTH_MAX];
 	uint8_t parent_qn[34];
+};
+
+struct gl2_ftpm_persist {
+	uint32_t handle;
+	uint8_t used;
+	uint8_t pad[3];
+	struct gl2_ftpm_obj obj;
 };
 
 struct gl2_ftpm_session {
 	uint64_t saved; /* nonzero while a one-use context is outstanding */
 	uint32_t pcr_gen;
-	uint8_t type;
-	uint8_t bound;
+	uint32_t cmd_code; /* 0 = unrestricted; otherwise required TPM2_CC_* */
+	uint8_t type; /* 0 = free; 1 = HMAC, 2 = POLICY, 3 = TRIAL */
+	uint8_t bound; /* policy/auth requirement flags */
 	uint8_t stale;
 	uint8_t nonce_len;
 	uint8_t digest[32];
+	uint8_t nonce_tpm[32];
 };
 
 /* Lives in STATE (G:RW, N:--): completely unreadable and unwritable by normal EL2. */
@@ -213,7 +242,18 @@ struct gl2_ftpm_state {
 	uint8_t ak_name[GL2_FTPM_AK_NAME_LEN];
 	struct gl2_ftpm_obj objects[GL2_FTPM_MAX_OBJECTS];
 	struct gl2_ftpm_session sessions[GL2_FTPM_MAX_SESSIONS];
+	struct gl2_ftpm_persist persist[GL2_FTPM_MAX_PERSIST];
 	uint64_t context_seq;
+	uint64_t nv_seq;
+	uint64_t sep_rev_floor;
+	uint8_t os_uuid[16];
+	uint32_t hw_root_flags;
+	uint32_t hw_reserved;
+	uint8_t hw_root_key[GL2_FTPM_SHA256_SIZE];
+	uint8_t hib_key[GL2_FTPM_SHA256_SIZE];
+	uint8_t attest_binding_digest[GL2_FTPM_SHA256_SIZE];
+	uint8_t attest_digest_valid;
+	uint8_t attest_pad[7];
 };
 
 /* Lives in MAILBOX (G:RW, N:RW): shared command/response bounce buffer. */
@@ -259,6 +299,22 @@ struct gl2_ftpm_sealed_hdr {
 	uint8_t salt[16];
 	uint8_t mac[GL2_FTPM_SHA256_SIZE];
 };
+
+struct gl2_ftpm_nv_blob {
+	uint32_t magic;              /* +0x000: GL2_FTPM_NV_MAGIC */
+	uint32_t version;            /* +0x004: 1 */
+	uint32_t flags;              /* +0x008: GL2_FTPM_NV_FLAG_FULL_UID1 */
+	uint32_t persist_bitmap;     /* +0x00c: bits 0..3 occupied mask */
+	uint64_t nv_seq;             /* +0x010: monotonic fTPM EvictControl counter */
+	uint64_t sep_xart_rev_floor; /* +0x018: SEP xART .gl verified revision at seal time */
+	uint8_t  os_uuid[16];        /* +0x020: bound SEP OS identity UUID */
+	uint8_t  iv[16];             /* +0x030: 16-byte DRBG IV */
+	uint8_t  ciphertext[1024];   /* +0x040: encrypted struct gl2_ftpm_persist[4] */
+	uint8_t  tag[32];            /* +0x440: HMAC-SHA256(nv_mac_key, bytes[0x000..0x440)) */
+};
+_Static_assert(sizeof(struct gl2_ftpm_nv_blob) == GL2_FTPM_NV_BLOB_SIZE, "nv blob size");
+_Static_assert(sizeof(struct gl2_ftpm_persist) * GL2_FTPM_MAX_PERSIST == 1024U,
+	       "persist array must match nv ciphertext size");
 
 #endif /* !__ASSEMBLER__ */
 #endif /* __GL2_FTPM_ABI_H__ */

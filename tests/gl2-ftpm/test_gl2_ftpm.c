@@ -122,15 +122,15 @@ static uint32_t handle_op(struct gl2_ftpm_mailbox *mb, uint32_t cc, uint32_t h)
 static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mailbox *mb)
 {
 	static const uint32_t refused[] = {
-		0x120, 0x122, 0x12a, 0x137, 0x14e, 0x169, /* EvictControl and NV commands */
+		0x122, 0x12a, 0x137, 0x14e, 0x169, /* NV commands */
 	};
 	struct gl2_ftpm_state before = *st;
 	uint8_t *pt = carveout + GL2_PT_STATE_OFF;
 
 	memset(pt, 0x5c, 64);
 	memset(mb->cmd_buf, 0xa5, sizeof(mb->cmd_buf));
-	/* No key-bearing export or import, including repeated or modified blobs. */
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 7, 0, 0, 0) == -38);
+	/* Standalone monitor (non-FULL) refuses NV export (-EOPNOTSUPP) and unknown ops (-ENOSYS). */
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV, 0, 0, 0) == -95);
 	for (int i = 0; i < 3; i++) {
 		mb->cmd_buf[64] ^= i == 2;
 		assert(gl2_ftpm_dispatch((uintptr_t)carveout, 8, 688, 0, 0) == -38);
@@ -147,9 +147,9 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 	uint8_t cap[22] = { 0x80, 1, 0, 0, 0, 22, 0, 0, 1, 0x7a, 0, 0, 0, 2 };
 	ftpm_put_be32(cap + 18, UINT32_MAX);
 	assert(!submit_tpm2(mb, cap, sizeof(cap), NULL, NULL));
-	assert(ftpm_get_be32(mb->resp_buf + 15) == 19);
+	assert(ftpm_get_be32(mb->resp_buf + 15) == 32);
 	uint32_t last = 0;
-	for (unsigned i = 0; i < 19; i++) {
+	for (unsigned i = 0; i < 32; i++) {
 		uint32_t attr = ftpm_get_be32(mb->resp_buf + 19 + i * 4);
 		uint32_t cc = attr & 0xffff;
 		assert(cc > last);
@@ -157,7 +157,8 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 		assert(!!(attr & (1U << 28)) == (cc == TPM2_CC_CREATE_PRIMARY ||
 			cc == TPM2_CC_LOAD || cc == TPM2_CC_START_AUTH_SESSION ||
 			cc == TPM2_CC_CONTEXT_LOAD));
-		if (cc == TPM2_CC_START_AUTH_SESSION)
+		if (cc == TPM2_CC_START_AUTH_SESSION || cc == TPM2_CC_CERTIFY ||
+		    cc == TPM2_CC_OBJECT_CHANGE_AUTH || cc == TPM2_CC_EVICT_CONTROL)
 			assert(((attr >> 25) & 7) == 2);
 		for (unsigned j = 0; j < sizeof(refused) / sizeof(refused[0]); j++)
 			assert(cc != refused[j]);
@@ -333,6 +334,96 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	uint8_t child_pub[256];
 	assert(pub_len <= sizeof(child_pub));
 	memcpy(child_pub, mb->resp_buf + roff, pub_len);
+
+	/* Test TPM2_EvictControl persistent handle lifecycle (0x81000000) */
+	{
+		uint32_t ph = 0x81000000U;
+
+		/* Persist SRK transient handle to 0x81000000 */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		ftpm_put_be32(cmd + p, srk_h); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be32(cmd + p, ph); p += 4;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_EVICT_CONTROL);
+		rlen = submit_wire(mb, cmd, p);
+		assert(rlen >= 19 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+
+		/* Duplicate persist to occupied slot must fail with NV_DEFINED */
+		rlen = submit_wire(mb, cmd, p);
+		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_NV_DEFINED);
+
+		/* Persistent handle outside 0x81000000..0x81000003 must fail with TPM2_RC_HANDLE */
+		ftpm_put_be32(cmd + p - 4, 0x81000004U);
+		assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(cmd + p - 4, 0x81FFFFFFU);
+		assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(cmd + p - 4, ph);
+
+		/* FlushContext on persistent handle must fail (not transient) */
+		uint8_t flush_ph[14];
+		ftpm_put_be16(flush_ph + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(flush_ph + 2, 14);
+		ftpm_put_be32(flush_ph + 6, TPM2_CC_FLUSH_CONTEXT);
+		ftpm_put_be32(flush_ph + 10, ph);
+		assert(submit_tpm2(mb, flush_ph, sizeof(flush_ph), NULL, NULL) == TPM2_RC_HANDLE);
+
+		/* ReadPublic on 0x81000000 succeeds */
+		uint8_t rp_ph[14];
+		ftpm_put_be16(rp_ph + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(rp_ph + 2, 14);
+		ftpm_put_be32(rp_ph + 6, TPM2_CC_READ_PUBLIC);
+		ftpm_put_be32(rp_ph + 10, ph);
+		assert(submit_tpm2(mb, rp_ph, sizeof(rp_ph), NULL, NULL) == TPM2_RC_SUCCESS);
+
+		/* GetCapability(CAP_HANDLES, 0x81000000) returns [0x81000000] */
+		uint8_t gcap[22];
+		ftpm_put_be16(gcap + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(gcap + 2, 22);
+		ftpm_put_be32(gcap + 6, TPM2_CC_GET_CAPABILITY);
+		ftpm_put_be32(gcap + 10, TPM2_CAP_HANDLES);
+		ftpm_put_be32(gcap + 14, ph);
+		ftpm_put_be32(gcap + 18, 4);
+		assert(submit_tpm2(mb, gcap, sizeof(gcap), NULL, NULL) == TPM2_RC_SUCCESS);
+		assert(ftpm_get_be32(mb->resp_buf + 15) == 1U);
+		assert(ftpm_get_be32(mb->resp_buf + 19) == ph);
+
+		/* Load child key directly under persistent parent 0x81000000 */
+		p = 10;
+		ftpm_put_be32(cmd + p, ph); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be16(cmd + p, priv_len); p += 2;
+		memcpy(cmd + p, child_priv, priv_len); p += priv_len;
+		ftpm_put_be16(cmd + p, pub_len); p += 2;
+		memcpy(cmd + p, child_pub, pub_len); p += pub_len;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_LOAD);
+		rlen = submit_wire(mb, cmd, p);
+		assert(rlen > 20 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		uint32_t ph_child = ftpm_get_be32(mb->resp_buf + 10);
+		uint8_t flush_c[14];
+		ftpm_put_be16(flush_c + 0, TPM2_ST_NO_SESSIONS);
+		ftpm_put_be32(flush_c + 2, 14);
+		ftpm_put_be32(flush_c + 6, TPM2_CC_FLUSH_CONTEXT);
+		ftpm_put_be32(flush_c + 10, ph_child);
+		assert(submit_tpm2(mb, flush_c, sizeof(flush_c), NULL, NULL) == TPM2_RC_SUCCESS);
+
+		/* Evict 0x81000000 and verify ReadPublic now fails */
+		p = 10;
+		ftpm_put_be32(cmd + p, TPM2_RH_OWNER); p += 4;
+		ftpm_put_be32(cmd + p, ph); p += 4;
+		APPEND_PW_AUTH(cmd, p);
+		ftpm_put_be32(cmd + p, ph); p += 4;
+		ftpm_put_be16(cmd + 0, TPM2_ST_SESSIONS);
+		ftpm_put_be32(cmd + 2, p);
+		ftpm_put_be32(cmd + 6, TPM2_CC_EVICT_CONTROL);
+		rlen = submit_wire(mb, cmd, p);
+		assert(rlen >= 19 && ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
+		assert(submit_tpm2(mb, rp_ph, sizeof(rp_ph), NULL, NULL) == TPM2_RC_HANDLE);
+	}
 
 	/* Load child signing key */
 	p = 10;
@@ -516,7 +607,16 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	assert(submit_wire(mb, cmd, p) > 20);
 	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SUCCESS);
 	uint32_t kh_h = ftpm_get_be32(mb->resp_buf + 10);
-	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_OBJECT_MEMORY);
+	/* Fill remaining transient object slots and verify OBJECT_MEMORY when full. */
+	uint32_t extra_objs[GL2_FTPM_MAX_OBJECTS];
+	uint32_t extra_obj_cnt = 0;
+	while (submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SUCCESS) {
+		assert(extra_obj_cnt < GL2_FTPM_MAX_OBJECTS);
+		extra_objs[extra_obj_cnt++] = ftpm_get_be32(mb->resp_buf + 10);
+	}
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_OBJECT_MEMORY);
+	for (uint32_t i = 0; i < extra_obj_cnt; i++)
+		assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, extra_objs[i]));
 	cmd[p - 1] ^= 1;
 	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_INTEGRITY);
 	cmd[p - 1] ^= 1;
@@ -551,10 +651,15 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 	ftpm_put_be32(cmd + 6, TPM2_CC_START_AUTH_SESSION);
 	assert(submit_wire(mb, cmd, p) == 32);
 	uint32_t pol_sh = ftpm_get_be32(mb->resp_buf + 10);
-	assert(!submit_tpm2(mb, cmd, p, NULL, NULL));
-	uint32_t spare = ftpm_get_be32(mb->resp_buf + 10);
-	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SESSION_MEMORY);
-	assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, spare));
+	uint32_t spares[GL2_FTPM_MAX_SESSIONS];
+	uint32_t spare_cnt = 0;
+	while (submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SUCCESS) {
+		assert(spare_cnt < GL2_FTPM_MAX_SESSIONS);
+		spares[spare_cnt++] = ftpm_get_be32(mb->resp_buf + 10);
+	}
+	assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_SESSION_MEMORY);
+	for (uint32_t i = 0; i < spare_cnt; i++)
+		assert(!handle_op(mb, TPM2_CC_FLUSH_CONTEXT, spares[i]));
 	ftpm_put_be16(cmd + 18, UINT16_MAX);
 	assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_SIZE);
 
@@ -870,7 +975,7 @@ int main(int argc, char **argv)
 		assert(clen == 27);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == 0);
 		assert(ftpm_get_be32(mb->resp_buf + 19) == 0x129U);
-		assert(ftpm_get_be32(mb->resp_buf + 23) == 19U);
+		assert(ftpm_get_be32(mb->resp_buf + 23) == 32U);
 	}
 
 	/* 10. Two-pass PCR_Extend: malformed 2nd digest MUST leave PCR 16 untouched */
@@ -983,6 +1088,50 @@ int main(int argc, char **argv)
 		assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0) ==
 		       (int64_t)GL2_FTPM_PING_MAGIC);
 		ftpm_host_sprr_config = 1ULL;
+	}
+
+	/*
+	 * 14. Hibernation state save/restore clears volatile sessions[] while
+	 *     preserving loaded and persistent TPM objects across cold S4 resume.
+	 */
+	{
+		uint8_t saved_ext[FTPM_HIB_EXT_LEN];
+		struct gl2_ftpm_obj expect_obj0;
+		struct gl2_ftpm_persist expect_p0;
+
+		memset(st->hib_key, 0x73, sizeof(st->hib_key));
+		st->objects[0].kind = FTPM_KIND_SEALED;
+		st->objects[0].secret_len = 16;
+		memset(st->objects[0].secret, 0x42, 16);
+		st->persist[0].used = 1U;
+		st->persist[0].handle = GL2_FTPM_PERSIST_BASE;
+		st->persist[0].obj = st->objects[0];
+		expect_obj0 = st->objects[0];
+		expect_p0 = st->persist[0];
+
+		st->sessions[0].type = FTPM_SESS_POLICY;
+		st->sessions[0].bound = FTPM_POL_ACTIVE | FTPM_POL_PCR;
+		st->sessions[0].pcr_gen = ro->pcr_gen;
+		memset(st->sessions[0].digest, 0xAB, 32);
+
+		ftpm_hib_state_crypt(st, false);
+		memcpy(saved_ext, st->scratch_resp, FTPM_HIB_EXT_LEN);
+
+		/* Simulate resuming boot with fresh empty objects/persist and changed PCRs */
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
+		ro->pcr_gen += 5U;
+		memcpy(st->scratch_resp, saved_ext, FTPM_HIB_EXT_LEN);
+		ftpm_hib_state_crypt(st, true);
+
+		for (size_t i = 0; i < GL2_FTPM_MAX_SESSIONS; i++) {
+			assert(st->sessions[i].type == 0);
+			assert(st->sessions[i].bound == 0);
+		}
+		assert(memcmp(&st->objects[0], &expect_obj0, sizeof(expect_obj0)) == 0);
+		assert(memcmp(&st->persist[0], &expect_p0, sizeof(expect_p0)) == 0);
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
 	}
 
 #ifdef HAVE_TSS2
