@@ -2,7 +2,7 @@
 """The Mac mini debug port check, run against modeled port controllers.
 
 It finds the debug port by "uart-hpm-rids" (else hpm0), warns only for a USB
-host on another port, waits out the SPMI settle time after S0, and does
+host on another port, polls for a debug host after S0, and does
 nothing on a machine that is not a Mac mini.
 """
 from pathlib import Path
@@ -22,6 +22,7 @@ def test_debugport_warns_for_the_wrong_port(tmp_path):
 #include <string.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define min(a,b) ((a) < (b) ? (a) : (b))
 #define BIT(n) (1UL << (n))
 #define UNUSED(x) (void)(x)
 #define T8152 0x8152
@@ -39,7 +40,10 @@ static const char *ports[] = {"/arm-io/nub-spmi-a0/hpm0", "/arm-io/nub-spmi-a0/h
                               "/arm-io/nub-spmi-a0/hpm2"};
 static const char *locations[] = {"back-left", "back-middle", "back-right"};
 static u32 data_status[3];
-static int powerups, reads;
+static int powerups, reads, opens[3];
+static bool read_error, skip_debug;
+static u64 ready_at[3];
+static u32 pending_status;
 static u64 now, waited;
 static char out[4096];
 static int printf_(const char *fmt, ...)
@@ -82,8 +86,12 @@ static int tps6598x_foreach_hpm(hpm_match_t *match, hpm_action_t *action, void *
     for (int i = 0; i < 3; i++) {
         char path[64];
         strcpy(path, ports[i]);
-        if (match(path, data) && action)
+        if (match(path, data) && action) {
+            if (skip_debug && i == 1)
+                continue;
+            opens[i]++;
             action(path, (tps6598x_dev_t *)&ports[i], data);
+        }
     }
     return 0;
 }
@@ -93,8 +101,10 @@ static int tps6598x_read_status(tps6598x_dev_t *tps, u32 *status, u32 *ds)
     int i = (const char **)tps - ports;
     assert(powerups == 3);
     reads++;
-    *ds = data_status[i];
-    *status = data_status[i] ? TPS6598X_STATUS_PLUG_PRESENT : 0;
+    if (read_error && i == 1)
+        return -1;
+    *ds = now >= ready_at[i] ? data_status[i] : pending_status;
+    *status = *ds ? TPS6598X_STATUS_PLUG_PRESENT : 0;
     return 0;
 }
 static u64 get_ticks(void) { return now; }
@@ -105,6 +115,10 @@ static void reset(void)
 {
     mini = uart_on_hpm1 = true;
     memset(data_status, 0, sizeof(data_status));
+    memset(ready_at, 0, sizeof(ready_at));
+    memset(opens, 0, sizeof(opens));
+    read_error = skip_debug = false;
+    pending_status = 0;
     powerups = reads = 0;
     now = waited = 0;
     out[0] = 0;
@@ -117,7 +131,7 @@ int main(void)
     debugport_powerup();
     now += 500000;
     debugport_check();
-    assert(powerups == 3 && reads == 3 && waited == 1500000);
+    assert(powerups == 3 && reads == 3 && waited == 0);
     assert(strstr(out, "host connected to the back-middle debug port"));
     assert(!strstr(out, "WARNING"));
 
@@ -141,6 +155,64 @@ int main(void)
     debugport_powerup();
     debugport_check();
     assert(strstr(out, "back-left debug port") && !strstr(out, "WARNING"));
+
+    /* Plug and data alone do not establish the UFP role. Keep SPMI open. */
+    reset();
+    data_status[1] = 0x90000091;
+    ready_at[1] = 530000;
+    pending_status = TPS6598X_DATA_CONNECTION;
+    debugport_powerup();
+    now += 500000;
+    debugport_check();
+    assert(waited == 30000 && reads == 6);
+    assert(opens[0] == 2 && opens[1] == 2 && opens[2] == 2);
+    assert(strstr(out, "back-middle debug port") && !strstr(out, "WARNING"));
+
+    /* A cable on a port earlier in ADT order becomes visible at the deadline.
+     * The last poll must not round the remaining time up to a full interval. */
+    reset();
+    data_status[0] = 0x90000091;
+    ready_at[0] = 2000000;
+    debugport_powerup();
+    now += 1999800;
+    debugport_check();
+    assert(waited == 200 && reads == 4);
+    assert(strstr(out, "plugged into the back-left port"));
+
+    /* No cable, then a host arriving exactly on the last sample. */
+    reset();
+    debugport_powerup();
+    debugport_check();
+    assert(waited == 2000000 && reads == 203 && !out[0]);
+    reset();
+    data_status[1] = 0x90000091;
+    ready_at[1] = 2000000;
+    debugport_powerup();
+    now += 1999900;
+    debugport_check();
+    assert(waited == 100 && reads == 4 && strstr(out, "back-middle debug port"));
+
+    /* An inaccessible debug controller must not hide a late wrong-port host. */
+    for (int fail = 0; fail < 2; fail++) {
+        reset();
+        data_status[2] = 0x90000091;
+        ready_at[2] = 2000000;
+        debugport_powerup();
+        read_error = fail == 0;
+        skip_debug = fail == 1;
+        debugport_check();
+        assert(waited == 2000000 && reads <= 4);
+        assert(strstr(out, "plugged into the back-right port"));
+    }
+
+    /* I2C controllers have no SPMI negotiation window. */
+    reset();
+    ports[0] = "/arm-io/i2c0/hpm0";
+    ports[1] = "/arm-io/i2c0/hpm1";
+    ports[2] = "/arm-io/i2c0/hpm2";
+    debugport_powerup();
+    debugport_check();
+    assert(!waited && reads == 3);
 
     /* Not a Mac mini: nothing at all */
     reset();
