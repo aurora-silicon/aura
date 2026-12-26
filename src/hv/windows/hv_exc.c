@@ -3105,6 +3105,7 @@ void hv_exc_sync(struct exc_info *ctx)
             hv_exc_exit(ctx);
             return;
         }
+        hv_maybe_exit();
         hv_update_fiq(ctx);
         hv_wdt_breadcrumb('s');
         return;
