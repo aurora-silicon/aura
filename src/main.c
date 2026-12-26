@@ -431,6 +431,9 @@ static void t8152_run_proxy(void)
     t8152_sdreader_power();
     t8152_pcie_prep();
 #endif
+    /* This path leaves aura_main() before its own clear: iBoot's failed-boot count, as there. */
+    pmu_clear_panic_counter();
+
     printf("Initialization complete.\n");
 
     /*
