@@ -57,7 +57,7 @@ def test_one_predicate_names_the_absent_pmuv3_chips():
 
     rows = caps_rows(source("hv_platform.c"))
     absent_chips = {field(r, "chip_id") for r in rows if field(r, "absent_pmuv3") == "true"}
-    assert absent_chips == {"T8142", "T8152", "T6050", "T6051"}
+    assert absent_chips == {"T8142", "T8152", "T6050", "T6051", "T8132"}
     # Single generic T8152 (board_id == 0) row enables unified CPUFREQ and MTP handoff.
     t8152_rows = [r for r in rows if field(r, "chip_id") == "T8152"]
     assert len(t8152_rows) == 1 and field(t8152_rows[0], "board_id") == "0"
