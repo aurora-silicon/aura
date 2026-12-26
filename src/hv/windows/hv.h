@@ -26,6 +26,7 @@ bool hv_standalone_mu_active(void);
 void hv_windows_set_s0ix(bool on);
 /* winhib=1 (payload.c): prepare a standalone Mu boot for Windows hibernation; see hv.c. */
 void hv_windows_set_hib(bool on);
+u64 hv_windows_hib_fb_slot(u64 size);
 int hv_windows_configure_ecpu(u64 state, u64 khz);
 bool hv_windows_guest_compat_enabled(void);
 /* The SoC has no architectural PMUv3 bank: EL1 accesses UNDEF (T8142, T8152). */

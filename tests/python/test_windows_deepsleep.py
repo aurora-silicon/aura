@@ -1119,7 +1119,7 @@ def test_universal_chosen_and_nvstore_invariance():
     assert "} else if (chip_id == T8152) {" not in fn
     assert fn.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY") < fn.index("if (hv_windows_s0ix_requested)")
     assert fn.index("if (hv_windows_s0ix_requested)") < fn.index("HV_WINDOWS_S0IX_PROPERTY")
-    assert fn.index("if (hv_windows_hib_requested)") < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
+    assert fn.index("if (hv_windows_hib_fb) {") < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
 
     # hv_guest_nvme_reset_close covers all guest_owns_ans and winhib=1 boots universally
     gate = body(hv, "bool hv_guest_nvme_reset_close(void)")
