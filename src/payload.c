@@ -863,6 +863,7 @@ int payload_run(void)
     bool direct_boot_active = false;
     bool direct_boot_esp_dtb = false;
     const char *direct_boot_cmdline = NULL;
+#ifndef BRINGUP
     if (!boot_spec && direct_boot_spec) {
         cpufreq_payload_boost(true);
         int ret = boot_storage_load_direct(direct_boot_spec, &kernel, &fdt, &direct_boot_esp_dtb,
@@ -874,6 +875,7 @@ int payload_run(void)
             printf("Payload: direct_boot= skipped or failed; falling back to embedded payload\n");
         }
     }
+#endif
 
     if (kernel && fdt) {
         bool storage_boot = boot_spec || direct_boot_active;
