@@ -60,6 +60,9 @@
  * 11. How long the sleep was is not known, and the guest's time cannot be made right.  The PMU's
  *     clock, which runs through the sleep, is read in prepare() and again in finish(), before
  *     its alarm is given back; @clock_ret says whether the second read worked.
+ * 12. Somebody opens the lid or presses the button once nothing can be called off any more, and
+ *     the alarm is an hour away.  hv_s2r_t8142_alarm_soon() brings it to the shortest time a sleep
+ *     may have, which is as far ahead of the way down as for any other sleep that short.
  */
 
 #ifndef HV_S2R_T8142_COMMIT_H
@@ -104,14 +107,12 @@ struct hv_s2r_t8142_commit {
     uint64_t off_lowered;
     uint32_t aon_lowered;
     uint32_t extra_lowered;
-    uint64_t boot_auto_set;
 
     /* as the machine had it */
     uint32_t wake_mask[HV_S2R_T8142_WAKE_WORDS];
     uint32_t off[HV_S2R_T8142_OFF];
     uint32_t aon_off[HV_S2R_T8142_AON_OFF];
     uint32_t extra[HV_S2R_T8142_EXTRA];
-    uint32_t boot_auto[HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO];
     uint32_t pmp;
     uint32_t disp_adma;
     uint32_t wdt[3];
@@ -128,7 +129,7 @@ struct hv_s2r_t8142_commit {
     uint64_t again_pa[HV_S2R_T8142_AGAIN];
 
     /* for the caller's log */
-    uint32_t seconds;  /* the alarm, from prepare() */
+    uint32_t seconds;  /* the alarm, from prepare() or alarm_soon() */
     uint32_t still_on; /* domains that did not go off */
     uint32_t late;     /* domains that did not come back, by the end of finish() */
     uint64_t late_pa;  /* the first of them */
@@ -175,6 +176,8 @@ void hv_s2r_t8142_extra_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_
 void hv_s2r_t8142_pmp_down(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_last_watchdog(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_go(const struct hv_s2r_t8142_io *io);
+/* 12: any time before alarm(). */
+void hv_s2r_t8142_alarm_soon(struct hv_s2r_t8142_commit *c);
 int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_woke(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_restore_early(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);

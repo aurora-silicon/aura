@@ -281,11 +281,20 @@ static uint32_t wake_mask(unsigned int word)
     return mask;
 }
 
+/* The alarm @seconds after prepare()'s clock read: seconds, behind two bytes of fraction. */
+static void wake_in(struct hv_s2r_t8142_commit *c, uint32_t seconds)
+{
+    uint32_t at = (uint32_t)(c->clock[0] >> 16) + seconds;
+
+    c->seconds = seconds;
+    for (unsigned int i = 0; i < 4; i++)
+        c->wake_at[i] = (uint8_t)(at >> (8 * i));
+}
+
 /* The PMU's clock, its alarm as it is, and the time to set it to. */
 static int rtc_read(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
     uint8_t clock[6];
-    uint32_t at;
 
     if (pmu_read(io, PMU_RTC_COMPARE, c->rtc_compare, 4) ||
         pmu_read(io, PMU_RTC_CTL, &c->rtc_ctl, 1) || pmu_read(io, PMU_RTC_MASK, &c->rtc_mask, 1) ||
@@ -294,11 +303,7 @@ static int rtc_read(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io 
 
     for (unsigned int i = 0; i < 6; i++)
         c->clock[0] |= (uint64_t)clock[i] << (8 * i);
-    /* Seconds, behind two bytes of fraction. */
-    at = clock[2] | (uint32_t)clock[3] << 8 | (uint32_t)clock[4] << 16 | (uint32_t)clock[5] << 24;
-    at += c->seconds;
-    for (unsigned int i = 0; i < 4; i++)
-        c->wake_at[i] = (uint8_t)(at >> (8 * i));
+    wake_in(c, c->seconds);
     return 0;
 }
 
@@ -332,33 +337,21 @@ static uint64_t boot_auto_pa(unsigned int i)
     return PS_AON_BASE + aon_boot_auto_words[i - HV_S2R_T8142_BOOT_AUTO];
 }
 
-static void boot_auto(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+/* Linux takes these back when a later step refuses; here nothing refuses after arm(). */
+static void boot_auto(const struct hv_s2r_t8142_io *io)
 {
     unsigned int n = HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO;
 
-    c->boot_auto_set = 0;
     for (unsigned int i = 0; i < n; i++) {
         uint64_t pa = boot_auto_pa(i);
         uint32_t v = rd(io, pa);
 
         if ((v & PS_AUTO_ENABLE) || !(v & PS_TARGET) || !PS_ACTUAL(v))
             continue;
-        c->boot_auto[i] = v;
-        c->boot_auto_set |= 1ULL << i;
         wr(io, pa, v & ~PS_FLAGS);
         (void)rd(io, pa);
         wr(io, pa, (v & ~PS_FLAGS) | PS_AUTO_ENABLE);
     }
-}
-
-static void boot_auto_undo(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
-{
-    unsigned int n = HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO;
-
-    for (unsigned int i = 0; i < n; i++)
-        if (c->boot_auto_set & (1ULL << i))
-            wr(io, boot_auto_pa(i), c->boot_auto[i] & ~PS_FLAGS);
-    c->boot_auto_set = 0;
 }
 
 enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
@@ -407,7 +400,7 @@ void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_i
 
     /* Apply boot_auto after all refusal checks (ANS/PMP/dispext/SEP) so AUTO_ENABLE
      * cannot gate ANS or PMP underneath their readiness checks. */
-    boot_auto(c, io);
+    boot_auto(io);
 
     /*
      * Past the last refusal (SEP stop): write the PMU stage byte, clear ps_locks, and mask wakes.
@@ -551,6 +544,12 @@ static int rtc_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *
     return pmu_write8(io, NOTIFY_LAST, PMU_RTC_CTL, RTC_CTL_ARM);
 }
 
+void hv_s2r_t8142_alarm_soon(struct hv_s2r_t8142_commit *c)
+{
+    if (c->prepared && c->seconds > HV_S2R_T8142_ALARM_MIN)
+        wake_in(c, HV_S2R_T8142_ALARM_MIN);
+}
+
 int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
     /* There is no way back any more, so a failure gets a second go and is then only told. */
@@ -672,8 +671,6 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
             back(c, io, PS_AON_BASE + aon_off_words[i], c->aon_off[i]);
     off_back(c, io, OFF_ROOTS, 0);
     back_again(c, io);
-    if (!c->armed)
-        boot_auto_undo(c, io);
 
     /* How long the sleep was, by the one clock that ran through it */
     c->clock_ret = -1;
