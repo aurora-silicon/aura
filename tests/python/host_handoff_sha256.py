@@ -12,8 +12,8 @@ def handoff_sha256_source(kboot):
     return r"""
 static void aura_sha256(const void *data, size_t size, u8 digest[32])
 {
-    (void)data;
-    (void)size;
-    memset(digest, 0, 32);
+    u64 value = (u64)(uintptr_t)data ^ ((u64)size * 0x9e3779b97f4a7c15ULL);
+    for (unsigned i = 0; i < 32; i++)
+        digest[i] = (u8)(value >> ((i % 8) * 8));
 }
 """ + kboot[start:end] + "\n"

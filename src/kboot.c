@@ -52,16 +52,6 @@
 #include "smp.h"
 #include "tunables.h"
 #include "types.h"
-extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
-
-static void handoff_sha256_hex(const void *data, size_t size, char hex[65])
-{
-    u8 digest[32];
-    aura_sha256(data, size, digest);
-    for (unsigned i = 0; i < 32; i++)
-        snprintf(hex + i * 2, 3, "%02x", digest[i]);
-}
-
 #include "usb.h"
 #include "usb_dwc3.h"
 #include "utils.h"
@@ -71,6 +61,16 @@ static void handoff_sha256_hex(const void *data, size_t size, char hex[65])
 
 #include "libfdt/libfdt.h"
 #include "tinf/tinf.h"
+
+extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
+
+static void handoff_sha256_hex(const void *data, size_t size, char hex[65])
+{
+    u8 digest[32];
+    aura_sha256(data, size, digest);
+    for (unsigned i = 0; i < 32; i++)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+}
 
 /*
  * The ADT reader checks each property header's four-byte alignment. Its value

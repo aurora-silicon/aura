@@ -100,7 +100,7 @@ HARNESS = r'''
 #ifndef UINT64_MAX
 #define UINT64_MAX (~0ULL)
 #endif
-enum { T6030 = 0x6030, T8132 = 0x8132, T8140 = 0x8140 };
+enum { T6030 = 0x6030, T8132 = 0x8132, T8140 = 0x8140, T8152 = 0x8152 };
 static u32 chip_id;
 static void *dt;
 static int dt_bufsize __attribute__((unused)) = 1 << 20;
