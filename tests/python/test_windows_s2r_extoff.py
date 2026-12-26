@@ -787,7 +787,11 @@ bool rtkit_idle_served(rtkit_dev_t *r)
     return true;
 }
 
-#define printf(...) (cur >= 0 ? (void)snprintf(NULL, 0, __VA_ARGS__) : (void)0)
+static void sim_printf(const char *fmt, ...)
+{
+    (void)fmt;
+}
+#define printf(...) (cur >= 0 ? sim_printf(__VA_ARGS__) : (void)0)
 #include "hv/windows/hv_s2r_extoff_t8142.c"
 #undef printf
 

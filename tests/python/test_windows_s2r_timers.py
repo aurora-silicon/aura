@@ -66,7 +66,7 @@ static void dc_cvac_range(void *p, size_t n) { (void)p; (void)n; }
 
 FUNCTIONS
 
-static bool gets(bool physical)
+static bool timer_gets(bool physical)
 {
     pended = 0;
     hv_gic_cpuif_timer_pend(physical);
@@ -97,30 +97,30 @@ int main(void)
 
         /* firmware's: refused before the sleep, and after it, and after the next */
         inherit(9 * HZ);
-        assert(!gets(true));
+        assert(!timer_gets(true));
         sleeps(368);
         assert(CNTP_CVAL_EL02 == 9 * HZ);
-        assert(!gets(true));
+        assert(!timer_gets(true));
         sleeps(4);
-        assert(!gets(true) && gic_cpuif[self].stale_p);
-        assert(gets(false)); /* the guest's clock */
+        assert(!timer_gets(true) && gic_cpuif[self].stale_p);
+        assert(timer_gets(false)); /* the guest's clock */
     }
 
     /* a guest that does use it: on at the redistributor, its own value, moved with the counter */
     redist |= BIT(HV_VGIC_TIMER_P_INTID);
     CNTP_CVAL_EL02 = 1000 * HZ;
     sleeps(300);
-    assert(CNTP_CVAL_EL02 == 700 * HZ && !gic_cpuif[self].stale_p && gets(true));
+    assert(CNTP_CVAL_EL02 == 700 * HZ && !gic_cpuif[self].stale_p && timer_gets(true));
 
     /* and one that ends up at firmware's value by the shift is still the guest's */
     inherit(0);
     CNTP_CVAL_EL02 = 5 * HZ;
     sleeps(300);
-    assert(CNTP_CVAL_EL02 == 0 && gets(true));
+    assert(CNTP_CVAL_EL02 == 0 && timer_gets(true));
 
     /* off at the redistributor: not delivered, whoever set it */
     redist &= ~(u32)BIT(HV_VGIC_TIMER_P_INTID);
-    assert(!gets(true));
+    assert(!timer_gets(true));
     assert(!hv_gic_cpuif_timer_inherited(-1, 0) && !hv_gic_cpuif_timer_inherited(MAX_CPUS, 0));
     printf("ok\n");
     return 0;

@@ -216,8 +216,9 @@ int main(void)
 }
 '''
     binary = tmp_path / 'record'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-x', 'c', '-', '-o', str(binary)], input=source, text=True, check=True)
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                    '-fsanitize=address,undefined', '-x', 'c', '-', '-o', str(binary)],
+                   input=source, text=True, check=True)
     subprocess.run([str(binary)], check=True)
     pmu = (REPO / 'src/pmu_counter.h').read_text()
     assert re.search(r'#define PMU_NOTE_DETAIL_LEN 18\n', pmu)
