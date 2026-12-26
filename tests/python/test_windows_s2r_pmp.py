@@ -836,3 +836,73 @@ def _in_order(text, calls):
         i = text.find(c, at)
         assert i >= 0, (c, "missing or out of order")
         at = i + len(c)
+
+
+def test_caller_order_in_the_sleep():
+    """23 (hv_s2r_soc.h): checked with the SSD, again after its second look (undoing the AIC and
+    the PMU), stopped after the SEP and before the ANS and the PS_PMP step, woken under WD2
+    before finish(); a lost PMP never reaches the judge."""
+    soc = _code("hv_s2r_soc.c")
+    down = _body(soc, "static u64 s2r_soc_down(void *arg)")
+    _in_order(down, ["hv_s2r_soc_ans_check(s)", "soc_pmp_check(s, true)", "s2r_soc_clean(",
+                     "hv_s2r_aic_save(", "hv_s2r_soc_ans_check(s)", "soc_pmp_check(s, false)",
+                     "hv_s2r_aic_restore(", "hv_s2r_t8142_finish(", "return 0",
+                     "soc_pmp_withdraw(s)", "hv_s2r_t8142_dispext_down(",
+                     "soc_pmp_restore_requests(s)", "hv_sep_soc_stop(",
+                     "soc_pmp_restore_requests(s)", "soc_gpu_stop(s)", "soc_pmp_stop(s)",
+                     "soc_ans_stop(s)", "hv_s2r_t8142_pmp_down(", "s2r_soc_clean_last(",
+                     "hv_s2r_t8142_go("])
+    assert down.count("soc_pmp_stop(") == 1
+    # nothing between the PMP's stop and the commit can call the sleep off
+    assert "return" not in down[down.index("soc_pmp_stop("):]
+    up = _body(soc, "static void s2r_soc_up(void *arg)")
+    _in_order(up, ["hv_s2r_t8142_dispext_back(", "soc_pmp_woke(s)", "hv_s2r_t8142_finish(",
+                   "s->after = soc_mark()", "hv_s2r_clock_judge(", "timer_windows_offset",
+                   "hv_s2r_soc_judge("])
+    assert "a.pmp" not in up
+    backs = _body(soc, "static bool soc_backs_off(enum hv_s2r_soc_verdict v)")
+    assert "HV_S2R_SOC_PMP" in backs
+    check = _body(soc, "static bool soc_pmp_check(struct s2r_soc *s, bool first)")
+    assert re.search(r"r == HV_S2R_PMP_OK \|\| r == HV_S2R_PMP_GIVEN_UP", check)
+
+
+def test_driver_holds_its_session_across_the_sleep():
+    """Passive guest-owned PMP S2R in hv_s2r_soc.c (Windows ApplePmp.sys owns PMP)."""
+    soc = _code("hv_s2r_soc.c")
+    stop = _body(soc, "static void soc_pmp_stop(struct s2r_soc *s)")
+    _in_order(stop, ["!s->pmp_guest_running", "GUARD_MARK", "hv_s2r_pmp_stop(&s->pmp, &soc_pmp_io)",
+                     "exc_guard = saved"])
+    woke = _body(soc, "static void soc_pmp_woke(struct s2r_soc *s)")
+    _in_order(woke, ["!s->pmp_guest_running", "pmgr_adt_power_enable(SOC_PMP_DART_PATH)",
+                     "pmgr_adt_power_enable(SOC_PMP_PATH)",
+                     "hv_s2r_pmp_woke(&s->pmp, &soc_pmp_io)",
+                     "w != HV_S2R_PMP_WOKE", "soc_pmp_given_up = true"])
+    check = _body(soc, "static bool soc_pmp_check(struct s2r_soc *s, bool first)")
+    _in_order(check, ["!soc_pmp_have || soc_pmp_given_up", "soc_pmp_powered",
+                      "HV_S2R_ANS_CPU_CONTROL_RUN", "hv_s2r_pmp_check(&s->pmp, &soc_pmp_io"])
+    sig = _body(soc, "static uint64_t soc_pmp_dart_sig(void *ctx)")
+    assert "soc_pmp_sig_failures" in sig and "return 0" not in sig
+
+
+def test_session_echoes_oslog_and_reuses_buffers():
+    """Passive PMP wake handler echoes OSLOG and ACKs CoreAnalytics events, and rejects CRASHLOG."""
+    soc = _code("hv_s2r_soc.c")
+    h = _body(soc, "static bool soc_pmp_handle(void *ctx, uint64_t msg, uint32_t ep)")
+    assert "HV_S2R_ANS_EP_OSLOG" in h
+    assert "SOC_PMP_EP_COREANALYT" in h
+    assert "HV_S2R_PMP_EP_CRASHLOG" in h
+    assert "soc_pmp_dump_crashlog" in h
+
+
+def test_pmp_ptd_read_and_write_strides():
+    """PTD reads use 16-byte entry stride; writes at +0x10000 use 8-byte entry stride."""
+    soc = _code("hv_s2r_soc.c")
+    assert re.search(r"#define\s+SOC_PMP_PTD_READ_ENTRY\s+16u", soc)
+    assert re.search(r"#define\s+SOC_PMP_PTD_WRITE_ENTRY\s+8u", soc)
+    rd = _body(soc, "static uint64_t soc_pmp_ptd_read(void *ctx, uint32_t entry)")
+    wr = _body(soc, "static void soc_pmp_ptd_write(void *ctx, uint32_t entry, uint64_t val)")
+    init = _body(soc, "static bool soc_pmp_ptd_init(int *path, int pmp, int nub)")
+    assert "entry * SOC_PMP_PTD_READ_ENTRY" in rd
+    assert "SOC_PMP_PTD_WRITE + entry * SOC_PMP_PTD_WRITE_ENTRY" in wr
+    assert "SOC_PMP_PTD_READ_ENTRY > SOC_PMP_PTD_WRITE" in init
+    assert "SOC_PMP_PTD_WRITE_ENTRY > upd_size" in init

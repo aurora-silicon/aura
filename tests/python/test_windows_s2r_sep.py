@@ -552,3 +552,20 @@ def output(tmp_path_factory):
 
 def test_sep_across_a_sleep(output):
     assert output.strip().endswith("ok")
+
+
+def test_glue_runs_guarded():
+    """3: every call looks at the faults since it began, with the guard on and given back; the
+    state the way back reads is cleaned after the stop changed it."""
+    code = _code("hv_sep_j804.c")
+    for head, call in (("bool hv_sep_soc_save(void)", "hv_s2r_sep_save("),
+                       ("bool hv_sep_soc_stop(bool *lost)", "hv_s2r_sep_stop("),
+                       ("bool hv_sep_soc_woke(void)", "hv_s2r_sep_woke(")):
+        fn = _body(code, head)
+        assert fn.index("exc_guard = GUARD_MARK | GUARD_SILENT") < fn.index(
+            "sep_kept_exc = exc_count") < fn.index(call) < fn.index("exc_guard = saved")
+    assert "return exc_count != sep_kept_exc;" in _body(code, "static bool sep_kept_faulted(")
+    woke = _body(code, "bool hv_sep_soc_woke(void)")
+    assert "return false;" in _body(woke, "if (r != HV_S2R_SEP_WOKE)")
+    stop = _body(code, "bool hv_sep_soc_stop(bool *lost)")
+    assert stop.index("hv_s2r_sep_stop(") < stop.index("dc_cvac_range(&sep_kept, sizeof(sep_kept))")

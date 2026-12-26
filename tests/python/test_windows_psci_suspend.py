@@ -51,6 +51,25 @@ int main(void)
     assert(!hv_psci_is_cpu_suspend(0x1c4000001ULL));
 
     assert(HV_PSCI_SUSPEND_FEATURES == 0);
+
+    /* The first-seen record: a key per (power_state, entry looks usable), never 0. */
+    unsigned long long k1 = hv_psci_suspend_seen_key(0x00010000ULL, 0x80001000ULL);
+    unsigned long long k2 = hv_psci_suspend_seen_key(0x00010000ULL, 0);
+    unsigned long long k3 = hv_psci_suspend_seen_key(0x00010000ULL, 0x80001002ULL);
+    unsigned long long k4 = hv_psci_suspend_seen_key(0xffffffff00010000ULL, 0x80001000ULL);
+    assert(k1 && k2 && k1 != k2 && k2 == k3 && k1 == k4);
+    assert(hv_psci_suspend_seen_key(0, 0) != 0);
+
+    unsigned long long slots[HV_PSCI_SUSPEND_SEEN_SLOTS] = {0};
+    assert(hv_psci_suspend_note(slots, k1) == 1); /* new: print once */
+    assert(hv_psci_suspend_note(slots, k1) == 0); /* seen: quiet */
+    assert(hv_psci_suspend_note(slots, k2) == 1);
+    assert(hv_psci_suspend_note(slots, k2) == 0 && hv_psci_suspend_note(slots, k1) == 0);
+    /* bounded: once full, nothing new is recorded or printed */
+    for (unsigned i = 2; i < HV_PSCI_SUSPEND_SEEN_SLOTS; i++)
+        assert(hv_psci_suspend_note(slots, hv_psci_suspend_seen_key(0x02010000ULL + i, 0)) == 1);
+    assert(hv_psci_suspend_note(slots, hv_psci_suspend_seen_key(0x0201ffffULL, 0)) == 0);
+    assert(hv_psci_suspend_note(slots, k1) == 0);
     puts("ok");
     return 0;
 }
@@ -131,3 +150,20 @@ def test_cpu_suspend_is_not_logged_per_call():
     smc = body(sysreg, "bool hv_handle_smc(struct exc_info *ctx)")
     assert re.search(r"if \(!hv_psci_is_cpu_suspend\(ctx->regs\[0\]\)\)\s*printf\(\"PSCI SMC DEBUG",
                      smc)
+
+
+def test_first_seen_states_are_logged_once_without_changing_the_wait():
+    """S2R evidence: which power_state values Windows sends, and whether it passes a usable
+    entry point, logged once per new value.  The check, the wait and the result are as before."""
+    psci = no_comments((WIN / "hv_psci.c").read_text())
+    fn = body(psci, "int hv_psci_suspend_cpu(uint64_t power_state")
+    i_check = fn.index("hv_psci_suspend_check(power_state)")
+    i_note = fn.index("hv_psci_suspend_note(hv_psci_suspend_seen,")
+    i_wait = fn.index("hv_guest_idle_wait();")
+    assert i_check < i_note < i_wait
+    assert fn.count("printf(") == 1
+    assert re.search(r"if \(hv_psci_suspend_note\([^;]*\)\)\s*printf\(", fn)
+    assert "return PSCI_STATUS_SUCCESS;" in fn[i_wait:]
+    # no stage-2 walk on this unlocked path
+    assert "hv_pt_" not in fn
+    assert re.search(r"static unsigned long long hv_psci_suspend_seen\[HV_PSCI_SUSPEND_SEEN_SLOTS\];", psci)

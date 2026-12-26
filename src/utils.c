@@ -19,6 +19,7 @@
 #include "nvme.h"
 
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_exit_record.h"
 #include "hv/windows/hv_platform.h"
 #endif
 
@@ -263,6 +264,8 @@ void flush_and_reboot(void)
      * session down first (a no-op without one); if that fails, or this is
      * re-entered (a panic inside the shutdown, a second CPU), park instead.
      */
+    if (!guest_restart_here())
+        hv_windows_exit_fault(HV_EXIT_RESET, (u64)__builtin_return_address(0), 0, 0, 0);
     static int entered;
     if (__atomic_fetch_add(&entered, 1, __ATOMIC_ACQ_REL)) {
         /*
@@ -298,7 +301,7 @@ void flush_and_reboot(void)
 #if defined(ESP_STAGE2)
     printf("reset: NVMe closed; resetting\n");
     /* Hold fatal reasons on the panel only after USB, GPU, and NVMe DMA are stopped. */
-    hv_fb_logstrip_fatal(60);
+    hv_fb_logstrip_fatal(hv_windows_trial_running() ? 0 : 60);
 #endif
 #endif
     iodev_console_flush();

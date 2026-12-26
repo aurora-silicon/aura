@@ -132,6 +132,14 @@ bool hv_sep_j804_xart_snapshotted(void);
 bool hv_sep_j804_board_supported(void);
 int hv_sep_j804_prepare(void);
 bool hv_sep_j804_ready(void);
+/*
+ * winsleep=5 (hv_s2r_sep.h), on the boot core with every other core off.  save(): whether the SEP
+ * can be told to sleep.  stop(): tells it; a refusal leaves *@lost false with nothing to undo.
+ * woke(): wakes it; false when it is given up until a reboot.
+ */
+bool hv_sep_soc_save(void);
+bool hv_sep_soc_stop(bool *lost);
+bool hv_sep_soc_woke(void);
 bool hv_sep_j804_xart_hvc(u64 regs[4]);
 
 #ifdef HV_SEP_J804_HOST_TEST

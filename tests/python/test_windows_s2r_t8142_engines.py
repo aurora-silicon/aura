@@ -123,5 +123,24 @@ def test_every_engine_that_is_on_is_named(tmp_path):
     assert run.returncode == 0, run.stdout + run.stderr
 
 
+def test_refused_before_anything_is_armed():
+    """hv_s2r_soc.h, 28: with the radio's look, so there is nothing to undo; and it says which."""
+    c = (WIN / "hv_s2r_soc.c").read_text()
+    down = c[c.index("static u64 s2r_soc_down(void *arg)"):c.index("static void s2r_soc_early")]
+    look = down.index("s->engines = hv_s2r_t8142_engines_on(io);")
+    assert down.index("hv_windows_n1_quiet()") < look
+    for armed in ("hv_s2r_smc_prepare(", "s2r_soc_clean(s)", "hv_s2r_cpu_boot_arm()",
+                  "hv_s2r_t8142_prepare(", "hv_s2r_aic_save(", "hv_sep_soc_stop("):
+        assert look < down.index(armed), armed
+    refuse = down[look:down.index("return 0;", look)]
+    assert "if (s->engines) {" in refuse and "s->refused = HV_S2R_SOC_ENGINES;" in refuse
+    backs = c[c.index("static bool soc_backs_off"):c.index("static int soc_not(")]
+    assert "v == HV_S2R_SOC_ENGINES" in backs
+    tried = c[c.index("int hv_s2r_soc_try("):c.index("void hv_s2r_soc_cpus_back(")]
+    named = tried[tried.index("soc->refused == HV_S2R_SOC_ENGINES"):]
+    assert "soc_detail_pipes = soc->engines;" in named[:200]
+    assert "soc_detail_stuck = HV_S2R_SOC_DETAIL_ENGINES;" in named[:200]
+
+
 def test_built():
     assert "hv_s2r_t8142_engines.o" in (REPO / "Makefile").read_text()
