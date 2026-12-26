@@ -144,8 +144,6 @@ static bool display_mode_max;
  * and goes back to the allocator when it is replaced. */
 static bool fb_dva_allocated;
 
-#define USE_DCPEXT 1
-
 static const display_config_t display_config_t8103_dcpext[2] = {
     {
         .dcp = "/arm-io/dcpext",
@@ -192,43 +190,9 @@ static void display_afk_restart(const char *adt_path)
 }
 
 /*
- * J473: HDMI (the DP to HDMI converter behind dptx-phy) on the primary DCP, as
- * macOS does; dcpext serves the USB-C ports, where it offers DSC.
+ * T6022 has no /arm-io/disp0 for display_route_hdmi() to tell that there is no panel, and the Mac
+ * Pro has an HDMI port on each die. Every T6022 Mac has the port of die 1, used here.
  */
-static const display_config_t display_config_m2 = {
-    .dcp = "/arm-io/dcp",
-    .dcp_dart = "/arm-io/dart-dcp",
-    .disp_dart = "/arm-io/dart-disp0",
-    .pmgr_dev = "DISP0_CPU0",
-    .dcp_alias = "dcp",
-    .dcp_index = 0,
-    .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio",
-    .dptx_phy = "/arm-io/dptx-phy",
-    .num_dptxports = 2,
-};
-
-static const display_config_t display_config_m2_pro_max = {
-#if USE_DCPEXT
-    .dcp = "/arm-io/dcpext0",
-    .dcp_dart = "/arm-io/dart-dcpext0",
-    .disp_dart = "/arm-io/dart-dispext0",
-    .pmgr_dev = "DISPEXT0_CPU0",
-    .dcp_alias = "dcpext0",
-    .dcp_index = 1,
-    .num_dptxports = 2,
-#else
-    .dcp = "/arm-io/dcp0",
-    .dcp_dart = "/arm-io/dart-dcp0",
-    .disp_dart = "/arm-io/dart-disp0",
-    .pmgr_dev = "DISP0_CPU0",
-    .dcp_alias = "dcp",
-    .dcp_index = 0,
-    .num_dptxports = 1,
-#endif
-    .dp2hdmi_gpio = "/arm-io/dp2hdmi-gpio0",
-    .dptx_phy = "/arm-io/lpdptx-phy0",
-};
-
 static const display_config_t display_config_m2_ultra = {
     .dcp = "/arm-io/dcpext4",
     .dcp_dart = "/arm-io/dart-dcpext4",
@@ -458,11 +422,7 @@ const display_config_t *display_get_config(void)
 {
     const display_config_t *conf = NULL;
 
-    if (adt_is_compatible(adt, 0, "J473AP"))
-        conf = &display_config_m2;
-    else if (adt_is_compatible(adt, 0, "J474sAP") || adt_is_compatible(adt, 0, "J475cAP"))
-        conf = &display_config_m2_pro_max;
-    else if (adt_is_compatible(adt, 0, "J180dAP") || adt_is_compatible(adt, 0, "J475dAP"))
+    if (chip_id == T6022)
         conf = &display_config_m2_ultra;
     else if (chip_id == T8152)
         conf = t8152_config;
@@ -1401,7 +1361,7 @@ int display_init(void)
     }
 
     const char *disp_path;
-    if (adt_is_compatible(adt, 0, "J180dAP") || adt_is_compatible(adt, 0, "J475dAP"))
+    if (chip_id == T6022)
         disp_path = "/arm-io/dispext4";
     else
         disp_path = "/arm-io/disp0";

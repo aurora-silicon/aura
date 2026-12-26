@@ -67,38 +67,102 @@ static int route_dart(int arm_io, int node, char *out)
     return route_path(out, adt_get_name(adt, dart));
 }
 
+/* pmgr names are up to 16 characters and not always NUL-terminated */
+static void route_gate_name(const struct pmgr_gate *gate, char name[17])
+{
+    size_t len = strnlen(gate->name, 16);
+
+    memcpy(name, gate->name, len);
+    name[len] = 0;
+}
+
+static bool route_gate_is_processor(const struct pmgr_gate *gate)
+{
+    char name[17];
+
+    route_gate_name(gate, name);
+    return strstr(name, "CPU");
+}
+
+/*
+ * The parent of a virtual gate that leads to the engine's processor: the first one, unless only
+ * the second is a processor. The M2 Pro's macOS 13.2 ADT names the display's front end first.
+ */
+static int route_processor_parent(const struct pmgr_gate *gate, struct pmgr_gate *parent)
+{
+    struct pmgr_gate second;
+
+    if (!gate->parent[0] || pmgr_device_gate(gate->die, gate->parent[0], parent) < 0 ||
+        !parent->found)
+        return -1;
+    if (!route_gate_is_processor(parent) && gate->parent[1] &&
+        !pmgr_device_gate(gate->die, gate->parent[1], &second) && second.found &&
+        route_gate_is_processor(&second))
+        *parent = second;
+    return 0;
+}
+
 /*
  * The engine's processor: the device its first power gate names or, for a virtual gate, the
- * first non-virtual device up its first-parent chain. dcp_init() powers the engine and resets
- * this device, so whether the boot loader left it on does not matter.
+ * first non-virtual device up its parents. dcp_init() powers the engine and resets this device,
+ * so whether the boot loader left it on does not matter.
  */
 static int route_engine_processor(const char *path, char *name)
 {
-    struct pmgr_gate gate;
+    struct pmgr_gate gate, parent;
 
     if (pmgr_adt_gate(path, "power-gates", 0, &gate) < 0 || !gate.found)
         return -1;
     for (int depth = 0; gate.virt; depth++) {
-        if (depth >= 8 || !gate.parent[0] ||
-            pmgr_device_gate(gate.die, gate.parent[0], &gate) < 0 || !gate.found)
+        if (depth >= 8 || route_processor_parent(&gate, &parent) < 0)
             return -1;
+        gate = parent;
     }
 
-    /* pmgr names are up to 16 characters and not always NUL-terminated */
-    size_t len = strnlen(gate.name, 16);
-    if (len + 1 > DISPLAY_ROUTE_PATH)
-        return -1;
-    memcpy(name, gate.name, len);
-    name[len] = 0;
+    route_gate_name(&gate, name);
     return 0;
 }
 
-static bool route_is_dcp(int node)
+static bool route_is_type(int node, const char *want)
 {
-    u32 len;
+    u32 len, want_len = strlen(want) + 1;
     const char *type = adt_getprop(adt, node, "device_type", &len);
 
-    return type && len == sizeof("dcp") && !memcmp(type, "dcp", sizeof("dcp"));
+    return type && len == want_len && !memcmp(type, want, want_len);
+}
+
+/*
+ * The display subsystem of the engine at @path: the one whose register windows hold the engine's.
+ * The crossbar's name for the engine's input does not tell: it names dispext0 for the input of the
+ * T8112's internal engine, which drives disp0.
+ */
+static int route_subsystem(int arm_io, const char *path)
+{
+    int trace[8], node = arm_io, found = -1;
+    u64 engine, base, size;
+
+    if (adt_path_offset_trace(adt, path, trace) < 0 ||
+        adt_get_reg(adt, trace, "reg", 0, &engine, NULL) < 0)
+        return -1;
+    ADT_FOREACH_CHILD(adt, node)
+    {
+        char disp[DISPLAY_ROUTE_PATH];
+
+        if ((!route_is_type(node, "display-subsystem") &&
+             !route_is_type(node, "ext-display-subsystem")) ||
+            route_path(disp, adt_get_name(adt, node)) ||
+            adt_path_offset_trace(adt, disp, trace) < 0)
+            continue;
+        for (int i = 0; adt_get_reg(adt, trace, "reg", i, &base, &size) >= 0; i++) {
+            if (engine < base || engine - base >= size)
+                continue;
+            if (found >= 0)
+                return -1;
+            found = node;
+            break;
+        }
+    }
+    return found;
 }
 
 /* Entry @index of a NUL-separated string list, NULL past its end. */
@@ -181,7 +245,7 @@ int display_route_hdmi(struct display_route *route)
         u32 parent, ep, ep_die = 0;
 
         /* The crossbar's inputs also carry DPTX AUX engines: only a DCP drives the output */
-        if (!route_is_dcp(node) || route_u32(node, "dp-switch-parent", &parent) ||
+        if (!route_is_type(node, "dcp") || route_u32(node, "dp-switch-parent", &parent) ||
             parent != xbar_ph || route_u32(node, "dp-switch-ufp-endpoint", &ep) ||
             !route_list_entry(inputs, inputs_len, ep))
             continue;
@@ -210,22 +274,20 @@ int display_route_hdmi(struct display_route *route)
         ROUTE_LOG("%s: processor not found\n", adt_get_name(adt, engine));
         return DISPLAY_ROUTE_MALFORMED;
     }
-    u32 engine_ep = input;
 
     const char *engine_name = adt_get_name(adt, engine);
-    const char *disp_name = route_list_entry(inputs, inputs_len, engine_ep);
-    int disp = adt_subnode_offset(adt, arm_io, disp_name);
+    int disp = route_subsystem(arm_io, path);
     if (strlen(engine_name) >= DISPLAY_ROUTE_ALIAS || route_path(route->dcp, engine_name) ||
         disp < 0 || route_dart(arm_io, engine, route->dcp_dart) ||
         route_dart(arm_io, disp, route->disp_dart)) {
-        ROUTE_LOG("%s: DARTs or display subsystem %s not found\n", engine_name, disp_name);
+        ROUTE_LOG("%s: DARTs or display subsystem not found\n", engine_name);
         return DISPLAY_ROUTE_MALFORMED;
     }
     memcpy(route->dcp_alias, engine_name, strlen(engine_name) + 1);
     memcpy(route->pmgr_dev, reset, sizeof(reset));
-    route->source = engine_ep + offset;
+    route->source = input + offset;
     route->die = phy_die;
-    ROUTE_LOG("%s (%s) -> %s source %u -> %s\n", route->dcp, disp_name, adt_get_name(adt, xbar),
-              route->source, route->dptx_phy);
+    ROUTE_LOG("%s (%s) -> %s source %u -> %s\n", route->dcp, adt_get_name(adt, disp),
+              adt_get_name(adt, xbar), route->source, route->dptx_phy);
     return DISPLAY_ROUTE_FOUND;
 }
