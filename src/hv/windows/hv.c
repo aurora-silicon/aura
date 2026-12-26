@@ -2167,6 +2167,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     u64 flags = HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30)
         flags |= HV_WINDOWS_FB_SHADOW;
+    if (chip_id == T8152)
+        flags |= HV_WINDOWS_CPUFREQ;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -2223,6 +2225,33 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
+    if (chip_id == T8152) {
+        /*
+         * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
+         * entries (e.g. MTE tag storage region-id-218 at the top of RAM) so
+         * neither Mu's PrePi stack nor Windows uses firmware-reserved RAM.
+         */
+        int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+        if (cnode >= 0) {
+            ADT_FOREACH_PROPERTY(adt, cnode, prop)
+            {
+                u64 r[2];
+                if (prop->size != sizeof(r))
+                    continue;
+                memcpy(r, prop->value, sizeof(r));
+                if (!r[1] || r[0] + r[1] < r[0] ||
+                    (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size))
+                    continue;
+                u64 r_end = r[0] + r[1];
+                if (r[0] <= cur_boot_args.phys_base && r_end >= mem_top)
+                    continue;
+                if (r[0] <= guest_phys_base && r_end > guest_phys_base)
+                    guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
+                else if (r[0] > guest_phys_base && r[0] < mem_top)
+                    mem_top = ALIGN_DOWN(r[0], SZ_16K);
+            }
+        }
+    }
     if (hv_windows_hib_requested) {
         u64 hib_base = cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET;
         if (guest_phys_base <= hib_base)
@@ -2265,10 +2294,28 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
     if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051 || chip_id == T8152) {
         struct windows_gpu_fw gpu_fw;
-        if (hv_windows_gpu_fw_measure(&gpu_fw) &&
-            !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                          HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw))) {
-            printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+        if (hv_windows_gpu_fw_measure(&gpu_fw)) {
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw,
+                                              sizeof(gpu_fw))) {
+                printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
+            }
+            if (chip_id == T8152) {
+                u32 one = 1;
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
+                                                  sizeof(one))) {
+                    printf("HV: standalone failed to insert /chosen/%s\n",
+                           HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+                }
+            }
+        }
+    }
+    if (chip_id == T8152) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-cpufreq-v1", &one, sizeof(one))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-cpufreq-v1\n");
         }
     }
     {

@@ -469,6 +469,14 @@ def test_phase1_gen3_dart_tlbi_compiled_e2e_and_no_hardcoded_pas(tmp_path):
     standalone_body = func_body(hv_c, "int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)")
     assert "allows_no_fast_ipi" in standalone_body
     assert "!hv_fast_ipi()" in standalone_body
+    # Standalone M6 (T8152) must keep ADT carveout trimming (e.g. MTE tag storage
+    # region-id-218), HV_WINDOWS_CPUFREQ, aura,windows-cpufreq-v1, and
+    # aura,windows-unified-display-v1 when GPU FW is measured.
+    assert "/chosen/carveout-memory-map" in standalone_body
+    assert "HV_WINDOWS_CPUFREQ" in standalone_body
+    assert "aura,windows-cpufreq-v1" in standalone_body
+    assert "HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY" in standalone_body
+    assert "r_end >= mem_top" in standalone_body
 
 
 def test_phase1_shared_abis_preserved():
