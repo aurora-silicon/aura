@@ -55,12 +55,24 @@ const void *adt_getprop(const void *adt, int node, const char *name, u32 *len);
     "libfdt/libfdt.h": r'''
 #pragma once
 #include "types.h"
+#include <string.h>
+/* Pass a verdict flag as dt only for the failed measurement export test. */
 static inline int fdt_path_offset(void *dt, const char *p) { return -1; }
-static inline int fdt_add_subnode(void *dt, int n, const char *p) { return -1; }
+static inline int fdt_add_subnode(void *dt, int n, const char *p)
+{
+    return dt ? 1 : -1;
+}
 static inline int fdt_subnode_offset(void *dt, int n, const char *p) { return -1; }
-static inline int fdt_setprop(void *dt, int n, const char *p, const void *v, int l) { return 0; }
+static inline int fdt_setprop(void *dt, int n, const char *p, const void *v, int l)
+{
+    return dt && !strcmp(p, "sha256") ? -1 : 0;
+}
 static inline int fdt_setprop_u32(void *dt, int n, const char *p, u32 v) { return 0; }
-static inline int fdt_setprop_string(void *dt, int n, const char *p, const char *v) { return 0; }
+static inline int fdt_setprop_string(void *dt, int n, const char *p, const char *v)
+{
+    if (dt && !strcmp(p, "verdict")) *(bool *)dt = true;
+    return 0;
+}
 static inline const void *fdt_getprop(void *dt, int n, const char *p, int *l) { return NULL; }
 static inline int fdt_delprop(void *dt, int n, const char *p) { return 0; }
 ''',
@@ -1265,3 +1277,63 @@ def test_payload_run_records_verified_verdicts_in_sep_log(tmp_path):
         b_off, _make_sig_record(len(signed_body)) + signed_body, "verified")
     assert ret.startswith("ret=0 ") and mbl["dtb"] == 6 and mbl["kernel"] == 6, (mbl, out)
 
+
+
+def test_owner_descriptor_and_measurement_coverage(tmp_path):
+    key = tmp_path / "own.pub"
+    key.write_bytes(bytes(range(32)))
+    defines = ["CHAINLOADING", "ESP_STAGE2", "SECBOOT_ENFORCE", "SECBOOT_SECURE_FLAVOUR"]
+    marker = b"AURORA-S2-ENF01\0" + key.read_bytes() + bytes(4)
+    test = r"""
+int main(void)
+{
+    u8 child[4] = {1};
+    secboot_measure("dtb", child, sizeof(child), SECBOOT_VERIFIED);
+    assert(all_verified);
+    secboot_measure("kernel", child, sizeof(child), SECBOOT_MEASURED);
+    assert(!all_verified);
+    return 0;
+}
+"""
+    owner = build(tmp_path, "owner", defines, test, key=key, one_unit=True)
+    run(owner)
+    assert owner.read_bytes().count(marker) == 1
+    for name, other in (("dev", defines[:-1]), ("test", defines + ["SECBOOT_ALLOW_TEST_KEY"]),
+                        ("audit", defines[:2] + ["SECBOOT_AUDIT", "SECBOOT_SECURE_FLAVOUR"])):
+        binary = build(tmp_path, name, other, test, key=key, one_unit=True)
+        assert marker[:16] not in binary.read_bytes()
+
+
+def test_unprovisioned_owner_template_refuses_before_signature_check(tmp_path):
+    key = tmp_path / "empty.pub"
+    key.write_bytes(bytes(32))
+    defines = ["CHAINLOADING", "ESP_STAGE2", "SECBOOT_ENFORCE", "SECBOOT_SECURE_FLAVOUR"]
+    test = r"""
+int main(void)
+{
+    u8 record[116] = {0}, body[32] = {0};
+    struct measurement m = {0};
+    verify_verdict = SECBOOT_VERIFIED;
+    assert(check_record(record, sizeof(record), body, sizeof(body), SIG_FORM_PAYLOADS, &m) ==
+           SECBOOT_UNKNOWN_KEY);
+    assert(!verify_form);
+    assert(secboot_enforcing());
+    return 0;
+}
+"""
+    run(build(tmp_path, "blank", defines, test, key=key, one_unit=True))
+
+
+def test_incomplete_fdt_entry_has_no_verdict(tmp_path):
+    test = r"""
+int main(void)
+{
+    struct measurement m = {.verdict = SECBOOT_VERIFIED};
+    bool verdict_written = false;
+    /* The fake FDT can hold the node but rejects the digest. */
+    assert(add_entry(&verdict_written, 0, 0, "stage2", "enforce", &m) < 0);
+    assert(!verdict_written);
+    return 0;
+}
+"""
+    run(build(tmp_path, "incomplete", ["ESP_STAGE2", "SECBOOT_ENFORCE"], test, one_unit=True))

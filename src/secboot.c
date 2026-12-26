@@ -27,9 +27,28 @@
 #include "libfdt/libfdt.h"
 #include "tinf/tinf.h"
 
+#ifndef SECBOOT_MIN_SECURITY_VERSION
+#define SECBOOT_MIN_SECURITY_VERSION 0
+#endif
+
 #if defined(SECBOOT_ENFORCE) || defined(SECBOOT_AUDIT)
 #include "../build/secboot_key.h" /* secboot_pubkey[32], from SECBOOT_PUBKEY */
 #define SECBOOT_CHECKS 1
+#if defined(ESP_STAGE2) && defined(SECBOOT_ENFORCE) && defined(SECBOOT_SECURE_FLAVOUR) &&          \
+    !defined(SECBOOT_ALLOW_TEST_KEY)
+/*
+ * Let the owner signer find the policy in an authenticated build. Use this very
+ * key for verification so the descriptor cannot drift from the compiled key.
+ */
+#define SECBOOT_STAGE2_OWNER 1
+static const volatile struct {
+    char magic[16];
+    u8 key[32];
+    u32 floor;
+} stage2_policy = {"AURORA-S2-ENF01", SECBOOT_PUBKEY_INIT, SECBOOT_MIN_SECURITY_VERSION};
+#elif defined(SECBOOT_EMPTY_OWNER_SLOT)
+#error "an empty owner key is only supported by secure, enforcing ESP Stage 2 templates"
+#endif
 #endif
 
 /*
@@ -49,10 +68,6 @@ static const char stage_name[] = "stage2";
 static const char stage_name[] = "stage1";
 #else
 static const char stage_name[] = "aura";
-#endif
-
-#ifndef SECBOOT_MIN_SECURITY_VERSION
-#define SECBOOT_MIN_SECURITY_VERSION 0
 #endif
 
 #define KEY_FLAG_ENFORCE 1u /* key block flags: the installer chose enforce for this Stage 1 */
@@ -164,6 +179,9 @@ void secboot_measure(const char *component, const void *data, size_t size,
     struct measurement *m = add(component, verdict);
     if (!m)
         return;
+    /* A valid envelope alone cannot endorse a child outside its coverage. */
+    if (verdict != SECBOOT_VERIFIED)
+        all_verified = false;
     if (data && size)
         aura_sha256(data, size, m->sha256);
     char h[17];
@@ -271,7 +289,19 @@ static const u8 *trusted_key(const u8 *record, u32 *min_secver)
 #else
     UNUSED(record);
 #endif
+#ifdef SECBOOT_STAGE2_OWNER
+    /* A distributor may leave an empty slot for the owner to fill before
+     * signing. Load it at runtime even when it was zero at compile time. */
+    static u8 owner[32];
+    u8 present = 0;
+    for (size_t i = 0; i < sizeof(owner); i++) {
+        owner[i] = stage2_policy.key[i];
+        present |= owner[i];
+    }
+    return present ? owner : NULL;
+#else
     return secboot_pubkey;
+#endif
 }
 
 static enum secboot_verdict check_record(const u8 *record, size_t record_size, const u8 *covered,
@@ -281,6 +311,8 @@ static enum secboot_verdict check_record(const u8 *record, size_t record_size, c
         return SECBOOT_BAD_FORMAT;
     u32 min_secver;
     const u8 *key = trusted_key(record, &min_secver);
+    if (!key)
+        return SECBOOT_UNKNOWN_KEY;
     u32 v = aura_secboot_verify(record + SIG_TAG_LEN + 4, record_size - SIG_TAG_LEN - 4, covered,
                                 covered_len, key, min_secver, form, m->sha256, &m->security_version,
                                 m->key_id);
@@ -644,17 +676,16 @@ static int add_entry(void *dt, int node, int idx, const char *stage, const char 
     int e = fdt_add_subnode(dt, node, nm);
     if (e < 0)
         return e;
-    fdt_setprop_u32(dt, e, "reg", idx);
-    fdt_setprop_string(dt, e, "stage", stage);
-    fdt_setprop_string(dt, e, "policy", policy);
-    fdt_setprop_string(dt, e, "component", m->component);
-    fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
-    fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256));
-    if (m->signed_record) {
-        fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id));
-        fdt_setprop_u32(dt, e, "security-version", m->security_version);
-    }
-    return 0;
+    /* Publish a verdict only after its complete measurement fits in the tree. */
+    if (fdt_setprop_u32(dt, e, "reg", idx) < 0 || fdt_setprop_string(dt, e, "stage", stage) < 0 ||
+        fdt_setprop_string(dt, e, "policy", policy) < 0 ||
+        fdt_setprop_string(dt, e, "component", m->component) < 0 ||
+        fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256)) < 0)
+        return -1;
+    if (m->signed_record && (fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id)) < 0 ||
+                             fdt_setprop_u32(dt, e, "security-version", m->security_version) < 0))
+        return -1;
+    return fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
 }
 
 static bool unhex(const char *s, size_t len, u8 *out)
@@ -770,8 +801,10 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
         if (m.verdict != SECBOOT_VERIFIED || strcmp(f[1], "enforce"))
             *prev_verified = false;
 #ifdef ESP_STAGE2
-        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0)
+        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0) {
+            *prev_verified = false;
             sep_csr_record_failed();
+        }
 #else
         add_entry(dt, node, (*idx)++, f[0], f[1], &m);
 #endif
@@ -815,6 +848,7 @@ void secboot_export_fdt(void *dt)
     node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
     for (size_t i = 0; i < log_cnt; i++) {
         if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0) {
+            all_verified = false;
 #ifdef ESP_STAGE2
             sep_csr_record_failed();
 #endif

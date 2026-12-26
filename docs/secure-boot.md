@@ -122,6 +122,67 @@ add. In an aura image it searches only what follows the image (from the load
 header's footprint, where `_payload_start` is), since aura's own code holds
 the line's format string.
 
+## Owner-built enforcing ESP Stage 2
+
+A Stage 1 image signature covers the executable and everything appended to
+it. Stage 2 independently checks a second signature over the final DTBs,
+compressed U-Boot and configuration. Both records use the same owner key
+and security version in this profile. For an offline test, supply a raw
+32-byte public key and build the unpopulated executable from trusted source.
+
+```sh
+make BUILDSTD=1 RELEASE=1 USE_CLANG=1 CHAINLOADING=1 ESP_STAGE2=1 \
+    SECBOOT=enforce SECBOOT_FLAVOUR=secure SECBOOT_PUBKEY=/path/to/owner.pub
+```
+
+The head includes a 52-byte descriptor consisting of `AURORA-S2-ENF01`
+with its terminating NUL, the verification key and the little-endian u32
+security version floor. The verifier reads the same key at runtime.
+Developer, audit and test-key builds omit this descriptor. Its presence is
+only a format hint. Verify the exact head against the trusted build and
+obtain the expected public key independently.
+
+### Preparing an unsigned distributor template
+
+A distributor can build the same secure ESP configuration with a 32-byte
+all-zero file as `SECBOOT_PUBKEY`. Only the enforcing secure ESP profile
+accepts that placeholder. An empty slot refuses every signature before
+invoking the verifier. The test-key escape hatch is unavailable in this
+profile.
+
+Before composition, verify the package and obtain the public key from the
+owner's trusted signing configuration. Personalize a copy of the empty head.
+
+```sh
+python3 tools/secboot_sign.py fill-stage2-key --pub /path/to/owner.pub \
+    aura-owner-template.bin aura-owner.bin
+```
+
+This command accepts a bare template with exactly one empty slot. It
+refuses a populated key, trailing data, the published test key and an
+existing output. The floor and every executable byte outside the 32-byte
+slot must stay identical to the trusted build. Keep the source template
+separate. Do not write an unprovisioned or unsigned image to the ESP.
+
+### Signing the final payloads
+
+After seeding U-Boot with the owner's public EFI variables, the matching
+`aurora-secboot` hook calls `sign_enforced_payloads` on the combined bytes.
+The 4096-byte payload record starts at the load header's footprint.
+The image trailer is added last. Check the trailer before passing its
+authenticated body, the expected public key and the outer security version
+to `verify_enforced_payloads`. A changed seed or version requires verifying
+and removing the previous inner record before signing a replacement.
+
+An older updater may omit the inner record. An enforcing build will refuse
+that image. Use a compatible signing hook, verifier and updater together
+with a signed EFI loader and a known working fallback. Rehearse with a
+one-shot trial on a recoverable test machine. Confirm the live policy,
+payloads, DTB, kernel and EFI verdicts before accepting the trial. A boot
+through an audit Stage 1 remains partial. This process does not change
+Apple LocalPolicy, verify a mutable root filesystem or establish recovery
+after removing macOS.
+
 ## Updating a Stage 1 that checks signatures
 
 Sign Stage 2 again with the `secboot_sign.py` that ships with the new Stage 1

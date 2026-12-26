@@ -216,3 +216,85 @@ def test_make_record_writes_no_record_without_a_form(tmp_path):
         assert r.returncode == 0 and f"{form}: verified" in r.stdout, r.stdout
     with pytest.raises(TypeError):
         tool.make_record(seed, data, 2, form=tool.FORM_IMAGE, flags=tool.FORM_IMAGE)
+
+
+def test_nested_owner_payloads():
+    import importlib.util
+    import struct
+    import pytest
+    spec = importlib.util.spec_from_file_location("secboot_sign", ROOT / "tools/secboot_sign.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    seed = bytes(range(32))
+    public = mod.pubkey(seed)
+    desc = mod.ENFORCED_STAGE2 + public + struct.pack("<I", 4)
+    raw = aura_stage2()
+    head = raw[:0x1000] + desc + raw[0x1000 + len(desc):]
+    payload = b"\xd0\x0d\xfe\xed" + b"dtbs, seeded U-Boot, options"
+    data = head + payload
+    signed = mod.sign_enforced_payloads(data, seed, 5)
+    assert mod.verify_enforced_payloads(signed, public, 5)
+    assert mod.sign_enforced_payloads(signed, seed, 5) == signed
+    assert signed[:len(head)] == head and signed[len(head) + mod.RECORD_SIZE:] == payload
+    outer, _ = mod.make_record(seed, signed, 5, mod.FORM_IMAGE)
+    assert mod.check_record(public, outer, signed, mod.FORM_IMAGE)[0] == "verified"
+    assert mod.check_record(public, outer, data, mod.FORM_IMAGE)[0] != "verified"
+
+    for image, key, version in [
+        (raw + payload, seed, 5), (data, seed, 3), (data, seed, 2**32),
+        (data, seed[:-1], 5), (data, seed[::-1], 5), (head, seed, 5),
+        (data.replace(public, PUB.read_bytes()), KEY.read_bytes(), 5),
+        (data + b"chosen.aurora,measure-0=x", seed, 5),
+        (data + mod.FOOTER, seed, 5), (data.replace(b"STACKBOT", b"BADSTACK"), seed, 5),
+        (head[:0x2000] + desc + head[0x2000 + len(desc):] + payload, seed, 5),
+        (raw[:-24] + mod.ENFORCED_STAGE2 + raw[-8:] + payload, seed, 5),
+    ]:
+        with pytest.raises(ValueError):
+            mod.sign_enforced_payloads(image, key, version)
+
+    for image in (data, signed[:-1], signed + b"x", head + outer + payload,
+                  head + mod.TAG, signed[:-1] + b"x", head + signed[len(head):] * 2):
+        with pytest.raises(ValueError):
+            mod.verify_enforced_payloads(image, public, 5)
+    for key, version in ((public, 4), (public[::-1], 5)):
+        with pytest.raises(ValueError):
+            mod.verify_enforced_payloads(signed, key, version)
+    for off in (8, 28, 32, 51, 100, mod.RECORD_SIZE - 1, mod.RECORD_SIZE):
+        changed = bytearray(signed)
+        changed[len(head) + off] ^= 1
+        with pytest.raises(ValueError):
+            mod.verify_enforced_payloads(bytes(changed), public, 5)
+
+
+def test_owner_template_is_single_use_and_preserves_the_floor(tmp_path):
+    import importlib.util
+    import struct
+    import pytest
+    spec = importlib.util.spec_from_file_location("secboot_sign", ROOT / "tools/secboot_sign.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    seed = bytes(range(32))
+    owner = mod.pubkey(seed)
+    raw = aura_stage2()
+    offset = 0x1000
+    desc = mod.ENFORCED_STAGE2 + bytes(32) + struct.pack("<I", 7)
+    head = raw[:offset] + desc + raw[offset + len(desc):]
+    source, key, output = (tmp_path / n for n in ("head", "owner.pub", "out"))
+    source.write_bytes(head)
+    key.write_bytes(owner)
+    assert run("fill-stage2-key", "--pub", key, source, output).returncode == 0
+    filled = output.read_bytes()
+    assert filled == head[:offset + 16] + owner + head[offset + 48:]
+    assert mod.verify_enforced_payloads(mod.sign_enforced_payloads(filled + b"tail", seed, 7), owner, 7)
+    with pytest.raises(ValueError):
+        mod.sign_enforced_payloads(filled + b"tail", seed, 6)
+    with pytest.raises(ValueError):
+        mod.sign_enforced_payloads(head + b"tail", seed, 7)
+    assert run("fill-stage2-key", "--pub", key, source, output).returncode != 0
+    for invalid in (owner[:-1], owner + b"x", bytes(32), PUB.read_bytes()):
+        with pytest.raises(ValueError):
+            mod.fill_stage2_key(head, invalid)
+    for bad in (raw, b"", filled, head + b"tail", head + mod.FOOTER, head[:-8],
+                head.replace(b"AURALOAD", b"BADIMAGE"), head.replace(b"STACKBOT", b"BADSTACK")):
+        with pytest.raises(ValueError):
+            mod.fill_stage2_key(bad, owner)
