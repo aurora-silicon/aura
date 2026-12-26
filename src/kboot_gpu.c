@@ -10,6 +10,9 @@
 #include "gfx_fw_image_info.h"
 #include "heapblock.h"
 #include "kboot_gpu_t6031.h"
+#ifdef AURA_WINDOWS
+#include "kboot_gpu_handoff.h"
+#endif
 #include "kboot_gpu_t8122_power.h"
 #include "kboot_t6031.h"
 #include "malloc.h"
@@ -5930,3 +5933,116 @@ int dt_set_gpu(void *dt)
 
     return 0;
 }
+
+#ifdef AURA_WINDOWS
+/*
+ * Host-launched Windows boot: no FDT is prepared, so build the T6000 G13 initdata, its stamps
+ * and the AGBP pool from the ADT alone, at the top of the guest RAM window instead of the
+ * top-of-DRAM band (which is a TZ carveout on J316s). The host calls this before reading the
+ * boot arguments and the ADT.
+ */
+__attribute__((used, retain, noinline)) int kboot_gpu_windows_t6000(void)
+{
+    static bool published;
+    static bool reserved;
+    static bool agbp_reserved;
+    static u64 reserved_base;
+
+    if (published)
+        return 0;
+    if (chip_id != T6000) {
+        printf("GPU: Windows T6000 handoff: not a T6000\n");
+        return -1;
+    }
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    if (sgx < 0) {
+        printf("GPU: Windows T6000 handoff: /arm-io/sgx missing\n");
+        return -1;
+    }
+    const struct fw_version_info *compat = gpu_initdata_compat();
+    size_t data_a_size, data_b_size, globals_size;
+    if (rust_gpu_initdata_size(compat->num[0], compat->num[1], &data_a_size, &data_b_size,
+                               &globals_size) == -1 ||
+        !kboot_gpu_handoff_t6000_applies(chip_id, compat->num[0], compat->num[1], data_a_size,
+                                         data_b_size, globals_size)) {
+        printf("GPU: Windows T6000 handoff: firmware %s has no G13 V13.5 layout\n",
+               compat->string);
+        return -1;
+    }
+
+    u32 perf_state_count, perf_state_table_count, len;
+    if (ADT_GETPROP(adt, sgx, "perf-state-count", &perf_state_count) < 0 || !perf_state_count ||
+        perf_state_count > MAX_PSTATES ||
+        ADT_GETPROP(adt, sgx, "perf-state-table-count", &perf_state_table_count) < 0 ||
+        !perf_state_table_count || perf_state_table_count > MAX_CLUSTERS) {
+        printf("GPU: Windows T6000 handoff: bad perf-state counts\n");
+        return -1;
+    }
+    const struct perf_state *perf_states = adt_getprop(adt, sgx, "perf-states", &len);
+    if (!perf_states || len != sizeof(*perf_states) * perf_state_count * perf_state_table_count) {
+        printf("GPU: Windows T6000 handoff: bad perf-states\n");
+        return -1;
+    }
+    const struct perf_state *perf_states_sram = adt_getprop(adt, sgx, "perf-states-sram", &len);
+    if (!perf_states_sram ||
+        len != sizeof(*perf_states) * perf_state_count * perf_state_table_count) {
+        printf("GPU: Windows T6000 handoff: bad perf-states-sram\n");
+        return -1;
+    }
+
+    u32 max_pwr[MAX_PSTATES];
+    float core_leak[MAX_CLUSTERS], sram_leak[MAX_CLUSTERS], cs_leak[MAX_DIES], afr_leak[MAX_DIES];
+    if (calc_power_t600x(perf_state_count, perf_state_table_count, perf_states, perf_states_sram,
+                         NULL, max_pwr, core_leak, sram_leak, cs_leak, afr_leak)) {
+        printf("GPU: Windows T6000 handoff: power table calculation failed\n");
+        return -1;
+    }
+
+    if (!reserved) {
+        if (kboot_gpu_handoff_t6000_reserve_guest_top(&reserved_base)) {
+            printf("GPU: Windows T6000 handoff: no room at the guest RAM top\n");
+            return -1;
+        }
+        reserved = true;
+    }
+    if (!agbp_reserved) {
+        if (kboot_gpu_agbp_t6000_reserve(reserved_base, GPU_HANDOFF_T6000_RESERVATION_SIZE))
+            agbp_reserved = true;
+        else
+            printf("GPU: T6000 AGBP not reserved; NTAS0024 will be withheld\n");
+    }
+
+    u64 base = reserved_base;
+    void *data_a = (void *)(uintptr_t)base;
+    void *data_b = (void *)(uintptr_t)(base + GPU_HANDOFF_T6000_HWDATA_A_MAP);
+    void *globals =
+        (void *)(uintptr_t)(base + GPU_HANDOFF_T6000_HWDATA_A_MAP + GPU_HANDOFF_T6000_HWDATA_B_MAP);
+    memset(data_a, 0, GPU_HANDOFF_T6000_HWDATA_A_MAP);
+    memset(data_b, 0, GPU_HANDOFF_T6000_HWDATA_B_MAP);
+    memset(globals, 0, GPU_HANDOFF_T6000_GLOBALS_MAP);
+
+    struct initdata_inputs ins = {
+        .perf_state_table_count = perf_state_table_count,
+        .perf_state_count = perf_state_count,
+        .c_perf_states = perf_states,
+        .max_pwr = max_pwr,
+        .core_leak = core_leak,
+        .sram_leak = sram_leak,
+        .cs_leak = cs_leak,
+        .afr_leak = afr_leak,
+        .compat_maj = compat->num[0],
+        .compat_min = compat->num[1],
+    };
+    if (rust_fill_gpu_initdata(&ins, data_a, data_b, globals) == -1) {
+        printf("GPU: Windows T6000 handoff: initdata builder failed\n");
+        return -1;
+    }
+    if (kboot_gpu_handoff_t6000_publish(base, data_a, data_a_size, data_b, data_b_size, globals,
+                                        globals_size)) {
+        printf("GPU: Windows T6000 handoff: stamps written but not published\n");
+        return -1;
+    }
+    published = true;
+    return 0;
+}
+#endif

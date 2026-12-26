@@ -26,6 +26,7 @@ sptm_virt_esp = ["chainload"]
 # rust_dump_esp_log() is only linked by Stage 2 (boot_storage.o); keep its fatfs
 # extent/directory monomorphisations out of Stage 1 (Stage 1 freeze).
 esp_log = ["chainload"]
+windows = []
 
 # One codegen unit: with the default 16, functions are ordered differently from build to
 # build, and the same tree gives a different image.
