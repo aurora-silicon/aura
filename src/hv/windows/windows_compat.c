@@ -3,6 +3,7 @@
 #include "aic.h"
 #include "aic_regs.h"
 #include "hv.h"
+#include "hv_platform.h"
 #include "smp.h"
 #include "soc.h"
 #include "utils.h"
@@ -12,14 +13,13 @@ void cpu_wfi_stateless(void)
 {
     sysop("dsb sy");
     sysop("isb");
-    if (chip_id == T8152 && !hv_t8152_native_wfi()) {
+    if (hv_soc_caps_get()->wfi_wipes_state) {
         /*
-         * Phase 3 measurement (a) found WFI_WIPES on T8152 (a timer-woken WFI
-         * clears GPRs, NZCV and SIMD): no WFI.  Spin until an interrupt is
-         * pending (what would end a WFI), bounded at 1 ms so a missing wake
-         * source cannot hang the core.
+         * Hardware WFI wipes GPRs, NZCV and SIMD on this SoC: spin until an
+         * interrupt is pending, bounded at 1 ms so a missing wake source
+         * cannot hang the core.
          */
-        u64 freq = mrs(CNTFRQ_EL0); /* nonzero: hv_t8152_preflight() */
+        u64 freq = mrs(CNTFRQ_EL0);
         u64 deadline = mrs(CNTPCT_EL0) + (freq ? freq / 1000 : 24000);
         while (!mrs(ISR_EL1) && mrs(CNTPCT_EL0) < deadline)
             sysop("yield");

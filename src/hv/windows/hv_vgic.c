@@ -1022,9 +1022,6 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
     } else {
         vgic_log("\n");
     }
-    /* D1: an enable or routing change re-evaluates the carrier-emulated SPIs (hv_exc.c). */
-    if (write)
-        hv_t8152_vspi_refresh();
     return register_handled;
 }
 
@@ -1059,8 +1056,7 @@ static bool hv_vgic_t8152_redist_sgi_access(int cpu, u64 relative_addr, u64 *val
 {
     vgicv3_redistributor_sgi_region_t *sgi = &redistributors[cpu].sgi_region;
 
-    if (chip_id != T8152 && chip_id != T8103 &&
-        !(hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled()))
+    if (!hv_t8152_gic() && chip_id != T8103)
         return false;
 
     switch (relative_addr) {

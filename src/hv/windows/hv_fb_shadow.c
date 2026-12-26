@@ -6,10 +6,8 @@
 #include "exception.h"
 #include "fb_capture.h"
 #include "guest_diag.h"
-#include "hv_fatal.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
-#include "hv_scanout.h"
 #include "malloc.h"
 #include "memory.h"
 #include "smp.h"
@@ -385,8 +383,7 @@ bool hv_fb_init(struct boot_args *gba)
     sysop("dsb sy");
     mmu_add_mapping((u64)hv_fb_shadow, (u64)hv_fb_shadow, size, MAIR_IDX_NORMAL_NC, PERM_RW);
     memset(hv_fb_shadow, 0, size);
-    if (hv_t8152_allow((u64)hv_fb_shadow, (u64)hv_fb_shadow, size, false, "BGRA shadow") < 0 ||
-        hv_map_hw((u64)hv_fb_shadow, (u64)hv_fb_shadow, size) < 0) {
+    if (hv_map_hw((u64)hv_fb_shadow, (u64)hv_fb_shadow, size) < 0) {
         printf("HV: cannot map BGRA shadow; guest entry refused\n");
         /* Keep the allocation reserved: its host mapping is now non-cacheable. */
         hv_fb_shadow = NULL;
@@ -416,9 +413,6 @@ bool hv_fb_init(struct boot_args *gba)
     gba->video.depth = (gba->video.depth & ~0xffUL) | 32;
     fb_capture_set_shadow((u64)hv_fb_shadow, gba->video.width, gba->video.height,
                           gba->video.stride);
-    /* G6-S: the flip path's panel (a no-op unless the scanout service is attached). */
-    hv_scanout_set_panel((u64)hv_fb_shadow, hv_fb_scanout, gba->video.width, gba->video.height,
-                         gba->video.stride);
     printf("HV: BGRA shadow %p -> X2R10G10B10 scanout %p (%ux%u), read %s\n", hv_fb_shadow,
            hv_fb_scanout, hv_fb_stride_px, hv_fb_height,
            hv_fb_source_cached ? "write-back alias" : "non-cacheable");
@@ -493,8 +487,7 @@ static void hv_fb_stamp_logstrip_scanout(void);
 
 void hv_fb_convert_slice(u32 lines)
 {
-    /* G6-S: while flips own the panel the scanout holds frames, not the shadow. */
-    if (!hv_fb_shadow || hv_scanout_owns_panel())
+    if (!hv_fb_shadow)
         return;
     if (__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
         return;
@@ -521,10 +514,6 @@ void hv_fb_convert_slice(u32 lines)
     }
     u64 t1 = hv_host_counter();
 
-    /* T8152: record the band, fencing before and after it (hv_fatal.h): an SError pending from
-     * earlier work is taken before the record opens, and one from these scanout stores while
-     * it still says "in progress". */
-    hv_fatal_fb_begin(start, end);
     for (u32 y = start; y < end; y++) {
         const u32 *src = hv_fb_source + (size_t)y * hv_fb_stride_px;
         u32 *dst = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
@@ -546,7 +535,6 @@ void hv_fb_convert_slice(u32 lines)
         hv_fb_stamp_banner_scanout();
     if (end > hv_fb_logstrip_top())
         hv_fb_stamp_logstrip_scanout();
-    hv_fatal_fb_end();
 
     u64 t2 = hv_host_counter();
     __atomic_store_n(&cost->maint, cost->maint + (t1 - t0), __ATOMIC_RELAXED);
@@ -642,20 +630,11 @@ void hv_fb_report(void)
     }
     /* One line per guest CPU that ran since the last report (guest_diag.h). */
     hv_guest_diag_report();
-    /* D1: AHCI disk counters, at most every 10 s and only when they moved. */
-    hv_ahci_report();
-    /* D4: USB status and DART exceptions, one line per change. */
-    hv_usb_report();
-    /* I0: host-feed counters, one line when they moved. */
-    hv_input_report();
-    /* G6-S: vblank and flip rates, one line when the driver is active. */
-    hv_scanout_report();
 }
 
 bool hv_fb_shadow_active(void)
 {
-    return hv_fb_shadow != NULL && !hv_scanout_owns_panel() &&
-           !__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
+    return hv_fb_shadow != NULL && !__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
 }
 
 void hv_fb_convert_tick(void)

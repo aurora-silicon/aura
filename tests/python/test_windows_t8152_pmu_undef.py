@@ -58,12 +58,11 @@ def test_one_predicate_names_the_absent_pmuv3_chips():
     rows = caps_rows(source("hv_platform.c"))
     absent_chips = {field(r, "chip_id") for r in rows if field(r, "absent_pmuv3") == "true"}
     assert absent_chips == {"T8142", "T8152", "T6050", "T6051"}
-    # Generic T8152 (board_id == 0) keeps CPUFREQ and MTP off; J804 (board_id == 0x22) enables them.
-    t8152_default = next(
-        r for r in rows if field(r, "chip_id") == "T8152" and field(r, "board_id") == "0"
-    )
-    assert field(t8152_default, "supports_cpufreq_hvc") != "true"
-    assert field(t8152_default, "supports_mtp_handoff") != "true"
+    # Single generic T8152 (board_id == 0) row enables unified CPUFREQ and MTP handoff.
+    t8152_rows = [r for r in rows if field(r, "chip_id") == "T8152"]
+    assert len(t8152_rows) == 1 and field(t8152_rows[0], "board_id") == "0"
+    assert field(t8152_rows[0], "supports_cpufreq_hvc") == "true"
+    assert field(t8152_rows[0], "supports_mtp_handoff") == "true"
 
 
 @pytest.mark.parametrize("signature", [
@@ -96,26 +95,23 @@ def test_build_specific_diagnostics_and_sp_el0_repair_stay_t8142():
     exc = source("hv_exc.c")
     assert "if (chip_id != T8142 || !t8142_kernel_base)" in function_body(
         undef, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
-    # Dynamic PE-export bugcheck helpers cover non-T8152 SoCs while keeping T8152 excluded.
+    # Dynamic PE-export bugcheck helpers cover all SoCs uniformly (including T8152).
     check = function_body(undef, "void hv_check_t8142_bugcheck(void)")
-    assert "if (chip_id == T8152 || reported || !t8142_kernel_base)" in check
+    assert "if (reported || !t8142_kernel_base)" in check
     assert "hv_nt_try_resolve_base(hv_find_guest_pe_base(vbar));" in check
     dump = function_body(undef, "void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)")
-    assert "if (chip_id == T8152 ||" in dump
-    # The stuck-PC reporter in the wedge recovery also resolves KiBugCheckData dynamically
-    # and stays excluded on T8152.
+    assert "chip_id == T8152" not in dump
     report = function_body(undef, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
-    assert "if (chip_id == T8152 || reported || !t8142_kernel_base)" in report
+    assert "if (reported || !t8142_kernel_base)" in report
     assert "hv_nt_kibugcheckdata_rva()" in report
     assert "hv_windows_guest_compat_enabled() && chip_id == T8142 && " \
            "hv_native_aic_mu_timer_active()" in exc
 
 
-def test_t8152_recovery_stays_inside_the_guest_ram_window():
+def test_t8152_recovery_stays_inside_mapped_guest_ram():
     exc = source("hv_exc_undef.c")
     helper = function_body(exc, "static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)")
-    assert "chip_id == T8152" in helper and "hv_t8152_guest_ram(&base, &size)" in helper
-    assert "pa - base > size - len" in helper and "len > size" in helper
+    assert "hv_pt_is_ram(pa)" in helper and "hv_t8152_guest_ram" not in helper
     for signature in [
         "static bool hv_emulate_t8142_pending_undef(",
         "static bool hv_patch_t8142_undef_vector(u64 slot)",
@@ -225,8 +221,7 @@ def test_t8152_guest_vtimer_starts_disabled_on_every_cpu():
     assert t8152_rows and all(field(r, "quiesce_guest_vtimer") == "true" for r in t8152_rows)
     start = function_body(hv, "static int hv_start_session(void *entry, u64 regs[4])\n{")
     entry = start.index('printf("HV: Entering guest at %p')
-    assert start.rindex("hv_t8152_quiesce_guest_vtimer(true);", 0, entry) > \
-        start.index("hv_t8152_verify(")
+    assert "hv_t8152_quiesce_guest_vtimer(true);" in start[:entry]
     secondary = function_body(
         hv, "static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)")
     assert "hv_t8152_quiesce_guest_vtimer(false);" in secondary

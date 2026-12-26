@@ -10,7 +10,7 @@
 #include "usb.h"
 #ifdef AURA_WINDOWS
 #include "windows/guest_diag.h"
-#include "windows/hv_input.h"
+#include "windows/hv_platform.h"
 #include "windows/serial_capture.h"
 #endif
 
@@ -34,7 +34,7 @@ int vuart_irq = 0;
  */
 static bool vuart_physical_uart(void)
 {
-    return chip_id != T8152;
+    return !hv_soc_caps_get()->vuart_no_physical_uart;
 }
 /* Rejected raw-CDC TX bytes when a guest ignores an attached full FIFO.
  * Independent from framed-capture loss accounting; inspect via the ELF symbol. */
@@ -52,17 +52,9 @@ static bool vuart_hw_off = false;
  * the CDC link goes away, `macvdmtool debugusb` brings XNU's console back on KIS. */
 static iodev_id_t vuart_tx_mirror = IODEV_MAX;
 
-/*
- * Bytes the guest may read from the vUART.  I0 (hv_input.h): once the input device is
- * attached with the host source, the RX direction is the host feed's (parsed on the tick), so
- * the guest's UART sees an empty receiver: no RXD, no RX count, URXH reads 0.
- */
+/* Bytes the guest may read from the vUART. */
 static ssize_t vuart_rx_queued(void)
 {
-#ifdef AURA_WINDOWS
-    if (hv_input_owns_vuart_rx())
-        return 0;
-#endif
     if (vuart_tx_only)
         return 0;
     return iodev_can_read(IODEV_USB_VUART);

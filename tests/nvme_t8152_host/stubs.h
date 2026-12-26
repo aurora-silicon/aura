@@ -55,7 +55,14 @@ void host_free(void *p);
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define SZ_4K     0x1000UL
 
-enum { T6040 = 0x6040, T6041 = 0x6041, T8132 = 0x8132, T8140 = 0x8140, T8142 = 0x8142 };
+enum {
+    T6040 = 0x6040,
+    T6041 = 0x6041,
+    T6051 = 0x6051,
+    T8132 = 0x8132,
+    T8140 = 0x8140,
+    T8142 = 0x8142,
+};
 
 /* utils.h */
 u32 read32(u64 addr);

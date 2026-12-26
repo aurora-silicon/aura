@@ -45,18 +45,18 @@ def function_body(text, signature):
 
 def test_entry_hands_over_cntv_disabled_with_unreachable_cval():
     body = function_body(source("hv.c"), "static void hv_t8152_quiesce_guest_vtimer(bool primary)")
-    assert "chip_id != T8152" in body
+    assert "if (!hv_soc_caps_get()->quiesce_guest_vtimer)" in body
     assert "msr(SYS_CNTV_CTL_EL02, 0);" in body
     assert "msr(SYS_CNTV_CVAL_EL02, ~0UL);" in body
 
 
-def test_os_phase_route_is_level_sensitive_on_t8152_only():
+def test_os_phase_route_is_level_sensitive_on_trapall_gic():
     exc = source("hv_exc.c")
     gic = source("hv_exc_gic.c")
     body = function_body(exc, "void hv_update_fiq(struct exc_info *ctx)")
     branch = body[body.index("} else if (hv_gic_cpuif_active()) {"):
                   body.index("} else if (hv_native_aic_mu_timer_active()) {")]
-    t8152 = branch[branch.index("if (chip_id == T8152) {"):branch.index("} else {")]
+    t8152 = branch[branch.index("if (hv_t8152_gic()) {"):branch.index("} else {")]
     assert "hv_t8152_gic_timer_update(true);" in t8152
     assert "hv_t8152_gic_timer_update(false);" in t8152
     assert "hv_timer_firing" not in t8152
@@ -68,9 +68,10 @@ def test_os_phase_route_is_level_sensitive_on_t8152_only():
     upd = function_body(gic, "void hv_t8152_gic_timer_update(bool physical)")
     assert "gicv3_timer_gate(ctl, *held)" in upd
     assert "hv_t8152_gic_ppi_enabled(cpu, intid)" in upd
-    # Low or disabled: not pending (level semantics); no vm_tmr_fiq_* (they ignore the hold).
+    # Low or disabled: not pending (level semantics); locked-bank path uses gicv3_timer_gate.
     assert upd.rstrip().endswith("gicv3_cpuif_clear_pending(&t8152_cpuif[cpu], intid);")
-    assert "vm_tmr_fiq" not in upd and "printf" in upd  # one-time disabled-PPI note only
+    locked_branch = upd[upd.index("\n    } else {"):]
+    assert "vm_tmr_fiq" not in locked_branch and "printf" in upd  # one-time disabled-PPI note only
     assert upd.count("printf") == 1
 
     gate = function_body(source("hv_gic_cpuif.c"),
@@ -96,10 +97,10 @@ def test_trapped_cntp_in_os_phase_skips_mu_handshake():
     assert "timer_held[0] = false" in start and "timer_held[1] = false" in start
 
 
-def test_redistributor_enable_and_priority_model_is_t8152_gated():
+def test_redistributor_enable_and_priority_model_is_trapall_gic_gated():
     vgic = source("hv_vgic.c")
     helper = function_body(vgic, "static bool hv_vgic_t8152_redist_sgi_access(")
-    assert "if (chip_id != T8152)\n        return false;" in helper
+    assert "if (!hv_t8152_gic() && chip_id != T8103)\n        return false;" in helper
     assert "enabled |= (u32)*val;" in helper and "enabled &= ~(u32)*val;" in helper
     assert "isactiver" not in helper and "icactiver" not in helper
     assert "u32 nbytes = 1u << width;" in helper
@@ -111,11 +112,11 @@ def test_redistributor_enable_and_priority_model_is_t8152_gated():
     assert "TODO: should we also write to gicr_isenabler0?" in redist
 
 
-def test_report_lines_are_t8152_only_lock_free_and_on_the_tick():
+def test_report_lines_are_trapall_gic_lock_free_and_on_the_tick():
     exc = source("hv_exc.c")
     rep = function_body(exc, "void hv_guest_diag_report(void)")
-    assert "if (chip_id == T8152)\n            hv_t8152_gdiag_line(cpu, &cur, last, freq_ms);" in rep
-    assert "if (chip_id == T8152)\n        hv_t8152_gdiag_global();" in rep
+    assert "if (hv_t8152_gic())\n            hv_t8152_gdiag_line(cpu, &cur, last, freq_ms);" in rep
+    assert "if (hv_t8152_gic())\n        hv_t8152_gdiag_global();" in rep
     for name in ("static void hv_t8152_gdiag_line(", "static void hv_t8152_gdiag_global(void)",
                  "static void hv_t8152_top4("):
         body = function_body(exc, name)
@@ -127,7 +128,6 @@ def test_report_lines_are_t8152_only_lock_free_and_on_the_tick():
     assert "d->pmc_reads++;" in pmu and "d->pmc_last = regs[rt];" in pmu
     psci = function_body(source("hv_psci.c"), "bool hv_handle_psci_smc(struct exc_info *ctx)")
     assert "__atomic_fetch_add(&hv_psci_calls[slot], 1, __ATOMIC_RELAXED);" in psci
-    # The ack/eoi traffic line is once a second on T8152 and says which chip it is.
+    # The ack/eoi traffic line names the active chip via hv_soc_caps_get() uniformly.
     act = function_body(source("hv_exc_undef.c"), "void hv_report_t8142_gic_activity(void)")
-    assert "if (chip_id == T8152) {" in act and "t8152_next = now + mrs(CNTFRQ_EL0);" in act
-    assert 'chip_id == T8152 ? "T8152" : "T8142"' in act
+    assert "hv_soc_caps_get()->slow_primary_tick" in act and "t8152_next" not in act

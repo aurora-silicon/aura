@@ -1170,7 +1170,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 
         case SYSREG_ISS(SYS_ACTLR_EL1):
             if (!cpu_features->actlr_el2 && !cpu_features->apple_sysregs_unlocked &&
-                chip_id != T8152)
+                !hv_soc_caps_get()->force_arch_actlr_el12)
                 return false;
             if (is_read)
                 regs[rt] = hv_guest_actlr_read();
@@ -1272,8 +1272,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     msr(SYS_IMP_APL_IPI_CR_EL1, regs[rt]);
                 return true;
             }
-            /* T8152 polling path: no deferred-IPI countdown; reads 0, writes ignored. */
-            if (chip_id == T8152) {
+            /* Polling path without Fast IPI: no deferred-IPI countdown; reads 0, writes ignored. */
+            if (hv_soc_caps_get()->allows_no_fast_ipi) {
                 if (is_read)
                     regs[rt] = 0;
                 return true;
@@ -1500,8 +1500,8 @@ bool hv_handle_msr(struct exc_info *ctx, u64 iss)
     switch (reg) {
         /* clang-format on */
         case SYSREG_ISS(SYS_IMP_APL_IPI_RR_LOCAL_EL1): {
-            /* T8152 without Fast IPI: queue the tag; the target's 1 kHz tick delivers it. */
-            if (is_read || !(hv_fast_ipi() || chip_id == T8152))
+            /* Polling fallback without Fast IPI: queue the tag; the target's tick delivers it. */
+            if (is_read || !(hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi))
                 return false;
             u64 mpidr = (regs[rt] & 0xff) | (mrs(MPIDR_EL1) & 0xffff00);
             for (int i = 0; i < MAX_CPUS; i++)
@@ -1530,7 +1530,7 @@ bool hv_handle_msr(struct exc_info *ctx, u64 iss)
             return false;
         }
         case SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1):
-            if (is_read || !(hv_fast_ipi() || chip_id == T8152))
+            if (is_read || !(hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi))
                 return false;
             u64 mpidr = (regs[rt] & 0xff) | ((regs[rt] & 0xff0000) >> 8);
             for (int i = 0; i < MAX_CPUS; i++) {

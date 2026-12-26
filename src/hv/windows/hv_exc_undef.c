@@ -29,12 +29,10 @@ static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)
     u64 pa;
 
     /*
-     * T8152: a TTBR1 (kernel) VA is walked with EL1 permissions whatever EL the guest was in.
-     * The tick reads kernel structures (vectors, module list) from whichever context it
-     * interrupted; when that was EL0, an EL0-regime walk of a kernel VA fails the permission
-     * check and the work was silently skipped.  User VAs keep the trapped EL's regime.
+     * Walk a TTBR1 (kernel) VA with EL1 permissions whatever EL the guest was in
+     * when the tick interrupted it; user VAs keep the trapped EL's regime.
      */
-    if ((chip_id == T8152 || hv_nv2_cpu_in_vm()) && (va & BIT(55)))
+    if ((hv_absent_pmuv3() || hv_nv2_cpu_in_vm()) && (va & BIT(55)))
         pa = hv_translate_el(va, false, w, 1, NULL);
     else
         pa = hv_translate(va, false, w, NULL);
@@ -42,15 +40,9 @@ static u64 hv_absent_pmu_translate(u64 va, bool w, u64 len)
     if (!pa && hv_nv2_cpu_in_vm())
         pa = hv_nv2_translate_l2_va(va, w);
 
-    if (pa && !hv_pt_is_ram(pa))
+    if (pa && (!hv_pt_is_ram(pa) || (len > 1 && !hv_pt_is_ram(pa + len - 1))))
         return 0;
 
-    if (pa && chip_id == T8152) {
-        u64 base, size;
-
-        if (!hv_t8152_guest_ram(&base, &size) || pa < base || len > size || pa - base > size - len)
-            return 0;
-    }
     return pa;
 }
 
@@ -1301,7 +1293,7 @@ bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
             printf("HV: %s: CALLEE-SAVED WRITE x%ld = 0x%lx at 0x%lx (insn 0x%08x)\n",
                    hv_absent_pmu_chip(), rt, out, site, insn);
         callee_saved_emulated++;
-    } else if (chip_id != T8152) {
+    } else {
         if (__atomic_load_n(&site_emulated, __ATOMIC_RELAXED) >= 8)
             return true;
         /*
@@ -1317,21 +1309,7 @@ bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
         if (n < 8)
             printf("HV: %s: site emulated 0x%08x at 0x%lx (#%ld)\n", hv_absent_pmu_chip(), insn,
                    site, n);
-    } else {
-        /*
-         * G6 r3: this runs on the unlocked fast path on every CPU.  A G6 desktop emulates about
-         * 600k sites a second, so "every 4096th" was ~150 console lines a second from CPUs that
-         * hold no hypervisor lock (a G6 session).  Every 2^20th (about one every 2 s there),
-         * counted atomically so two CPUs never print the same number.
-         */
-        u64 n = __atomic_fetch_add(&site_emulated, 1, __ATOMIC_RELAXED);
-        if (n < 8 || (n & (BIT(20) - 1)) == 0)
-            printf("HV: %s: site emulated 0x%08x at 0x%lx (#%ld)\n", hv_absent_pmu_chip(), insn,
-                   site, n);
-        return true;
     }
-    if (chip_id == T8152)
-        __atomic_fetch_add(&site_emulated, 1, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -1797,11 +1775,8 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
     static u32 stuck;
     static bool reported;
 
-    /*
-     * KiBugCheckData is resolved dynamically from ntoskrnl's PE export table
-     * on every non-T8152 SoC; T8152 stays excluded.
-     */
-    if (chip_id == T8152 || reported || !t8142_kernel_base)
+    /* KiBugCheckData is resolved dynamically from ntoskrnl's PE export table. */
+    if (reported || !t8142_kernel_base)
         return;
 
     if (ctx->elr != prev_pc) {
@@ -1846,16 +1821,12 @@ bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
         return false;
 
     /*
-     * T8152: the wedge this recovers is an EL1 handler spinning on itself; a tick that
-     * interrupted guest EL0 cannot be looking at one.  Skip before translating anything, so
-     * the tick never walks an arbitrary user PC through the current process's TTBR0.  This is
-     * hygiene, not a confirmed fix: D3 run 1's SError (cpu6, 388 s after entry) was taken
-     * right after such a walk ("at s12e0r" of the interrupted user PC, from this function),
-     * but that walk uses the regime the guest's own fetch had just used, and an SError pending
-     * from earlier in the tick (the converter's scanout stores) is taken at the same place.
-     * It also keeps a stale ESR_EL12 plus a user-mode branch-to-self from looking like a wedge.
+     * The wedge this recovers is an EL1 handler spinning on itself; a tick that
+     * interrupted guest EL0 cannot be looking at one.  Skip before translating
+     * anything so a stale ESR_EL12 plus a user-mode branch-to-self never looks
+     * like a wedge.
      */
-    if (chip_id == T8152 && !(FIELD_GET(SPSR_M, ctx->spsr) >> 2))
+    if (!(FIELD_GET(SPSR_M, ctx->spsr) >> 2))
         return false;
 
     /*
@@ -2097,17 +2068,17 @@ void hv_check_t8142_bugcheck(void)
     static bool reported;
 
     /* No undef trap may have named the kernel yet: find it from the guest's vectors. */
-    if (chip_id == T8142 && !reported && !t8142_kernel_base) {
+    if (hv_absent_pmuv3() && !reported && !t8142_kernel_base) {
         u64 vbar = mrs(VBAR_EL12);
         if (vbar >= 0xffff000000000000UL)
             t8142_kernel_base = hv_find_guest_pe_base(vbar);
     }
     /*
-     * Other non-T8152 SoCs may not run the absent-PMU image scan, so nothing else names the
+     * SoCs with hardware PMUv3 do not run the absent-PMU image scan, so nothing else names the
      * kernel there.  Keep a base only if it exports KiBugCheckData, and bound the walk: a miss
      * visits every candidate page.
      */
-    if (chip_id != T8142 && chip_id != T8152 && !reported && !t8142_kernel_base) {
+    if (!hv_absent_pmuv3() && !reported && !t8142_kernel_base) {
         static u32 tries;
         u64 vbar = mrs(VBAR_EL12);
         if (vbar >= 0xffff000000000000UL && tries < 16) {
@@ -2115,7 +2086,7 @@ void hv_check_t8142_bugcheck(void)
             hv_nt_try_resolve_base(hv_find_guest_pe_base(vbar));
         }
     }
-    if (chip_id == T8152 || reported || !t8142_kernel_base)
+    if (reported || !t8142_kernel_base)
         return;
 
     u64 kbc_rva = hv_nt_kibugcheckdata_rva();
@@ -2285,7 +2256,7 @@ void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)
     u64 off, sp, x18;
     const char *name;
 
-    if (chip_id == T8152 || !__atomic_load_n(&t8142_bugcheck_seen, __ATOMIC_ACQUIRE) || cpu >= 64 ||
+    if (!__atomic_load_n(&t8142_bugcheck_seen, __ATOMIC_ACQUIRE) || cpu >= 64 ||
         (__atomic_load_n(&bugstack_done_mask, __ATOMIC_ACQUIRE) & BIT(cpu)))
         return;
     if (mode != 4 && mode != 5) /* EL1t / EL1h only: user stacks name nothing */
@@ -2330,32 +2301,26 @@ void hv_report_t8142_gic_activity(void)
 {
     static u32 last_ack[MAX_CPUS];
     static u32 last_eoi[MAX_CPUS];
-    static u64 t8152_next;
+    static u64 report_next;
     bool changed = false;
 
     if (!hv_soft_gic_cpuif() && !hv_t8152_gic())
         return;
 
     /*
-     * The sole caller is genuine periodic housekeeping, not wake-only FIQs.
-     * Report liveness on every call: a call-count throttle would stretch these
-     * samples beyond the health gate's ten-second progress buckets at 1 Hz.
-     * Keep the real counters visible even if IRQ counts did not change; WFI
-     * progress distinguishes a repeatedly waking idle core from a stuck wait.
-     *
-     * T8152: at most once a second.  Printed on every host tick (~100 Hz) with EL2
-     * console output, it was part of the per-interrupt cost during M3 run 2's storm,
-     * and a healthy 12-CPU clock would change the counts on every tick.
+     * On SoCs whose primary tick is not already rate-limited to 1 Hz
+     * (slow_primary_tick == false), cap emulated GIC reporting to 1 Hz so a
+     * fast host tick cannot flood the console.
      */
-    if (chip_id != T8142) {
+    if (!hv_soc_caps_get()->slow_primary_tick) {
         u64 now = get_ticks();
-        if (now < t8152_next)
+        if (now < report_next)
             return;
-        t8152_next = now + mrs(CNTFRQ_EL0);
-    } else {
-        hv_report_t8142_wfi_traps();
-        hv_report_t8142_el0_vector();
+        report_next = now + mrs(CNTFRQ_EL0);
     }
+
+    hv_report_t8142_wfi_traps();
+    hv_report_t8142_el0_vector();
 
     for (u32 cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (gic_cpuif_ack_count[cpu] != last_ack[cpu] ||
@@ -2388,17 +2353,6 @@ void hv_report_t8142_gic_activity(void)
         last_eoi[cpu] = gic_cpuif_eoi_count[cpu];
     }
     printf("\n");
-
-    /*
-     * T8152: the WFI and sync-vector counters every 32nd report that changed, as before the
-     * T8142 housekeeping split (one console line a second costs more on J804's USB console).
-     */
-    static u32 periodic;
-
-    if (chip_id == T8152 && (periodic++ % 32) == 0) {
-        hv_report_t8142_wfi_traps();
-        hv_report_t8142_el0_vector();
-    }
 }
 
 void hv_scan_t8142_guest_modules(void)

@@ -1169,7 +1169,7 @@ void hv_deep_wfi_guest(void)
  */
 void hv_el2_wfi_fp_safe(void)
 {
-    if (chip_id == T8152)
+    if (hv_soc_caps_get()->wfi_wipes_state)
         return;
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
         return;
@@ -1369,7 +1369,8 @@ static u64 hv_sleep_enter_idle(void)
 {
     if (!__atomic_load_n(&hv_sleep_prepared, __ATOMIC_ACQUIRE) || mrs(ISR_EL1) != 0 ||
         (mrs(HCR_EL2) & (HCR_VI | HCR_VF)) != 0 ||
-        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) != 0 || chip_id == T8152)
+        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) != 0 ||
+        hv_soc_caps_get()->wfi_wipes_state || !hv_soc_caps_get()->supports_standby_wake)
         return 0;
 
     u64 t0 = mrs(CNTVCT_EL0);
@@ -1379,7 +1380,7 @@ static u64 hv_sleep_enter_idle(void)
 #else
         hv_deep_wfi_guest();
 #endif
-    } else if (chip_id != T8152) {
+    } else if (!hv_soc_caps_get()->wfi_wipes_state) {
 #ifdef HV_SLEEP_HOST_TEST
         hv_sleep_host_el2_wfi_hook();
 #else
@@ -1401,7 +1402,7 @@ static u64 hv_sleep_enter_idle(void)
  */
 void hv_sleep_idle_standby(void)
 {
-    if (chip_id == T8152)
+    if (hv_soc_caps_get()->wfi_wipes_state || !hv_soc_caps_get()->supports_standby_wake)
         return;
 
     u64 t0 = mrs(CNTVCT_EL0);

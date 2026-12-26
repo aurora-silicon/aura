@@ -29,42 +29,12 @@ CPUFREQ_OWNERSHIP = 0x0800
 XFER = 0x2000  # HvXfer bulk channel: P_HV_MAP_XFER + HV_XFER events (src/hv/windows/hv_xfer.c)
 ECPU_BOOT_STATE = 0x4000  # P_HV_WINDOWS_ECPU_BOOT_STATE (docs/t8142-ecpu-stepup.md)
 TSO = 0x8000  # Hardware TSO enable: HV_WINDOWS_TSO (ACTLR_EL12.EnTSO)
-# The T8152 carrier rules are P_HV_WINDOWS_CAPS2 bits 8-12 (they were CAPS bits 11-15, which
-# j813-windows uses for CPU frequency ownership, N1 acquire, HvXfer and the E boot state).
-# T8152 stage-2 allowlist policy, the guest RAM window op and the T8152 Fast IPI
-# opt-in. A resident without it must never run a J804 guest.
-CAPS2_T8152_POLICY = 0x0100
-T8152_POLICY = CAPS2_T8152_POLICY
-# The resident refuses a T8152 launch unless all 12 CPUs are live in its dispatch loop.
-# A resident without it must never run one.
-CAPS2_T8152_LIVE_CPUS = 0x0200
-T8152_LIVE_CPUS = CAPS2_T8152_LIVE_CPUS
-# The resident traps and completes guest WFE on T8152 (HCR_EL2.TWE) and keeps its code below
-# the CTXR exec window and CTXR_D's last 32 MiB block. A resident without it must never run one.
-CAPS2_T8152_WFE_PLACEMENT = 0x0400
-T8152_WFE_PLACEMENT = CAPS2_T8152_WFE_PLACEMENT
-# The resident reaches the guest's ACTLR_EL1 on T8152 only through the architectural ACTLR_EL12;
-# a resident without it writes the implementation-defined alias, which UNDEFs at EL2 there.
-CAPS2_T8152_ACTLR_ARCH = 0x0800
-T8152_ACTLR_ARCH = CAPS2_T8152_ACTLR_ARCH
-# The resident runs a T8152 guest OS with every ICC_* access trapped to EL2 (ICH_HCR_EL2
-# En|TC|TALL0|TALL1) and a software GICv3 CPU interface (Phase 3 measurement (f):
-# GIC_CPUIF_UNDEF in the hardware-interface configuration). Without it, never run one.
+# P_HV_WINDOWS_CAPS2 flags (src/hv/windows/hv.h).
+# Bit 12: trapped software GICv3 CPU interface (ICH_HCR_EL2 En|TC|TALL0|TALL1).
 CAPS2_T8152_GIC_TRAPALL = 0x1000
 T8152_GIC_TRAPALL = CAPS2_T8152_GIC_TRAPALL
 CAPS2_NESTED_EL2 = 0x2000
 CAPS2_MAGIC = 0x4157493200000000          # 'AWI2'
-CAPS2_AHCI = 0x0001                       # AHCI RAM store v1
-CAPS2_AHCI_NVME = 0x0020                  # D5 v1
-CAPS2_USB = 0x0002                        # USB passthrough v1
-CAPS2_GPU = 0x0004                        # G0 GPU admission v1
-CAPS2_GPU_PROBE = 0x0010                  # G1 power-on, boot marker, mediated forwarding
-CAPS2_GPU_G2 = 0x0040                     # G2 guards, grants, UAT audit (bit 5 on gpu3)
-CAPS2_INPUT = 0x0008                      # input v1
-CAPS2_SCANOUT = 0x0080                    # scanout v1
-T8152_RULES = (T8152_POLICY | T8152_LIVE_CPUS | T8152_WFE_PLACEMENT | T8152_ACTLR_ARCH |
-               T8152_GIC_TRAPALL)
-T8152_CPUS = 12
 CONFIG_T8142_EXPERIMENTAL = 0x0001
 # The same resident bit on T8152: the absent-PMUv3 UNDEF recovery only (M3 run 1: bootmgr's
 # "mrs x9, PMCCNTR_EL0" (0xd53b9d09) UNDEFed at EL1 there, ESR_EL1 0x02000000, as on T8142).
@@ -79,9 +49,7 @@ CONFIG_CPUFREQ = 0x0020
 CONFIG_TSO = 0x0040
 CONFIG_NESTED_EL2 = 0x0080
 CONFIG_SOFT_GIC_TRAPALL = 0x0100
-CONFIG_T8152_FAST_IPI = 0x10000
-CONFIG_T8152_SOFT_GIC = 0x20000
-CONFIG_T8152_WFI = 0x40000  # real WFI at EL2, only after Phase 3 measurement (a)
+USB_DISABLED_PROPERTY = "aura,windows-usb-disabled"
 MTP_DISABLED_PROPERTY = "aura,windows-mtp-disabled"
 PSCI_SUSPEND_PROPERTY = "aura,windows-psci-suspend-v1"
 S0IX_PROPERTY = "aura,windows-s0ix-v1"
@@ -207,6 +175,10 @@ GPU_FW_BYTES = 48
 GPU_FW_MAX_TEXT_SIZE = 16 << 20
 T8142_GPU_FW_26B123 = 0x0026B123
 T8142_GPU_FW_26C62 = 0x00026C62
+T8152_GPU_FW_26A428 = 0x0026A428
+T8152_GPU_FW_26B123 = 0x0026B123
+T8152_GPU_FW_26C62 = 0x00026C62
+T8152_GPU_FW_PUBLIC = 0x00815201
 _T8142_26C62_ENTROPY = ((0x49D6C, 0x49E4F), (0x997E4, 0x998C7))
 _T8142_26C62_FILL = (
     (0x224, 4),
@@ -364,9 +336,7 @@ PROXY_HEAP_SIZE = 128 * 1024 * 1024
 N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
                 (0x488028000, 0x4000), (0x48f010000, 0x1000),
                 (0x39a000300, 4), (0xb80000000, 0x600000))
-N1_RESOURCES_J804 = ((0x1cb0000000, 0x200000), (0x388000000, 0x20000),
-                     (0x388028000, 0x4000), (0x38f010000, 0x1000),
-                     (0x31a00000c, 4), (0xb80000000, 0x600000))
+N1_RESOURCE_SIZES = tuple(size for _, size in N1_RESOURCES)
 # Retained J813 PMGR ADT frequencies, independently decoded from hardware.
 # ADT records are {kHz, mV}; index 0 is command state 2 (state 1 is a 300 MHz floor).
 # Preserve the P17/P18 ordering: this firmware ladder is not monotonic.
@@ -408,10 +378,9 @@ def number(value, label):
 
 def validate_capabilities(value, framebuffer="native", guest_compatibility="none", n1="disabled",
                           reserved_memory=False, serial="disabled", mtp="disabled", cpufreq="disabled",
-                          xfer=False, ecpu_boot_state=0, tso=False, t8152=False, ipi="poll",
+                          xfer=False, ecpu_boot_state=0, tso=False, t8152=False,
                           gic_cpuif=None, caps2=None, nested_el2=False):
-    """CAPS (P_HV_WINDOWS_CAPS) against the launch; a T8152 launch also needs CAPS2
-    (P_HV_WINDOWS_CAPS2) with the T8152 carrier rules (bits 8-12)."""
+    """Validate CAPS (P_HV_WINDOWS_CAPS) and CAPS2 (P_HV_WINDOWS_CAPS2) against the launch."""
     require(isinstance(value, int) and value >> 32 == CAPS_MAGIC >> 32,
             "resident is not an explicit Windows Aura personality")
     require((value >> 16) & 0xffff == CAPS_ABI, "unsupported Windows Aura capability ABI")
@@ -450,20 +419,7 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if t8152:
         require(gic_cpuif == "software", "T8152: gic_cpuif carrier is refused (measurement (f): "
                 "GIC_CPUIF_UNDEF); the software CPU interface is required")
-    if t8152 or ipi != "poll":
-        rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
-        require(rules & T8152_POLICY, "resident lacks the T8152 stage-2 policy; "
-                "never run a J804 guest on it")
-        require(rules & T8152_LIVE_CPUS, "resident lacks the T8152 12-live-CPU refusal; "
-                "never run a J804 guest on it")
-        require(rules & T8152_WFE_PLACEMENT, "resident lacks the T8152 guest-WFE trap and code "
-                "placement rule; never run a J804 guest on it")
-        require(rules & T8152_ACTLR_ARCH, "resident lacks the T8152 architectural ACTLR_EL12 "
-                "rule; never run a J804 guest on it")
-        require(rules & T8152_GIC_TRAPALL, "resident lacks the T8152 trapped software GIC CPU "
-                "interface; never run a J804 guest on it")
-        require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
-    if nested_el2 or gic_cpuif != "carrier":
+    if t8152 or nested_el2 or gic_cpuif != "carrier":
         rules = caps2 if isinstance(caps2, int) and caps2 >> 32 == CAPS2_MAGIC >> 32 else 0
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
         require(rules & T8152_GIC_TRAPALL, "resident lacks the trapped software GIC CPU interface")
@@ -497,12 +453,9 @@ class LaunchPlan:
     unified_display: str = "disabled"  # key absent: Mu keeps the legacy GPU and display pair
     tso: bool = False
     pcie: str = "disabled"
-    guest_ram: tuple = None
-    ipi: str = "poll"
     on_reset: str = "stay"
     on_poweroff: str = "stay"
     gic_cpuif: str = "carrier"
-    wfi: str = "poll"
     nested_el2: bool = False
     winsleep: bool = False
     winhib: bool = False
@@ -629,7 +582,7 @@ def plan_profile(filename):
     require(set(profile) <= {"schema", "name", "target", "mu", "append", "framebuffer", "boot_args",
                              "guest_compatibility", "usb", "n1", "reserved_memory", "serial", "mtp", "cpufreq",
                              "xfer", "ecpu_boot_state", "unified_display", "tso", "pcie",
-                             "guest_ram", "ipi", "on_reset", "on_poweroff", "gic_cpuif", "wfi", "nested_el2"},
+                             "on_reset", "on_poweroff", "gic_cpuif", "nested_el2"},
             "unknown Windows profile field")
     require(isinstance(profile.get("name"), str) and 0 < len(profile["name"]) <= 80, "profile name is required")
     target = profile.get("target")
@@ -693,15 +646,14 @@ def plan_profile(filename):
         require(chip == want_chip and model == want_model,
                 f"{usb} USB-C/USB4 handoff requires chip {want_chip:#x} and model {want_model}")
     else:
-        require(usb in ("disabled", "off"), "USB passthrough (D4) is a run_guest.py option "
-                "(--windows-usb on T8152); a profile takes usb disabled, off, passthrough-adt, "
+        require(usb in ("disabled", "off"), "a profile takes usb disabled, off, passthrough-adt, "
                 + ", ".join(USB_ADT_PROFILES))
         usb = "disabled"
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
     require(n1 in ("disabled", "auto", "j813-v1", "j813-acquire-v1",
-                   "j815-v1", "j815-acquire-v1", "j804-v1"),
+                   "j815-v1", "j815-acquire-v1", "j804-v1", "t8152-v1"),
             "unsupported N1 handoff profile")
     if n1 in ("j813-v1", "j813-acquire-v1"):
         require(chip == 0x8142 and model == "Mac17,3",
@@ -712,6 +664,8 @@ def plan_profile(filename):
     elif n1 == "j804-v1":
         require(chip == 0x8152 and model == "Mac18,1",
                 "J804 N1 handoff requires chip 0x8152 and model Mac18,1")
+    elif n1 == "t8152-v1":
+        require(chip == 0x8152, "T8152 N1 handoff requires chip 0x8152")
     mtp = profile.get("mtp", "disabled")
     if mtp == "rtkit-handoff":
         mtp = next((k for k, v in MTP_PROFILES.items()
@@ -802,11 +756,18 @@ def plan_profile(filename):
         want_chip, want_model = PCIE_PASSTHROUGH_PROFILES[pcie]
         require(chip == want_chip and model == want_model,
                 f"{pcie} PCIe handoff requires chip {want_chip:#x} and model {want_model}")
-    guest_ram, ipi, on_reset, gic_cpuif = t8152_profile_fields(
-        profile, chip, framebuffer, compatibility, n1, mtp, declarations)
+    gic_cpuif = profile.get("gic_cpuif", "software" if chip == T8152_CHIP else "carrier")
+    require(gic_cpuif in ("carrier", "software"), "gic_cpuif must be carrier or software")
+    if chip == T8152_CHIP:
+        require(gic_cpuif == "software", "T8152 requires gic_cpuif software (measurement (f): "
+                "GIC_CPUIF_UNDEF in the hardware CPU interface configuration)")
+    else:
+        require(gic_cpuif == "carrier" or chip in NV2_CHIPS,
+                "gic_cpuif software is only supported on T8152 and FEAT_NV2 chips")
+    on_reset = profile.get("on_reset", "stay")
+    require(on_reset in ("stay", "reboot"), "on_reset must be stay or reboot")
     on_poweroff = profile.get("on_poweroff", "stay")
     require(on_poweroff in ("stay", "reboot"), "on_poweroff must be stay or reboot")
-    wfi = t8152_wfi_field(profile, chip)
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
     require(not nested_el2 or chip in NV2_CHIPS,
@@ -829,8 +790,8 @@ def plan_profile(filename):
                       tuple(images), entry, chip, model, framebuffer, compatibility, usb, n1,
                       tuple(reserved), boot_args, serial, mtp, cpufreq, xfer,
                       ecpu_boot_state=ecpu_boot_state, unified_display=unified_display, tso=tso,
-                      pcie=pcie, guest_ram=guest_ram, ipi=ipi, on_reset=on_reset,
-                      on_poweroff=on_poweroff, gic_cpuif=gic_cpuif, wfi=wfi, nested_el2=nested_el2)
+                      pcie=pcie, on_reset=on_reset, on_poweroff=on_poweroff,
+                      gic_cpuif=gic_cpuif, nested_el2=nested_el2)
 
 
 T8152_CHIP = 0x8152
@@ -875,6 +836,8 @@ def resolve_generic_plan(plan, adt):
         )
     if getattr(plan, "n1", "disabled") == "auto":
         n1_profile = N1_AUTO_PROFILES.get((plan.chip_id, plan.model))
+        if n1_profile is None and plan.chip_id == T8152_CHIP:
+            n1_profile = "t8152-v1"
         updates["n1"] = n1_profile if (n1_profile and _adt_has_centauri(adt)) else "disabled"
     if getattr(plan, "pcie", "disabled") == "passthrough-handoff":
         updates["pcie"] = "disabled"
@@ -886,156 +849,21 @@ def resolve_generic_plan(plan, adt):
     for key, value in updates.items():
         setattr(merged, key, value)
     return merged
-T8152_GUEST_ALIGN = 0x10000
-T8152_MIN_GUEST = 256 << 20
-T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)
-# ADT nodes the Windows guest never sees on T8152 (on top of the stage-2 denylist):
-# the QSPI NOR with the NVRAM partition, the speaker amps and their i2c buses, audio,
-# the AOP and ADMAC.  Matched against /arm-io children: prefix, or "audio" anywhere.
-T8152_HIDE_PREFIXES = ("qspi", "aop", "admac", "i2c")
-
-
-def t8152_profile_fields(profile, chip, framebuffer, compatibility, n1, mtp, reserved):
-    """T8152 (J804) profile rules. Returns (guest_ram, ipi, on_reset, gic_cpuif).
-
-    ipi "fast" is an opt-in for after Phase 3 measurement (c). gic_cpuif is "software" on
-    T8152 (the default there; "carrier" is refused since measurement (f) found the hardware
-    CPU interface path UNDEF) and "carrier" everywhere else."""
-    ipi = profile.get("ipi", "poll")
-    require(ipi in ("poll", "fast"), "ipi must be poll or fast")
-    gic_cpuif = profile.get("gic_cpuif", "software" if chip == T8152_CHIP else "carrier")
-    require(gic_cpuif in ("carrier", "software"), "gic_cpuif must be carrier or software")
-    on_reset = profile.get("on_reset", "stay")
-    require(on_reset in ("stay", "reboot"), "on_reset must be stay or reboot")
-    if chip != T8152_CHIP:
-        require("guest_ram" not in profile and ipi == "poll",
-                "guest_ram and ipi are T8152 profile fields")
-        require(gic_cpuif == "carrier" or chip in NV2_CHIPS,
-                "gic_cpuif software is only supported on T8152 and FEAT_NV2 chips")
-        return None, ipi, on_reset, gic_cpuif
-    ram = profile.get("guest_ram")
-    require(isinstance(ram, dict) and set(ram) == {"base", "top"},
-            "T8152 profiles must bind guest_ram {base, top}")
-    base, top = number(ram["base"], "guest_ram base"), number(ram["top"], "guest_ram top")
-    validate_t8152_window(base, top)
-    require(gic_cpuif == "software", "T8152 requires gic_cpuif software (measurement (f): "
-            "GIC_CPUIF_UNDEF in the hardware CPU interface configuration)")
-    require(framebuffer == "bgra-shadow", "T8152 requires framebuffer bgra-shadow")
-    require(compatibility in ("none", T8152_PMU_UNDEF),
-            "T8152 takes guest_compatibility none or t8152-pmu-undef")
-    require(n1 in ("disabled", "auto", "j804-v1") and mtp in ("disabled", "rtkit-handoff", "j804-v1"),
-            "T8152 only supports disabled or j804-v1 for N1 and MTP handoff")
-    require(not reserved, "T8152 profiles take no reserved_memory; guest_ram is the whole guest")
-    return (base, top), ipi, on_reset, gic_cpuif
-
-
-def t8152_wfi_field(profile, chip):
-    """T8152 carrier idle: "poll" only (no WFI at EL2). Phase 3 measurement (a) found
-    WFI_WIPES on T8152, so "wfi" is refused here and by the resident."""
-    wfi = profile.get("wfi", "poll")
-    require(wfi in ("poll", "wfi"), "wfi must be poll or wfi")
-    require(chip == T8152_CHIP or wfi == "poll", "wfi is a T8152 profile field")
-    require(wfi == "poll", "wfi: WFI does not preserve state on T8152 (WFI_WIPES); use poll")
-    return wfi
-
-
-def validate_t8152_window(base, top):
-    require(0 <= base < top <= 1 << 64, "guest_ram must be a non-empty range")
-    require(base % T8152_GUEST_ALIGN == 0, "guest_ram base must be 64 KiB aligned")
-    require((top - base) % 0x4000 == 0, "guest_ram size must be a multiple of 16 KiB")
-    require(top - base >= T8152_MIN_GUEST, "guest_ram must be at least 256 MiB")
-
-
-def _pairs(node):
-    """{name: (base, size)} of a /chosen map node's <u64 base, u64 size> properties."""
-    out = {}
-    for key, value in node._properties.items():
-        if key == "name":
-            continue
-        if isinstance(value, (bytes, bytearray)) and len(value) == 16:
-            value = struct.unpack("<QQ", value)
-        if isinstance(value, (tuple, list)) and len(value) == 2 and all(isinstance(v, int) for v in value):
-            out[key] = (value[0], value[1])
-    return out
-
-
-def t8152_window_conflicts(base, top, phys_base, mem_size, carveouts, memory_map, occupied=()):
-    """Host-side mirror of the resident's hv_t8152_set_guest_ram() checks.
-
-    carveouts and memory_map map names to (base, size); occupied is a list of
-    (name, base, size) spans the host knows about (aura and its heaps, the live
-    ADT, the scanout). Returns the list of conflicts; empty means acceptable.
-    The resident re-checks all of it, plus CTXR_A-D and CTRR_C/D, which only it
-    can read.
-    """
-    validate_t8152_window(base, top)
-    problems = []
-    if not (phys_base <= base and top <= phys_base + mem_size):
-        problems.append(f"[{base:#x}, {top:#x}) is not inside boot_args RAM "
-                        f"[{phys_base:#x}, {phys_base + mem_size:#x})")
-    for name, (start, size) in sorted(carveouts.items()):
-        if not size or (start == phys_base and size == mem_size):
-            continue  # the usable-RAM carve-out itself (region-id-24 on J804)
-        if start < top and base < start + size:
-            problems.append(f"overlaps carve-out {name} [{start:#x}, {start + size:#x})")
-    for name, (start, size) in sorted(memory_map.items()):
-        if size and start < top and base < start + size:
-            why = (" (the GPU pool of a --windows-gpu probe session earlier this boot: the GPU "
-                   "firmware may still reach it; reboot the M6)") if name == GPU_POOL_SLOT else ""
-            problems.append(f"overlaps memory-map {name} [{start:#x}, {start + size:#x}){why}")
-    for name, start, size in occupied:
-        if size and start < top and base < start + size:
-            problems.append(f"overlaps {name} [{start:#x}, {start + size:#x})")
-    return problems
-
-
-def t8152_check_window(adt, args, base, top, occupied=()):
-    """Raise unless [base, top) is a usable T8152 guest RAM window for this ADT."""
-    problems = t8152_window_conflicts(
-        base, top, args.phys_base, args.mem_size,
-        _pairs(adt["/chosen/carveout-memory-map"]), _pairs(adt["/chosen/memory-map"]), occupied)
-    require(not problems, "guest_ram refused: " + "; ".join(problems))
-
-
-def t8152_hidden_nodes(adt):
-    """/arm-io children hidden from a T8152 guest, plus every NVRAM store node."""
-    paths = []
-    for node in adt["/arm-io"]:
-        name = node.name
-        if name.startswith(T8152_HIDE_PREFIXES) or "audio" in name:
-            paths.append("/arm-io/" + name)
-
-    def walk(node, path):
-        for child in node:
-            here = path + "/" + child.name
-            compatible = getattr(child, "compatible", None) or []
-            if isinstance(compatible, str):
-                compatible = [compatible]
-            if "nvram,nor" in compatible and not any(here.startswith(p + "/") or here == p
-                                                      for p in paths):
-                paths.append(here)
-            walk(child, here)
-    walk(adt, "")
-    return paths
 
 
 def windows_system_reset(proxy):
     """Guest asked for SYSTEM_RESET (exit status 2): shut NVMe down, then reset by WD1.
 
     nvme_shutdown is a no-op when aura owns no NVMe session; a failure raises and the
-    machine is not reset (hold power to exit; nothing was written in M2/M3). The reboot runs
-    the resident's flush_and_reboot(), which also shuts down an ANS the guest drove itself
-    (J514s) and parks instead of resetting if that is not confirmed."""
+    machine is not reset. The reboot runs the resident's flush_and_reboot(), which also
+    shuts down an ANS the guest drove itself (hv_soc_caps guest_owns_ans) and parks
+    instead of resetting if that is not confirmed."""
     proxy.nvme_shutdown()
     proxy.reboot()
 
 
-
 def _aligned(value, alignment):
     return (value + alignment - 1) & -alignment
-
-
-from .windows_vdevs import *  # noqa: F401,F403
 
 
 def predict_windows_layout(args, adt, heap_top, image_length):
@@ -1299,6 +1127,88 @@ def measure_t8142_gpu_fw(adt, readmem, builds=T8142_GPU_FW_BUILDS):
     return blob, receipt
 
 
+def _gpu_fw_check_t8152_tlvs(raw):
+    if not raw or len(raw) < 16:
+        return False
+    saw_cos = False
+    saw_darw = False
+    length = len(raw)
+    for off in range(0, length - 11, 4):
+        tag = raw[off:off + 4]
+        if not saw_cos and tag == b"_COS":
+            tlv_len, val = struct.unpack_from("<II", raw, off + 4)
+            if tlv_len == 4 and val == 0x8152:
+                saw_cos = True
+        if not saw_darw and tag == b"dArW":
+            (tlv_len,) = struct.unpack_from("<I", raw, off + 4)
+            if 4 <= tlv_len <= 64 and off + 8 + tlv_len <= length:
+                saw_darw = True
+        if saw_cos and saw_darw:
+            return True
+    return False
+
+
+def _gpu_fw_is_rtkit_27_3(raw):
+    if not raw or len(raw) < 0x210:
+        return False
+    magic, ver, rtk_off = struct.unpack_from("<III", raw, 0x204)
+    if magic != 0x64697575 or ver != 5 or rtk_off >= len(raw):
+        return False
+    span = raw[rtk_off:min(len(raw), rtk_off + 128)]
+    nul = span.find(b"\x00")
+    if nul >= 0:
+        span = span[:nul]
+    match = re.search(rb"-3514\.(\d+)", span)
+    return bool(match and int(match.group(1)) >= 60)
+
+
+def measure_t8152_gpu_fw(adt, readmem):
+    """Read and classify T8152 (G18G) gfx-asc + gfx1-asc __TEXT (matches windows_gpu_fw.c).
+
+    Returns `(blob_48_bytes, receipt_dict)` or `None` if ADT ranges are absent/invalid.
+    """
+    gfx = _gpu_fw_text_range(adt, "/arm-io/gfx-asc")
+    gfx1 = _gpu_fw_text_range(adt, "/arm-io/gfx1-asc")
+    if gfx is None or gfx1 is None:
+        return None
+    gfx_phys, gfx_size = gfx
+    gfx1_phys, gfx1_size = gfx1
+    total_size = gfx_size + gfx1_size
+    if total_size > GPU_FW_MAX_TEXT_SIZE or total_size > 0xFFFFFFFF:
+        return None
+    if gfx1_phys == gfx_phys + gfx_size:
+        raw = readmem(gfx_phys, total_size)
+        if not isinstance(raw, (bytes, bytearray)) or len(raw) != total_size:
+            return None
+        gfx_raw = bytes(raw[:gfx_size])
+        gfx1_raw = bytes(raw[gfx_size:])
+    else:
+        gfx_raw = readmem(gfx_phys, gfx_size)
+        gfx1_raw = readmem(gfx1_phys, gfx1_size)
+        if (not isinstance(gfx_raw, (bytes, bytearray)) or len(gfx_raw) != gfx_size or
+                not isinstance(gfx1_raw, (bytes, bytearray)) or len(gfx1_raw) != gfx1_size):
+            return None
+        gfx_raw = bytes(gfx_raw)
+        gfx1_raw = bytes(gfx1_raw)
+    digest = hashlib.sha256(gfx_raw + gfx1_raw).digest()
+    build = 0
+    if (gfx_size >= 0x40000 and gfx1_size >= 0x40000 and
+            _gpu_fw_check_t8152_tlvs(gfx_raw) and _gpu_fw_check_t8152_tlvs(gfx1_raw)):
+        if gfx_size == 0x50000 and gfx1_size == 0x54000:
+            build = T8152_GPU_FW_26C62 if _gpu_fw_is_rtkit_27_3(gfx_raw) else T8152_GPU_FW_26B123
+        else:
+            build = T8152_GPU_FW_PUBLIC
+    blob = struct.pack("<IIQ32s", build, total_size, gfx_phys, digest)
+    assert len(blob) == GPU_FW_BYTES
+    receipt = {
+        "build": build,
+        "text_phys": gfx_phys,
+        "text_size": total_size,
+        "sha256": digest.hex(),
+    }
+    return blob, receipt
+
+
 def validate_n1_descriptor(descriptor):
     require(isinstance(descriptor, bytes) and len(descriptor) == N1_BYTES,
             "N1 descriptor must contain exactly 128 bytes")
@@ -1312,10 +1222,12 @@ def validate_n1_descriptor(descriptor):
                     0x100, 0x101, 0x102, 0):
         require(resources == N1_RESOURCES, "N1 descriptor resource mismatch")
         profile = "j815-v1"
-    elif header == (0x4831574e, 1, N1_BYTES, 7, 0x8152, 0x22, 0x32354776,
-                    0x100, 0x101, 0x102, 0):
-        require(resources == N1_RESOURCES_J804, "N1 descriptor resource mismatch")
-        profile = "j804-v1"
+    elif (header[:5] == (0x4831574e, 1, N1_BYTES, 7, 0x8152) and
+          header[6:] == (0x32354776, 0x100, 0x101, 0x102, 0)):
+        require(all(base != 0 and size == want
+                    for (base, size), want in zip(resources, N1_RESOURCE_SIZES)),
+                "N1 descriptor resource mismatch")
+        profile = "j804-v1" if header[5] == 0x22 else "t8152-v1"
     else:
         require(False, "N1 descriptor ABI or target identity mismatch")
     return {"profile": profile, "sha256": hashlib.sha256(descriptor).hexdigest(),
@@ -1326,7 +1238,8 @@ def validate_n1_descriptor(descriptor):
 def prepare_n1_handoff(hv):
     if hv.windows_n1 == "disabled":
         return None
-    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1", "j804-v1") and
+    require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1",
+                              "j804-v1", "t8152-v1") and
             hv.windows_initialized,
             "N1 handoff requires successful Windows HV initialization")
     require(not hv.windows_n1_attempted, "N1 handoff cannot be retried; load a fresh Aura resident")
@@ -1364,7 +1277,7 @@ from .windows_pcie_t6000 import (  # noqa: F401
 
 def source_manifest():
     root = Path(__file__).resolve().parents[1]
-    names = ("aura/windows.py", "aura/windows_vdevs.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
+    names = ("aura/windows.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
              "aura/windows_serial.py", "aura/windows_cdc.py",
              "aura/hv/__init__.py", "aura/hv/xfer.py", "aura/proxy.py", "tools/boot_windows.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
@@ -1474,7 +1387,6 @@ class HardwareSession:
                               bool(plan.reserved_memory), plan.serial, plan.mtp, plan.cpufreq,
                               xfer=plan.xfer is not None, ecpu_boot_state=plan.ecpu_boot_state,
                               tso=tso, t8152=plan.chip_id == T8152_CHIP,
-                              ipi=getattr(plan, "ipi", "poll"),
                               gic_cpuif=gic_cpuif,
                               caps2=self.capabilities2() if need_caps2 else None,
                               nested_el2=nested_el2)
@@ -1489,27 +1401,11 @@ class HardwareSession:
         preflight.windows_mtp = plan.mtp
         preflight.windows_cpufreq = plan.cpufreq
         preflight.windows_unified_display = plan.unified_display
-        guest_ram = getattr(plan, "guest_ram", None)
-        preflight.windows_guest_ram = guest_ram
-        preflight.windows_ipi = getattr(plan, "ipi", "poll")
         preflight.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
-        preflight.windows_wfi = getattr(plan, "wfi", "poll")
         preflight.windows_nested_el2 = getattr(plan, "nested_el2", False)
         preflight.windows_winsleep = getattr(plan, "winsleep", False)
         preflight.windows_winhib = getattr(plan, "winhib", False)
         preflight.setup_adt()
-        if guest_ram is not None:
-            args = self._identity_bootargs
-            occupied = [("aura resident and heaps", self._identity_resident_base,
-                         self.proxy.hv_windows_heap_high_water() + AURA_HEAP_RESERVE +
-                         PROXY_HEAP_SIZE - self._identity_resident_base),
-                        ("live ADT", self._identity_adt_physical, args.devtree_size)]
-            if args.video.base and args.video.stride and args.video.height:
-                occupied.append(("scanout", args.video.base, args.video.stride * args.video.height))
-            if plan.mtp != "disabled":
-                occupied.append(("aura-mtp-handoff", mtp_reserved_base(plan.mtp, plan.chip_id),
-                                 mtp_reserved_size(plan.mtp, plan.chip_id)))
-            t8152_check_window(preflight.adt, args, *guest_ram, occupied)
         preflight._windows_adt_blob()
         if plan.ecpu_boot_state:
             # Bind the E ladder before any target mutation; HV.init() binds it again.
@@ -1550,10 +1446,7 @@ class HardwareSession:
         self.hv.windows_serial = plan.serial
         self.hv.windows_serial_recorder = self.serial_capture
         self.hv.windows_xfer = plan.xfer is not None
-        self.hv.windows_guest_ram = guest_ram
-        self.hv.windows_ipi = getattr(plan, "ipi", "poll")
         self.hv.windows_gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
-        self.hv.windows_wfi = getattr(plan, "wfi", "poll")
         self.hv.windows_nested_el2 = getattr(plan, "nested_el2", False)
         self.hv.windows_winsleep = getattr(plan, "winsleep", False)
         self.hv.windows_winhib = getattr(plan, "winhib", False)
@@ -1724,7 +1617,6 @@ def launch_profile(filename, device, output, session_factory=HardwareSession, gu
                                   xfer=plan.xfer is not None,
                                   ecpu_boot_state=plan.ecpu_boot_state, tso=plan.tso,
                                   t8152=plan.chip_id == T8152_CHIP,
-                                  ipi=getattr(plan, "ipi", "poll"),
                                   gic_cpuif=gic_cpuif,
                                   caps2=(session.capabilities2()
                                          if need_caps2 and
