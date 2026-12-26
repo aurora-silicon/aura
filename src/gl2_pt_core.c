@@ -1620,7 +1620,8 @@ static int gl2_pt_validate_and_acquire_leaf_gran(struct gl2_pt_state *pt,
 		}
 		return GL2_PT_ERR_ACCES;
 	}
-	if (perm.writable && gl2_pt_dma_mmio_overlaps(pt, pa, size)) {
+	if ((perm.writable && gl2_pt_dma_mmio_overlaps(pt, pa, size)) ||
+	    gl2_pt_dma_sep_mbox_overlaps(pt, pa, size)) {
 		if (fail_out) {
 			fail_out->reason = GL2_PT_ADOPT_REASON_LEAF_FRAME;
 			fail_out->frame_pa = pa;
@@ -7111,6 +7112,11 @@ GL2_UNITY_LOCAL int64_t gl2_pt_prepare_sleep_ex(struct gl2_pt_state *pt, uint32_
 		return GL2_PT_ERR_IO;
 	}
 	if (cpu->in_guest_ctx) {
+		gl2_pt_adopt_lock_release(pt);
+		return GL2_PT_ERR_BUSY;
+	}
+	if ((__atomic_load_n(&pt->armed_cpu_mask, __ATOMIC_ACQUIRE) & ~(1U << cpu_id)) == 0U &&
+	    __atomic_load_n(&pt->dma.sep_sks_inflight, __ATOMIC_ACQUIRE) != 0U) {
 		gl2_pt_adopt_lock_release(pt);
 		return GL2_PT_ERR_BUSY;
 	}

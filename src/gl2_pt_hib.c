@@ -665,7 +665,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_i
 		return rc;
 
 	gl2_pt_hib_adopt_lock(pt, cpu_id);
-	if (!hib_cpus_idle(pt, false)) {
+	if (!hib_cpus_idle(pt, false) ||
+	    __atomic_load_n(&pt->dma.sep_sks_inflight, __ATOMIC_ACQUIRE) != 0U) {
 		gl2_pt_hib_adopt_unlock(pt);
 		return GL2_PT_ERR_BUSY;
 	}
@@ -1533,6 +1534,7 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 	pt->panic_entry_va = hs.panic_entry_va;
 	pt->panic_arg = hs.panic_arg;
 	hib_memcpy(pt->guest_vbar_el1, hs.guest_vbar_el1, sizeof(pt->guest_vbar_el1));
+	__atomic_store_n(&pt->dma.sep_sks_inflight, 0U, __ATOMIC_RELEASE);
 	pt->active = 1U;
 	pt->armed_cpu_mask = 1U;
 	for (uint32_t c = 0; c < GL2_PT_MAX_CPUS; c++) {

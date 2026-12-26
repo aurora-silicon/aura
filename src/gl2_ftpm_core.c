@@ -1798,7 +1798,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		OP_FULL_ACT = OP_F_VALID | OP_F_FULL | OP_F_VHE | OP_F_ACTIVE,
 		OP_VHE_ACT  = OP_F_VALID | OP_F_VHE | OP_F_ACTIVE,
 	};
-	static const uint8_t op_meta[0x58] = {
+	static const uint8_t op_meta[0x59] = {
 		[0x00] = OP_F_VALID | 5U,	/* VERSION */
 		[0x01] = OP_F_VALID | 5U,	/* GET_CAPS */
 		[0x02] = OP_F_VALID | 1U,	/* SET_LAYOUT */
@@ -1855,6 +1855,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		[0x55] = OP_FULL_ACT | 2U,	/* HIBERNATE_RESTORE */
 		[0x56] = OP_FULL_ACT | 1U,	/* HIBERNATE_PARK */
 		[0x57] = OP_FULL_ACT | 3U,	/* SEP_MBOX_SEND */
+		[0x58] = OP_FULL_ACT | 2U,	/* SEP_MBOX_RECV */
 	};
 	struct gl2_dispatch_ret res = { GL2_PT_ERR_NOSYS, 0ULL };
 	uint64_t idx = op - GL2_PT_OP_BASE;
@@ -2242,6 +2243,10 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 						  st->attest_binding_digest,
 						  &st->attest_digest_valid);
 		ftpm_spin_unlock(&st->lock);
+		break;
+
+	case GL2_PT_OP_SEP_MBOX_RECV:
+		res.rc = gl2_pt_dma_sep_mbox_recv(pt, cpu_id, arg0, arg1, &res.val);
 		break;
 	}
 

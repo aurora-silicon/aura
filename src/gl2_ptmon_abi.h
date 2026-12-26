@@ -125,7 +125,9 @@
 #define GL2_PT_OP_HIBERNATE_FINALIZE	_GL2_PT_ULL(0x0154) /* x1=hib_hdr_pa, x2=flags(0) */
 #define GL2_PT_OP_HIBERNATE_RESTORE	_GL2_PT_ULL(0x0155) /* x1=restore_req_pa, x2=flags(0) -> GEXIT to reenter_va */
 #define GL2_PT_OP_HIBERNATE_PARK	_GL2_PT_ULL(0x0156) /* x1=flags(0) -> park secondary on mon_hib_ttbr1 until SET_CPU_START */
-#define GL2_PT_OP_SEP_MBOX_SEND		_GL2_PT_ULL(0x0157) /* x1=mmio_va, x2=msg0, x3=msg1 */
+#define GL2_PT_OP_SEP_MBOX_SEND		_GL2_PT_ULL(0x0157) /* x1=mmio_pa, x2=msg0, x3=msg1 */
+#define GL2_PT_OP_SEP_MBOX_RECV		_GL2_PT_ULL(0x0158) /* x1=mmio_pa, x2=flags(0) -> x0=0|(POPPED|msg1), x1=ctrl32|msg0 */
+#define GL2_PT_SEP_RECV_POPPED		(_GL2_PT_ULL(1) << 32)
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		(_GL2_PT_ULL(1) << 0)  /* 32 MiB L2 block leaves validated per-frame */
@@ -160,7 +162,7 @@
 #define GL2_PT_FEAT_PRE_ADOPT_WRITE	(_GL2_PT_ULL(1) << 29) /* GL2_PT_OP_PRE_ADOPT_WRITE before activation */
 #define GL2_PT_FEAT_HIBERNATE		(_GL2_PT_ULL(1) << 30) /* GL2-mediated authenticated S4 hibernation */
 #define GL2_PT_FEAT_GXF_STICKY_LOCK	(_GL2_PT_ULL(1) << 31) /* Sticky GXF lock (0x29) armed unconditionally */
-#define GL2_PT_FEAT_SEP_MBOX		(_GL2_PT_ULL(1) << 32) /* Mediated SEP ASC mailbox TX (GL2_PT_OP_SEP_MBOX_SEND) */
+#define GL2_PT_FEAT_SEP_MBOX		(_GL2_PT_ULL(1) << 32) /* Mediated SEP ASC mailbox TX/RX (SEP_MBOX_SEND/RECV) */
 #define GL2_PT_FEAT_FTPM_NV		(_GL2_PT_ULL(1) << 33) /* UID1-sealed fTPM persistent-handle NV export/load */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
@@ -946,7 +948,7 @@ struct gl2_pt_crash_record {
 #define GL2_DMA_INV_REASON_RO_SEALED		_GL2_PT_U(11) /* Disabled range sealed read-only */
 #define GL2_DMA_INV_REASON_UNMED_MISSING_OAS	_GL2_PT_U(12) /* GPU node missing apple,uat-oas */
 #define GL2_DMA_INV_REASON_RESET_VECTOR		_GL2_PT_U(13) /* CPU reset-vector register sealed read-only */
-#define GL2_DMA_INV_REASON_SEP_MBOX		_GL2_PT_U(14) /* SEP ASC mailbox TX mediated via SEP_MBOX_SEND */
+#define GL2_DMA_INV_REASON_SEP_MBOX		_GL2_PT_U(14) /* SEP ASC mailbox TX/RX mediated via SEP_MBOX_SEND/RECV */
 
 #define GL2_DMA_PROBE_F_DID_POWER	(_GL2_PT_U(1) << 0) /* Powered on PD(s) at install probe */
 #define GL2_DMA_PROBE_F_DEFERRED	(_GL2_PT_U(1) << 1) /* USB DART deferred at install */
