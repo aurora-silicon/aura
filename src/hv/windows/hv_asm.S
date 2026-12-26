@@ -113,6 +113,7 @@ _hv_return:
  */
 .extern hv_rendezvous_pending
 .extern hv_sysreg_fastpath_flags
+.extern hv_timer_skew
 .extern hv_cntpct_fastpath_cpu
 .extern timer_windows_offset
 
@@ -275,6 +276,9 @@ _v_hv_sync:
     b .Lfast_sr_extract_rt
 
 .Lfast_cntp_cval:
+    adrp x2, hv_timer_skew
+    ldr x2, [x2, :lo12:hv_timer_skew]
+    cbnz x2, 8f
     mrs x1, S3_5_C14_C2_2           // SYS_CNTP_CVAL_EL02
     b .Lfast_sr_extract_rt
 
