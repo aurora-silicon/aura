@@ -258,6 +258,13 @@ void _start_c(void *boot_args, void *base)
     /* Use Dockchannel as a secondary UART for now and ignore failure */
     dockchannel_uart_init();
 
+    if (adt_is_synthetic(adt)) {
+        printf("Refusing synthetic ADT (" ADT_SYNTHETIC_PROP
+               "): for checks only, never for a real Mac\n");
+        while (1)
+            sysop("wfe");
+    }
+
     uart_puts("Initializing");
     get_device_info();
 
