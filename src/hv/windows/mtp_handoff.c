@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Based on public aurora-silicon/m1n1 src/mtp_handoff.c at
- * 69534d4899e20108d2c7a085565a7097509fa17f. J813-only, explicit and one-shot.
+/* ADT-driven MTP RTKit handoff for Apple Silicon laptops (M2-M5 / A18 Pro).
  * Windows owns DockChannel; Aura retains only the RTKit mailbox and DART.
+ * Desktops lack /arm-io/mtp and are cleanly rejected during resource admission.
  */
 #include "mtp_handoff.h"
 #include "adt.h"
@@ -22,20 +22,31 @@
 #include "utils.h"
 #include "xnuboot.h"
 
-#define MTP_PATH         "/arm-io/mtp"
-#define DART_PATH        "/arm-io/dart-mtp"
-#define DOCK_PATH        "/arm-io/dockchannel-mtp"
-#define MTP_STAGE_DVA    0x1800000ULL
-#define MTP_STAGE_SIZE   0x100000ULL
-#define MTP_RESERVE_SIZE 0x200000ULL
-#define MTP_TIMEOUT      (3 * USEC_PER_SEC)
-#define DART_PROTECT     0x200
-#define DART_ENABLE      0xc00
-#define DART_DISABLE     0xc20
-#define DART_TCR         0x1000
-#define DART_TTBR        0x1400
-#define DART_TLBI        0x80
+#define MTP_PATH          "/arm-io/mtp"
+#define DART_PATH         "/arm-io/dart-mtp"
+#define DOCK_PATH         "/arm-io/dockchannel-mtp"
+#define MTP_STAGE_DVA     0x1800000ULL
+#define MTP_STAGE_SIZE    0x100000ULL
+#define MTP_RESERVE_SIZE  0x200000ULL
+#define MTP_SRAM_ALIGN    0x100000ULL
+#define MTP_SRAM_MAX_SIZE 0x1000000ULL
+#define MTP_TIMEOUT       (3 * USEC_PER_SEC)
+#define DART_PROTECT      0x200
+#define DART_ENABLE       0xc00
+#define DART_DISABLE      0xc20
+#define DART_TCR          0x1000
+#define DART_TTBR         0x1400
+#define DART_TLBI         0x80
 
+#ifndef T8112
+#define T8112 0x8112
+#endif
+#ifndef T6020
+#define T6020 0x6020
+#endif
+#ifndef T6021
+#define T6021 0x6021
+#endif
 #ifndef T8122
 #define T8122 0x8122
 #endif
@@ -57,16 +68,24 @@
 #ifndef T6041
 #define T6041 0x6041
 #endif
+#ifndef T8140
+#define T8140 0x8140
+#endif
+#ifndef T8142
+#define T8142 0x8142
+#endif
 #ifndef T6050
 #define T6050 0x6050
 #endif
+#ifndef T6051
+#define T6051 0x6051
+#endif
+#ifndef T8152
+#define T8152 0x8152
+#endif
 
-struct mtp_board_profile {
-    const char *name;
-    const char *model;
-    size_t model_len;
-    u32 chip_id;
-    u32 board_id;
+struct mtp_resources {
+    char model[64];
     u32 dart_sid;
     u64 stage_pa;
     u64 sram_base;
@@ -82,551 +101,9 @@ struct mtp_board_profile {
     u64 mtp_size;
 };
 
-static const struct mtp_board_profile mtp_boards[] = {
-    {
-        .name = "J813",
-        .model = "Mac17,3",
-        .model_len = sizeof("Mac17,3"),
-        .chip_id = T8142,
-        .board_id = 0x24,
-        .dart_sid = 0,
-        .stage_pa = 0x10020000000ULL,
-        .sram_base = 0x394c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x394b14000ULL,
-        .dock_cfg = 0x394b30000ULL,
-        .dock_data = 0x394b34000ULL,
-        .dart_base = 0x394800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x394810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x394600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J815",
-        .model = "Mac17,4",
-        .model_len = sizeof("Mac17,4"),
-        .chip_id = T8142,
-        .board_id = 0x26,
-        .dart_sid = 0,
-        .stage_pa = 0x10020000000ULL,
-        .sram_base = 0x394c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x394b14000ULL,
-        .dock_cfg = 0x394b30000ULL,
-        .dock_data = 0x394b34000ULL,
-        .dart_base = 0x394800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x394810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x394600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J704",
-        .model = "Mac17,2",
-        .model_len = sizeof("Mac17,2"),
-        .chip_id = T8142,
-        .board_id = 0x22,
-        .dart_sid = 0,
-        .stage_pa = 0x10020000000ULL,
-        .sram_base = 0x394c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x394b14000ULL,
-        .dock_cfg = 0x394b30000ULL,
-        .dock_data = 0x394b34000ULL,
-        .dart_base = 0x394800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x394810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x394600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J714s",
-        .model = "Mac17,9",
-        .model_len = sizeof("Mac17,9"),
-        .chip_id = T6050,
-        .board_id = 0x08,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J716s",
-        .model = "Mac17,8",
-        .model_len = sizeof("Mac17,8"),
-        .chip_id = T6050,
-        .board_id = 0x0c,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J714c",
-        .model = "Mac17,7",
-        .model_len = sizeof("Mac17,7"),
-        .chip_id = T6050,
-        .board_id = 0x0a,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J716c",
-        .model = "Mac17,6",
-        .model_len = sizeof("Mac17,6"),
-        .chip_id = T6050,
-        .board_id = 0x0e,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "K114s",
-        .model = "Mac17,13",
-        .model_len = sizeof("Mac17,13"),
-        .chip_id = T6050,
-        .board_id = 0x14,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "K116s",
-        .model = "Mac17,12",
-        .model_len = sizeof("Mac17,12"),
-        .chip_id = T6050,
-        .board_id = 0x16,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "K114c",
-        .model = "Mac17,11",
-        .model_len = sizeof("Mac17,11"),
-        .chip_id = T6050,
-        .board_id = 0x04,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "K116c",
-        .model = "Mac17,10",
-        .model_len = sizeof("Mac17,10"),
-        .chip_id = T6050,
-        .board_id = 0,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x294c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x294b14000ULL,
-        .dock_cfg = 0x294b30000ULL,
-        .dock_data = 0x294b34000ULL,
-        .dart_base = 0x294800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x294810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x294600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J516c",
-        .model = "Mac15,9",
-        .model_len = sizeof("Mac15,9"),
-        .chip_id = T6031,
-        .board_id = 0x46,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2acc00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2acb14000ULL,
-        .dock_cfg = 0x2acb30000ULL,
-        .dock_data = 0x2acb34000ULL,
-        .dart_base = 0x2ac808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2ac80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2ac400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J514c",
-        .model = "Mac15,8",
-        .model_len = sizeof("Mac15,8"),
-        .chip_id = T6031,
-        .board_id = 0,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2acc00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2acb14000ULL,
-        .dock_cfg = 0x2acb30000ULL,
-        .dock_data = 0x2acb34000ULL,
-        .dart_base = 0x2ac808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2ac80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2ac400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J514m",
-        .model = "Mac15,10",
-        .model_len = sizeof("Mac15,10"),
-        .chip_id = T6034,
-        .board_id = 0,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2acc00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2acb14000ULL,
-        .dock_cfg = 0x2acb30000ULL,
-        .dock_data = 0x2acb34000ULL,
-        .dart_base = 0x2ac808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2ac80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2ac400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J516m",
-        .model = "Mac15,11",
-        .model_len = sizeof("Mac15,11"),
-        .chip_id = T6034,
-        .board_id = 0,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2acc00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2acb14000ULL,
-        .dock_cfg = 0x2acb30000ULL,
-        .dock_data = 0x2acb34000ULL,
-        .dart_base = 0x2ac808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2ac80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2ac400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J514s",
-        .model = "Mac15,6",
-        .model_len = sizeof("Mac15,6"),
-        .chip_id = T6030,
-        .board_id = 0x04,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x37ac00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x37ab14000ULL,
-        .dock_cfg = 0x37ab30000ULL,
-        .dock_data = 0x37ab34000ULL,
-        .dart_base = 0x37a808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x37a80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x37a400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J516s",
-        .model = "Mac15,7",
-        .model_len = sizeof("Mac15,7"),
-        .chip_id = T6030,
-        .board_id = 0x06,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x37ac00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x37ab14000ULL,
-        .dock_cfg = 0x37ab30000ULL,
-        .dock_data = 0x37ab34000ULL,
-        .dart_base = 0x37a808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x37a80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x37a400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J613",
-        .model = "Mac15,12",
-        .model_len = sizeof("Mac15,12"),
-        .chip_id = T8122,
-        .board_id = 0x30,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2fac00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2fab14000ULL,
-        .dock_cfg = 0x2fab30000ULL,
-        .dock_data = 0x2fab34000ULL,
-        .dart_base = 0x2fa808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2fa80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2fa400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J615",
-        .model = "Mac15,13",
-        .model_len = sizeof("Mac15,13"),
-        .chip_id = T8122,
-        .board_id = 0x32,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2fac00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2fab14000ULL,
-        .dock_cfg = 0x2fab30000ULL,
-        .dock_data = 0x2fab34000ULL,
-        .dart_base = 0x2fa808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2fa80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2fa400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J504",
-        .model = "Mac15,3",
-        .model_len = sizeof("Mac15,3"),
-        .chip_id = T8122,
-        .board_id = 0,
-        .dart_sid = 1,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x2fac00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x2fab14000ULL,
-        .dock_cfg = 0x2fab30000ULL,
-        .dock_data = 0x2fab34000ULL,
-        .dart_base = 0x2fa808000ULL,
-        .dart_size = 0x4000,
-        .dapf_base = 0x2fa80c000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x2fa400000ULL,
-        .mtp_size = 0x6c000,
-    },
-    {
-        .name = "J713",
-        .model = "Mac16,12",
-        .model_len = sizeof("Mac16,12"),
-        .chip_id = T8132,
-        .board_id = 0x2c,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x394c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x394b14000ULL,
-        .dock_cfg = 0x394b30000ULL,
-        .dock_data = 0x394b34000ULL,
-        .dart_base = 0x394800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x394810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x394600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J715",
-        .model = "Mac16,13",
-        .model_len = sizeof("Mac16,13"),
-        .chip_id = T8132,
-        .board_id = 0x2e,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x394c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x394b14000ULL,
-        .dock_cfg = 0x394b30000ULL,
-        .dock_data = 0x394b34000ULL,
-        .dart_base = 0x394800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x394810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x394600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J604",
-        .model = "Mac16,1",
-        .model_len = sizeof("Mac16,1"),
-        .chip_id = T8132,
-        .board_id = 0x22,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x394c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x394b14000ULL,
-        .dock_cfg = 0x394b30000ULL,
-        .dock_data = 0x394b34000ULL,
-        .dart_base = 0x394800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x394810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x394600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J614s",
-        .model = "Mac16,8",
-        .model_len = sizeof("Mac16,8"),
-        .chip_id = T6040,
-        .board_id = 0x04,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x514c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x514b14000ULL,
-        .dock_cfg = 0x514b30000ULL,
-        .dock_data = 0x514b34000ULL,
-        .dart_base = 0x514800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x514810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x514600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J616s",
-        .model = "Mac16,7",
-        .model_len = sizeof("Mac16,7"),
-        .chip_id = T6040,
-        .board_id = 0x06,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x514c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x514b14000ULL,
-        .dock_cfg = 0x514b30000ULL,
-        .dock_data = 0x514b34000ULL,
-        .dart_base = 0x514800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x514810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x514600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J614c",
-        .model = "Mac16,6",
-        .model_len = sizeof("Mac16,6"),
-        .chip_id = T6041,
-        .board_id = 0x04,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x514c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x514b14000ULL,
-        .dock_cfg = 0x514b30000ULL,
-        .dock_data = 0x514b34000ULL,
-        .dart_base = 0x514800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x514810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x514600000ULL,
-        .mtp_size = 0x88000,
-    },
-    {
-        .name = "J616c",
-        .model = "Mac16,5",
-        .model_len = sizeof("Mac16,5"),
-        .chip_id = T6041,
-        .board_id = 0x06,
-        .dart_sid = 0,
-        .stage_pa = 0x10100000000ULL,
-        .sram_base = 0x514c00000ULL,
-        .sram_size = 0x100000ULL,
-        .dock_irq = 0x514b14000ULL,
-        .dock_cfg = 0x514b30000ULL,
-        .dock_data = 0x514b34000ULL,
-        .dart_base = 0x514800000ULL,
-        .dart_size = 0xc000,
-        .dapf_base = 0x514810000ULL,
-        .dapf_size = 0x4000,
-        .mtp_base = 0x514600000ULL,
-        .mtp_size = 0x88000,
-    },
-};
-
 static struct {
-    const struct mtp_board_profile *board;
+    struct mtp_resources res;
+    bool res_valid;
     asc_dev_t *asc;
     dart_dev_t *dart;
     iova_domain_t *iovad;
@@ -637,22 +114,30 @@ static struct {
     u64 next_poll;
 } mtp;
 
-static const struct mtp_board_profile *select_board(const char *model, u32 model_len)
+/* Match Mu's PcdAppleMtpStagingBase per Apple Silicon SoC family. */
+static u64 mtp_stage_pa_for_soc(u32 soc_chip_id)
 {
-    const struct mtp_board_profile *wildcard = NULL;
-    if (!model)
-        return NULL;
-    for (unsigned i = 0; i < ARRAY_SIZE(mtp_boards); i++) {
-        const struct mtp_board_profile *b = &mtp_boards[i];
-        if (chip_id != b->chip_id || model_len != b->model_len ||
-            memcmp(model, b->model, b->model_len))
-            continue;
-        if (b->board_id && board_id == b->board_id)
-            return b;
-        if (!b->board_id && !wildcard)
-            wildcard = b;
+    switch (soc_chip_id) {
+        case T8112:
+            return 0x900000000ULL;
+        case T8142:
+        case T8152:
+        case T6020:
+        case T6021:
+            return 0x10020000000ULL;
+        case T8122:
+        case T6030:
+        case T6031:
+        case T6034:
+        case T8132:
+        case T6040:
+        case T6041:
+        case T8140:
+        case T6050:
+        case T6051:
+        default:
+            return 0x10100000000ULL;
     }
-    return wildcard;
 }
 
 static bool prop32(int node, const char *name, u32 *value)
@@ -678,15 +163,14 @@ static bool overlaps(u64 base, u64 size, u64 other, u64 length)
     return size && length && base < other + length && other < base + size;
 }
 
-static bool memory_valid(const struct mtp_board_profile *b)
+static bool memory_valid(const struct mtp_resources *r)
 {
-    u64 stage_pa = b->stage_pa;
+    u64 stage_pa = r->stage_pa;
     u64 end = stage_pa + MTP_RESERVE_SIZE;
     if (cur_boot_args.mem_size < MTP_RESERVE_SIZE ||
         cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size ||
         stage_pa < cur_boot_args.phys_base ||
-        end > cur_boot_args.phys_base + cur_boot_args.mem_size ||
-        heapblock_high_water() > stage_pa)
+        end > cur_boot_args.phys_base + cur_boot_args.mem_size || heapblock_high_water() > stage_pa)
         return false;
     u64 adt_pa =
         (uintptr_t)cur_boot_args.devtree - cur_boot_args.virt_base + cur_boot_args.phys_base;
@@ -715,45 +199,60 @@ static bool memory_valid(const struct mtp_board_profile *b)
 
 static bool resources_valid(void)
 {
+    struct mtp_resources r = {0};
+
     u32 length, value, phandle;
     const char *model = adt_getprop(adt, 0, "model", &length);
-    const struct mtp_board_profile *b = select_board(model, length);
+    if (!model || length < 2 || !model[0] || model[length - 1] != '\0')
+        return false;
+    size_t copy_len = length < sizeof(r.model) ? length : sizeof(r.model) - 1;
+    memcpy(r.model, model, copy_len);
+    r.model[sizeof(r.model) - 1] = '\0';
+
     int chosen = adt_path_offset(adt, "/chosen");
     int node = adt_path_offset(adt, MTP_PATH);
     int dart = adt_path_offset(adt, DART_PATH);
     int mapper = adt_path_offset(adt, DART_PATH "/mapper-mtp");
+    int dock = adt_path_offset(adt, DOCK_PATH);
     int transport = adt_path_offset(adt, DOCK_PATH "/mtp-transport");
-    if (!b || b->dart_sid >= 32 || chosen < 0 || node < 0 || dart < 0 || mapper < 0 ||
-        transport < 0 || !prop32(chosen, "chip-id", &value) || value != b->chip_id ||
-        !prop32(chosen, "board-id", &value) ||
-        (b->board_id ? value != b->board_id : value != board_id) ||
+    if (chosen < 0 || node < 0 || dart < 0 || mapper < 0 || dock < 0 || transport < 0 ||
+        !prop32(chosen, "chip-id", &value) || value != chip_id ||
+        !prop32(chosen, "board-id", &value) || value != board_id ||
+        !(adt_is_compatible(adt, node, "iop,ascwrap-v4") ||
+          adt_is_compatible(adt, node, "iop,ascwrap-v6")) ||
         !adt_is_compatible(adt, dart, "dart,t8110") ||
-        !adt_is_compatible(adt, node, "iop,ascwrap-v6") ||
-        !adt_is_compatible(adt, mapper, "iommu-mapper") || !prop32(mapper, "reg", &value) ||
-        value != b->dart_sid || !prop32(mapper, "AAPL,phandle", &phandle) ||
+        !adt_is_compatible(adt, mapper, "iommu-mapper") ||
+        !adt_is_compatible(adt, dock, "dockchannel,t8002") || !prop32(mapper, "reg", &r.dart_sid) ||
+        r.dart_sid >= 32 || !prop32(mapper, "AAPL,phandle", &phandle) ||
         !prop32(node, "iommu-parent", &value) || value != phandle ||
         !prop32(transport, "iommu-parent", &value) || value != phandle)
         return false;
-    u64 base, size;
-    if (!reg(DOCK_PATH, 1, &base, &size) || base != b->dock_irq || size < 0x1000 ||
-        !reg(DOCK_PATH, 2, &base, &size) || base != b->dock_cfg || size < 0x1000 ||
-        !reg(DOCK_PATH, 3, &base, &size) || base != b->dock_data || size != 0x1000 ||
-        !reg(DART_PATH, 0, &mtp.dart_base, &size) || mtp.dart_base != b->dart_base ||
-        size != b->dart_size || !reg(DART_PATH, 1, &base, &size) || base != b->dapf_base ||
-        size != b->dapf_size || !reg(MTP_PATH, 0, &base, &size) || base != b->mtp_base ||
-        size != b->mtp_size)
+
+    u64 size;
+    if (!reg(DOCK_PATH, 1, &r.dock_irq, &size) || size < 0x1000 ||
+        !reg(DOCK_PATH, 2, &r.dock_cfg, &size) || size < 0x1000 ||
+        !reg(DOCK_PATH, 3, &r.dock_data, &size) || size != 0x1000 ||
+        !reg(DART_PATH, 0, &r.dart_base, &r.dart_size) || r.dart_size < 0x4000 ||
+        !reg(DART_PATH, 1, &r.dapf_base, &r.dapf_size) || r.dapf_size < 0x4000 ||
+        !reg(MTP_PATH, 0, &r.mtp_base, &r.mtp_size) || r.mtp_size < 0x4000)
         return false;
-    /* The public pin documents two live firmware segments in this SRAM.
-     * Reject a changed/malformed carveout instead of only printing a warning. */
+
+    r.stage_pa = mtp_stage_pa_for_soc(chip_id);
+
+    /* Derive the enclosing 1 MiB-aligned SRAM window from live firmware segment-ranges
+     * and reject malformed, overlapping, or out-of-bounds carveouts. */
     const u8 *segments = adt_getprop(adt, node, "segment-ranges", &length);
     if (!segments) {
-        node = adt_first_child_offset(adt, node);
-        if (node >= 0)
-            segments = adt_getprop(adt, node, "segment-ranges", &length);
+        int child = adt_first_child_offset(adt, node);
+        if (child >= 0)
+            segments = adt_getprop(adt, child, "segment-ranges", &length);
     }
     if (!segments || !length || length % 32 || length > 16 * 32)
         return false;
+
     u64 last_iova = 0;
+    u64 sram_min = UINT64_MAX;
+    u64 sram_max = 0;
     bool found_sram = false;
     for (u32 offset = 0; offset < length; offset += 32) {
         u64 physical, iova, remap;
@@ -763,25 +262,37 @@ static bool resources_valid(void)
         memcpy(&remap, segments + offset + 16, 8);
         memcpy(&bytes, segments + offset + 24, 4);
         if (!bytes || remap != physical || iova < last_iova || iova > UINT64_MAX - bytes ||
-            physical > UINT64_MAX - bytes || (!offset && physical != b->sram_base))
+            physical > UINT64_MAX - bytes)
             return false;
-        if (physical >= b->sram_base && physical - b->sram_base < b->sram_size) {
-            if (bytes > b->sram_size - (physical - b->sram_base))
+        if (physical < cur_boot_args.phys_base) {
+            if (!physical || physical + bytes > cur_boot_args.phys_base)
                 return false;
+            if (physical < sram_min)
+                sram_min = physical;
+            if (physical + bytes > sram_max)
+                sram_max = physical + bytes;
             found_sram = true;
         } else {
-            /* The captured tree also has a small IOP metadata segment
-             * backed by iBoot-owned DRAM. It is not part of the SRAM window. */
-            if (physical < cur_boot_args.phys_base ||
-                physical + bytes > cur_boot_args.top_of_kernel_data ||
-                overlaps(b->stage_pa, MTP_RESERVE_SIZE, physical, bytes))
+            /* Small IOP metadata segments may reside in iBoot-owned DRAM. */
+            if (physical + bytes > cur_boot_args.top_of_kernel_data ||
+                overlaps(r.stage_pa, MTP_RESERVE_SIZE, physical, bytes))
                 return false;
         }
         last_iova = iova + bytes;
     }
-    if (!found_sram || !memory_valid(b))
+    if (!found_sram || sram_max > UINT64_MAX - (MTP_SRAM_ALIGN - 1ULL))
         return false;
-    mtp.board = b;
+
+    r.sram_base = sram_min & ~(MTP_SRAM_ALIGN - 1ULL);
+    u64 sram_end = (sram_max + MTP_SRAM_ALIGN - 1ULL) & ~(MTP_SRAM_ALIGN - 1ULL);
+    r.sram_size = sram_end - r.sram_base;
+    if (r.sram_size < MTP_SRAM_ALIGN || r.sram_size > MTP_SRAM_MAX_SIZE ||
+        sram_end > cur_boot_args.phys_base || !memory_valid(&r))
+        return false;
+
+    mtp.res = r;
+    mtp.dart_base = r.dart_base;
+    mtp.res_valid = true;
     return true;
 }
 
@@ -794,27 +305,47 @@ static bool power(const char *path)
            (!(length % 4) && pmgr_adt_power_enable(path) >= 0 && pmgr_adt_is_powered(path) == 1);
 }
 
+#ifdef AURA_WINDOWS
+static bool mtp_ascwrap_v8_cached;
+
+void hv_windows_mtp_init(void)
+{
+    int node = adt_path_offset(adt, MTP_PATH);
+    bool is_v8 = node >= 0 && adt_is_compatible(adt, node, "iop,ascwrap-v8");
+    __atomic_store_n(&mtp_ascwrap_v8_cached, is_v8, __ATOMIC_RELEASE);
+}
+
+static inline bool mtp_is_ascwrap_v8(void)
+{
+    return __atomic_load_n(&mtp_ascwrap_v8_cached, __ATOMIC_ACQUIRE);
+}
+#else
+void hv_windows_mtp_init(void)
+{
+}
+#endif
+
 bool hv_windows_mtp_map_guest(void)
 {
     if (!hv_windows_mtp_enabled())
         return true;
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22)
+    if (mtp_is_ascwrap_v8())
         return hv_mtp_t8152_unified_map_guest();
 #endif
-    if (!mtp.board || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
+    if (!mtp.res_valid || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE) ||
-        hv_map_hw(MTP_STAGE_DVA, mtp.board->stage_pa, MTP_STAGE_SIZE) < 0)
+        hv_map_hw(MTP_STAGE_DVA, mtp.res.stage_pa, MTP_STAGE_SIZE) < 0)
         return false;
     printf("mtp-handoff: stage2 IPA %#lx -> %#lx/+%#lx\n", (unsigned long)MTP_STAGE_DVA,
-           (unsigned long)mtp.board->stage_pa, (unsigned long)MTP_STAGE_SIZE);
+           (unsigned long)mtp.res.stage_pa, (unsigned long)MTP_STAGE_SIZE);
     return true;
 }
 
 bool hv_windows_mtp_stop(void)
 {
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22)
+    if (mtp_is_ascwrap_v8())
         return hv_mtp_t8152_unified_stop();
 #endif
     if (!mtp.owned)
@@ -826,7 +357,7 @@ bool hv_windows_mtp_stop(void)
      * allocations in this single-session resident, even on a clean stop. */
     if (__atomic_load_n(&mtp.busy, __ATOMIC_ACQUIRE))
         return false;
-    u32 sid = mtp.board->dart_sid;
+    u32 sid = mtp.res.dart_sid;
     int before = exc_count;
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
@@ -848,11 +379,12 @@ bool hv_windows_mtp_stop(void)
 
 bool hv_windows_mtp_prepare(void)
 {
+    hv_windows_mtp_init();
     if (!hv_windows_mtp_enabled())
         return true;
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22)
-        return hv_mtp_t8152_unified_prepare();
+    if (mtp_is_ascwrap_v8())
+        return hv_mtp_t8152_unified_prepare(mtp_stage_pa_for_soc(chip_id));
 #endif
     if (mtp.attempted)
         return false;
@@ -862,9 +394,9 @@ bool hv_windows_mtp_prepare(void)
         printf("mtp-handoff: resource or reserved-memory admission failed\n");
         return false;
     }
-    const struct mtp_board_profile *b = mtp.board;
-    u32 sid = b->dart_sid;
-    u64 stage_pa = b->stage_pa;
+    const struct mtp_resources *r = &mtp.res;
+    u32 sid = r->dart_sid;
+    u64 stage_pa = r->stage_pa;
     int before = exc_count;
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
@@ -906,7 +438,7 @@ bool hv_windows_mtp_prepare(void)
             goto fail;
     printf("mtp-handoff: phase6 fixed-pool RTKit boot\n");
     mtp.rtkit = rtkit_init("mtp-handoff", mtp.asc, mtp.dart, mtp.iovad, NULL, false);
-    if (!mtp.rtkit || !rtkit_set_phys_window(mtp.rtkit, b->sram_base, b->sram_size) ||
+    if (!mtp.rtkit || !rtkit_set_phys_window(mtp.rtkit, r->sram_base, r->sram_size) ||
         !rtkit_set_buffer_pool(mtp.rtkit, stage_pa + MTP_STAGE_SIZE, MTP_STAGE_SIZE) ||
         !rtkit_set_early_ap_power(mtp.rtkit, true) || !rtkit_boot_timed(mtp.rtkit, MTP_TIMEOUT) ||
         exc_count != before)
@@ -930,7 +462,7 @@ bool hv_windows_mtp_prepare(void)
                 printf("mtp-handoff: phase7 RTKit service state failure\n");
             goto fail;
         }
-        count = read32(b->dock_data + 0x2c); /* RX_COUNT only; never consume INIT. */
+        count = read32(r->dock_data + 0x2c); /* RX_COUNT only; never consume INIT. */
         if (exc_count != before) {
             printf("mtp-handoff: phase7 DockChannel MMIO fault\n");
             goto fail;
@@ -952,7 +484,7 @@ bool hv_windows_mtp_prepare(void)
            (unsigned long)notifications.app, (unsigned long)notifications.debug,
            (unsigned long)notifications.oslog_notifications);
     printf("mtp-handoff: %s ready, preserved DockChannel RX=%u, DART SID%u, pool %#lx/+%#lx\n",
-           b->name, count, sid, (unsigned long)(stage_pa + MTP_STAGE_SIZE),
+           r->model, count, sid, (unsigned long)(stage_pa + MTP_STAGE_SIZE),
            (unsigned long)MTP_STAGE_SIZE);
     return true;
 fail:
@@ -966,7 +498,7 @@ fail:
 void hv_windows_mtp_poll(void)
 {
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22) {
+    if (mtp_is_ascwrap_v8()) {
         hv_mtp_t8152_unified_poll();
         return;
     }
@@ -991,9 +523,9 @@ void hv_windows_mtp_poll(void)
 void hv_windows_mtp_report(void)
 {
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22) {
+    if (mtp_is_ascwrap_v8()) {
         if (hv_mtp_t8152_unified_failed() && hv_windows_mtp_enabled()) {
-            printf("mtp-handoff: J804 unified MTP failed; aborting guest\n");
+            printf("mtp-handoff: ascwrap-v8 unified MTP failed; aborting guest\n");
             hv_windows_abort_guest();
         }
         return;

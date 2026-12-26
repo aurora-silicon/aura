@@ -64,36 +64,9 @@ bool hv_aic_alias_is_owned(u32 published);
 
 /*
  * Is this physical AIC line one of the aliased (owned) lines?  Unlike
- * hv_aic_alias_to_published(), a miss is a miss: the T8152 IRQ path pends a
- * hardware line only when this says yes, and masks every other line.
+ * hv_aic_alias_to_published(), a miss is a miss: the trap-all GIC IRQ path
+ * pends a hardware line only when this says yes, and masks every other line.
  */
 bool hv_aic_alias_lookup_physical(u32 physical, u32 *published);
-
-/*
- * T8152 D4: publish the USB aliases of the attached ports (bit 1 usb-drd1 -> 995,
- * bit 3 usb-drd3 -> 997); 0 withdraws them.  hv_usb.c only.
- */
-void hv_aic_alias_t8152_usb(u32 port_mask);
-
-/*
- * T8152 G0: the GPU ASC lines (gfx-asc, gfx1-asc ADT interrupts, in that order) published
- * under their own numbers while live; false withdraws them.  -1 (all four withdrawn) for a
- * line outside [32, 1020), a carrier virtual SPI, a USB line or a repeat.  Not called in G0.
- */
-int hv_aic_alias_t8152_gpu(const u32 lines[4], bool live);
-
-/*
- * T8152 ANE: publish the H18 Neural Engine primary IRQ line under its own number (< 1020)
- * while live; false withdraws it.
- */
-int hv_aic_alias_t8152_ane(u32 line, bool live);
-
-/*
- * T8152 unified 4-tier direct mode: publish the 16 canonical AIC3 aliases matching
- * Mu T8152FamilyPkg/AcpiTables/CSRT.aslc and Glass AppleAic/aic3_platform.c plus
- * the two < 1020 SPMI identity entries; false withdraws them (restoring carrier-only
- * dynamic slot ownership).
- */
-void hv_aic_alias_t8152_unified(bool live);
 
 #endif
