@@ -47,6 +47,7 @@ from pathlib import Path
 import subprocess
 
 from host_compiler import host_cc
+from host_handoff_sha256 import handoff_sha256_source
 
 
 def region(source, start_marker, end_marker):
@@ -1312,7 +1313,7 @@ HOST_TYPES = r'''
 def build(tmp_path, kboot_source, name="ave-handoff"):
     repo = Path(__file__).resolve().parents[2]
     harness = tmp_path / f"{name}.c"
-    code = HARNESS.replace("@REGION@", handoff_source(kboot_source))
+    code = HARNESS.replace("@REGION@", handoff_sha256_source(kboot_source) + handoff_source(kboot_source))
     if "static int dt_set_ave_dapf(" not in kboot_source:
         code = "#define NO_AVE_DAPF\n" + code
     harness.write_text(code)

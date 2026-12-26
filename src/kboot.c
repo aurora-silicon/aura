@@ -13352,8 +13352,8 @@ static int dt_set_t8152_isp_one(unsigned int unused)
         char sha[65];
         handoff_sha256_hex((void *)phys, size, sha);
         node = fdt_path_offset(dt, "/chosen");
-        if (node < 0 || fdt_setprop_string(dt, node,
-                i ? "aurora,isp-data-sha256" : "aurora,isp-text-sha256", sha))
+        if (node < 0 || fdt_setprop_string(
+                            dt, node, i ? "aurora,isp-data-sha256" : "aurora,isp-text-sha256", sha))
             printf("ISP handoff: could not publish SHA256\n");
         printf("ISP handoff %s SHA256=%s\n", i ? "DATA" : "TEXT", sha);
         printf("FDT: T8152 ISP %s at 0x%lx (+0x%lx), CRC-32 %s\n", i ? "DATA" : "TEXT", phys, size,
@@ -15357,16 +15357,16 @@ static void dt_measure_t8152_dcp_handoff(u64 dram, u64 dram_size)
     const struct adt_segment_ranges *seg =
         nub < 0 ? NULL : adt_getprop(adt, nub, "segment-ranges", &len);
     const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &uuid_len);
-    if (!seg || !len || len % sizeof(*seg) || len / sizeof(*seg) > 32 ||
-        !uuid || uuid_len != 37 || uuid[36])
+    if (!seg || !len || len % sizeof(*seg) || len / sizeof(*seg) > 32 || !uuid || uuid_len != 37 ||
+        uuid[36])
         return;
 
     u32 count = len / sizeof(*seg);
     u64 total = 0;
     for (u32 i = 0; i < count; i++) {
         u64 base = seg[i].phys, size = seg[i].size;
-        if (!size || base < dram || base > dram + dram_size ||
-            size > dram + dram_size - base || size > 64 * 1024 * 1024ULL - total)
+        if (!size || base < dram || base > dram + dram_size || size > dram + dram_size - base ||
+            size > 64 * 1024 * 1024ULL - total)
             return;
         total += size;
     }
@@ -15383,8 +15383,8 @@ static void dt_measure_t8152_dcp_handoff(u64 dram, u64 dram_size)
         for (unsigned j = 0; j < 32; j++)
             snprintf(hex + j * 2, 3, "%02x", digest[j]);
         int n = snprintf(records + used, count * 160 - used,
-                         "uuid=%s segment=%u flags=0x%x bytes=%u sha256=%s",
-                         uuid, i, seg[i].unk, seg[i].size, hex);
+                         "uuid=%s segment=%u flags=0x%x bytes=%u sha256=%s", uuid, i, seg[i].unk,
+                         seg[i].size, hex);
         if (n < 0 || (size_t)n >= count * 160 - used) {
             free(records);
             return;
@@ -15393,8 +15393,7 @@ static void dt_measure_t8152_dcp_handoff(u64 dram, u64 dram_size)
         used += (size_t)n + 1;
     }
     int chosen = fdt_path_offset(dt, "/chosen");
-    if (chosen < 0 || fdt_setprop(dt, chosen, "aurora,t8152-dcp-handoff-snapshot",
-                                 records, used))
+    if (chosen < 0 || fdt_setprop(dt, chosen, "aurora,t8152-dcp-handoff-snapshot", records, used))
         printf("DCP handoff snapshot: could not publish device-tree record\n");
     free(records);
 }

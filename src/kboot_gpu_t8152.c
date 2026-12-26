@@ -285,7 +285,8 @@ int dt_set_gpu_t8152(void *dt)
         snprintf(line, sizeof(line), "GPU: %s ADT UUID=%s TEXT-normalized SHA256=%s match",
                  profiles[r].role, profiles[r].uuid, hex);
         int chosen_node = fdt_path_offset(dt, "/chosen");
-        if (chosen_node < 0 || fdt_setprop_string(dt, chosen_node,
+        if (chosen_node < 0 ||
+            fdt_setprop_string(dt, chosen_node,
                                r ? "aurora,g18g-gfx1-measurement" : "aurora,g18g-gfx-measurement",
                                line))
             printf("GPU handoff: could not publish measurement for %s\n", profiles[r].role);
