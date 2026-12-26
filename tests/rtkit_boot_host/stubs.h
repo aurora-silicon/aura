@@ -41,7 +41,8 @@ bool timeout_expired(u64 timeout);
 extern void *adt;
 int adt_path_offset(const void *adt, const char *path);
 bool adt_is_compatible(const void *adt, int node, const char *compat);
-#define ADT_GETPROP(adt, node, name, val) (-1)
+int adt_getprop_copy(const void *adt, int node, const char *name, void *out, size_t len);
+#define ADT_GETPROP(adt, node, name, val) adt_getprop_copy(adt, node, name, (val), sizeof(*(val)))
 #define ADT_FOREACH_CHILD(adt, node)      for (; (node) > 0; (node) = 0)
 const void *adt_getprop(const void *adt, int node, const char *name, u32 *len);
 

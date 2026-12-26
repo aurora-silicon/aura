@@ -23,6 +23,9 @@ enum {
     FW_SMC_LIVE = BIT(13),   /* session established: no second HELLO, a notification is pending */
     FW_SMC_ASLEEP = BIT(14), /* quiesced: the CPU's run bit is set, silent until it is woken */
     FW_SMC_DEAD = BIT(15),   /* the CPU's run bit is set and nothing is ever answered */
+    FW_SMC_GUEST_REPLY = BIT(16),    /* a late guest read reply arrives before the shmem address */
+    FW_SMC_BAD_SHMEM_EDGE = BIT(17), /* unaligned / too-close-to-end addresses before real shmem */
+    FW_SMC_NO_SRAM_RANGE = BIT(18),  /* ADT omits iop-smc-nub region-base / region-size */
 };
 
 struct fw_sent {
