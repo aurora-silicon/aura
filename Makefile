@@ -367,7 +367,7 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 
 ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
-	hv.o hv_platform.o hv_sleep.o hv_fb_shadow.o hv_soc_sleep.o hv_s2r.o hv_s2r_cpu.o hv_s2r_t8142.o hv_s2r_t8142_commit.o hv_s2r_t8142_dispext.o hv_s2r_t8142_engines.o hv_s2r_extoff.o hv_s2r_extoff_t8142.o hv_s2r_t8142_gpu.o hv_s2r_smc.o hv_s2r_mtp.o hv_s2r_mtp_dart.o hv_s2r_sep.o hv_s2r_ans.o hv_s2r_pmp.o hv_s2r_t8142_pcie.o hv_s2r_aic.o hv_s2r_clock.o hv_s2r_soc.o hv_vcpu_snapshot.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
+	hv.o hv_platform.o hv_sleep.o hv_fb_shadow.o hv_soc_sleep.o hv_s2r.o hv_s2r_cpu.o hv_s2r_t8142.o hv_s2r_t8142_commit.o hv_s2r_t8142_dispext.o hv_s2r_t8142_engines.o hv_s2r_extoff.o hv_s2r_extoff_t8142.o hv_s2r_t8142_gpu.o hv_s2r_smc.o hv_s2r_mtp.o hv_s2r_mtp_dart.o hv_s2r_sep.o hv_s2r_ans.o hv_s2r_pmp.o hv_s2r_t8142_pcie.o hv_s2r_t8142_usb.o hv_s2r_aic.o hv_s2r_clock.o hv_s2r_soc.o hv_vcpu_snapshot.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
 	windows_n1.o hv_xfer.o hv_dart_gen3_tlbi.o \
 	hv_aic_alias.o hv_gic_cpuif.o hv_shadow_s2.o hv_sw_vel2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o \
 	hv_audio_j813.o hv_sep_j804.o hv_secboot.o \

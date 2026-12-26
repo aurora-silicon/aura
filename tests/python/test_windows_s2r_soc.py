@@ -408,7 +408,8 @@ def test_up_in_order_and_time_fixed_before_any_core_runs():
         "hv_s2r_t8142_restore_early(", "hv_s2r_cpu_start(s->others)", "hv_s2r_t8142_pcie_up(",
         "soc_pins_restore(", "hv_windows_n1_after_sleep(", "hv_s2r_smc_wake(",
         "hv_s2r_smc_word(", "hv_windows_mtp_soc_woke(", "hv_sep_soc_woke(",
-        "hv_s2r_t8142_finish(", "hv_s2r_clock_judge(",
+        "hv_s2r_t8142_restore_late(", "soc_usb_restore(", "hv_s2r_t8142_finish(",
+        "hv_s2r_clock_judge(",
         "hv_s2r_cpu_shift_saved(", "hv_add_time(", "timer_windows_offset",
         "hv_timer_skew -= s->k.virt_add",
     ])

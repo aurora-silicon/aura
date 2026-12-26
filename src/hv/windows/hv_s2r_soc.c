@@ -28,6 +28,7 @@
 #include "hv_s2r_t8142_engines.h"
 #include "hv_s2r_t8142_gpu.h"
 #include "hv_s2r_t8142_pcie.h"
+#include "hv_s2r_t8142_usb.h"
 #include "hv_s2r_test.h"
 #include "hv_sep_j804.h"
 #include "hv_sleep.h"
@@ -39,6 +40,7 @@
 #include "pmu_counter.h"
 #include "soc.h"
 #include "string.h"
+#include "tunables.h"
 #include "utils.h"
 #include "wdt.h"
 #include "windows_compat.h"
@@ -96,6 +98,8 @@ struct s2r_soc {
     u32 engines;                   /* 28: those that were on when it refused */
     bool pins_saved_valid;
     u32 pins_saved[S2R_SOC_PIN_MAX];
+    struct hv_s2r_t8142_usb u; /* 30 */
+    u32 usb_faults;
 } ALIGNED(128);
 
 static struct s2r_soc *soc;
@@ -113,6 +117,7 @@ static u32 soc_slept_s, soc_alarm_s, soc_woke_by, soc_late_word = HV_EXIT_SLEPT_
 static u64 soc_generation;    /* 16 */
 static u64 soc_boot_tag;      /* 17 */
 static u32 soc_dispext_ports; /* 24: the external display ports the commit may lower */
+static struct hv_s2r_t8142_usb_port soc_usb_ports[HV_S2R_T8142_USB_PORTS]; /* 30 */
 static u32 soc_tries[HV_S2R_SOC_VERDICTS];
 static struct hv_s2r_soc_soon soc_soon;        /* 5 */
 static u32 soc_detail_pipes, soc_detail_stuck; /* 24, 28: hv_s2r_soc_detail_word() */
@@ -1031,6 +1036,32 @@ static void soc_pins_restore(struct s2r_soc *s)
     }
 }
 
+/* 30: after every refusal; never calls the sleep off */
+static void soc_usb_save(struct s2r_soc *s)
+{
+    enum exc_guard_t saved = exc_guard;
+    u32 faults = exc_count;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    hv_s2r_t8142_usb_save(&s->u, &soc_io, soc_usb_ports);
+    sysop("dsb sy");
+    exc_guard = saved;
+    s->usb_faults = exc_count - faults;
+}
+
+/* 30: under the watchdog, every domain back, before any core runs the guest */
+static void soc_usb_restore(struct s2r_soc *s)
+{
+    enum exc_guard_t saved = exc_guard;
+    u32 faults = exc_count;
+
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    (void)hv_s2r_t8142_usb_restore(&s->u, &soc_io, soc_usb_ports);
+    sysop("dsb sy");
+    exc_guard = saved;
+    s->usb_faults += exc_count - faults;
+}
+
 /* 22: after every refusal; never calls the sleep off */
 static void soc_ans_stop(struct s2r_soc *s)
 {
@@ -1123,6 +1154,45 @@ static void soc_gpu_report(const struct hv_s2r_t8142_gpu *g)
                    "echoed, %u other%s)\n",
                    i ? "GFX1" : "GFX", r->stop_error, r->ap_state, r->iop_state, r->status,
                    r->stop_us, r->seen, r->echoed, r->other, r->faulted ? ", faulted" : "");
+    }
+}
+
+static void soc_usb_look(const char *when, const struct hv_s2r_t8142_usb_look *l)
+{
+    printf("; %s AON 0x%x mux 0x%x NSO 0x%x PHY 0x%x 0x%x DART 0x%x 0x%x 0x%x xHCI 0x%x 0x%x", when,
+           l->aon, l->mux, l->nso, l->usbctl, l->ctl, l->ttbr, l->tcr, l->streams, l->cmd, l->sts);
+}
+
+/* 30: for the first sleeps and for one that cost a port */
+static void soc_usb_report(const struct s2r_soc *s)
+{
+    const struct hv_s2r_t8142_usb *u = &s->u;
+
+    for (unsigned int i = 0; i < HV_S2R_T8142_USB_PORTS; i++) {
+        const struct hv_s2r_t8142_usb_state *p = &u->port[i];
+
+        if (!soc_usb_ports[i].dwc || (soc_sleeps >= 3 && !u->failed[i] && !s->usb_faults))
+            continue;
+        printf("HV: s2r: soc: USB port %u: ", i);
+        if (u->unpowered & BIT(i))
+            printf("not powered before the sleep");
+        else if (u->failed[i])
+            printf("NOT set up again, step %u", u->failed[i]);
+        else if (u->restored & BIT(i))
+            printf("set up again, registers different 0x%x", u->differs[i]);
+        else if (u->kept & BIT(i))
+            printf("lost nothing");
+        else
+            printf("not the guest's");
+        printf("; faults %u; power", s->usb_faults);
+        for (u32 w = 0; w < soc_usb_ports[i].ps_n; w++)
+            printf(" 0x%x", p->ps[w]);
+        soc_usb_look("before", &p->slept);
+        if ((u->kept | u->restored) & BIT(i) || u->failed[i])
+            soc_usb_look("woke", &p->woke);
+        if (u->restored & BIT(i) || u->failed[i])
+            soc_usb_look("now", &p->now);
+        printf("\n");
     }
 }
 
@@ -1323,6 +1393,132 @@ static void soc_gpu_init(void)
     printf("HV: s2r: soc: the commit stops the GPU\n");
 }
 
+/* 30: one block of a port; false when it is not in the ADT, or too small for what is used of it */
+static bool soc_usb_block(const char *node, const char *compatible, int idx, u64 need, u64 *base)
+{
+    int path[8];
+    u64 size = 0;
+    int offset = adt_path_offset_trace(adt, node, path);
+
+    return offset >= 0 && adt_is_compatible(adt, offset, compatible) &&
+           adt_get_reg(adt, path, "reg", idx, base, &size) >= 0 && *base && size >= need;
+}
+
+/* 30: the settings the firmware gives a DART once, 24 bytes each */
+static bool soc_usb_dart_regs(struct hv_s2r_t8142_usb_port *p, const char *node, const char *prop,
+                              u64 base)
+{
+    int ret = tunables_validate_local(node, prop, HV_S2R_T8142_USB_DART_SIZE);
+    u32 len = 0;
+
+    if (ret)
+        return ret > 0; /* a DART without any */
+
+    const u8 *raw = adt_getprop(adt, adt_path_offset(adt, node), prop, &len);
+
+    for (; len >= 24; raw += 24, len -= 24) {
+        u32 at[2];
+        u64 bits[2];
+
+        memcpy(at, raw, sizeof(at));
+        memcpy(bits, raw + sizeof(at), sizeof(bits));
+        if (at[1] != 4 || p->dart_regs_n == HV_S2R_T8142_USB_DART_REGS)
+            return false;
+        p->dart_regs[p->dart_regs_n++] =
+            (struct hv_s2r_t8142_usb_reg){base + at[0], (u32)bits[0], (u32)bits[1]};
+    }
+    return true;
+}
+
+/* 30: a controller's settings, 12 bytes each; one that the ADT does not have is not missed */
+static bool soc_usb_settings(struct hv_s2r_t8142_usb_port *p, const char *node, const char *prop,
+                             u64 base, u64 span)
+{
+    int offset = adt_path_offset(adt, node);
+    u32 len = 0;
+    const u8 *raw = offset < 0 ? NULL : adt_getprop(adt, offset, prop, &len);
+
+    if (!raw)
+        return true;
+    if (tunables_validate_compact(node, prop, span))
+        return false;
+    for (; len >= 12; raw += 12, len -= 12) {
+        u32 r[3];
+
+        memcpy(r, raw, sizeof(r));
+        if (p->settings_n == HV_S2R_T8142_USB_SETTINGS)
+            return false;
+        p->settings[p->settings_n++] =
+            (struct hv_s2r_t8142_usb_reg){base + (r[0] & 0xffffff), r[1], r[2]};
+    }
+    return true;
+}
+
+static bool soc_usb_port(struct hv_s2r_t8142_usb_port *p, unsigned int n)
+{
+    char drd[32], phy[32], dart[32];
+    u64 dwc = 0, cfg = 0;
+
+    snprintf(drd, sizeof(drd), "/arm-io/usb-drd%u", n);
+    snprintf(phy, sizeof(phy), "/arm-io/atc-phy%u", n);
+    snprintf(dart, sizeof(dart), "/arm-io/dart-usb%u", n);
+    if (!soc_usb_block(drd, "usb-drd,t8142", 0, HV_S2R_T8142_USB_DWC_SIZE, &dwc) ||
+        !soc_usb_block(drd, "usb-drd,t8142", 1, HV_S2R_T8142_USB_CFG_SIZE, &cfg) ||
+        !soc_usb_block(drd, "usb-drd,t8142", 3, HV_S2R_T8142_USB_PIPE_SIZE, &p->pipe) ||
+        !soc_usb_block(phy, "atc-phy,t8142", 0, HV_S2R_T8142_USB_PHY_SIZE, &p->phy) ||
+        !soc_usb_block(phy, "atc-phy,t8142", 1, HV_S2R_T8142_USB_EVT_SIZE, &p->evt) ||
+        !soc_usb_block(dart, "dart,t8110", 0, HV_S2R_T8142_USB_DART_SIZE, &p->dart[0]) ||
+        !soc_usb_block(dart, "dart,t8110", 1, HV_S2R_T8142_USB_DART_SIZE, &p->dart[1]))
+        return false;
+
+    if (ADT_GETPROP(adt, adt_path_offset(adt, dart), "sid-count", &p->sids) < 0 || !p->sids ||
+        p->sids > HV_S2R_T8142_USB_SIDS ||
+        !soc_usb_dart_regs(p, dart, "dart-tunables-instance-0", p->dart[0]) ||
+        !soc_usb_dart_regs(p, dart, "dart-tunables-instance-1", p->dart[1]))
+        return false;
+
+    /* The UEFI firmware's order for a host */
+    if (!soc_usb_settings(p, drd, "tunable_DRD_USB31_GBL_DEFAULT", dwc + 0xc100, 0x600) ||
+        !soc_usb_settings(p, drd, "tunable_DRD_USB31_GBL_HOST", dwc + 0xc100, 0x600) ||
+        !soc_usb_settings(p, drd, "tunable_LINK_REGS_DEFAULT", dwc + 0xd000, 0x800) ||
+        !soc_usb_settings(p, drd, "tunable_DRD_USB31_DBG_DEFAULT", dwc + 0xd800, 0x800) ||
+        !soc_usb_settings(p, drd, "tunable_PIPE_HANDLER_DEFAULT", p->pipe,
+                          HV_S2R_T8142_USB_PIPE_SIZE) ||
+        !soc_usb_settings(p, drd, "tunable_DRD_USB31_CFG_HOST", cfg, HV_S2R_T8142_USB_CFG_SIZE))
+        return false;
+
+    /* One more than fits, so that a longer list is not taken for a whole one */
+    u64 ps[HV_S2R_T8142_USB_WORDS + 1];
+    int words = pmgr_adt_collect_psregs(drd, ps, NULL, ARRAY_SIZE(ps));
+
+    if (words <= 0 || words > HV_S2R_T8142_USB_WORDS)
+        return false;
+    memcpy(p->ps, ps, words * sizeof(ps[0]));
+    p->ps_n = words;
+    p->dwc = dwc; /* last: this is what says the port is there */
+    return true;
+}
+
+static void soc_usb_init(void)
+{
+    u32 have = 0;
+
+    for (unsigned int i = 0; i < HV_S2R_T8142_USB_PORTS; i++) {
+        char drd[32];
+
+        memset(&soc_usb_ports[i], 0, sizeof(soc_usb_ports[i]));
+        snprintf(drd, sizeof(drd), "/arm-io/usb-drd%u", i);
+        if (adt_path_offset(adt, drd) < 0)
+            continue;
+        if (soc_usb_port(&soc_usb_ports[i], i))
+            have |= BIT(i);
+        else
+            printf("HV: s2r: soc: USB port %u is not as expected in the ADT; a sleep costs it\n",
+                   i);
+    }
+    printf("HV: s2r: soc: USB ports set up again after a sleep: 0x%x\n", have);
+}
+
 int hv_s2r_soc_gpu_stops(void)
 {
     return hv_s2r_soc_can_commit() && soc_gpu_have;
@@ -1349,6 +1545,7 @@ void hv_s2r_soc_init(void)
     soc_gpu_init();     /* 25: the same for the GPU */
     soc_pmp_init();     /* 23: passive discovery for guest-owned ApplePmp.sys */
     soc_pins_init();    /* AP GPIO pin save/restore across deep sleep */
+    soc_usb_init();     /* 30: the same as 24 */
     if (!soc_aic_layout()) {
         printf("HV: s2r: soc: the AIC is not laid out as the save expects; winsleep=5 stays off\n");
         return;
@@ -1659,6 +1856,7 @@ static u64 s2r_soc_down(void *arg)
     /* Past the last refusal: save AP GPIO pins while GPIO domain is active, then arm. */
     s2r_soc_phase(HV_S2R_SOC_PHASE_ARMED);
     soc_pins_save(s);
+    soc_usb_save(s); /* 30: arm() changes the ports' power words */
     hv_s2r_t8142_arm(&s->c, io);
     /* 25: the GPU, first of the coprocessors, as the Linux driver registers it */
     soc_gpu_stop(s);
@@ -1772,6 +1970,8 @@ static void s2r_soc_up(void *arg)
     s2r_soc_phase(HV_S2R_SOC_PHASE_COPROC_UP);
     /* 23: warm-restart guest-owned PMP while WD2 is still armed */
     soc_pmp_woke(s);
+    hv_s2r_t8142_restore_late(&s->c, io);
+    soc_usb_restore(s); /* 30 */
     s2r_soc_phase(HV_S2R_SOC_PHASE_DONE);
     hv_s2r_t8142_finish(&s->c, io);
     s->after = soc_mark();
@@ -1933,6 +2133,7 @@ int hv_s2r_soc_try(unsigned long long others, int proven)
     }
     soc_report(soc);
     soc_gpu_report(&soc->g); /* 25 */
+    soc_usb_report(soc);     /* 30 */
     soc_verdict = HV_S2R_SOC_OK;
     soc_tries[HV_S2R_SOC_OK]++;
     if (soc->failure != HV_S2R_SOC_WHOLE) {
