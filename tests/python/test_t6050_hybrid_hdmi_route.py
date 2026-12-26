@@ -37,6 +37,7 @@ static void dlog(const char *fmt, ...)
 int dcp_typec_route_refs(void *dt, int node, const char *prop, const char *cells, int depth,
                          bool all);
 ''' + definition(routes, "static ROUTES_TEXT bool dt_enabled(") + \
+        definition(routes, "static ROUTES_TEXT bool dt_takeable(") + \
         definition(routes, "ROUTES_TEXT bool dcp_typec_atc_handoff_pending(") + \
         definition(routes, "ROUTES_TEXT int dcp_typec_route_controller(") + \
         definition(routes, "ROUTES_TEXT int dcp_typec_route_node(") + \

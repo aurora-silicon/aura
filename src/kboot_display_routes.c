@@ -267,10 +267,10 @@ ROUTES_TEXT int dcp_typec_route_controller(void *dt, int ep)
 /* `target`, then its power domains; with `all` checks every node without stopping at disabled */
 ROUTES_TEXT int dcp_typec_route_node(void *dt, int target, int depth, bool all)
 {
-    const char *status = target < 0 ? NULL : fdt_getprop(dt, target, "status", NULL);
-    if (target < 0 || depth > 4 || dcp_typec_atc_handoff_pending(dt, target))
+    if (target < 0 || depth > 4 || !dt_takeable(dt, target) ||
+        dcp_typec_atc_handoff_pending(dt, target))
         return DCP_TYPEC_ROUTE_BAD;
-    if (!all && status && !strcmp(status, "disabled"))
+    if (!all && !dt_enabled(dt, target))
         return target;
     return dcp_typec_route_refs(dt, target, "power-domains", "#power-domain-cells", depth + 1, all);
 }
@@ -458,7 +458,7 @@ static ROUTES_TEXT bool dt_route_target(void *dt, const char *name,
              dcp_typec_route_node(dt, xbar, 0, true) != DCP_TYPEC_ROUTE_DONE ||
              dcp_typec_route_node(dt, hpm, 0, true) != DCP_TYPEC_ROUTE_DONE ||
              dcp_typec_route_node(dt, bus, 0, true) != DCP_TYPEC_ROUTE_DONE)
-        why = "its route dependencies are incomplete or reserved by an un-activated "
+        why = "its route dependencies are incomplete, unavailable or held by an un-activated "
               "apple,atc-handoff group";
     else if (!dt_display_port_free(dt, connector, &t->next_ep))
         why = "its connector's port@2 holds something else";
