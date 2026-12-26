@@ -368,16 +368,11 @@ HV_OBJECTS := $(patsubst %,hv/%, \
 ifeq ($(WINDOWS),1)
 HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	hv.o hv_platform.o hv_sleep.o hv_fb_shadow.o hv_s2r_t8142_pcie.o hv_s2r_t8142_gpu.o hv_s2r_t8142_dispext.o hv_s2r_t8142_engines.o hv_s2r_sep.o hv_s2r_mtp.o hv_s2r_mtp_dart.o hv_s2r_ans.o hv_s2r_pmp.o hv_s2r_smc.o hv_s2r_aic.o hv_s2r_clock.o hv_s2r_t8142.o hv_s2r_t8142_commit.o hv_vcpu_snapshot.o hv_aic.o hv_asm.o hv_exc.o hv_exc_gic.o hv_exc_undef.o hv_exc_sysreg.o hv_vgic.o hv_psci.o \
-	windows_n1.o hv_xfer.o \
-	hv_aic_alias.o hv_t8152.o hv_gic_cpuif.o hv_shadow_s2.o hv_sw_vel2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o hv_serror.o hv_status.o hv_fatal_apl.o \
-	ahci_model.o hv_ahci.o hv_vdev_spi.o hv_fatal.o hv_usb.o hv_usb_dart.o \
-	ahci_nvme.o gpt_check.o hv_ahci_nvme.o \
-	gpu_t8152_admit.o gpu_t8152_power.o gpu_t8152_power_recipe.o gpu_t8152_probe.o \
-	gpu_t8152_g2.o gpu_t8152_g2_recipe.o gpu_t8152_uat.o hv_gpu.o \
-	input_model.o hv_input.o scanout_model.o hv_scanout.o \
-	hv_cppc.o hv_power.o hv_borealis_j804.o hv_audio_j804.o hv_audio_j813.o hv_pmp_j804.o hv_isp_j804.o hv_sep_j804.o hv_secboot.o hv_sdxc_j804.o hv_avd_j804.o hv_ave_j804.o hv_ane_j804.o j804_n1.o \
+	windows_n1.o hv_xfer.o hv_dart_gen3_tlbi.o \
+	hv_aic_alias.o hv_gic_cpuif.o hv_shadow_s2.o hv_sw_vel2.o hv_nv2.o fb_capture.o windows_compat.o serial_capture.o mtp_handoff.o \
+	hv_audio_j813.o hv_sep_j804.o hv_secboot.o \
 	hv_logstrip.o windows_gpu_fw.o \
-	mtp_scm.o mtp_dart_t8152.o hid_desc.o input_kbd.o input_tp.o input_ptp.o input_haptics.o mtp_bringup.o hv_mtp_t8152.o) \
+	mtp_scm.o mtp_dart_t8152.o mtp_bringup.o hv_mtp_t8152.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
 endif
 
@@ -674,45 +669,6 @@ build/j804_gpu_profile.h: always_rebuild
 	  msg=" (no $(J804_GPU_PROFILE): no J804 G18G entry)"; \
 	fi; \
 	if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@ && echo "  J804  $@$$msg"; fi
-
-# G1: J804's GPU PSD power-on recipe (src/hv/windows/gpu_t8152_power_recipe.c) comes from the
-# upstream driver (owner decision D1(a): private bring-up only) and is not kept in this
-# repository either. Without $(J804_PRIVATE_DATA)/aura/g18g-j804-gpu-power.h the carrier builds
-# with GPU power-on disabled: --windows-gpu probe is then refused, nothing else changes.
-J804_GPU_POWER = $(J804_PRIVATE_DATA)/aura/g18g-j804-gpu-power.h
-
-build/hv/windows/gpu_t8152_power_recipe.o: build/j804_gpu_power.h
-build/j804_gpu_power.h: always_rebuild
-	$(QUIET)mkdir -p build
-	$(QUIET)if [ -f "$(J804_GPU_POWER)" ]; then \
-	  cmp -s "$(J804_GPU_POWER)" $@ 2>/dev/null || \
-	  ( cp "$(J804_GPU_POWER)" $@ && echo "  J804  $@" ); \
-	else \
-	  printf '%s\n' '/* No private GPU PSD recipe: power-on disabled. */' \
-	    '#define J804_GPU_PSD_RECIPE {.available = false}' > $@.tmp; \
-	  cmp -s $@.tmp $@ 2>/dev/null && rm -f $@.tmp || \
-	  ( mv -f $@.tmp $@ && echo "  J804  $@ (no $(J804_GPU_POWER): GPU power-on disabled)" ); \
-	fi
-
-# G2: J804's private G2 recipe (src/hv/windows/gpu_t8152_g2_recipe.c: the sgx boot-control step,
-# the firmware register windows and their ADT anchors, the refused message types, the extra UAT
-# root) comes from the upstream driver (owner decision D1(a): private bring-up only) and is not
-# kept in this repository. Without $(J804_PRIVATE_DATA)/gpu/carrier/g18g-j804-gpu-g2.h the
-# carrier builds with G2 disabled: --windows-gpu g2 is then refused, nothing else changes.
-J804_GPU_G2 = $(J804_PRIVATE_DATA)/gpu/carrier/g18g-j804-gpu-g2.h
-
-build/hv/windows/gpu_t8152_g2_recipe.o: build/j804_gpu_g2.h
-build/j804_gpu_g2.h: always_rebuild
-	$(QUIET)mkdir -p build
-	$(QUIET)if [ -f "$(J804_GPU_G2)" ]; then \
-	  cmp -s "$(J804_GPU_G2)" $@ 2>/dev/null || \
-	  ( cp "$(J804_GPU_G2)" $@ && echo "  J804  $@" ); \
-	else \
-	  printf '%s\n' '/* No private G2 recipe: G2 disabled. */' \
-	    '#define J804_GPU_G2_RECIPE {.available = false}' > $@.tmp; \
-	  cmp -s $@.tmp $@ 2>/dev/null && rm -f $@.tmp || \
-	  ( mv -f $@.tmp $@ && echo "  J804  $@ (no $(J804_GPU_G2): G2 disabled)" ); \
-	fi
 
 # The built-in boot logos are linked gzip-compressed; fb.c inflates them on first use.
 # They are only read, so they go in .rodata. aura-raw.ld links them with the fonts past

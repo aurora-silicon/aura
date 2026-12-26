@@ -8,15 +8,8 @@
 #include "../../../config.h"
 
 #include "exception.h"
-#include "hv_ahci.h"
-#include "hv_gpu.h"
-#include "hv_input.h"
 #include "hv_nv2.h"
-#include "hv_scanout.h"
 #include "hv_sleep.h"
-#include "hv_status.h"
-#include "hv_t8152.h"
-#include "hv_usb.h"
 #include "hv_xfer.h"
 #include "iodev.h"
 #include "types.h"
@@ -53,70 +46,53 @@ bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
 bool hv_windows_guest_entered(void);
 /*
- * flush_and_reboot(), after hv_ahci_nvme_reset_close(): on a board whose guest drives ANS itself
+ * flush_and_reboot(), after nvme_shutdown(): on a board whose guest drives ANS itself
  * (hv_soc_caps guest_owns_ans, or a T8142 winhib=1 boot), the controller shutdown that guest's
  * writes need, through CC.SHN (nvme_guest_controller_shutdown()), once the guest has been
  * entered. True on every other board and before guest entry; false: park.
  */
 bool hv_guest_nvme_reset_close(void);
 void hv_windows_quarantine(void);
+/* P_HV_WINDOWS_CAPS2: 'AWI2' in the top half, feature bits below. */
+#define HV_WINDOWS_CAPS2_MAGIC             0x4157493200000000ULL
+#define HV_WINDOWS_CAPS2_T8152_GIC_TRAPALL BIT(12) /* every ICC_* trapped, software cpuif */
+#define HV_WINDOWS_CAPS2_NESTED_EL2        BIT(13) /* FEAT_NV2 virtual EL2 + 4K shadow Stage-2 */
+
+/* Vendor HVC reporting active media/Touch ID capabilities to Windows drivers ("J8MEDCAP"). */
+#define HV_WINDOWS_J804_MEDIA_CAPS_CALL 0x4A384D4544434150ULL /* "J8MEDCAP" */
+#define HV_WINDOWS_J804_MEDIA_CAPS_ACK  0x4A384D45444F4BULL   /* "J8MEDOK" */
+
 /*
  * Guest compatibility: the absent-PMUv3 UNDEF recovery (vector redirect, access-site
- * replacement, wedge recovery; hv_exc.c).  T8142 ("t8142-experimental") and, since M3
- * run 1 on J804, T8152 ("t8152-pmu-undef"), where an EL1 PMUv3 access also UNDEFs
+ * replacement, wedge recovery; hv_exc.c) on SoCs where an EL1 PMUv3 access UNDEFs
  * before MDCR_EL2.TPM can trap it.  hv_windows_configure() refuses it on other chips.
  */
-#define HV_WINDOWS_GUEST_COMPAT   BIT(0)
-#define HV_WINDOWS_FB_SHADOW      BIT(1)
-#define HV_WINDOWS_SERIAL_CAPTURE BIT(2)
-#define HV_WINDOWS_SERIAL_CDC     BIT(3)
-#define HV_WINDOWS_MTP            BIT(4)
+#define HV_WINDOWS_GUEST_COMPAT     BIT(0)
+#define HV_WINDOWS_FB_SHADOW        BIT(1)
+#define HV_WINDOWS_SERIAL_CAPTURE   BIT(2)
+#define HV_WINDOWS_SERIAL_CDC       BIT(3)
+#define HV_WINDOWS_MTP              BIT(4)
 #define HV_WINDOWS_CPUFREQ          BIT(5)
 #define HV_WINDOWS_TSO              BIT(6)
 #define HV_WINDOWS_NESTED_EL2       BIT(7)
 #define HV_WINDOWS_SOFT_GIC_TRAPALL BIT(8)
-/* T8152 only, after Phase 3 measurement (c): kick guest CPUs with Apple Fast IPIs. */
-#define HV_WINDOWS_T8152_FAST_IPI BIT(16)
-/*
- * T8152: the software GIC CPU interface with every ICC_* access trapped.  Required on
- * T8152 since Phase 3 measurement (f) (GIC_CPUIF_UNDEF in the carrier configuration,
- * trap-all clean on every core): hv_windows_configure() refuses T8152 without it.
- */
-#define HV_WINDOWS_T8152_SOFT_GIC BIT(17)
-/*
- * T8152: idle with a real WFI at EL2.  Refused by hv_windows_configure(): measurement (a)
- * returned WFI_WIPES on all three core types (2026-11-16), and the guest's SIMD/FP state
- * is live in the registers across the carrier's idle wait.  Kept as an ABI bit only.
- */
-#define HV_WINDOWS_T8152_WFI BIT(18)
-/* D1: the carrier-emulated AHCI disk (hv_ahci.c); T8152 with the software GIC only. */
-#define HV_WINDOWS_T8152_AHCI BIT(19)
-/* D4: usb-drd1/3 xHCI passthrough with the carrier's DART map (hv_usb.c); T8152, soft GIC. */
-#define HV_WINDOWS_T8152_USB BIT(20)
-/* I0: the input device fed from the host over the vUART RX (hv_input.c); T8152 J804, soft GIC. */
-#define HV_WINDOWS_T8152_INPUT BIT(21)
-/* G6-S: the scanout service (vblank, flips) on the BGRA shadow (hv_scanout.c); T8152 J804. */
-#define HV_WINDOWS_T8152_SCANOUT BIT(22)
-bool hv_t8152_native_wfi(void);
-/* The guest's ACTLR_EL1 from EL2. T8152 never touches the implementation-defined alias. */
+/* The guest's ACTLR_EL1 from EL2. Never touches the implementation-defined alias when arch-only. */
 u64 hv_guest_actlr_read(void);
 void hv_guest_actlr_write(u64 value);
 void hv_guest_actlr_write_sync(u64 value);
 bool hv_fast_ipi(void);
 bool hv_soft_gic_cpuif(void);
 /*
- * T8152 software GICv3 CPU interface (hv_exc.c): the guest OS takes the emulated GIC
+ * Trap-all software GICv3 CPU interface (hv_exc_gic.c): the guest OS takes the emulated GIC
  * (claim), after which every CPU runs ICH_HCR_EL2 = En | TC | TALL0 | TALL1 with
  * HCR_EL2.IMO/FMO set and EL2 answers every ICC_* access.  enter_cpu returns true when
  * it programmed this CPU (owned GIC); false leaves the caller's Mu-phase routing.
  */
+bool hv_t8152_gic(void);
 bool hv_t8152_gic_owned(void);
 void hv_t8152_gic_claim(const char *why);
 bool hv_t8152_gic_enter_cpu(bool os_phase);
 void hv_t8152_gic_cpu_start(void);
-/* D1: level of a carrier-emulated SPI (hv_vdev_spi.h); re-evaluate them after GICD writes. */
-void hv_t8152_gic_spi_level(u32 intid, bool level);
-void hv_t8152_vspi_refresh(void);
 /* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */
 void hv_gic_spi_disable(u32 intid);
 void hv_gic_spi_reroute(u32 intid);

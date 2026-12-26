@@ -251,13 +251,10 @@ def test_spi_waits_for_the_cpu_it_is_routed_to(tmp_path):
     cc = shutil.which('clang')
     if cc is None:
         pytest.skip('no host clang')
-    route = (REPO / 'src/hv/windows/hv_vdev_spi.c').read_text()
-    route = route[route.index('int vdev_spi_route('):]
-    header = (REPO / 'src/hv/windows/hv_vdev_spi.h').read_text()
-    defines = '\n'.join(line for line in header.splitlines()
-                        if line.startswith(('#define VDEV_SPI_IROUTER_IRM', '#define VDEV_SPI_AFF_MASK')))
-    source = (PRELUDE + defines + '\n' + route[:route.index('\n}\n') + 3] +
-              'static bool vdev_spi_is_virtual(u32 i) { (void)i; return false; }\n' +
+    defines = '\n'.join(line for line in GIC.splitlines()
+                        if line.startswith('#define HV_GIC_IROUTER_'))
+    source = (PRELUDE + defines + '\n' +
+              between('static int hv_gic_spi_route_match(', 'static int hv_gic_spi_route_match(') +
               between('static bool hv_gic_bitmap_test(', 'static bool hv_gic_bitmap_test(') +
               between('static inline void hv_gic_pending_set(', 'static inline bool hv_gic_pending_clear(') +
               between('static u32 gic_spi_held[', 'void hv_gic_spi_reroute(') +

@@ -97,11 +97,11 @@ def test_h1_layout_depends_on_the_start_of_dram_only(tmp_path):
 
 def test_h1_fixed_addresses_or_an_ordinary_boot():
     fn = standalone()
-    block = section(fn, "if (chip_id != T8152 && hv_windows_hib_requested) {",
-                    "size_t guest_adt_size")
+    block = section(fn, "if (hv_windows_hib_requested) {", "size_t guest_adt_size")
     assert "hv_hib_layout(ram_base)" in block
     fits, falls_back = block.split("} else {")
-    assert "heap_end <= l.fb_slot" in fits
+    # Above aura's heap, and on T8152 above a reserved range that moved the guest's RAM up.
+    assert "guest_phys_base <= l.fb_slot" in fits
     assert "l.fb_slot >= cur_boot_args.phys_base" in fits
     assert "guest_phys_base = l.guest_base;" in fits
     assert "hv_windows_hib_fb = l.fb_slot;" in fits
@@ -121,31 +121,28 @@ def test_h2_marker_is_universal_and_opt_in():
     hv = HV.read_text()
     assert '#define HV_WINDOWS_HIBER_WRITE_PROPERTY "aura,windows-hiber-write-v1"' in hv
     fn = standalone()
-    t8142 = section(fn, "if (chip_id == T8142 || chip_id == T6050) {",
-                    "} else if (chip_id == T8152) {")
-    assert "HV_WINDOWS_HIBER_WRITE_PROPERTY" not in t8142
+    assert "} else if (chip_id == T8152) {" not in fn
     gate = fn.index("if (hv_windows_hib_fb) {")
-    assert fn.index("} else if (chip_id == T8152) {") < gate < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
+    assert gate < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
     assert no_comments(hv).count("HV_WINDOWS_HIBER_WRITE_PROPERTY") == 3  # define, insert, log
 
 
-def test_h3_guest_nvme_shutdown_on_non_t8152_winhib():
+def test_h3_guest_nvme_shutdown_on_winhib():
     code = no_comments(HV.read_text())
     gate = section(code, "bool hv_guest_nvme_reset_close(void)", "\n}\n")
-    assert ("bool owns = hv_soc_caps_get()->guest_owns_ans || "
-            "(chip_id != T8152 && hv_windows_hib_requested);") in gate
+    assert "bool owns = hv_soc_caps_get()->guest_owns_ans || hv_windows_hib_requested;" in gate
     assert "if (!owns || !hv_windows_entered)" in gate
     off = section(code, "static void hv_windows_standalone_power_off(void)", "\n}\n")
     assert off.index("hv_guest_nvme_reset_close()") < off.index("SMC_MBSE_OFF1")
 
 
-def test_h3_split_secure_bar_uses_reg9():
+def test_h3_split_secure_bar_uses_reg9_and_t8152_uses_reg3():
     nvme = no_comments((REPO / "src/nvme.c").read_text())
     fn = section(nvme, "bool nvme_guest_controller_shutdown(void)", "\n}\n")
     assert 'adt_getprop(adt, node, "nvme-secure-bar", &secure_len)' in fn
     assert 'adt_is_compatible(adt, node, "iop,ascwrap-v6")' in fn
     assert '"reg", split ? 9 : 3, &base, &size' in fn
-    # T8152's single-window secure layout is still refused.
-    assert 'adt_get_property(adt, node, "nvme-secure-reg-layout")' in fn
+    # T8152's single-window nvme-secure-reg-layout keeps CC/CSTS in reg[3] and is now supported.
+    assert 'adt_get_property(adt, node, "nvme-secure-reg-layout")' not in fn
     # Same rule as nvme_init() and the cold handoff.
     assert nvme.count('split ? 9 : 3') == 2

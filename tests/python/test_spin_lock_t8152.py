@@ -40,6 +40,15 @@ typedef struct {
 #define T8152 0x8152
 #define T8142 0x8142
 u32 chip_id;
+struct hv_soc_caps {
+    bool wfi_wipes_state;
+};
+static const struct hv_soc_caps *hv_soc_caps_get(void)
+{
+    static struct hv_soc_caps caps;
+    caps.wfi_wipes_state = (chip_id == T8152);
+    return &caps;
+}
 static __thread int cpu;
 static int smp_id(void) { return cpu; }
 """

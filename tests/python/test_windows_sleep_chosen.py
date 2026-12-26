@@ -41,10 +41,8 @@ def test_standalone_publishes_the_unified_sleep_contract():
     code = no_comments(hv)
     fn = code[code.index("int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)"):]
     fn = fn[:fn.index("\n}\n")]
-    t8142 = fn[fn.index("if (chip_id == T8142) {"):fn.index("} else if (chip_id == T8152) {")]
-    assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in t8142
-    assert "HV_WINDOWS_S0IX_PROPERTY" not in t8142
+    assert "} else if (chip_id == T8152) {" not in fn
     psci = fn.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY")
     gate = fn.index("if (hv_windows_s0ix_requested) {")
     s0ix = fn.index("HV_WINDOWS_S0IX_PROPERTY")
-    assert fn.index("} else if (chip_id == T8152) {") < psci < gate < s0ix
+    assert psci < gate < s0ix

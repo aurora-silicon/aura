@@ -65,11 +65,8 @@ static bool hv_vgic_aic_armed = false;
 
 static void hv_vgic_arm_device_delivery(u32 irq_num)
 {
-    /* Twin-bug rule: every chip this carrier runs a native-AIC guest on. */
-    if (hv_vgic_aic_armed || irq_num < 32 ||
-        (chip_id != T8142 && chip_id != T8152 && chip_id != T8122 && chip_id != T8132 &&
-         chip_id != T6030 && chip_id != T6031 && chip_id != T6034 && chip_id != T6040 &&
-         chip_id != T6041 && chip_id != T6050))
+    /* Enable AIC2/3 globally once the guest unmasks its first device SPI. */
+    if (hv_vgic_aic_armed || irq_num < 32 || !aic || aic->version < 2)
         return;
 
     hv_vgic_aic_armed = true;
@@ -1025,9 +1022,6 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
     } else {
         vgic_log("\n");
     }
-    /* D1: an enable or routing change re-evaluates the carrier-emulated SPIs (hv_exc.c). */
-    if (write)
-        hv_t8152_vspi_refresh();
     return register_handled;
 }
 
@@ -1062,8 +1056,7 @@ static bool hv_vgic_t8152_redist_sgi_access(int cpu, u64 relative_addr, u64 *val
 {
     vgicv3_redistributor_sgi_region_t *sgi = &redistributors[cpu].sgi_region;
 
-    if (chip_id != T8152 && chip_id != T8103 &&
-        !(hv_soc_caps_get()->supports_nv2 && hv_windows_soft_gic_trapall_enabled()))
+    if (!hv_t8152_gic() && chip_id != T8103)
         return false;
 
     switch (relative_addr) {
@@ -2398,156 +2391,56 @@ void hv_vgicv3_init(void)
     switch (chip_id) {
         case T8103:
         case T8112:
-            dist_base = DIST_BASE_36_BIT;
-            redist_base = REDIST_BASE_36_BIT;
-            its_base = ITS_BASE_36_BIT;
-            num_cpus = 8;
-            break;
-        case T6050:
-            /* M5 Pro/Max ships in multiple core-count bins (e.g. 15/16/18 cores), so size the
-             * carrier to the live CPUs rather than hardcoding 18. */
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = hv_vgic_live_cpu_count();
-            if (num_cpus != (u16)smp_cpu_count())
-                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
-                       smp_cpu_count());
-            break;
-        case T6020:
-            // M2 Pro ships in two bins (10-core: 6P+4E, or 12-core: 8P+4E) --
-            // a chip_id-keyed literal cannot tell them apart, so num_cpus
-            // comes from the live ADT /cpus population (smp_start_secondaries()
-            // has already run by this point, hv.c:64,119), not a guessed
-            // constant. See docs/vgic-t6020-tables-and-init.md SS1.3.
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = (u16)smp_cpu_count();
-            break;
-        case T8142:
-            /* Match the T8142 Mu platform PCDs used by the M5 firmware. */
-            dist_base = DIST_BASE_36_BIT;
-            redist_base = REDIST_BASE_36_BIT;
-            its_base = ITS_BASE_36_BIT;
-            /*
-             * Live cores, not ADT cores.  One M5 secondary does not currently
-             * start, and every use of num_cpus here -- the redistributor frame
-             * count, which frame carries GICR_TYPER.Last, and the size of the
-             * MMIO hook -- must describe frames that actually exist.  Sizing
-             * from the ADT instead publishes a frame with nothing behind it.
-             */
-            num_cpus = hv_vgic_live_cpu_count();
-            if (num_cpus != (u16)smp_cpu_count())
-                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
-                       smp_cpu_count());
-            break;
-        case T8152:
-            /*
-             * J804 (M6).  The Mu J804 platform reuses the J873 (T8142 family)
-             * PCDs, so the carrier answers at the same 36-bit IPAs.  Nothing on
-             * J804 lives there (no ADT node at 0xF00000000..0xF40000000), and
-             * the vGIC is hooked MMIO, never mapped hardware.  Live cores, for
-             * the same reason as T8142.
-             */
-            dist_base = DIST_BASE_36_BIT;
-            redist_base = REDIST_BASE_36_BIT;
-            its_base = ITS_BASE_36_BIT;
-            num_cpus = hv_vgic_live_cpu_count();
-            if (num_cpus != (u16)smp_cpu_count())
-                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
-                       smp_cpu_count());
-            break;
-        // case T8010:
-        // case T8015:
-        // case T8011:
-        // case T8012:
-        //     dist_base = DIST_BASE_36_BIT;
-        //     redist_base = REDIST_BASE_36_BIT;
-        //     its_base = ITS_BASE_36_BIT;
-        //     break;
-        case T6001:
-            /*
-             * M1 Max: 42-bit GIC bases. On T6001 atc-phy2 has a 16 MiB register
-             * window at 0xF00000000, so the 36-bit distributor would shadow it.
-             */
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = hv_vgic_live_cpu_count();
-            break;
         case T6000:
         case T6002:
-            // M1 Pro / Ultra (G13X; Ultra is a multi-die part; M1 Max has its own
-            // case above). Both use
-            // the 36-bit GIC bases. The core count is ADT-derived via
-            // smp_cpu_count(), never a chip_id literal: M1 Pro alone ships as an
-            // 8-core (6P+2E) or 10-core (8P+2E) bin under a single chip_id, so a
-            // hard-coded value is wrong for at least one bin.
-            //
-            // CRITICAL BUG FIXED HERE: these three cases (and T6021/T6022 below)
-            // previously had NO `break;` and fell through the entire T60xx/T602x
-            // chain into `default:`, which prints "unsupported chip_id" and
-            // `return`s -- so the vGIC never actually initialized on ANY M1
-            // Pro/Max/Ultra or M2 Max/Ultra machine. Each set of parameters now
-            // terminates. See docs/vgic-t6020-tables-and-init.md (same
-            // ADT-derived-count reasoning as the T6020 case above).
-            dist_base = DIST_BASE_36_BIT;
-            redist_base = REDIST_BASE_36_BIT;
-            its_base = ITS_BASE_36_BIT;
-            num_cpus = hv_vgic_live_cpu_count();
-            break;
-        case T6021:
-        case T6022:
-            // M2 Max / M2 Ultra: same 42-bit bases, same ADT-derived count, and
-            // the same missing-`break;` fall-through fixed.
-            dist_base = DIST_BASE_42_BIT;
-            redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
-            num_cpus = (u16)smp_cpu_count();
-            break;
+        case T8122:
         case T6030:
         case T6031:
         case T6034:
-        case T8122:
+        case T8140:
+        case T8142:
+        case T8152:
             /*
-             * Match the GICD/GICR PCDs of Mu's T6030FamilyPkg, T6031FamilyPkg and
-             * T8122FamilyPkg (0xf00000000 / 0xf10000000).
+             * 36-bit GIC bases (0xF00000000 / 0xF10000000 / 0xF20000000) matching Mu
+             * FamilyPkg PCDs for T810X, T811X, T600X (M1 Pro), T6002, T8122, T6030,
+             * T6031/T6034, T8140, T8142, and T8152.
              */
             dist_base = DIST_BASE_36_BIT;
             redist_base = REDIST_BASE_36_BIT;
             its_base = ITS_BASE_36_BIT;
-            num_cpus = hv_vgic_live_cpu_count();
-            if (num_cpus != (u16)smp_cpu_count())
-                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
-                       smp_cpu_count());
             break;
+        case T6001:
+        case T6020:
+        case T6021:
+        case T6022:
+        case T6032:
         case T8132:
         case T6040:
         case T6041:
+        case T6050:
+        case T6051:
             /*
-             * Apple M4 family (M4 / M4 Pro / M4 Max): 42-bit GIC bases
-             * (0x5000000000 / 0x5100000000 / 0x5200000000) matching Mu's
-             * T8132FamilyPkg and T6040FamilyPkg. Size carrier redistributors
-             * to live online CPUs (handles binned dies and sparse CPU IDs).
+             * 42-bit GIC bases (0x5000000000 / 0x5100000000 / 0x5200000000) matching Mu
+             * FamilyPkg PCDs for T6001 (atc-phy2 occupies 0xF00000000), T602X/T6022,
+             * T6032 (M3 Ultra), T8132/T6040/T6041, and T6050/T6051.
              */
             dist_base = DIST_BASE_42_BIT;
             redist_base = REDIST_BASE_42_BIT;
             its_base = ITS_BASE_42_BIT;
-            num_cpus = hv_vgic_live_cpu_count();
-            if (num_cpus != (u16)smp_cpu_count())
-                printf("HV vGIC: sizing carrier to %u live CPUs (ADT reports %d)\n", num_cpus,
-                       smp_cpu_count());
             break;
-        // case 0x6032:
-        //     dist_base = DIST_BASE_42_BIT;
-        //     redist_base = REDIST_BASE_42_BIT;
-        //     its_base = ITS_BASE_42_BIT;
-        //     break;
         default:
             printf("HV vGIC: unsupported chip_id 0x%x, not initializing vGIC\n", chip_id);
             return;
     }
+
+    /*
+     * Always size redistributors to the live online CPU count (boot CPU +
+     * started secondaries) across every SoC. Using smp_cpu_count() omits the
+     * boot CPU on non-T8152 chips and panics in hv_vgicv3_init_redist_registers(),
+     * while hardcoded counts break binned or partially-started dies.
+     */
+    num_cpus = hv_vgic_live_cpu_count();
+    printf("HV vGIC: sizing carrier to %u live CPUs\n", num_cpus);
     //
     // Step 1 - distributor setup.
     //

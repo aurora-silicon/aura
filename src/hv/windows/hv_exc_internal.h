@@ -17,13 +17,8 @@
 #include "guest_diag.h"
 #include "hv_aic_alias.h"
 #include "hv_el2_acct.h"
-#include "hv_fatal.h"
 #include "hv_gic_cpuif.h"
 #include "hv_platform.h"
-#include "hv_usb.h"
-#include "hv_vdev_spi.h"
-#include "hv_input.h"
-#include "hv_scanout.h"
 #include "hv_undef_trap.h"
 #include "hv_vgic.h"
 #include "mtp_handoff.h"
@@ -456,7 +451,6 @@ extern u32 t8152_ack_by_intid[GICV3_CPUIF_NR_INTID];
 extern u64 t8152_raise_count[MAX_CPUS];
 
 int hv_gic_bitmap_first_set(const u32 *map);
-void t8152_unowned_irq(u32 irq);
 int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);
 void hv_gic_cpuif_set_pending(u32 intid);
