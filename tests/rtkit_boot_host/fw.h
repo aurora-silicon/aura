@@ -18,14 +18,16 @@ enum {
     FW_IDLE_NEVER = BIT(9),            /* never acknowledges an IDLE */
     FW_IDLE_SEND_FULL = BIT(10),       /* the mailbox stays full for the IOP IDLE: it isn't sent */
     FW_AP_IDLE_NEVER = BIT(11),        /* never acknowledges the AP's IDLE: IOP IDLE isn't sent */
-    FW_IDLE_CPU_BUSY = BIT(12), /* acknowledges IDLE, but its CPU never reaches the idle loop */
+    FW_IDLE_CPU_BUSY = BIT(12),  /* acknowledges IDLE, but its CPU never reaches the idle loop */
+    FW_IDLE_COUNTER = BIT(13),   /* sends a log counter after its idle, stops once echoed */
+    FW_IDLE_NOT_SHOWN = BIT(14), /* acknowledges the idle, never shows that it stopped */
     /* An SMC a guest OS may have used; none of these: its CPU is stopped (aura#960). */
-    FW_SMC_LIVE = BIT(13),   /* session established: no second HELLO, a notification is pending */
-    FW_SMC_ASLEEP = BIT(14), /* quiesced: the CPU's run bit is set, silent until it is woken */
-    FW_SMC_DEAD = BIT(15),   /* the CPU's run bit is set and nothing is ever answered */
-    FW_SMC_GUEST_REPLY = BIT(16),    /* a late guest read reply arrives before the shmem address */
-    FW_SMC_BAD_SHMEM_EDGE = BIT(17), /* unaligned / too-close-to-end addresses before real shmem */
-    FW_SMC_NO_SRAM_RANGE = BIT(18),  /* ADT omits iop-smc-nub region-base / region-size */
+    FW_SMC_LIVE = BIT(15),   /* session established: no second HELLO, a notification is pending */
+    FW_SMC_ASLEEP = BIT(16), /* quiesced: the CPU's run bit is set, silent until it is woken */
+    FW_SMC_DEAD = BIT(17),   /* the CPU's run bit is set and nothing is ever answered */
+    FW_SMC_GUEST_REPLY = BIT(18),    /* a late guest read reply arrives before the shmem address */
+    FW_SMC_BAD_SHMEM_EDGE = BIT(19), /* unaligned / too-close-to-end addresses before real shmem */
+    FW_SMC_NO_SRAM_RANGE = BIT(20),  /* ADT omits iop-smc-nub region-base / region-size */
 };
 
 struct fw_sent {
@@ -37,7 +39,7 @@ struct fw {
     u32 mode;
     u32 epmap;
     u32 started_eps;
-    bool cpu_running, iop_on, oslog_answered, counter_echoed;
+    bool cpu_running, iop_on, oslog_answered, counter_echoed, iop_idle, recv_off;
     u32 ap_state;
     u64 oslog_counter_msg;
     struct fw_sent sent[FW_MAX_LOG];

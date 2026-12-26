@@ -64,9 +64,12 @@ def test_enter_is_gated_and_exit_never_refused():
     enter = body(fn, "if (op == HV_STANDBY_CTL_ENTER)")
     exit_ = body(fn, "if (op == HV_STANDBY_CTL_EXIT)")
     assert "hv_standby_wake_supported()" in enter
-    assert "HV_STANDBY_WFI_WAKE_RATE" in enter
+    assert enter.index("hv_standby_wake_supported()") < enter.index("hv_standby_enter();")
+    assert "HV_STANDBY_WFI_WAKE_RATE" in body(hv, "void hv_standby_pacing_enter(u32 client)")
     assert "hv_standby_wake_supported" not in exit_
-    assert "cntfrq / HV_WFI_WAKE_RATE" in exit_
+    assert "hv_standby_leave();" in exit_
+    leave = body(hv, "void hv_standby_pacing_exit(u32 client)")
+    assert "HV_WFI_WAKE_RATE" in leave and "hv_standby_wake_supported" not in leave
     # QUERY answers before any gate, so a caller can always read the state back.
     assert fn.index("HV_STANDBY_CTL_QUERY") < fn.index("hv_standby_wake_supported")
 

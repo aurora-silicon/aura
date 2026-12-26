@@ -60,6 +60,7 @@ bool rtkit_quiesce(rtkit_dev_t *rtk);
 bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_usec);
 bool rtkit_sleep(rtkit_dev_t *rtk);
 bool rtkit_idle(rtkit_dev_t *rtk);
+bool rtkit_idle_served(rtkit_dev_t *rtk);
 bool rtkit_idle_timed(rtkit_dev_t *rtk, u32 timeout_usec);
 bool rtkit_idle_late(rtkit_dev_t *rtk);
 bool rtkit_idle_wait(rtkit_dev_t *rtk, u32 timeout_usec);
@@ -119,6 +120,7 @@ struct rtkit_rejection {
 struct rtkit_notification_counts {
     u64 app, debug, oslog_notifications;
     u64 presets_replaced; /* premapped pool: preset buffer addresses answered with a pool DVA */
+    u64 idle_notify;      /* management IDLE_NOTIFY, after an AP idle */
 };
 
 /* Explicit pre-boot mode. Caller owns/stops the IOP before releasing storage. */
@@ -140,9 +142,17 @@ typedef void (*rtkit_app_handler_t)(void *ctx, u8 ep, u64 msg);
 bool rtkit_set_app_handler(rtkit_dev_t *rtk, rtkit_app_handler_t fn, void *ctx);
 /* One message, never waiting: false when the mailbox has no free slot or service failed. */
 bool rtkit_send_quiet(rtkit_dev_t *rtk, u8 ep, u64 msg);
+/*
+ * The AP power notice, idle or on, sent as rtkit_send_quiet() does: by the service's owner only,
+ * never waiting.  Its answer is taken by rtkit_service_quiet(); rtkit_get_ap_power() gives the
+ * number taken so far and the state the last one gave (hv_s2r_mtp.h).
+ */
+bool rtkit_send_ap_power_quiet(rtkit_dev_t *rtk, bool on);
+void rtkit_get_ap_power(const rtkit_dev_t *rtk, u32 *answers, u32 *state);
 /* Sole owner, after service returns; copies metadata only, never reads MMIO. */
 bool rtkit_get_first_rejection(const rtkit_dev_t *rtk, struct rtkit_rejection *out);
 bool rtkit_get_notification_counts(const rtkit_dev_t *rtk, struct rtkit_notification_counts *out);
+void rtkit_clean(rtkit_dev_t *rtk);
 #endif
 
 #endif

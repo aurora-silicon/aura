@@ -238,7 +238,8 @@ void init_cpu(void)
     int rev = (FIELD_GET(MIDR_REV_HIGH, midr) << 4) | FIELD_GET(MIDR_REV_LOW, midr);
 
     bool quiet = ((chip_id == T8142 || chip_id == T8152) && !is_boot_cpu()) ||
-                 sptm_virt_guest_live || smp_s2r_published();
+                 sptm_virt_guest_live || smp_s2r_published() ||
+                 (is_boot_cpu() && smp_cycle_boot_armed());
     if (!quiet)
         printf("  CPU part: 0x%x rev: 0x%x\n", part, rev);
 

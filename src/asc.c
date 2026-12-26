@@ -3,6 +3,7 @@
 #include "adt.h"
 #include "asc.h"
 #include "malloc.h"
+#include "memory.h"
 #include "string.h"
 #include "utils.h"
 
@@ -132,6 +133,11 @@ asc_dev_t *asc_init(const char *path)
 void asc_free(asc_dev_t *asc)
 {
     free(asc);
+}
+
+void asc_clean(asc_dev_t *asc)
+{
+    dc_cvac_range(asc, sizeof(*asc));
 }
 
 int asc_get_iop_node(asc_dev_t *asc)
