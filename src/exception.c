@@ -18,6 +18,9 @@
 #ifdef SPTM_VIRT
 #include "nv2.h"
 #endif
+#ifdef AURA_WINDOWS
+#include "hv/windows/hv_exit_record.h"
+#endif
 
 #define EL0_STACK_SIZE 0x4000
 
@@ -179,7 +182,7 @@ void exception_initialize(void)
      * from a system sleep returns to the OS that slept, which owns every interrupt source by
      * then: nothing may be taken here on the way back. A regular IRQ needs aic_ack(), so
      * aura_main() unmasks it once aic_init() succeeds. */
-    bool s2r = smp_s2r_published();
+    bool s2r = smp_s2r_published() || (is_boot_cpu() && smp_cycle_boot_armed());
     if (is_boot_cpu() && chip_id != T8152 && !sptm_virt_guest_live && !s2r)
         msr(DAIF, 2 << 6); // Enable SError and FIQ, IRQ waits for the AIC
     else if (s2r)
@@ -440,6 +443,9 @@ void exc_sync(u64 *regs)
             break;
         case GUARD_OFF:
         default:
+#ifdef AURA_WINDOWS
+            hv_windows_exit_fault(HV_EXIT_OWN_SYNC, elr, esr, mrs(FAR_EL2), spsr);
+#endif
             printf("Unhandled exception, rebooting...\n");
             flush_and_reboot();
     }
@@ -619,6 +625,10 @@ void exc_serr(u64 *regs)
         print_regs(regs, 0);
 
     if ((exc_guard & GUARD_TYPE_MASK) == GUARD_OFF) {
+#ifdef AURA_WINDOWS
+        hv_windows_exit_fault(HV_EXIT_OWN_SERROR, mrs(ELR_EL2), mrs(ESR_EL2), mrs(AFSR1_EL2),
+                              mrs(SPSR_EL2));
+#endif
         printf("Unhandled exception, rebooting...\n");
         flush_and_reboot();
     }

@@ -174,32 +174,19 @@ static bool hv_t8142_insn_is_absent_reg(u32 instruction)
  */
 #define HV_VECTOR_SYNC_LOWER_A64 0x400
 /*
- * Distinctive HVC immediate so the trampoline cannot be confused with Mu's
- * "NTSRG" forwarding calls, which share the SMC/HVC service dispatcher.
- */
-
-/*
- * Replaced access sites carry their own identity in the HVC immediate.
+ * What aura writes in place of a displaced instruction is an HVC whose immediate names that
+ * instruction (hv_undef_trap.h).
  *
- * Addressing them by location does not survive the guest moving the code.  A
- * site is recorded by VA and written by PA, and Windows relocates driver text
- * after load -- import optimisation copies it into pool pages -- so the copy
- * holds a perfectly good HVC of ours at a VA we never patched and a PA we never
- * wrote.  Neither key matches, and the old fallback stepped over the
- * instruction: measured at exactly 8 skipped guest instructions per boot, in
- * kernel code, the last of them at the line where WinPE stopped making
- * progress.  The addresses were freshly randomised each boot, which is what
- * ruled out a second view of a page we had patched.
+ * Addressing a replaced access by location does not survive the guest moving the code: Windows
+ * relocates driver text after load -- import optimisation copies it into pool pages -- so a copy
+ * holds a perfectly good HVC of ours at a VA we never patched and a PA we never wrote. An index
+ * into a table of ours does survive that, but not hibernation: the image brings the patched code
+ * back under an aura that starts with an empty table, where the same index is no register or a
+ * different one, and a vector without a record has lost its first instruction.
  *
- * Putting the site's table index in the immediate makes the trap
- * position-independent: wherever the word ends up, it still says which
- * instruction it replaced.  It also turns the lookup from a scan of ~600
- * entries into an index, on a path taken thousands of times a boot.
- *
- * Indices are stable because the table only ever grows.  The range sits above
- * HV_T8142_UNDEF_HVC_IMM and does not collide with Mu's forwarding calls, which
- * are identified by a magic in a register (HV_SYSREG_ASSIST_CALL_MAGIC), not by
- * their immediate.
+ * So nothing in guest memory may need state of this instance to be served. The one exception is a
+ * vector that opens with a B, see hv_t8142_vector_trap(). The immediates do not collide with Mu's
+ * forwarding calls, which are identified by a magic in a register (HV_SYSREG_ASSIST_CALL_MAGIC).
  */
 
 /*
@@ -464,6 +451,30 @@ static bool hv_can_displace_vector_insn(u32 insn)
     return hv_replay_vector_insn(NULL, 0, insn, false);
 }
 
+/* What goes in place of a displaced vector instruction. Only a B does not name itself. */
+static u32 hv_t8142_vector_trap(u32 orig)
+{
+    u32 trap = hv_undef_trap_encode_vector(orig);
+
+    return trap ? trap : HV_UNDEF_TRAP_HVC(HV_UNDEF_TRAP_IMM_TABLE);
+}
+
+/*
+ * The instruction a vector's trap stands for, 0 if the word is not one of ours or if only the
+ * instance of aura that wrote it could tell. Called with t8142_vec_lock held.
+ */
+static u32 hv_t8142_vector_displaced(u32 word, u64 pa)
+{
+    u32 imm = hv_undef_trap_hvc_imm(word);
+
+    if (imm != HV_UNDEF_TRAP_IMM_TABLE)
+        return hv_undef_trap_vector_insn(imm);
+    for (u32 i = 0; i < t8142_undef_vec_count; i++)
+        if (!t8142_undef_vec[i].refused && t8142_undef_vec[i].pa == pa)
+            return t8142_undef_vec[i].orig;
+    return 0;
+}
+
 /*
  * Publish an instruction written into guest memory to the guest's fetch path.
  *
@@ -552,11 +563,15 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
         return false;
     }
 
+    /*
+     * A slot can already hold our trap: a second view of a page we patched, or the kernel of a
+     * hibernation image, which was patched by the aura of the session that wrote it.
+     */
     u32 orig = read32(pa);
-    if (orig == HV_T8142_UNDEF_HVC_INSN) { /* somehow already ours; nothing to record */
-        spin_unlock(&t8142_vec_lock);
-        return true;
-    }
+    u32 displaced = hv_t8142_vector_displaced(orig, pa);
+    bool adopted = displaced != 0;
+    if (adopted)
+        orig = displaced;
 
     /*
      * If this vector slot is just an unconditional branch to another vector we
@@ -564,7 +579,7 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
      * EL1 vector table), leave this page untouched so VTL1 HVCI never flags a
      * late modification while exceptions still hit the redirected target.
      */
-    if ((orig & 0xfc000000U) == 0x14000000U) {
+    if (!adopted && (orig & 0xfc000000U) == 0x14000000U) {
         s64 off = ((s64)((u64)(orig & 0x03ffffffU) << 38)) >> 36;
         u64 target_va = va + off;
         for (u32 i = 0; i < t8142_undef_vec_count; i++) {
@@ -618,7 +633,17 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
     t8142_undef_vec[idx].published_ticks = 0;
     __atomic_store_n(&t8142_undef_vec_count, idx + 1, __ATOMIC_RELEASE);
 
-    hv_write_guest_insn(pa, HV_T8142_UNDEF_HVC_INSN);
+    if (adopted) {
+        spin_unlock(&t8142_vec_lock);
+        hv_windows_trial_note_adopted();
+        printf("HV: %s: guest undef vector 0x%lx (+0x%lx) at pa 0x%lx was redirected before "
+               "(displaced 0x%08x)\n",
+               hv_absent_pmu_chip(), va, slot, pa, orig);
+        return true;
+    }
+
+    u32 trap = hv_t8142_vector_trap(orig);
+    hv_write_guest_insn(pa, trap);
 
     /*
      * Read the write back.  "Logged as redirected" and "the guest executes our
@@ -628,7 +653,7 @@ static bool hv_patch_t8142_undef_vector(u64 slot)
      * translation that succeeds but resolves somewhere useless is visible.
      */
     u32 back = read32(pa);
-    if (back != HV_T8142_UNDEF_HVC_INSN) {
+    if (back != trap) {
         printf("HV: %s: guest undef vector 0x%lx write did not stick at pa 0x%lx "
                "(read back 0x%08x)\n",
                hv_absent_pmu_chip(), va, pa, back);
@@ -677,6 +702,7 @@ void hv_verify_t8142_undef_vectors(void)
             continue;
 
         u64 va = t8142_undef_vec[i].va;
+        u32 trap = hv_t8142_vector_trap(t8142_undef_vec[i].orig);
         u64 pa = hv_absent_pmu_translate(va, false, 4);
         if (!pa)
             continue; /* not mapped right now; nothing useful to do */
@@ -692,7 +718,7 @@ void hv_verify_t8142_undef_vectors(void)
         if (t8142_undef_vec[i].pa && t8142_undef_vec[i].pa != pa) {
             u64 stale = t8142_undef_vec[i].pa;
 
-            if (read32(stale) == HV_T8142_UNDEF_HVC_INSN) {
+            if (read32(stale) == trap) {
                 hv_write_guest_insn(stale, t8142_undef_vec[i].orig);
                 printf("HV: %s: redirect for 0x%lx moved pa 0x%lx -> 0x%lx, restored "
                        "0x%08x at the old page\n",
@@ -703,7 +729,7 @@ void hv_verify_t8142_undef_vectors(void)
         }
 
         u32 cur = read32(pa);
-        if (cur == HV_T8142_UNDEF_HVC_INSN) {
+        if (cur == trap) {
             if (t8142_undef_vec[i].pa == pa && t8142_undef_vec[i].published_ticks >= 3)
                 continue;
             t8142_undef_vec[i].pa = pa;
@@ -722,6 +748,15 @@ void hv_verify_t8142_undef_vectors(void)
             continue;
         }
 
+        /* Another of our traps: the page now holds a vector that was redirected before. */
+        u32 displaced = hv_t8142_vector_displaced(cur, pa);
+        if (displaced) {
+            t8142_undef_vec[i].pa = pa;
+            t8142_undef_vec[i].orig = displaced;
+            t8142_undef_vec[i].published_ticks = 0;
+            continue;
+        }
+
         /*
          * The redirect is gone.  Whatever is there now is what a fault would
          * run, so it -- not the instruction we displaced originally -- is what
@@ -736,8 +771,9 @@ void hv_verify_t8142_undef_vectors(void)
             continue;
         }
 
-        hv_write_guest_insn(pa, HV_T8142_UNDEF_HVC_INSN);
-        if (read32(pa) != HV_T8142_UNDEF_HVC_INSN)
+        trap = hv_t8142_vector_trap(cur);
+        hv_write_guest_insn(pa, trap);
+        if (read32(pa) != trap)
             continue;
 
         t8142_undef_vec[i].pa = pa;
@@ -747,47 +783,6 @@ void hv_verify_t8142_undef_vectors(void)
                hv_absent_pmu_chip(), va, pa, cur);
     }
     spin_unlock(&t8142_vec_lock);
-}
-
-/*
- * Put one guest vector back exactly as it was and stop tracking it.
- *
- * Returns whether anything was actually restored.  Callers that rewind ELR to
- * re-execute the address must check this: rewinding onto a word we did not
- * replace means re-executing our own HVC, which never terminates.
- */
-static bool hv_unpatch_t8142_undef_vector(u64 va)
-{
-    if (!hv_windows_guest_compat_enabled())
-        return false;
-
-    u64 cur_vttbr = hv_nv2_current_vttbr();
-    spin_lock(&t8142_vec_lock);
-    for (u32 i = 0; i < t8142_undef_vec_count; i++) {
-        if (t8142_undef_vec[i].vttbr != cur_vttbr || t8142_undef_vec[i].va != va ||
-            t8142_undef_vec[i].refused)
-            continue;
-
-        u64 pa = hv_absent_pmu_translate(va, true, 4);
-        if (pa)
-            hv_write_guest_insn(pa, t8142_undef_vec[i].orig);
-
-        /*
-         * The entry is about to go, so this is the last chance to clean up a
-         * page the VA no longer resolves to.  Leaving our HVC there is what
-         * produces trampoline hits at addresses nothing can account for.
-         */
-        u64 stale = t8142_undef_vec[i].pa;
-        if (stale && stale != pa && read32(stale) == HV_T8142_UNDEF_HVC_INSN)
-            hv_write_guest_insn(stale, t8142_undef_vec[i].orig);
-
-        t8142_undef_vec[i] = t8142_undef_vec[--t8142_undef_vec_count];
-        spin_unlock(&t8142_vec_lock);
-        return pa != 0;
-    }
-
-    spin_unlock(&t8142_vec_lock);
-    return false;
 }
 
 /*
@@ -804,15 +799,10 @@ static bool hv_unpatch_t8142_undef_vector(u64 va)
  * The cost is that each site has to fault once to be found, which the tick
  * recovery already does.  Guests touch a small fixed set of these.
  */
-#define HV_T8142_MAX_PMU_SITES 4096
-
 static DECLARE_SPINLOCK(t8142_scan_lock);
-static struct {
-    u64 va;   /* guest VA of an absent-register access we replaced */
-    u64 pa;   /* where the replacement was actually written */
-    u32 orig; /* the access instruction itself */
-} t8142_pmu_site[HV_T8142_MAX_PMU_SITES];
+/* For the log only: replaced accesses, and how many of them write x19-x28. */
 static u32 t8142_pmu_site_count;
+static u32 t8142_pmu_site_callee_saved;
 
 static bool hv_t8142_pmu_inline_replacement(u32 insn, u32 *repl_out)
 {
@@ -871,8 +861,7 @@ static bool hv_patch_t8142_pmu_site_locked(u64 va, u32 insn, bool verbose)
     /*
      * Zero-trap inline replacement for T8142 PMCCNTR_EL0 and RAZ/WI PMUv3
      * accesses: rewrites directly to MRS CNTVCT_EL0, MOV Xd, #0, or NOP so
-     * Windows, Hyper-V (hvaa64.exe), and VTL1 avoid millions of EL2 traps
-     * without consuming any HVC site slots.
+     * Windows, Hyper-V (hvaa64.exe), and VTL1 avoid millions of EL2 traps.
      */
     u32 inline_insn = 0;
     if (hv_t8142_pmu_inline_replacement(insn, &inline_insn)) {
@@ -880,27 +869,17 @@ static bool hv_patch_t8142_pmu_site_locked(u64 va, u32 insn, bool verbose)
         return read32(pa) == inline_insn;
     }
 
-    for (u32 i = 0; i < t8142_pmu_site_count; i++)
-        if (t8142_pmu_site[i].va == va)
-            return true;
-
-    if (t8142_pmu_site_count >= HV_T8142_MAX_PMU_SITES)
+    u32 trap = hv_undef_trap_encode_site(insn);
+    if (!trap)
         return false;
-
-    /* Encodes the slot it is about to occupy; see HV_T8142_SITE_HVC_INSN. */
-    u32 trap = HV_T8142_SITE_HVC_INSN(t8142_pmu_site_count);
-
-    u32 idx = t8142_pmu_site_count;
-    t8142_pmu_site[idx].va = va;
-    t8142_pmu_site[idx].pa = pa;
-    t8142_pmu_site[idx].orig = insn;
-    __atomic_store_n(&t8142_pmu_site_count, idx + 1, __ATOMIC_RELEASE);
 
     hv_write_guest_insn(pa, trap);
-    if (read32(pa) != trap) {
-        __atomic_store_n(&t8142_pmu_site_count, idx, __ATOMIC_RELEASE);
+    if (read32(pa) != trap)
         return false;
-    }
+
+    t8142_pmu_site_count++;
+    if ((insn & 0x1f) >= 19 && (insn & 0x1f) <= 28)
+        t8142_pmu_site_callee_saved++;
 
     if (verbose)
         printf("HV: %s: absent-register site 0x%lx (0x%08x) redirected to EL2 at pa 0x%lx\n",
@@ -1211,14 +1190,7 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
         t8142_kernel_words = words;
     }
 
-    u32 rt_callee_saved = 0;
-    u32 total_sites = t8142_pmu_site_count;
-    for (u32 i = 0; i < total_sites; i++) {
-        u32 rt = t8142_pmu_site[i].orig & 0x1f;
-
-        if (rt >= 19 && rt <= 28)
-            rt_callee_saved++;
-    }
+    u32 total_sites = t8142_pmu_site_count, rt_callee_saved = t8142_pmu_site_callee_saved;
     spin_unlock(&t8142_scan_lock);
 
     if (literals || overflow)
@@ -1238,23 +1210,19 @@ static void hv_scan_guest_image_absent_regs(u64 va_in_image)
 /*
  * The guest executed our HVC where an absent-register access used to be.  No
  * exception was taken, so there is no pending fault state to consult -- the
- * instruction to emulate is the one we recorded when we replaced it, and
- * ELR_EL2 already points past it.
+ * immediate names the instruction to emulate, and ELR_EL2 already points past
+ * it.
  */
 bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
 {
     if (!hv_windows_guest_compat_enabled())
         return false;
 
-    if (imm < HV_T8142_SITE_HVC_IMM_BASE)
-        return false;
-
-    u32 idx = imm - HV_T8142_SITE_HVC_IMM_BASE;
-    if (idx >= __atomic_load_n(&t8142_pmu_site_count, __ATOMIC_ACQUIRE))
+    u32 insn = hv_undef_trap_site_insn(imm);
+    if (!insn)
         return false;
 
     u64 site = ctx->elr - sizeof(u32);
-    u32 insn = t8142_pmu_site[idx].orig;
     u64 rt = insn & 0x1f;
     u64 out = 0;
 
@@ -1264,22 +1232,10 @@ bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
     if (((insn & 0xffe00000U) == 0xd5200000U) && rt < 31) /* MRS Xt, sysreg */
         ctx->regs[rt] = out;
     hv_el2_site_cause(insn);
+    hv_windows_trial_note_site(insn, out);
 
     static u64 site_emulated;
     static u32 callee_saved_emulated;
-    static u64 relocated;
-
-    /*
-     * Executing somewhere other than where it was planted means the guest moved
-     * the code.  Worth saying once per site-ish rather than never: it used to be
-     * the case that got the instruction skipped.
-     */
-    if (site != t8142_pmu_site[idx].va) {
-        if (relocated < 8 || (relocated % 4096) == 0)
-            printf("HV: %s: site %d (0x%lx) relocated to 0x%lx, emulated 0x%08x (#%ld)\n",
-                   hv_absent_pmu_chip(), (int)idx, t8142_pmu_site[idx].va, site, insn, relocated);
-        relocated++;
-    }
 
     /*
      * An MRS into x19-x28 makes m1n1 the writer of a register the ABI says
@@ -1346,13 +1302,12 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
      * unambiguous, needs no fault state, and works wherever the guest has moved
      * the code to.
      */
-    if (imm >= HV_T8142_SITE_HVC_IMM_BASE)
+    if (hv_undef_trap_site_insn(imm))
         return hv_handle_t8142_pmu_site(ctx, imm);
 
-    if (imm != HV_T8142_UNDEF_HVC_IMM)
-        return false;
-
-    if (!t8142_undef_vec_count)
+    /* Neither does a vector's trap need a record, except the one of a B. */
+    u32 orig = hv_undef_trap_vector_insn(imm);
+    if (!orig && imm != HV_UNDEF_TRAP_IMM_TABLE)
         return false;
 
     u32 insn = 0;
@@ -1425,14 +1380,13 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
      * redirect in place so the next absent-register access is still caught.
      *
      * ELR_EL2 holds the address after our HVC, so the vector being serviced is
-     * the word before it; no need to guess which tracked entry this is.
+     * the word before it.
      */
     u64 vec_va = ctx->elr - sizeof(u32);
     u64 cur_vttbr = hv_nv2_current_vttbr();
-    u32 orig = 0;
     u32 vec_count = __atomic_load_n(&t8142_undef_vec_count, __ATOMIC_ACQUIRE);
 
-    for (u32 i = 0; i < vec_count; i++) {
+    for (u32 i = 0; !orig && i < vec_count; i++) {
         if (t8142_undef_vec[i].vttbr == cur_vttbr && t8142_undef_vec[i].va == vec_va &&
             !t8142_undef_vec[i].refused) {
             orig = t8142_undef_vec[i].orig;
@@ -1450,30 +1404,11 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     }
 
     /*
-     * Documented as unreachable, and it is not.  Measured on J813: 72166 times
-     * in a single boot, always with orig == 0, at just two addresses -- neither
-     * of them in the kernel image.  So this is an HVC carrying our immediate at
-     * a location we have no record of displacing, and there is nothing to
-     * replay.
-     *
-     * Restoring and rewinding is right when we really did displace the word,
-     * and catastrophic otherwise: with nothing to put back, ELR lands on our
-     * own HVC again and the guest spins here forever.  That livelock is what
-     * produced those 72166 lines. Only rewind if something was actually
-     * restored; otherwise step past and let the guest make progress, which
-     * turns an unbounded spin into one diagnosable event.
+     * A B that another instance of aura displaced, or code that kept our trap after the vector
+     * moved. Where it went is not known, and stepping past it would run whatever follows: leave
+     * it unhandled, which stops the guest and records the address.
      */
-    static u64 lost;
-
-    if (lost < 8 || (lost % 4096) == 0)
-        printf("HV: %s: trampoline lost vector 0x%lx (orig 0x%08x) (#%ld)\n", hv_absent_pmu_chip(),
-               vec_va, orig, lost);
-    lost++;
-
-    if (hv_unpatch_t8142_undef_vector(vec_va))
-        ctx->elr = vec_va; /* restored: re-execute the real instruction */
-
-    return true;
+    return false;
 }
 
 /*
@@ -2063,6 +1998,42 @@ static bool t8142_bugcheck_seen;
 static void hv_bugstack_ensure_modules(void);
 static const char *hv_bugstack_lookup(u64 value, u64 *offset);
 
+/*
+ * The exit record has room for two of a bug check's four parameters. Take the ones that say where
+ * it happened, by the documented meaning of the code; any other code keeps its first two.
+ */
+static void hv_bugcheck_place(u64 code, u64 p1, u64 p2, u64 p3, u64 p4, u64 *where, u64 *what)
+{
+    u32 operation = ~0u;
+
+    switch (code) {
+        case 0x0a: /* IRQL_NOT_LESS_OR_EQUAL: the address, the instruction */
+        case 0xd1: /* DRIVER_IRQL_NOT_LESS_OR_EQUAL */
+            *where = p4;
+            *what = p1;
+            break;
+        case 0x50: /* PAGE_FAULT_IN_NONPAGED_AREA: the address, the instruction */
+            *where = p3;
+            *what = p1;
+            break;
+        case 0x1e: /* KMODE_EXCEPTION_NOT_HANDLED: the exception, the instruction */
+        case 0x3b: /* SYSTEM_SERVICE_EXCEPTION */
+        case 0x7e: /* SYSTEM_THREAD_EXCEPTION_NOT_HANDLED */
+            *where = p2;
+            *what = p1;
+            break;
+        case 0x10e: /* VIDEO_MEMORY_MANAGEMENT_INTERNAL */
+            if (p1 != 0xb)
+                break;
+            /* a paging operation the display driver refused: its arguments, its status */
+            if (p2 >= 0xffff000000000000UL && !(p2 & 3))
+                hv_read_guest32(p2 + 28, &operation); /* DXGKARG_BUILDPAGINGBUFFER.Operation */
+            *where = p1 << 40 | (u32)p3;
+            *what = operation;
+            break;
+    }
+}
+
 void hv_check_t8142_bugcheck(void)
 {
     static bool reported;
@@ -2102,8 +2073,11 @@ void hv_check_t8142_bugcheck(void)
         return;
 
     reported = true;
-    hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
     u64 p1 = read64(pa + 8), p2 = read64(pa + 16), p3 = read64(pa + 24), p4 = read64(pa + 32);
+    u64 where = p1, what = p2;
+    hv_bugcheck_place(code, p1, p2, p3, p4, &where, &what);
+    hv_windows_exit_bugcheck(code, where, what);
+    hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_RESUME);
     printf("HV: %s: guest bugcheck 0x%lx (%lx, %lx, %lx, %lx) seen on tick\n", hv_absent_pmu_chip(),
            code, p1, p2, p3, p4);
     hv_bugstack_ensure_modules();

@@ -17,8 +17,10 @@
 #include "guest_diag.h"
 #include "hv_aic_alias.h"
 #include "hv_el2_acct.h"
+#include "hv_exit_record.h"
 #include "hv_gic_cpuif.h"
 #include "hv_platform.h"
+#include "hv_undef_trap.h"
 #include "hv_vgic.h"
 #include "mtp_handoff.h"
 #include "smp.h"
@@ -330,14 +332,6 @@ struct hv_gic_cpuif {
 
 #define GIC_SPURIOUS_INTID 1023
 
-#define HV_T8142_UNDEF_HVC_IMM  0x4d31
-#define HV_T8142_UNDEF_HVC_INSN (0xd4000002U | (HV_T8142_UNDEF_HVC_IMM << 5))
-
-
-#define HV_T8142_SITE_HVC_IMM_BASE  0x4e00
-#define HV_T8142_SITE_HVC_INSN(idx) (0xd4000002U | ((HV_T8142_SITE_HVC_IMM_BASE + (u32)(idx)) << 5))
-
-
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
  * Locked Apple system registers cannot service the timer reflection path.
@@ -437,6 +431,7 @@ void hv_update_fiq(struct exc_info *ctx);
 extern struct hv_gic_cpuif gic_cpuif[MAX_CPUS];
 extern bool gic_cpuif_aic_logged[MAX_CPUS];
 extern u32 gic_cpuif_ack_count[MAX_CPUS];
+extern u64 gic_cpuif_clocked; /* cores whose guest took a clock tick since a sleep's wake */
 extern u32 gic_cpuif_eoi_count[MAX_CPUS];
 extern struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
 
@@ -462,6 +457,8 @@ int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);
 void hv_gic_cpuif_set_pending(u32 intid);
 void hv_gic_cpuif_timer_pend(bool physical);
+bool hv_gic_cpuif_timer_reaches_guest(bool physical);
+bool hv_gic_cpuif_timer_inherited(int cpu, u64 cval);
 void hv_gic_cpuif_clear_pending(u32 intid);
 void hv_gic_cpuif_send_sgi(u64 val);
 void hv_gic_cpuif_sync_vi(void);

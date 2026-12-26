@@ -415,3 +415,59 @@ hv_exit_guest:
     ldp x29, x30, [sp], #16
 
     ret
+
+/*
+ * u64 hv_s2r_ctx_call(u64 *sp, u64 (*fn)(void *arg), void *arg)
+ * void hv_s2r_ctx_resume(u64 *sp)
+ *
+ * hv_s2r_cpu.c: a core's way back to this point after it has lost its registers.  Everything
+ * the caller expects kept is on the stack, below it only fn()'s frames.
+ */
+.globl hv_s2r_ctx_call
+.type hv_s2r_ctx_call, @function
+hv_s2r_ctx_call:
+    stp x29, x30, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+    str x18, [sp, #-16]!
+    mov x9, sp
+    str x9, [x0]
+    mov x0, x2
+    blr x1
+.Lhv_s2r_ctx_back:
+    ldr x18, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x27, x28, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.globl hv_s2r_ctx_resume
+.type hv_s2r_ctx_resume, @function
+hv_s2r_ctx_resume:
+    ldr x9, [x0]
+    mov sp, x9
+    mov x0, #1
+    b .Lhv_s2r_ctx_back
+
+/*
+ * void hv_s2r_reenter(u64 sctlr, void *stack, void (*fn)(void))
+ *
+ * hv_s2r_cpu.c: from here fn() finds a core as the reset path hands it over: @sctlr has the MMU
+ * and the data cache off, and nothing of the old stack is read again.  Does not return.
+ */
+.globl hv_s2r_reenter
+.type hv_s2r_reenter, @function
+hv_s2r_reenter:
+    dsb sy
+    msr SCTLR_EL1, x0       /* EL2's own, as HCR_EL2.E2H is set */
+    isb
+    mov sp, x1
+    mov x29, xzr
+    mov x30, xzr
+    br x2

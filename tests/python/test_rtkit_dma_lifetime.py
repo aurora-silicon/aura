@@ -67,6 +67,7 @@ static bool fail_tlbi, reject_map, fail_iova, fail_sart_add, fail_sart_remove;
 static unsigned allocations, physical_frees, owner_frees, iova_allocs, iova_frees;
 static unsigned writes, polls, published, unmapped, sart_adds, sart_removes;
 static void *backing;
+static bool cleaned; /* the zeroes are in RAM, for a device that does not see the caches */
 static bool dart_has_failed(dart_dev_t *d) { return !d || d->failed; }
 static bool dart_locked_pt_writable(dart_dev_t *d) { return false; }
 static void write32(u64 address, u32 value) { writes++; }
@@ -77,6 +78,7 @@ static int poll32(u64 address, u32 mask, u32 value, unsigned timeout)
 }
 static int dart_map_page(dart_dev_t *d, uintptr_t iova, uintptr_t pa, u32 flags)
 {
+    assert(cleaned);
     if (reject_map)
         return -1;
     published++;
@@ -89,8 +91,17 @@ static void *memalign(size_t alignment, size_t size)
     backing = aligned_alloc(alignment, size);
     assert(backing);
     memset(backing, 0xa5, size);
+    cleaned = false;
     return backing;
 }
+static void dc_cvac_range(void *p, size_t size)
+{
+    assert(p == backing && size == SZ_16K);
+    for (size_t i = 0; i < size; i++)
+        assert(!((u8 *)p)[i]);
+    cleaned = true;
+}
+#define sysop(x) ((void)0)
 static void mock_free(void *p)
 {
     if (p == backing) {
@@ -115,7 +126,7 @@ static void iova_free(iova_domain_t *d, u64 address, size_t size)
 static bool sart_add_allowed_region(sart_dev_t *s, void *p, size_t size)
 {
     sart_adds++;
-    assert(p == backing && size == SZ_16K);
+    assert(p == backing && size == SZ_16K && cleaned);
     return !fail_sart_add;
 }
 static bool sart_remove_allowed_region(sart_dev_t *s, void *p, size_t size)

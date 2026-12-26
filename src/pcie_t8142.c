@@ -373,6 +373,24 @@ int j813_n1_prepare_fabric_acquired_windows(void)
     return j813_n1_prepare_fabric_windows_mode(true);
 }
 
+/* After a sleep of the SoC took the shared block's power: its boot setup again, with the domains
+ * and the AXI link back on and the endpoint held in reset. The SSD's lane runs on this block, so
+ * it is due whether or not the N1 was handed to Windows. */
+int j813_n1_fabric_after_sleep_windows(void)
+{
+    struct t8142_pcie_regs r;
+    if (j813_n1_validate_windows() || t8142_pcie_regs(&r))
+        return -1;
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    int result = t8142_pcie_fabric(&r);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    return result || exc_count != before ? -1 : 0;
+}
+
 /* Guest-requested re-link under Windows (hv_windows_n1_relink_hvc). Only after
  * the one-shot handoff ran: repeats the port sequence, including the SMC N1
  * reset, on a port/PHY whose prefix is already programmed. */

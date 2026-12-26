@@ -47,14 +47,19 @@ def test_nvme_close_has_its_own_watchdog_budget():
 
 def test_every_exit_step_has_its_own_note():
     head = code("src/pmu_counter.h")
-    steps = re.findall(r"#define (PMU_WIN_\w+)\s+(0x[0-9a-f]+)", head)
-    assert len({v for _, v in steps}) == len(steps) == 13
+    steps = re.findall(r"#define (PMU_WIN_\w+)\s+(0x[0-9a-f]{2})\b", head)
+    assert len({v for _, v in steps}) == len(steps) >= 13
     for name, _ in steps:
+        if name == "PMU_WIN_START_STORAGE":
+            in_order(code("src/payload.c"), [name, "nvme_shutdown()",
+                                             "hv_boot_windows_mu_standalone(mu_img,"])
+            continue
         assert HV.count(name) >= 1, name
     fn = body(HV, "static void hv_windows_standalone_power_off(void)")
     in_order(fn, ["PMU_WIN_OFF)", "hv_guest_nvme_reset_close()", "PMU_WIN_OFF_NVME",
                   "smc_init_adopt_timed(", "PMU_WIN_OFF_NO_SMC", "SMC_MBSE_OFFW", "PMU_WIN_OFF1",
                   "SMC_MBSE_OFF1", "PMU_WIN_OFF_FAILED"])
     fn = body(HV, "void hv_windows_system_exit(bool reset)")
-    in_order(fn, ["standalone_mu_active", "hv_sleep_is_prepared()", "PMU_WIN_OFF_CALL",
-                  "hv_exit_guest()"])
+    # the PMU note comes after the sleep state is gone: its SPMI bus may be off while it is armed
+    in_order(fn, ["hv_s2r_soc_disarm();", "hv_sleep_is_prepared()", "standalone_mu_active",
+                  "PMU_WIN_OFF_CALL", "hv_exit_guest()"])

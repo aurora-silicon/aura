@@ -1410,8 +1410,9 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 }
                 redistributors[cpu_num].sgi_region.gicr_isactiver0 = value_is_enabler;
                 redistributors[cpu_num].sgi_region.gicr_icactiver0 = value_ic_enabler;
-                // TODO: should we also write to gicr_isenabler0?
-                redistributors[cpu_num].sgi_region.gicr_isenabler0 = *val;
+                /* One enable word, which a 1 sets here and clears in ICENABLER0 (as above). */
+                __atomic_fetch_or(&redistributors[cpu_num].sgi_region.gicr_isenabler0, (u32)*val,
+                                  __ATOMIC_RELAXED);
                 register_handled = true;
                 break;
             case GIC_REDIST_ICENABLER0:
@@ -1441,6 +1442,8 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                 }
                 redistributors[cpu_num].sgi_region.gicr_isactiver0 = value_is_enabler;
                 redistributors[cpu_num].sgi_region.gicr_icactiver0 = value_ic_enabler;
+                __atomic_fetch_and(&redistributors[cpu_num].sgi_region.gicr_isenabler0, ~(u32)*val,
+                                   __ATOMIC_RELAXED);
                 register_handled = true;
                 break;
             case GIC_REDIST_ISPENDR0:

@@ -10,6 +10,17 @@
  * after the SMC as if the state had not been entered, and the entry point and
  * context ID are not used.
  *
+ * Suspend to RAM needs to know what Windows sends here.  It needs the power_state values,
+ * because J815's _LPI states set the power-down bit while declaring retention.  It also needs
+ * whether a usable entry point comes with them.  So each new (power_state, entry usable) pair
+ * is logged once.  The ways that could go wrong:
+ *   - a print per call on the idle path: only a pair not seen before prints;
+ *   - a fixed table: at most HV_PSCI_SUSPEND_SEEN_SLOTS pairs, then nothing more is recorded;
+ *   - two cores with the same new pair both printing: a compare-exchange claims the slot,
+ *     and the loser compares again;
+ *   - a stage-2 walk on this unlocked path: the entry is judged only as nonzero and 4-byte
+ *     aligned, and printed as it is.
+ *
  * Kept free of other aura headers so the host tests can compile it alone.
  */
 
@@ -59,6 +70,31 @@ static inline int hv_psci_suspend_check(unsigned long long power_state)
 static inline int hv_psci_suspend_is_powerdown(unsigned long long power_state)
 {
     return ((unsigned int)power_state & HV_PSCI_SUSPEND_STATE_TYPE_BIT) != 0;
+}
+
+#define HV_PSCI_SUSPEND_SEEN_SLOTS 8U
+
+static inline unsigned long long hv_psci_suspend_seen_key(unsigned long long power_state,
+                                                          unsigned long long entry)
+{
+    return (1ULL << 63) | ((unsigned long long)(entry && !(entry & 3)) << 32) |
+           (unsigned int)power_state;
+}
+
+/* 1: key is new and now recorded, so print it.  0: seen before, or the table is full. */
+static inline int hv_psci_suspend_note(unsigned long long *slots, unsigned long long key)
+{
+    for (unsigned int i = 0; i < HV_PSCI_SUSPEND_SEEN_SLOTS; i++) {
+        unsigned long long cur = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
+
+        while (!cur)
+            if (__atomic_compare_exchange_n(&slots[i], &cur, key, 0, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED))
+                return 1;
+        if (cur == key)
+            return 0;
+    }
+    return 0;
 }
 
 #endif

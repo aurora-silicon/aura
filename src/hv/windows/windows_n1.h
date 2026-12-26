@@ -43,6 +43,15 @@ enum hv_windows_n1_relink_status {
     HV_WINDOWS_N1_RELINK_FAILED = -5,
 };
 bool hv_windows_n1_relink_hvc(u64 regs[4]);
+/* T8142 only. Before a sleep of the SoC, on the boot CPU with every other CPU
+ * held: whether the N1 can no longer reach memory. Reads only, and nothing past
+ * the reset pin while that is held: the port has no clock after a sleep. */
+bool hv_windows_n1_quiet(void);
+/* T8142 only. After a sleep of the SoC, with the PCIe domains back on: the
+ * shared PHY and root complex as at boot, for the SSD's lane. The N1 stays in
+ * reset; its driver's next relink trains the link and takes the DART, whose
+ * state the sleep lost. Boot CPU, before the guest runs again. */
+int hv_windows_n1_after_sleep(void);
 /* HVC #0: x0=TLBI_CALL, x1=sid (0 only), x2=version (1), x3=0.
  * T8152 (J804) Gen3 DART TLB invalidation for /arm-io/dart-apcie0 SID 0 via
  * the shared EL2 TLBI aperture.

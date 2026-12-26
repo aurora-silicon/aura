@@ -8,6 +8,8 @@
 #include "guest_diag.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
+#include "hv_sleep.h"
+#include "hv_soc_sleep.h"
 #include "malloc.h"
 #include "memory.h"
 #include "smp.h"
@@ -374,7 +376,10 @@ bool hv_fb_init(struct boot_args *gba)
     u64 hidden = hv_fb_hidden_rows(gba);
     u64 height = gba->video.height - hidden;
     u64 size = ALIGN_UP((u64)gba->video.stride * height, SZ_16K);
-    hv_fb_shadow = memalign(SZ_16K, size);
+    /* A session that may hibernate goes on drawing to the address it got before the image. */
+    hv_fb_shadow = (u32 *)hv_windows_hib_fb_slot(size);
+    if (!hv_fb_shadow)
+        hv_fb_shadow = memalign(SZ_16K, size);
     if (!hv_fb_shadow) {
         printf("HV: cannot allocate BGRA shadow\n");
         return false;
@@ -437,6 +442,12 @@ bool hv_fb_init(struct boot_args *gba)
  */
 static u32 hv_fb_paused;
 
+/* Whether aura still copies the guest's framebuffer to the panel (not paused for DCP scanout). */
+bool hv_fb_shadow_running(void)
+{
+    return !__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
+}
+
 u64 hv_fb_shadow_ctl(u64 action)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -468,6 +479,8 @@ u64 hv_fb_shadow_ctl(u64 action)
             out_caps |= HV_AURA_CAP_STANDBY_WAKE;
         if (hv_sleep_supported())
             out_caps |= HV_AURA_CAP_SOC_SLEEP;
+        if (hv_soc_sleep_supported())
+            out_caps |= HV_AURA_CAP_SOC_SLEEP_QUERY;
         if (usb_proxy_phy_supported())
             out_caps |= HV_AURA_CAP_USB_PROXY_CTL;
         return out_caps;

@@ -18,6 +18,10 @@ HOST = ROOT / "tests/rtkit_boot_host"
 OSLOG_REQUEST = 1 << 1
 OSLOG_COUNTER = 1 << 2
 
+SMC_LIVE = 1 << 15
+SMC_ASLEEP = 1 << 16
+SMC_DEAD = 1 << 17
+
 AURA_HEADERS = ("adt.h", "asc.h", "dart.h", "iova.h", "malloc.h", "memory.h", "sart.h", "soc.h",
                 "string.h", "types.h", "utils.h")
 
@@ -32,15 +36,15 @@ def host(tmp_path_factory):
     (tmp / "build").mkdir()
     (tmp / "build/build_cfg.h").write_text("")
     (tmp / "config.h").write_text("")
-    shutil.copy(ROOT / "src/rtkit.c", tmp / "src/rtkit.c")
-    shutil.copy(ROOT / "src/rtkit.h", tmp / "src/rtkit.h")
+    for name in ("rtkit.c", "rtkit.h", "smc.c", "smc.h"):
+        shutil.copy(ROOT / "src" / name, tmp / "src" / name)
     for name in AURA_HEADERS:
         (tmp / "src" / name).write_text('#include "stubs.h"\n')
     binary = tmp / "rtkit-boot-host"
     subprocess.run([cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wno-unused-function",
                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     "-iquote", str(HOST), "-iquote", str(tmp / "src"),
-                    str(tmp / "src/rtkit.c"), str(HOST / "firmware.c"), str(HOST / "main.c"),
+                    str(tmp / "src/rtkit.c"), str(tmp / "src/smc.c"), str(HOST / "firmware.c"), str(HOST / "main.c"),
                     "-o", str(binary)], check=True)
     return binary
 
@@ -178,3 +182,54 @@ def test_idle_acknowledged_but_cpu_busy_is_not_waited_for(host):
     code, out = run(host, "idle", IDLE_CPU_BUSY)
     assert code == 1, out
     assert "first=0 late=0 asks=1 cpu_running=1 waited_ms=0" in out, out
+
+
+IDLE_COUNTER = 1 << 13
+IDLE_NOT_SHOWN = 1 << 14
+
+
+def test_idle_stop_serves_the_mailbox_until_the_cpu_stopped(host):
+    """A firmware that acknowledges the idle, then has one more log counter to hand over.
+
+    With the mailbox closed at the acknowledgement it would never reach its idle loop.
+    """
+    code, out = run(host, "idle_stop", IDLE_COUNTER)
+    assert code == 0, out
+    assert "running=0 idle=1 recv_off=1" in out, out
+    assert transcript(out)[-1].strip() == "ep08 0200000000000099", out
+    assert "not stopped" not in out, out
+
+
+def test_idle_stop_stops_a_cpu_that_does_not_show_its_idle(host):
+    """Both idles acknowledged and nothing in the CPU's status: said, and stopped all the same."""
+    code, out = run(host, "idle_stop", IDLE_NOT_SHOWN)
+    assert code == 0, out
+    assert "running=0 idle=0 recv_off=1" in out, out
+    assert "idle, but not stopped: CPU status 0x4c" in out, out
+    assert int(out.split("took=")[1].split()[0]) < 10000, out
+
+
+OFFW_WRITTEN = "smc=1 write=1 writes=1 key=4d425345 value=6f666677"
+
+
+def test_live_guest_smc_session_is_taken_over(host):
+    """Windows drove the SMC and left a notification unread: no handshake, and no wait for one."""
+    code, out = run(host, "smc", SMC_LIVE)
+    assert code == 0, out
+    assert OFFW_WRITTEN + " wakes=0 open_ms=0" in out, out
+
+
+@pytest.mark.parametrize("mode", [SMC_ASLEEP, 0], ids=["asleep", "stopped"])
+def test_smc_without_a_guest_session_is_woken(host, mode):
+    """aura#960 review: no Windows SMC driver ran (Windows Setup), so the SMC is as aura's own
+    smc_shutdown() left it: its CPU run bit is set, and it answers only after the handshake."""
+    code, out = run(host, "smc", mode)
+    assert code == 0, out
+    assert OFFW_WRITTEN + " wakes=1 " in out, out
+
+
+def test_dead_smc_gives_up_in_bounded_time(host):
+    code, out = run(host, "smc", SMC_DEAD)
+    assert code == 1, out
+    assert "smc=0 write=0 writes=0" in out, out
+    assert int(out.split("open_ms=")[1].split()[0]) <= 6000, out

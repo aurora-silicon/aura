@@ -517,6 +517,12 @@
 
 #define SYS_IMP_APL_SIQ_CFG_EL1 sys_reg(3, 4, 15, 10, 4)
 
+/* T8142: set before a core's last WFI, or it only waits (the Linux sleep driver) */
+#define SYS_IMP_APL_C1_6_EL1       sys_reg(3, 5, 15, 1, 6)
+#define C1_6_POWER_DOWN            GENMASK(28, 26)
+#define SYS_IMP_APL_DEEP_SLEEP_EL1 sys_reg(3, 5, 15, 6, 2)
+#define DEEP_SLEEP_ENABLE          (BIT(0) | BIT(63))
+
 #define SYS_IMP_APL_MMU_ERR_STS   sys_reg(3, 6, 15, 0, 0)
 #define SYS_IMP_APL_E_MMU_ERR_STS sys_reg(3, 6, 15, 2, 0)
 

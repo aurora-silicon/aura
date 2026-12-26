@@ -24,6 +24,7 @@ typedef uint64_t u64;
 #define FIELD_PREP(mask, value) (((u64)(value) << __builtin_ctzll(mask)) & (mask))
 #define GENMASK(h, l)           (((~0ULL) << (l)) & (~0ULL >> (63 - (h))))
 #define dma_wmb()               do { } while (0)
+#define sysop(x)                do { } while (0)
 #define memalign(a, s)          aligned_alloc(a, s)
 
 /* As in src/dart.c: the three-table root and the pool its tables are reserved from */
@@ -57,7 +58,15 @@ typedef struct {
     const char *name;
     bool crashed;
     struct rtkit_buffer crashlog_bfr;
+    void *dart;
 } rtkit_dev_t;
+
+static unsigned int invalidated;
+static void dc_civac_range(void *addr, size_t length)
+{
+    assert(addr && length);
+    invalidated++;
+}
 
 static int lines;
 static char logbuf[4096];
@@ -189,7 +198,9 @@ int main(void)
     assert(lines > 0 && strstr(logbuf, "AAAA") != NULL);
     assert(strstr(logbuf, "bad crashlog entry") == NULL);
 
-    /* Unaligned odd-length entry followed by end sentinel */
+    /* Unaligned odd-length entry followed by end sentinel, in a log behind a DART: read from RAM */
+    assert(!invalidated);
+    rtk.dart = &d1;
     reset_log();
     memset(buf, 0, sizeof(buf));
     memcpy(buf, &h, sizeof(h));
@@ -200,7 +211,7 @@ int main(void)
     struct crashlog_entry e2 = {.type = 'CLHE', .len = sizeof(e2)};
     memcpy(buf + sizeof(h) + e.len, &e2, sizeof(e2));
     rtkit_crashed(&rtk);
-    assert(lines > 0 && strstr(logbuf, "abc") != NULL);
+    assert(lines > 0 && strstr(logbuf, "abc") != NULL && invalidated == 1);
     assert(strstr(logbuf, "bad crashlog entry") == NULL);
 
     /* Buffer smaller than header */

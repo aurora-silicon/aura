@@ -569,8 +569,61 @@ int hv_windows_n1_acquire(void *descriptor, size_t size)
  * link no longer trains from PERST alone). Re-run the handoff's proven
  * Linux reset/port sequence, which includes the SMC N1 reset, then the same
  * endpoint, DART and BAR checks as the initial handoff. The port/PHY prefix
- * is not repeated: the N1-09 snapshot shows it retained. */
+ * is not repeated: the N1-09 snapshot shows it retained, and after a sleep of
+ * the SoC hv_windows_n1_after_sleep() has run it. */
 static unsigned n1_relinks;
+/* A sleep of the SoC took the DART's state: the next relink takes it again as the handoff did. */
+static bool n1_dart_lost;
+
+int hv_windows_n1_after_sleep(void)
+{
+    /* The bound is on retries of a broken link; a link the sleep took is not one. */
+    n1_relinks = 0;
+    n1_dart_lost = true;
+    if (j813_n1_fabric_after_sleep_windows()) {
+        printf("Windows N1: shared PCIe block did not come back after the sleep\n");
+        return -1;
+    }
+    return 0;
+}
+
+static bool n1_quiet_now(void)
+{
+    u32 value;
+
+    if (n1_read(PAD, 4, &value))
+        return false;
+    if ((value & 15) == 2) /* PERST held */
+        return true;
+    if (n1_read(PORT + 0x208, 4, &value))
+        return false;
+    if (!(value & 1)) /* no link */
+        return true;
+    if (n1_read(ECAM + 4, 2, &value))
+        return false;
+    /* The root port passes nothing up, or no function of the N1 may ask it to. */
+    return !(value & 4) || !n1_endpoints_clean();
+}
+
+bool hv_windows_n1_quiet(void)
+{
+    /* Never handed to the guest, so nothing of the guest's runs behind it. */
+    if (!n1_prepared)
+        return true;
+    if (exc_guard != GUARD_OFF || (mrs(ISR_EL1) & BIT(8)))
+        return false;
+
+    /* The caller has SErrors masked: a read's own would reach the guest, as nobody's. */
+    u64 daif = mrs(DAIF);
+
+    msr(DAIF, daif & ~BIT(8));
+    sysop("isb");
+
+    bool quiet = n1_quiet_now();
+
+    msr(DAIF, daif);
+    return quiet;
+}
 
 static int n1_relink(u32 *detail)
 {
@@ -589,8 +642,9 @@ static int n1_relink(u32 *detail)
     if (j813_n1_relink_windows(&port_ready) || n1_poll(PORT + 0x208, 1, 1, 1000000))
         goto fail;
     *detail = 3;
-    if (n1_endpoints_clean() || n1_dart_clean())
+    if (n1_endpoints_clean() || (n1_dart_lost && n1_dart_acquire()) || n1_dart_clean())
         goto fail;
+    n1_dart_lost = false;
     *detail = 4;
     if (n1_assign_control())
         goto fail;
