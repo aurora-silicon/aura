@@ -158,6 +158,38 @@ static const struct adt_tunable_info atc_tunable_t8132_usb3_dp = {
     "tunable_AUX_TOP", "apple,tunable-usb3-dp", 0x16000, 0x4000, true,
 };
 
+/*
+ * T8132 CIO (USB4/Thunderbolt) calibration, grouped into the ten PHY bank
+ * properties that the Linux driver applies (apple,tunable-cio-*).
+ */
+static const struct adt_tunable_info atc_tunables_t8132_cio[] = {
+    {"tunable_ATCAXI2AF", "apple,tunable-cio-axi2af", 0, 0x8000, true},
+    {"tunable_ATCAXI2AF_WR_DIS", "apple,tunable-cio-axi2af", 0, 0x8000, true},
+    {"tunable_ATCAXI2AF_LOCK_LOCK", "apple,tunable-cio-axi2af", 0, 0x8000, true},
+    {"tunable_ATCAXI2AF_LIOA_IOA", "apple,tunable-cio-lioa", 0, 0x4000, true},
+    {"tunable_ATC_FABRIC", "apple,tunable-cio-fabric", 0, 0x4000, true},
+    {"tunable_ATC_COMMON_CFG", "apple,tunable-cio-config", 0, 0x4000, true},
+    {"tunable_AUSCMN_DIG", "apple,tunable-cio-common", 0x800, 0x200, true},
+    {"tunable_AUSPLL_CORE", "apple,tunable-cio-common", 0x2200, 0x4000, true},
+    {"tunable_CIO3PLL_CORE", "apple,tunable-cio-common", 0x2a00, 0x200, true},
+    {"tunable_CIO3PLL_TOP", "apple,tunable-cio-common", 0x2800, 0x200, true},
+    {"tunable_ACIOPHY_PLL_TOP", "apple,tunable-cio-common", 0x1000, 0x4000, true},
+    {"tunable_CIO_SHIM", "apple,tunable-cio-common", 0x4000, 0x4000, true},
+    {"tunable_ACIOPHY_TOP", "apple,tunable-cio-common", 0, 0x4000, true},
+    {"tunable_LN0_RX_TOP_CIO_DFLT", "apple,tunable-cio-lane0", 0x9000, 0x1000, true},
+    {"tunable_LN0_RX_SHM_CIO_DFLT", "apple,tunable-cio-lane0", 0xb000, 0x1000, true},
+    {"tunable_LN0_TX_TOP_CIO_DFLT", "apple,tunable-cio-lane0", 0xc000, 0x1000, true},
+    {"tunable_LN0_TX_SHM_CIO_DFLT", "apple,tunable-cio-lane0", 0xd000, 0x1000, true},
+    {"tunable_LN0_RX_EQ_CIO_EQA", "apple,tunable-cio-lane0-eq", 0xa000, 0x1000, true},
+    {"tunable_LN1_RX_TOP_CIO_DFLT", "apple,tunable-cio-lane1", 0x10000, 0x1000, true},
+    {"tunable_LN1_RX_SHM_CIO_DFLT", "apple,tunable-cio-lane1", 0x12000, 0x1000, true},
+    {"tunable_LN1_TX_TOP_CIO_DFLT", "apple,tunable-cio-lane1", 0x13000, 0x1000, true},
+    {"tunable_LN1_TX_SHM_CIO_DFLT", "apple,tunable-cio-lane1", 0x14000, 0x1000, true},
+    {"tunable_LN1_RX_EQ_CIO_EQA", "apple,tunable-cio-lane1-eq", 0x11000, 0x1000, true},
+    {"tunable_AUSCMN_SHM", "apple,tunable-cio-post", 0xa00, 0x200, true},
+    {"tunable_CLKMON_CFG", "apple,tunable-cio-post", 0x2600, 0x100, true},
+};
+
 static const struct adt_tunable_info atc_tunables_t8130[] = {
     {"tunable_ATC0AXI2AF", "apple,tunable-axi2af", 0, 0x8000, true},
     {"tunable_USB2PHY_REG_DFLT", "apple,tunable-usb2phy-reg-dflt", 0, 0x4000, true},
@@ -1110,6 +1142,55 @@ cleanup:
     printf("FDT: T8132 USB3 calibration incomplete; preserving USB2 fallback\n");
 }
 
+/*
+ * Publish the T8132 CIO calibration from this machine's ADT, all of it or
+ * none: the PHY serves USB4/Thunderbolt only with the complete set. A board
+ * DT may carry a fallback copy; validate every ADT list before replacing it
+ * so an absent or malformed ADT list leaves the DT's copy untouched, and roll
+ * back all properties on an FDT write error so no partial set is left behind.
+ */
+static void dt_copy_t8132_cio_tunables(void *dt, int adt_node, int fdt_node)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8132_cio); i++) {
+        u32 len;
+        const struct atc_tunable *list =
+            adt_getprop(adt, adt_node, atc_tunables_t8132_cio[i].adt_name, &len);
+
+        if (!list) {
+            printf("FDT: T8132 CIO calibration not in the ADT (%s); keeping the DT's\n",
+                   atc_tunables_t8132_cio[i].adt_name);
+            return;
+        }
+        if (!len || len % sizeof(*list)) {
+            printf("FDT: T8132 CIO calibration malformed (%s); keeping the DT's\n",
+                   atc_tunables_t8132_cio[i].adt_name);
+            return;
+        }
+        u32 count = len / sizeof(*list);
+        for (u32 j = 0; j < count; j++) {
+            if (list[j].size != 32 || list[j].offset % 4 ||
+                list[j].offset + 4 > atc_tunables_t8132_cio[i].reg_size) {
+                printf("FDT: T8132 CIO calibration malformed (%s); keeping the DT's\n",
+                       atc_tunables_t8132_cio[i].adt_name);
+                return;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8132_cio); i++)
+        fdt_delprop(dt, fdt_node, atc_tunables_t8132_cio[i].fdt_name);
+
+    for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8132_cio); i++) {
+        if (dt_append_atc_tunable(dt, adt_node, fdt_node, &atc_tunables_t8132_cio[i])) {
+            for (size_t j = 0; j < ARRAY_SIZE(atc_tunables_t8132_cio); j++)
+                fdt_delprop(dt, fdt_node, atc_tunables_t8132_cio[j].fdt_name);
+            printf("FDT: T8132 CIO calibration copy failed; preserving non-CIO modes\n");
+            return;
+        }
+    }
+    printf("FDT: Copied T8132 CIO calibration\n");
+}
+
 static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_alias, int port)
 {
     int ret;
@@ -1144,11 +1225,13 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
 
     /*
      * Any T8132 PHY, whatever the board: a PHY whose ADT node has the whole USB3 bundle gets
-     * it, one that lacks a group keeps its USB2 fallback.
+     * it, one that lacks a group keeps its USB2 fallback; CIO calibration follows the same
+     * all-or-none rule when every ADT CIO list is present and valid.
      */
     if (!fdt_node_check_compatible(dt, fdt_node, "apple,t8132-atcphy") &&
         adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0)) {
         dt_copy_t8132_usb3_tunables(dt, adt_node, fdt_node);
+        dt_copy_t8132_cio_tunables(dt, adt_node, fdt_node);
         dt_copy_drd_default_tunables(dt, port, dt_alias);
         return;
     }
