@@ -1965,6 +1965,63 @@ void sep_csr_stage2_reserve(const void *dt)
     }
 }
 
+int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize)
+{
+    if (!stage2_gl2_info.sks_ool_live || !stage2_sep_dart || !stage2_gl2_info.sks_hw_in_pa ||
+        !stage2_gl2_info.sks_stage_pa)
+        return -1;
+
+    u64 hw_pa = stage2_gl2_info.sks_hw_in_pa;
+    u64 stg_pa = stage2_gl2_info.sks_stage_pa;
+    u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
+    int rc = 0;
+
+    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
+    if (dart_has_failed(stage2_sep_dart) ||
+        dart_map(stage2_sep_dart, dart_iova, (void *)stg_pa, SEP_HANDOFF_SKS_SIZE))
+        rc = -1;
+
+    if (!dt || dt_bufsize <= 0 || fdt_open_into(dt, dt, dt_bufsize))
+        return -1;
+    int resv = fdt_path_offset(dt, "/reserved-memory");
+    if (resv < 0)
+        return -1;
+
+    int sks_node = -1;
+    bool sks_restored = false;
+    for (int sub = fdt_first_subnode(dt, resv); sub >= 0; sub = fdt_next_subnode(dt, sub)) {
+        int rlen = 0;
+        const fdt64_t *reg = fdt_getprop(dt, sub, "reg", &rlen);
+        if (!reg || rlen != 16 || get_be64((const u8 *)&reg[1]) != SEP_HANDOFF_SKS_SIZE ||
+            fdt_getprop(dt, sub, "iommu-addresses", NULL) == NULL)
+            continue;
+        u64 pa = get_be64((const u8 *)&reg[0]);
+        if (pa == hw_pa) {
+            sks_node = sub;
+            break;
+        }
+        if (pa == stg_pa)
+            sks_restored = true;
+    }
+    if (sks_node >= 0) {
+        fdt64_t stg_reg[2] = {cpu_to_fdt64(stg_pa), cpu_to_fdt64(SEP_HANDOFF_SKS_SIZE)};
+        if (fdt_setprop(dt, sks_node, "reg", stg_reg, sizeof(stg_reg)))
+            rc = -1;
+    } else if (!sks_restored) {
+        rc = -1;
+    }
+
+    char stage_name[48];
+    snprintf(stage_name, sizeof(stage_name), "aurora-sep-sks-stage@%llx",
+             (unsigned long long)stg_pa);
+    int stage_node = fdt_subnode_offset(dt, resv, stage_name);
+    if (stage_node >= 0 && fdt_del_node(dt, stage_node))
+        rc = -1;
+    if (fdt_pack(dt))
+        rc = -1;
+    return rc;
+}
+
 int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize)
 {
     if (!dt || dt_bufsize <= 0 || !stage2_gl2_info.sks_ool_live || !stage2_sep_dart ||
@@ -1975,19 +2032,12 @@ int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize)
     u64 stg_pa = stage2_gl2_info.sks_stage_pa;
     u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
 
-    memset((void *)hw_pa, 0, SEP_HANDOFF_SKS_SIZE);
-    dc_cvac_range((void *)hw_pa, SEP_HANDOFF_SKS_SIZE);
-
-    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
-    if (dart_has_failed(stage2_sep_dart) ||
-        dart_map(stage2_sep_dart, dart_iova, (void *)hw_pa, SEP_HANDOFF_SKS_SIZE))
-        return -1;
-
+    /* Validate and open the FDT before touching live SEP DART mappings. */
     if (fdt_open_into(dt, dt, dt_bufsize))
         return -1;
     int resv = fdt_path_offset(dt, "/reserved-memory");
     if (resv < 0)
-        return -1;
+        goto err_pack;
 
     int sks_node = -1;
     for (int sub = fdt_first_subnode(dt, resv); sub >= 0; sub = fdt_next_subnode(dt, sub)) {
@@ -2001,16 +2051,31 @@ int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize)
         }
     }
     if (sks_node < 0)
-        return -1;
+        goto err_pack;
+
+    memset((void *)hw_pa, 0, SEP_HANDOFF_SKS_SIZE);
+    dc_cvac_range((void *)hw_pa, SEP_HANDOFF_SKS_SIZE);
+
+    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
+    if (dart_has_failed(stage2_sep_dart) ||
+        dart_map(stage2_sep_dart, dart_iova, (void *)hw_pa, SEP_HANDOFF_SKS_SIZE)) {
+        dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
+        (void)dart_map(stage2_sep_dart, dart_iova, (void *)stg_pa, SEP_HANDOFF_SKS_SIZE);
+        goto err_pack;
+    }
 
     fdt64_t hw_reg[2] = {cpu_to_fdt64(hw_pa), cpu_to_fdt64(SEP_HANDOFF_SKS_SIZE)};
-    if (fdt_setprop(dt, sks_node, "reg", hw_reg, sizeof(hw_reg)))
+    if (fdt_setprop(dt, sks_node, "reg", hw_reg, sizeof(hw_reg)) ||
+        add_nomap_resv(dt, resv, "sks-stage", stg_pa, SEP_HANDOFF_SKS_SIZE) < 0 ||
+        fdt_pack(dt)) {
+        (void)sep_csr_stage2_restore_sks_stage(dt, dt_bufsize);
         return -1;
-    if (add_nomap_resv(dt, resv, "sks-stage", stg_pa, SEP_HANDOFF_SKS_SIZE) < 0)
-        return -1;
-    if (fdt_pack(dt))
-        return -1;
+    }
     return 0;
+
+err_pack:
+    (void)fdt_pack(dt);
+    return -1;
 }
 #endif
 

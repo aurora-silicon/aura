@@ -318,6 +318,7 @@ const struct sep_stage2_gl2_info *sep_csr_stage2_gl2_info(const u8 **nv_blob_out
                                                           size_t *nv_len_out);
 void sep_csr_stage2_wipe_nv_blob(void);
 int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize);
+int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize);
 #endif
 #if defined(ESP_STAGE2) || defined(SEP_CSR_HOST)
 int sep_csr_stage2_finish(void *dt);

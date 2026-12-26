@@ -2290,6 +2290,9 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	gl2_ptmon_secondary_reset_active = 0;
 	memset(inv_view, 0, sizeof(*inv_view));
 	memset(leaf_view, 0, sizeof(*leaf_view));
+#ifdef ESP_STAGE2
+	bool sks_remapped = false;
+#endif
 
 	bool regs_only = (req_mode == AURA_PTMON_REGS);
 	u32 abi_mode = regs_only ? GL2_PT_MODE_REGS : GL2_PT_MODE_FULL;
@@ -2471,6 +2474,7 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 				printf("GL2-PTMon: failed to remap SEP SKS hw-in DMA buffer\n");
 				goto fail;
 			}
+			sks_remapped = true;
 			MARK_MON_RANGE(sep_info->sks_hw_in_pa, SEP_HANDOFF_SKS_SIZE);
 			pt->dma.sep_flags |= GL2_SEP_F_SKS_OOL_LIVE;
 			pt->dma.sep_dart_pa = sep_info->sep_dart_pa;
@@ -2604,6 +2608,10 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 	return true;
 
 fail:
+#ifdef ESP_STAGE2
+	if (sks_remapped && sep_csr_stage2_restore_sks_stage(fdt, fdt_bufsize) != 0)
+		printf("GL2-PTMon: failed to restore SEP SKS stage DMA buffer after abort\n");
+#endif
 	memset(pt, 0, sizeof(*pt));
 	memset(diag, 0, sizeof(*diag));
 	memset(inv_view, 0, sizeof(*inv_view));
