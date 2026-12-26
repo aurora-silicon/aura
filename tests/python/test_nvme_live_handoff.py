@@ -272,7 +272,7 @@ static bool rtkit_boot_warm(rtkit_dev_t *r, u32 mask)
 static bool rtkit_idle(rtkit_dev_t *r) { assert(r); hw_cpu_running = false; return true; }
 static bool rtkit_idle_late(rtkit_dev_t *r) { (void)r; return false; }
 static bool rtkit_idle_wait(rtkit_dev_t *r, u32 t) { (void)r; (void)t; return false; }
-static bool rtkit_quiesce(rtkit_dev_t *r) { assert(r); quiesces++; return true; }
+static bool rtkit_quiesce_timed(rtkit_dev_t *r, u32 us) { assert(r && us); quiesces++; return true; }
 static bool rtkit_sleep(rtkit_dev_t *r) { (void)r; hw_cpu_running = false; return true; }
 static void rtkit_stop(rtkit_dev_t *r) { (void)r; hw_cpu_running = false; }
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { (void)r; return false; }
