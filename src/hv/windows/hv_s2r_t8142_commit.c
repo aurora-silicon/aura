@@ -332,33 +332,21 @@ static uint64_t boot_auto_pa(unsigned int i)
     return PS_AON_BASE + aon_boot_auto_words[i - HV_S2R_T8142_BOOT_AUTO];
 }
 
-static void boot_auto(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+/* Linux takes these back when a later step refuses; here nothing refuses after arm(). */
+static void boot_auto(const struct hv_s2r_t8142_io *io)
 {
     unsigned int n = HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO;
 
-    c->boot_auto_set = 0;
     for (unsigned int i = 0; i < n; i++) {
         uint64_t pa = boot_auto_pa(i);
         uint32_t v = rd(io, pa);
 
         if ((v & PS_AUTO_ENABLE) || !(v & PS_TARGET) || !PS_ACTUAL(v))
             continue;
-        c->boot_auto[i] = v;
-        c->boot_auto_set |= 1ULL << i;
         wr(io, pa, v & ~PS_FLAGS);
         (void)rd(io, pa);
         wr(io, pa, (v & ~PS_FLAGS) | PS_AUTO_ENABLE);
     }
-}
-
-static void boot_auto_undo(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
-{
-    unsigned int n = HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO;
-
-    for (unsigned int i = 0; i < n; i++)
-        if (c->boot_auto_set & (1ULL << i))
-            wr(io, boot_auto_pa(i), c->boot_auto[i] & ~PS_FLAGS);
-    c->boot_auto_set = 0;
 }
 
 enum hv_s2r_t8142_refusal hv_s2r_t8142_prepare(struct hv_s2r_t8142_commit *c,
@@ -407,7 +395,7 @@ void hv_s2r_t8142_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_i
 
     /* Apply boot_auto after all refusal checks (ANS/PMP/dispext/SEP) so AUTO_ENABLE
      * cannot gate ANS or PMP underneath their readiness checks. */
-    boot_auto(c, io);
+    boot_auto(io);
 
     /*
      * Past the last refusal (SEP stop): write the PMU stage byte, clear ps_locks, and mask wakes.
@@ -672,8 +660,6 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
             back(c, io, PS_AON_BASE + aon_off_words[i], c->aon_off[i]);
     off_back(c, io, OFF_ROOTS, 0);
     back_again(c, io);
-    if (!c->armed)
-        boot_auto_undo(c, io);
 
     /* How long the sleep was, by the one clock that ran through it */
     c->clock_ret = -1;

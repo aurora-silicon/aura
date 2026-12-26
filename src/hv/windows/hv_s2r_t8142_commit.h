@@ -104,14 +104,12 @@ struct hv_s2r_t8142_commit {
     uint64_t off_lowered;
     uint32_t aon_lowered;
     uint32_t extra_lowered;
-    uint64_t boot_auto_set;
 
     /* as the machine had it */
     uint32_t wake_mask[HV_S2R_T8142_WAKE_WORDS];
     uint32_t off[HV_S2R_T8142_OFF];
     uint32_t aon_off[HV_S2R_T8142_AON_OFF];
     uint32_t extra[HV_S2R_T8142_EXTRA];
-    uint32_t boot_auto[HV_S2R_T8142_BOOT_AUTO + HV_S2R_T8142_AON_BOOT_AUTO];
     uint32_t pmp;
     uint32_t disp_adma;
     uint32_t wdt[3];

@@ -466,7 +466,7 @@ static void called_off(int steps)
     fill();
     assert(hv_s2r_t8142_prepare(&c, &io, 10) == HV_S2R_T8142_OK);
     if (steps == 0) {
-        /* refused before arm(): PMU stage untouched, boot_auto undone by finish() */
+        /* refused before arm(): PMU stage and the AUTO bits untouched */
         assert(pmu[0xf801] == pmu_before[0xf801]);
     }
     if (steps > 0) {
