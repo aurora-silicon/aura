@@ -460,6 +460,28 @@ static void sleep_and_back(int by_alarm)
     assert(writes == 0);
 }
 
+/* 12: called for on the way down, with the alarm @seconds away */
+static void called_for(uint32_t seconds)
+{
+    uint32_t sec, soon = seconds < HV_S2R_T8142_ALARM_MIN ? seconds : HV_S2R_T8142_ALARM_MIN;
+
+    fill();
+    sec = (uint32_t)(clock16 >> 16);
+    down_to_commit(seconds);
+    writes = 0;
+    hv_s2r_t8142_alarm_soon(&c);
+    assert(writes == 0 && c.seconds == soon);
+    hv_s2r_t8142_alarm_soon(&c); /* once is as good as twice */
+    hv_s2r_t8142_go(&io);
+    assert(hv_s2r_t8142_alarm(&c, &io) == 0);
+    assert(rtc_armed() && rtc_compare() == sec + soon);
+    committed = 0;
+    hv_s2r_t8142_watchdog(&io, 30);
+    hv_s2r_t8142_woke(&c, &io);
+    hv_s2r_t8142_finish(&c, &io);
+    check_rtc_back();
+}
+
 /* called off at each point before the commit */
 static void called_off(int steps)
 {
@@ -735,6 +757,9 @@ int main(void)
     fill();
     sleep_and_back(1);
     sleep_and_back(0);
+    called_for(3600);
+    called_for(10);
+    called_for(4);
     for (int i = 0; i < 4; i++)
         called_off(i);
     display_words(AUTO | 0x30f);

@@ -11,6 +11,7 @@
  * polled, on the guest's own mailbox:
  *
  *     hv_s2r_smc_prepare()    may refuse; the SMC is sent nothing
+ *     hv_s2r_smc_look()       the same look again, right before the caller's last refusal
  *       the SEP's sleep request, the other coprocessors' stops: no refusal after this point
  *     hv_s2r_smc_stop()       slpw, 40 ms, pmVC = 0x101, 152 ms, slpa, 1 ms, AP idle, 1 ms
  *       hv_s2r_t8142.h / hv_s2r_t8142_commit.h: the domains, the commit
@@ -45,11 +46,15 @@
  *     (5), each only with room for its answer.  It refuses once for a lid or button event among
  *     them, which the guest's driver finds by reading the state, and for anything else.  A
  *     command's answer is never there: the guest's driver votes only with nothing in flight.
- *  4. An event (lid, button, battery) arrives during stop(): it is taken from the outbox here and
- *     never reaches the guest.  It is counted (@events, @last_event).  After a sleep the guest
- *     re-reads its state instead of relying on events; @mbsw says what woke it, and AURASTBY
- *     op 12 passes that on (hv_s2r_smc_wake_word()): a press that woke the Mac may be over
- *     before the guest can look at the button.
+ *  4. An event (lid, button, battery) arrives on the way down: it is taken from the outbox here
+ *     and never reaches the guest.  Until its AP idle notice the SMC only sends the lid and the
+ *     button as events, as Linux has it (macsmc_input_pm_notify()), so nothing wakes the Mac for
+ *     them later.  look() refuses for one that came since prepare().  One that comes during stop()
+ *     is counted (@events, @last_event); for the button pressed or the lid opened the caller
+ *     brings the alarm forward (hv_s2r_smc_called()).  After a sleep the guest re-reads its state
+ *     instead of relying on events; @mbsw says what woke it, and AURASTBY op 12 passes that on
+ *     (hv_s2r_smc_wake_word()), with what was taken here: a press that woke the Mac, or came while
+ *     it went down, may be over before the guest can look at the button.
  *  5. A system endpoint waits for its answer (syslog, ioreport, the OSLog write count) and the SMC
  *     does not go idle.  Those are answered as the guest's RTKit would, ahead of anything else,
  *     when the inbox takes them (held meanwhile, up to HV_S2R_SMC_OWED, never waited for);
@@ -179,6 +184,7 @@ struct hv_s2r_smc {
     uint64_t mbsw; /* the wake record */
     bool mbsw_valid;
     uint32_t events, last_event, foreign, echoed;
+    bool pressed, opened;      /* 4: the button, the lid, among the events taken */
     uint32_t stop_us, wake_us; /* the sum of the waits each half made */
 };
 
@@ -320,6 +326,18 @@ static inline void hv_s2r_smc_wake_name(struct hv_s2r_smc_wake_bits *b, unsigned
         b->lid |= 1ULL << bit;
 }
 
+/* 4: somebody called for the Mac while it went down. */
+static inline bool hv_s2r_smc_called(const struct hv_s2r_smc *s)
+{
+    return s->pressed || s->opened;
+}
+
+/* The same for op 12's answer, along with hv_s2r_smc_wake_word(). */
+static inline uint64_t hv_s2r_smc_called_word(const struct hv_s2r_smc *s)
+{
+    return (s->pressed ? HV_S2R_SMC_WAKE_BUTTON : 0) | (s->opened ? HV_S2R_SMC_WAKE_LID : 0);
+}
+
 static inline uint64_t hv_s2r_smc_wake_word(const struct hv_s2r_smc_wake_bits *b, bool valid,
                                             uint64_t mbsw, uint32_t wakes)
 {
@@ -338,6 +356,8 @@ static inline uint64_t hv_s2r_smc_wake_word(const struct hv_s2r_smc_wake_bits *b
 
 enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io,
                                            uint64_t sram_base, uint64_t sram_size, uint64_t shmem);
+/* After prepare(): whether anything came since.  Another refusal leaves stop() nothing to do. */
+enum hv_s2r_smc_refusal hv_s2r_smc_look(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io);
 void hv_s2r_smc_stop(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io);
 void hv_s2r_smc_wake(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io);
 

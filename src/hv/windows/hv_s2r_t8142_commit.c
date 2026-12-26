@@ -281,11 +281,20 @@ static uint32_t wake_mask(unsigned int word)
     return mask;
 }
 
+/* The alarm @seconds after prepare()'s clock read: seconds, behind two bytes of fraction. */
+static void wake_in(struct hv_s2r_t8142_commit *c, uint32_t seconds)
+{
+    uint32_t at = (uint32_t)(c->clock[0] >> 16) + seconds;
+
+    c->seconds = seconds;
+    for (unsigned int i = 0; i < 4; i++)
+        c->wake_at[i] = (uint8_t)(at >> (8 * i));
+}
+
 /* The PMU's clock, its alarm as it is, and the time to set it to. */
 static int rtc_read(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
     uint8_t clock[6];
-    uint32_t at;
 
     if (pmu_read(io, PMU_RTC_COMPARE, c->rtc_compare, 4) ||
         pmu_read(io, PMU_RTC_CTL, &c->rtc_ctl, 1) || pmu_read(io, PMU_RTC_MASK, &c->rtc_mask, 1) ||
@@ -294,11 +303,7 @@ static int rtc_read(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io 
 
     for (unsigned int i = 0; i < 6; i++)
         c->clock[0] |= (uint64_t)clock[i] << (8 * i);
-    /* Seconds, behind two bytes of fraction. */
-    at = clock[2] | (uint32_t)clock[3] << 8 | (uint32_t)clock[4] << 16 | (uint32_t)clock[5] << 24;
-    at += c->seconds;
-    for (unsigned int i = 0; i < 4; i++)
-        c->wake_at[i] = (uint8_t)(at >> (8 * i));
+    wake_in(c, c->seconds);
     return 0;
 }
 
@@ -537,6 +542,12 @@ static int rtc_arm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *
         pmu_write8(io, NOTIFY_LAST, PMU_RTC_MASK, 0))
         return -1;
     return pmu_write8(io, NOTIFY_LAST, PMU_RTC_CTL, RTC_CTL_ARM);
+}
+
+void hv_s2r_t8142_alarm_soon(struct hv_s2r_t8142_commit *c)
+{
+    if (c->prepared && c->seconds > HV_S2R_T8142_ALARM_MIN)
+        wake_in(c, HV_S2R_T8142_ALARM_MIN);
 }
 
 int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)

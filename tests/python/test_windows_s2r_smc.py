@@ -389,6 +389,69 @@ static void traffic(void)
     assert(ap_msgs[ap_n - 1] == 0x20 && find(MBSE, 0, 3) >= 0); /* 8: the way back all the same */
 }
 
+#define EVENT(what, state) (0x18 | (uint64_t)((what) << 16 | (state)) << 32)
+#define BUTTON 0x7201u
+#define LID    0x7203u
+
+/* 4: what comes since prepare() refuses once more; what comes during stop() calls for the Mac. */
+static void called(void)
+{
+    struct hv_s2r_smc s;
+
+    /* nothing came: ready as before, nothing sent */
+    reset();
+    prepared(&s);
+    assert(hv_s2r_smc_look(&s, &io) == HV_S2R_SMC_OK && s.ready && sends == 0);
+
+    /* the lid opens after prepare(): called off, and stop() and wake() have nothing to do */
+    push(EVENT(LID, 0x0001), HV_S2R_SMC_ENDPOINT, now_us);
+    assert(hv_s2r_smc_look(&s, &io) == HV_S2R_SMC_BUSY && !s.ready && s.events == 1);
+    hv_s2r_smc_stop(&s, &io);
+    hv_s2r_smc_wake(&s, &io);
+    assert(sends == 0);
+    /* a syslog line is answered and does not call it off */
+    prepared(&s);
+    push((uint64_t)5 << 52 | 3, 2, now_us);
+    assert(hv_s2r_smc_look(&s, &io) == HV_S2R_SMC_OK && s.echoed == 1);
+    /* no room for an answer: called off, the message left where it is */
+    reset();
+    prepared(&s);
+    push(EVENT(LID, 0x0001), HV_S2R_SMC_ENDPOINT, now_us);
+    inbox_full = 1;
+    assert(hv_s2r_smc_look(&s, &io) == HV_S2R_SMC_INBOX_FULL && !s.ready && out_n == 1);
+
+    static const struct {
+        uint32_t ev[3];
+        uint64_t word;
+    } cases[] = {
+        {{BUTTON << 16 | 0x0101}, HV_S2R_SMC_WAKE_BUTTON},             /* the power button */
+        {{BUTTON << 16 | 0x0601, BUTTON << 16 | 0x0600}, HV_S2R_SMC_WAKE_BUTTON}, /* and up again */
+        {{BUTTON << 16 | 0x0600}, 0},                                  /* only let go */
+        {{BUTTON << 16 | 0xfe01}, 0},                                  /* held for a while */
+        {{LID << 16 | 0x0001}, HV_S2R_SMC_WAKE_LID},                   /* open */
+        {{LID << 16 | 0x0101}, 0},                                     /* shut */
+        {{LID << 16 | 0x0001, LID << 16 | 0x0101}, 0},                 /* open and shut again */
+        {{LID << 16 | 0x0101, LID << 16 | 0x0001}, HV_S2R_SMC_WAKE_LID},
+        {{0x71130001}, 0},                                             /* another driver's */
+        {{0x71130001, LID << 16 | 0x0001, BUTTON << 16 | 0x0101},
+         HV_S2R_SMC_WAKE_LID | HV_S2R_SMC_WAKE_BUTTON},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t n = 0;
+
+        reset();
+        prepared(&s);
+        assert(!hv_s2r_smc_called(&s) && !hv_s2r_smc_called_word(&s));
+        for (; n < 3 && cases[i].ev[n]; n++) /* the last of them in the gap after the idle notice */
+            push(0x18 | (uint64_t)cases[i].ev[n] << 32, HV_S2R_SMC_ENDPOINT,
+                 now_us + 60000 + n * 80000);
+        hv_s2r_smc_stop(&s, &io);
+        assert(s.events == n && s.stop_failed == HV_S2R_SMC_STEP_NONE);
+        assert(hv_s2r_smc_called(&s) == !!cases[i].word);
+        assert(hv_s2r_smc_called_word(&s) == cases[i].word);
+    }
+}
+
 /* 6, 7, 8: an SMC that stops answering, at each step, for good or until after the sleep. */
 static void dead(int step, int recovers)
 {
@@ -683,6 +746,7 @@ int main(void)
     sleep_and_back();
     refusals();
     traffic();
+    called();
     for (int step = 0; step < 4; step++) {
         dead(step, 0);
         dead(step, 1);

@@ -20,6 +20,13 @@
 #define AP_PWR_STATE_IDLE 0x201
 #define AP_PWR_STATE_ON   0x20
 
+/* An event's word (Linux macsmc-input.c): what in bits 31:16, then the button or the lid's state,
+ * then whether the button is down. */
+#define EVENT_BUTTON   0x7201
+#define EVENT_LID      0x7203
+#define BUTTON_POWER   0x01
+#define BUTTON_TOUCHID 0x06
+
 #define KEY(a, b, c, d)                                                                            \
     ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 #define KEY_MBSE  KEY('M', 'B', 'S', 'E')
@@ -40,6 +47,19 @@ static void wait_us(const struct hv_s2r_smc_io *io, struct clock *c, uint32_t us
     c->us += us;
 }
 
+/* 4: what Linux wakes for: the button going down, the lid open at the last word on it. */
+static void event(struct hv_s2r_smc *s, uint32_t word)
+{
+    uint8_t what = (word >> 8) & 0xff;
+
+    s->events++;
+    s->last_event = word;
+    if (word >> 16 == EVENT_BUTTON && (what == BUTTON_POWER || what == BUTTON_TOUCHID))
+        s->pressed |= (word & 0xff) != 0;
+    else if (word >> 16 == EVENT_LID)
+        s->opened = !what;
+}
+
 static void take(struct hv_s2r_smc *s, uint64_t msg, uint32_t ep)
 {
     uint32_t type = (msg >> 52) & 0xff;
@@ -48,8 +68,7 @@ static void take(struct hv_s2r_smc *s, uint64_t msg, uint32_t ep)
         uint8_t result = msg & 0xff;
 
         if (result == SMC_NOTIFICATION) {
-            s->events++;
-            s->last_event = msg >> 32;
+            event(s, msg >> 32);
         } else if (s->pending && ((msg >> 12) & 0xf) == s->pending_id) {
             s->pending = false;
             s->answer = msg;
@@ -201,16 +220,9 @@ static bool notice(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io, struct 
     }
 }
 
-enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io,
-                                           uint64_t sram_base, uint64_t sram_size, uint64_t shmem)
+enum hv_s2r_smc_refusal hv_s2r_smc_look(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
 {
-    memset(s, 0, sizeof(*s));
-    s->sram_base = sram_base;
-    s->sram_size = sram_size;
-    s->shmem = shmem;
-
-    if (!hv_s2r_smc_buffer_ok(sram_base, sram_size, shmem))
-        return HV_S2R_SMC_NO_BUFFER;
+    s->ready = false;
     /* 3: one at a time; with no room for its answer, a message stays where it is */
     for (unsigned int i = 0; i < 64 && io->can_send(io->ctx) && io->can_recv(io->ctx); i++) {
         uint64_t msg;
@@ -227,6 +239,19 @@ enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv
         return HV_S2R_SMC_BUSY;
     s->ready = true;
     return HV_S2R_SMC_OK;
+}
+
+enum hv_s2r_smc_refusal hv_s2r_smc_prepare(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io,
+                                           uint64_t sram_base, uint64_t sram_size, uint64_t shmem)
+{
+    memset(s, 0, sizeof(*s));
+    s->sram_base = sram_base;
+    s->sram_size = sram_size;
+    s->shmem = shmem;
+
+    if (!hv_s2r_smc_buffer_ok(sram_base, sram_size, shmem))
+        return HV_S2R_SMC_NO_BUFFER;
+    return hv_s2r_smc_look(s, io);
 }
 
 void hv_s2r_smc_stop(struct hv_s2r_smc *s, const struct hv_s2r_smc_io *io)
