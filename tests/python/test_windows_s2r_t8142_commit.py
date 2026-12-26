@@ -385,8 +385,8 @@ static void down_to_commit(uint32_t seconds)
     assert(!rtc_armed()); /* only behind the commit */
 }
 
-/* the rest of the registers as the machine had them */
-static void check_back(void)
+/* the domains as the machine had them */
+static void check_domains(void)
 {
     for (size_t w = 0; w < 2; w++)
         for (uint32_t k = 0; k < (w ? 0x10000 : 0x17000) / 4; k++) {
@@ -399,6 +399,12 @@ static void check_back(void)
                 assert(v == o);
             }
         }
+}
+
+/* and the rest of the registers */
+static void check_back(void)
+{
+    check_domains();
     for (int i = 0; i < 9; i++)
         assert(*at(WAKE + 8 + 4 * i) == was(WAKE + 8 + 4 * i));
     assert(*at(WDT + 0xc) == 4 && *at(WDT + 0x2c) == 1 && *at(WDT + 0x28) == 60 * 24000000u);
@@ -446,6 +452,15 @@ static void sleep_and_back(int by_alarm)
     hv_s2r_t8142_woke(&c, &io);
     assert(*at(MISC + 0x2c) == 0x11 && *at(WDT + 0x28) == 120 * 24000000u);
     assert(c.woke[4] == (by_alarm ? 1u << 24 : 0) && c.woke[5] == (by_alarm ? 0 : 1u << 30));
+
+    /* every domain back with the watchdog still on, and only once */
+    hv_s2r_t8142_restore_late(&c, &io);
+    check_domains();
+    assert(*at(WDT + 0x2c) == 1 && *at(WDT + 0x28) == 120 * 24000000u && rtc_armed());
+    writes = 0;
+    hv_s2r_t8142_restore_late(&c, &io);
+    assert(writes == 0);
+
     hv_s2r_t8142_finish(&c, &io);
     assert(c.alarm_ret == 0 && c.rtc_ret == 0 && c.still_on == 0 && c.late == 0 && c.slow == 0);
     /* 11: the sleep's length by the PMU's clock */

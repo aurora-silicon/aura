@@ -659,10 +659,11 @@ void hv_s2r_t8142_restore_early(struct hv_s2r_t8142_commit *c, const struct hv_s
         back(c, io, PS_BASE + PS_DISP_ADMA, c->disp_adma);
 }
 
-void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+void hv_s2r_t8142_restore_late(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
 {
-    if (!c->prepared)
+    if (!c->prepared || c->late_restored)
         return;
+    c->late_restored = 1;
 
     hv_s2r_t8142_restore_early(c, io);
     off_back(c, io, COUNT_OF(off_words), OFF_ROOTS);
@@ -671,6 +672,14 @@ void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t814
             back(c, io, PS_AON_BASE + aon_off_words[i], c->aon_off[i]);
     off_back(c, io, OFF_ROOTS, 0);
     back_again(c, io);
+}
+
+void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io)
+{
+    if (!c->prepared)
+        return;
+
+    hv_s2r_t8142_restore_late(c, io);
 
     /* How long the sleep was, by the one clock that ran through it */
     c->clock_ret = -1;
