@@ -33,8 +33,10 @@
             reg_clr(SYS_IMP_APL_HID4, HID4_DISABLE_DC_MVA);                                        \
             sysop("isb");                                                                          \
         }                                                                                          \
-        u64 p = (u64)addr;                                                                         \
-        u64 end = p + length;                                                                      \
+        u64 p = (func == dc_ivac_range || func == dc_zva_range)                                    \
+                    ? (u64)addr                                                                    \
+                    : ALIGN_DOWN((u64)addr, CACHE_LINE_SIZE);                                      \
+        u64 end = (u64)addr + length;                                                              \
         while (p < end) {                                                                          \
             cacheop(op, p);                                                                        \
             p += CACHE_LINE_SIZE;                                                                  \
@@ -1111,6 +1113,8 @@ void mmu_init(void)
 
 void mmu_publish_secondary(void)
 {
+    if (mmu_pt_L0)
+        dc_cvac_range(mmu_pt_L0, PAGE_SIZE);
     dc_cvac_range(&mmu_pt_L0, sizeof(mmu_pt_L0));
     sysop("dsb sy");
 }

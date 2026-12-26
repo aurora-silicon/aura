@@ -58,12 +58,38 @@ u64 smp_get_kernel_release_addr(int cpu);
 int smp_park_for_kernel(void);
 /* Let an OS at EL2 that powers cores off come back through this image: the mailbox, in smp.c. */
 bool smp_resets_return_here(void);
+bool smp_resets_would_return_here(void);
 const char *smp_s2r_why(void);
 u64 smp_s2r_publish(void);
 bool smp_s2r_published(void);
 void smp_s2r_return_to_os(void) __attribute__((noreturn));
 void smp_set_wfe_mode(bool new_mode);
 void smp_send_ipi(int cpu);
+
+/*
+ * Take running secondaries through a sleep of the SoC without their spin-table entries noticing
+ * (T8142): a core keeps its work in memory and comes back into fn(arg), on the stack given here,
+ * with EL2's exceptions set up and the MMU off.  The boot core arms, starts and disarms; the core
+ * itself stops, and only for a sleep: one that is off while the SoC stays up does not answer
+ * smp_cycle_start().  fn does not return.
+ */
+bool smp_cycle_arm(int cpu, void *stack_top, void (*fn)(void *arg), void *arg);
+void smp_cycle_disarm(int cpu);
+void smp_cycle_stop_self(int cpu);
+/* From the power manager's own word, which answers with the core's whole cluster off too. */
+bool smp_cycle_pmgr_off(int cpu);
+/* All of them at once. */
+void smp_cycle_start(u64 cores);
+/* From the reset path, before smp_secondary_entry(): returns if this core was not armed. */
+void smp_cycle_wake(void);
+/*
+ * The boot core's own way back from a sleep of the SoC (hv_s2r_soc.c): while armed, its reset
+ * goes to fn(arg) on the stack given here, through smp_cycle_wake(), and not into aura's boot.
+ * Both are read with the MMU off; arm() cleans them to memory.
+ */
+bool smp_cycle_arm_boot(void *stack_top, void (*fn)(void *arg), void *arg);
+void smp_cycle_disarm_boot(void);
+bool smp_cycle_boot_armed(void);
 
 static inline int smp_id(void)
 {

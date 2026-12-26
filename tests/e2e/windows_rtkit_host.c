@@ -152,7 +152,7 @@ bool asc_cpu_running(asc_dev_t *a)
 {
     return a->running;
 }
-/* j813-windows' rtkit.c: the I2A gate and the idle wait of rtkit_idle(), never reached here. */
+/* j813-windows' rtkit.c: what the idle stops use, never reached here. */
 void asc_i2a_enable(asc_dev_t *a, bool on)
 {
     (void)a;
@@ -161,6 +161,11 @@ void asc_i2a_enable(asc_dev_t *a, bool on)
 bool asc_cpu_idle(asc_dev_t *a)
 {
     return !a->running;
+}
+u32 asc_cpu_status(asc_dev_t *a)
+{
+    (void)a;
+    return 0;
 }
 bool asc_can_recv(asc_dev_t *a)
 {
@@ -476,8 +481,8 @@ int main(int argc, char **argv)
             assert(r->oslog_bfr.bfr == before_oslog.bfr && r->oslog_bfr.dva == before_oslog.dva &&
                    r->oslog_bfr.sz == before_oslog.sz && r->oslog_bfr.owned == before_oslog.owned &&
                    r->oslog_bfr.pooled == before_oslog.pooled);
-            r->notifications =
-                (struct rtkit_notification_counts){UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+            r->notifications = (struct rtkit_notification_counts){
+                UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
             queue(3, 0);
             queue(0x20, 0);
             queue(8, 3ULL << 56);
