@@ -52,6 +52,16 @@
 #include "smp.h"
 #include "tunables.h"
 #include "types.h"
+extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
+
+static void handoff_sha256_hex(const void *data, size_t size, char hex[65])
+{
+    u8 digest[32];
+    aura_sha256(data, size, digest);
+    for (unsigned i = 0; i < 32; i++)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+}
+
 #include "usb.h"
 #include "usb_dwc3.h"
 #include "utils.h"
@@ -6141,6 +6151,20 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
                 reason = "CRC export failed";
                 goto disable;
             }
+        }
+        if (chip_id == T8152) {
+            char sha[65];
+            handoff_sha256_hex((void *)seg[i].phys, seg[i].size, sha);
+            snprintf(prop, sizeof(prop), "aurora,ave-%s-sha256", normalized[i]);
+            node = phandle ? fdt_node_offset_by_phandle(dt, phandle) : dt_ave_next(-1, compat);
+            if (node < 0 || fdt_setprop_string(dt, node, prop, sha))
+                printf("AVE handoff: could not publish %s\n", prop);
+            if (export_chosen) {
+                chosen = fdt_path_offset(dt, "/chosen");
+                if (chosen < 0 || fdt_setprop_string(dt, chosen, prop, sha))
+                    printf("AVE handoff: could not publish %s in /chosen\n", prop);
+            }
+            printf("AVE handoff %s %s SHA256=%s\n", adt_path, normalized[i], sha);
         }
     }
     /* The qualified T8112 AVE AXI2AF list is explicitly empty. */
@@ -13325,6 +13349,13 @@ static int dt_set_t8152_isp_one(unsigned int unused)
         node = fdt_path_offset(dt, "/chosen");
         if (node < 0 || fdt_setprop_string(dt, node, crc_props[i], value))
             return -1;
+        char sha[65];
+        handoff_sha256_hex((void *)phys, size, sha);
+        node = fdt_path_offset(dt, "/chosen");
+        if (node < 0 || fdt_setprop_string(dt, node,
+                i ? "aurora,isp-data-sha256" : "aurora,isp-text-sha256", sha))
+            printf("ISP handoff: could not publish SHA256\n");
+        printf("ISP handoff %s SHA256=%s\n", i ? "DATA" : "TEXT", sha);
         printf("FDT: T8152 ISP %s at 0x%lx (+0x%lx), CRC-32 %s\n", i ? "DATA" : "TEXT", phys, size,
                value);
     }
@@ -15312,12 +15343,69 @@ static int dt_t8152_dcp_node(u64 coproc)
     return -1;
 }
 
+/* Snapshot AP-readable DCP segment bytes at handoff. These can include
+ * mutable data and are not a digest of the DCP's private instruction memory.
+ * Keep this diagnostic optional: an absent record must not change display setup.
+ */
+static void dt_measure_t8152_dcp_handoff(u64 dram, u64 dram_size)
+{
+    if (dram > UINT64_MAX - dram_size)
+        return;
+
+    int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
+    u32 len, uuid_len;
+    const struct adt_segment_ranges *seg =
+        nub < 0 ? NULL : adt_getprop(adt, nub, "segment-ranges", &len);
+    const char *uuid = nub < 0 ? NULL : adt_getprop(adt, nub, "uuid", &uuid_len);
+    if (!seg || !len || len % sizeof(*seg) || len / sizeof(*seg) > 32 ||
+        !uuid || uuid_len != 37 || uuid[36])
+        return;
+
+    u32 count = len / sizeof(*seg);
+    u64 total = 0;
+    for (u32 i = 0; i < count; i++) {
+        u64 base = seg[i].phys, size = seg[i].size;
+        if (!size || base < dram || base > dram + dram_size ||
+            size > dram + dram_size - base || size > 64 * 1024 * 1024ULL - total)
+            return;
+        total += size;
+    }
+
+    /* Each entry is a NUL-terminated string in a device-tree string list. */
+    char *records = malloc(count * 160);
+    if (!records)
+        return;
+    size_t used = 0;
+    for (u32 i = 0; i < count; i++) {
+        u8 digest[32];
+        char hex[65];
+        aura_sha256((const void *)seg[i].phys, seg[i].size, digest);
+        for (unsigned j = 0; j < 32; j++)
+            snprintf(hex + j * 2, 3, "%02x", digest[j]);
+        int n = snprintf(records + used, count * 160 - used,
+                         "uuid=%s segment=%u flags=0x%x bytes=%u sha256=%s",
+                         uuid, i, seg[i].unk, seg[i].size, hex);
+        if (n < 0 || (size_t)n >= count * 160 - used) {
+            free(records);
+            return;
+        }
+        printf("DCP handoff snapshot: %s\n", records + used);
+        used += (size_t)n + 1;
+    }
+    int chosen = fdt_path_offset(dt, "/chosen");
+    if (chosen < 0 || fdt_setprop(dt, chosen, "aurora,t8152-dcp-handoff-snapshot",
+                                 records, used))
+        printf("DCP handoff snapshot: could not publish device-tree record\n");
+    free(records);
+}
+
 static int dt_set_display_t8152(void)
 {
     u64 dram, size;
     if (dt_t8152_dram(&dram, &size) || dt_reserve_t8152_dcp_segments("/arm-io/dcp", dram, size) ||
         dt_reserve_t8152_dcp_segments("/arm-io/dcp/iop-dcp-nub", dram, size))
         return -1;
+    dt_measure_t8152_dcp_handoff(dram, size);
     int trace[8];
     u64 base, count;
     if (adt_path_offset_trace(adt, "/vram", trace) < 0 ||

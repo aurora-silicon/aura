@@ -77,7 +77,7 @@ static bool overlaps(u64 a, u64 n, u64 b, u64 m)
 
 static bool qualify_text(const struct gpu_profile *profile, unsigned role,
                          const struct adt_segment_ranges *seg, const u64 base[8], const u64 size[8],
-                         u64 vm)
+                         u64 vm, u8 measured[32])
 {
     u8 *copy = malloc(profile->text_size);
     if (!copy)
@@ -128,6 +128,13 @@ static bool qualify_text(const struct gpu_profile *profile, unsigned role,
     u8 digest[32];
     aura_sha256(copy, profile->text_size, digest);
     valid = !memcmp(digest, profile->digest, sizeof(digest));
+    memcpy(measured, digest, sizeof(digest));
+    /* UUID was checked against the ADT iop nub before entering this function.
+     * The digest is measured from the in-memory TEXT after normalization. */
+    printf("GPU: %s ADT UUID=%s TEXT-normalized SHA256=", profile->role, profile->uuid);
+    for (size_t i = 0; i < sizeof(digest); i++)
+        printf("%02x", digest[i]);
+    printf(" %s\n", valid ? "match" : "mismatch");
 out:
     free(copy);
     return valid;
@@ -250,8 +257,9 @@ int dt_set_gpu_t8152(void *dt)
     if (overlaps(segments[0][0].phys, segments[0][0].size, segments[1][0].phys,
                  segments[1][0].size))
         goto refused;
+    u8 measured[2][32];
     for (unsigned r = 0; r < 2; r++)
-        if (!qualify_text(&profiles[r], r, segments[r], base, size, vm))
+        if (!qualify_text(&profiles[r], r, segments[r], base, size, vm, measured[r]))
             goto refused;
 
     /* Publish only after all regions, identities and boot-local TLVs pass. */
@@ -269,11 +277,26 @@ int dt_set_gpu_t8152(void *dt)
             goto refused;
     if (fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), receipt, build->receipt))
         goto refused;
+    /* Preserve the successful console lines for Linux after the console is gone. */
+    for (unsigned r = 0; r < 2; r++) {
+        char line[192], hex[65];
+        for (unsigned i = 0; i < 32; i++)
+            snprintf(hex + i * 2, 3, "%02x", measured[r][i]);
+        snprintf(line, sizeof(line), "GPU: %s ADT UUID=%s TEXT-normalized SHA256=%s match",
+                 profiles[r].role, profiles[r].uuid, hex);
+        int chosen_node = fdt_path_offset(dt, "/chosen");
+        if (chosen_node < 0 || fdt_setprop_string(dt, chosen_node,
+                               r ? "aurora,g18g-gfx1-measurement" : "aurora,g18g-gfx-measurement",
+                               line))
+            printf("GPU handoff: could not publish measurement for %s\n", profiles[r].role);
+    }
     printf("FDT: G18G eight regions and both firmware TEXT identities verified (%s)\n",
            build->receipt);
     return 0;
 
 refused:
+    fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,g18g-gfx-measurement");
+    fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), "aurora,g18g-gfx1-measurement");
     /* A partially prepared DT must never advertise admitted firmware. */
     fdt_delprop(dt, fdt_path_offset(dt, "/chosen"), receipt);
     for (unsigned r = 0; r < 2; r++) {
