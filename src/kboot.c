@@ -16195,8 +16195,7 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_display())
         return -1;
-    if (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP") &&
-        !fdt_node_check_compatible(dt, 0, "apple,j614s") && !kboot_j614s_hdmi_ready()) {
+    if (kboot_hdmi_tuning_failed()) {
         /* Without ATC3 tuning neither HDMI processor (dcpext0 or J614s's dcpext2) is usable. */
         static const char *const hdmi_dcps[] = {"/dcp@3a2e00000", "/dcp@606e00000"};
         for (size_t i = 0; i < ARRAY_SIZE(hdmi_dcps); i++) {
