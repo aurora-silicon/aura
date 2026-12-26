@@ -84,7 +84,7 @@ bool rtkit_boot(rtkit_dev_t *rtk);
 bool rtkit_boot_bounded(rtkit_dev_t *rtk, u32 iop_timeout_usec);
 bool rtkit_boot_or_adopt(rtkit_dev_t *rtk, bool *adopted);
 bool rtkit_boot_or_adopt_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted);
-bool rtkit_adopt_running_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted);
+bool rtkit_adopt_running_timed(rtkit_dev_t *rtk, u32 timeout_usec);
 bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec);
 bool rtkit_no_hello(const rtkit_dev_t *rtk);
 bool rtkit_crashed_in_warm_start(const rtkit_dev_t *rtk);
