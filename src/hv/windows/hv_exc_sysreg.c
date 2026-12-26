@@ -2,6 +2,10 @@
 
 #include "hv_exc_internal.h"
 #include "hv_psci_suspend.h"
+#include "hv_s2r.h"
+#include "hv_s2r_soc.h"
+#include "hv_sleep.h"
+#include "hv_soc_sleep.h"
 #include "usb.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -313,7 +317,15 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             SYSREG_MAP_REFLECT(SYS_CNTV_CVAL_EL0, SYS_CNTV_CVAL_EL02, false, false)
             SYSREG_MAP_REFLECT(SYS_CNTV_TVAL_EL0, SYS_CNTV_TVAL_EL02, false, false)
             SYSREG_MAP_REFLECT(SYS_CNTP_CTL_EL0, SYS_CNTP_CTL_EL02, true, true)
-            SYSREG_MAP_REFLECT(SYS_CNTP_CVAL_EL0, SYS_CNTP_CVAL_EL02, true, false)
+        case SYSREG_ISS(SYS_CNTP_CVAL_EL0): /* as the others, less hv_timer_skew */
+            if (is_read) {
+                regs[rt] = hv_s2r_soc_shift(
+                    hv_t8152_gic_timer_guest_read(true, false, mrs(CNTP_CVAL_EL02)), hv_timer_skew);
+            } else {
+                msr(CNTP_CVAL_EL02, hv_s2r_soc_shift(regs[rt], -hv_timer_skew));
+                hv_timer_reflect_guest_rearm(true, false, regs[rt], regs[18] != 0);
+            }
+            return true;
             SYSREG_MAP_REFLECT(SYS_CNTP_TVAL_EL0, SYS_CNTP_TVAL_EL02, true, false)
 #undef SYSREG_MAP_REFLECT
 #else
@@ -1317,10 +1329,6 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
     }
-    if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
-        ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
-        return true;
-    }
     if (ctx->regs[0] == HV_SLEEP_CTL_MAGIC) {
         if (ctx->regs[1] == HV_SLEEP_CTL_ENTER_IDLE)
             hv_el2_cause(HV_EL2_WFI);
@@ -1329,6 +1337,26 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
     }
     if (ctx->regs[0] == HV_USB_PROXY_CTL_MAGIC) {
         ctx->regs[0] = usb_proxy_ctl_request(ctx->regs[1]);
+        return true;
+    }
+    if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC) {
+        ctx->regs[0] = hv_standby_ctl(ctx->regs[1]);
+        /* The ops that take x2. */
+        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SMC_BUFFER)
+            ctx->regs[0] = hv_s2r_soc_smc_buffer(ctx->regs[2]);
+        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_MTP_AP_POWER)
+            ctx->regs[0] = hv_windows_mtp_ap_power(ctx->regs[2]);
+        if (ctx->regs[1] == HV_STANDBY_CTL_LIMIT_MODE)
+            ctx->regs[0] = hv_s2r_limit_mode(ctx->regs[2]);
+        /* The two ops with more than x0 to say; the others leave x1 and x2 as they were. */
+        if (ctx->regs[1] == HV_STANDBY_CTL_SOC_WAKE_RECORD) {
+            ctx->regs[1] = hv_s2r_soc_wake_raw();
+        } else if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY) {
+            struct hv_soc_sleep_answer a = hv_soc_sleep_query();
+            ctx->regs[0] = a.reasons;
+            ctx->regs[1] = a.coprocs;
+            ctx->regs[2] = a.vcpus;
+        }
         return true;
     }
     if (ctx->regs[0] == HV_DEEP_WFI_MAGIC) {

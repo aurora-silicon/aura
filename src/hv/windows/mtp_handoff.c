@@ -13,6 +13,9 @@
 #include "hv.h"
 #ifdef AURA_WINDOWS
 #include "hv_mtp_t8152.h"
+#include "hv_s2r_mtp.h"
+#include "hv_s2r_mtp_dart.h"
+#include "hv_s2r_soc.h"
 #endif
 #include "iova.h"
 #include "memory.h"
@@ -112,6 +115,12 @@ static struct {
     bool attempted, owned, ready, failed, stopped;
     u32 busy;
     u64 next_poll;
+    /* AURASTBY op 8 (hv_s2r_mtp.h): the guest's wish, and the word the poller last left */
+    u32 ap_want;
+    u64 ap_word;
+    struct hv_s2r_mtp ap;        /* the poller's only, under busy */
+    struct hv_s2r_mtp_dart kept; /* a SoC sleep's, the boot core's only */
+    int kept_exc;                /* exc_count when its reads began */
 } mtp;
 
 /* Match Mu's PcdAppleMtpStagingBase per Apple Silicon SoC family. */
@@ -362,6 +371,8 @@ bool hv_windows_mtp_stop(void)
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
     asc_cpu_stop(mtp.asc);
+    for (int i = 0; i < 100 && asc_cpu_running(mtp.asc); i++)
+        udelay(10);
     write32(mtp.dart_base + DART_TCR + 4 * sid, 0);
     write32(mtp.dart_base + DART_DISABLE, (u32)BIT(sid));
     write32(mtp.dart_base + DART_TLBI, (1U << 8) | sid);
@@ -493,6 +504,72 @@ fail:
     return false;
 }
 
+static bool mtp_ap_send(void *ctx, bool on)
+{
+    (void)ctx;
+    return rtkit_send_ap_power_quiet(mtp.rtkit, on);
+}
+
+static void mtp_ap_answers(void *ctx, u32 *count, u32 *state)
+{
+    (void)ctx;
+    rtkit_get_ap_power(mtp.rtkit, count, state);
+}
+
+static u64 mtp_ap_now(void *ctx)
+{
+    u64 c = hv_host_counter(), f = mrs(CNTFRQ_EL0);
+
+    (void)ctx;
+    return (c / f) * 1000000 + (c % f) * 1000000 / f;
+}
+
+static const struct hv_s2r_mtp_io mtp_ap_io = {
+    .send = mtp_ap_send,
+    .answers = mtp_ap_answers,
+    .now_us = mtp_ap_now,
+};
+
+/* hv_s2r_mtp.h, 4: after the service, under busy, so the notice has the mailbox to itself. */
+static void mtp_ap_tick(void)
+{
+    u64 before = __atomic_load_n(&mtp.ap_word, __ATOMIC_RELAXED), w;
+    const u64 shown = HV_S2R_MTP_WORD_IDLE | HV_S2R_MTP_WORD_WAITING | HV_S2R_MTP_WORD_PENDING;
+
+    hv_s2r_mtp_tick(&mtp.ap, &mtp_ap_io, __atomic_load_n(&mtp.ap_want, __ATOMIC_ACQUIRE));
+    w = hv_s2r_mtp_word(&mtp.ap);
+    __atomic_store_n(&mtp.ap_word, w, __ATOMIC_RELEASE);
+    if ((w ^ before) & shown) {
+        struct rtkit_notification_counts n = {0};
+
+        rtkit_get_notification_counts(mtp.rtkit, &n);
+        printf("mtp-handoff: AP power word %#lx (%s%s%s), %lu log counts echoed\n",
+               (unsigned long)w, w & HV_S2R_MTP_WORD_IDLE ? "idle" : "on",
+               w & HV_S2R_MTP_WORD_WAITING ? ", waiting" : "",
+               w & HV_S2R_MTP_WORD_PENDING ? ", pending: no sleep" : "", n.oslog_notifications);
+    }
+}
+
+/*
+ * AURASTBY op 8 (HV_STANDBY_CTL_SOC_MTP_AP_POWER, hv.h): records the guest's wish and returns
+ * the word the poller last left; never touches the mailbox (hv_s2r_mtp.h, 4).  0: refused.
+ */
+u64 hv_windows_mtp_ap_power(u64 want)
+{
+    bool epoch = hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1;
+    u64 w;
+
+    if (!mtp.owned || !mtp.rtkit || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE))
+        return 0;
+    if (want > HV_S2R_MTP_WANT_ON || !hv_s2r_mtp_want_ok((u32)want, epoch, hv_s2r_soc_can_commit()))
+        return 0;
+    if (want != HV_S2R_MTP_WANT_STATUS)
+        __atomic_store_n(&mtp.ap_want, (u32)want, __ATOMIC_RELEASE);
+    w = __atomic_load_n(&mtp.ap_word, __ATOMIC_ACQUIRE);
+    return w ? w : HV_S2R_MTP_WORD_ACCEPTED; /* before the poller's first look */
+}
+
 void hv_windows_mtp_poll(void)
 {
 #ifdef AURA_WINDOWS
@@ -513,9 +590,124 @@ void hv_windows_mtp_poll(void)
         if (rtkit_service_quiet(mtp.rtkit, 4) < 0) {
             __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
             __atomic_store_n(&mtp.failed, true, __ATOMIC_RELEASE);
+        } else {
+            mtp_ap_tick();
         }
     }
     __atomic_store_n(&mtp.busy, 0, __ATOMIC_RELEASE);
+}
+
+/* hv_s2r_mtp_dart.h: dart-mtp's window, the MTP's CPU and mailbox, across a sleep of the SoC */
+static u32 mtp_kept_r32(void *ctx, u32 offset)
+{
+    (void)ctx;
+    return read32(mtp.dart_base + offset);
+}
+
+static void mtp_kept_w32(void *ctx, u32 offset, u32 val)
+{
+    (void)ctx;
+    write32(mtp.dart_base + offset, val);
+}
+
+static bool mtp_kept_running(void *ctx)
+{
+    (void)ctx;
+    return asc_cpu_running(mtp.asc);
+}
+
+static bool mtp_kept_message(void *ctx)
+{
+    (void)ctx;
+    return asc_can_recv(mtp.asc);
+}
+
+static bool mtp_kept_faulted(void *ctx)
+{
+    (void)ctx;
+    sysop("dsb sy"); /* a write's fault too */
+    return exc_count != mtp.kept_exc;
+}
+
+static void mtp_kept_delay(void *ctx, u32 us)
+{
+    (void)ctx;
+    udelay(us);
+}
+
+static const struct hv_s2r_mtp_dart_io mtp_kept_io = {
+    .r32 = mtp_kept_r32,
+    .w32 = mtp_kept_w32,
+    .cpu_running = mtp_kept_running,
+    .message = mtp_kept_message,
+    .faulted = mtp_kept_faulted,
+    .delay_us = mtp_kept_delay,
+};
+
+/* hv_s2r_mtp_dart.h, 1: the guest's wish read now, the word from the last tick */
+static bool mtp_rests(void)
+{
+    u64 word = __atomic_load_n(&mtp.ap_word, __ATOMIC_ACQUIRE);
+
+    return hv_s2r_mtp_rests(word, __atomic_load_n(&mtp.ap_want, __ATOMIC_ACQUIRE));
+}
+
+bool hv_windows_mtp_holds_soc(void)
+{
+    return hv_windows_mtp_active() && !mtp_rests();
+}
+
+bool hv_windows_mtp_soc_save(void)
+{
+    if (!hv_windows_mtp_active() || !mtp.rtkit) {
+        mtp.kept.taken = false; /* 10 */
+        return true;
+    }
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    mtp.kept_exc = exc_count;
+    enum hv_s2r_mtp_save r =
+        hv_s2r_mtp_dart_save(&mtp.kept, &mtp_kept_io, mtp.res.dart_sid, mtp_rests(),
+                             __atomic_load_n(&mtp.busy, __ATOMIC_ACQUIRE));
+    exc_guard = saved;
+    if (r > HV_S2R_MTP_SAVE_BUSY)
+        printf("mtp-handoff: no SoC sleep: the MTP is not as aura set it up (%u: enable %#x "
+               "TCR %#x TTBR %#x)\n",
+               r, mtp.kept.enable, mtp.kept.tcr, mtp.kept.ttbr);
+    if (r == HV_S2R_MTP_SAVE_OK) {
+        if (mtp.asc)
+            asc_clean(mtp.asc);
+        if (mtp.rtkit)
+            rtkit_clean(mtp.rtkit);
+    }
+    return r == HV_S2R_MTP_SAVE_OK;
+}
+
+bool hv_windows_mtp_soc_woke(void)
+{
+    if (!mtp.kept.taken)
+        return true;
+    __atomic_store_n(&mtp.next_poll, 0, __ATOMIC_RELAXED); /* 11 */
+
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    mtp.kept_exc = exc_count;
+    enum hv_s2r_mtp_woke r = hv_s2r_mtp_dart_woke(&mtp.kept, &mtp_kept_io);
+    exc_guard = saved;
+    if (r == HV_S2R_MTP_WOKE_KEPT)
+        return true;
+    /* 6: given up, not failed: hv_windows_mtp_report() would abort the guest for that */
+    __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
+    printf("mtp-handoff: the MTP did not come through the SoC sleep (%u); no keyboard and "
+           "trackpad until a reboot\n",
+           r);
+    return false;
+}
+
+bool hv_windows_mtp_active(void)
+{
+    return __atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE);
 }
 
 void hv_windows_mtp_report(void)

@@ -6,6 +6,8 @@ Ways this can fail:
   aic_init() reaches aic_ack() through a NULL aic.
 - The fix masks more than IRQ, losing early FIQ (timers, fast IPI) or SError diagnosis.
 - The secondary, T8152, live-SPTM-guest or S2R-wake masks change.
+- The boot CPU, back from a power cycle under a sleeping guest, is taken for a cold boot.
+- A secondary is taken for that boot CPU because its cycle is armed.
 - aic_init() fails a lookup but leaves aic pointing at a driver with no base.
 - aic_init() succeeds without reporting it, leaving the boot CPU's IRQ masked for good.
 - A failed reinitialization stores NULL to aic or mutates the descriptor other CPUs hold.
@@ -63,12 +65,13 @@ static void msr_record(const char *reg, u64 val) { if (!strcmp(reg, "DAIF")) dai
 #define BIT(n) (1ull << (n))
 static char _vectors_start[1], _el1_vectors_start[1];
 static struct { bool fast_ipi; int uncore_version; } features, *cpu_features = &features;
-static bool el2 = true, boot, s2r, sptm_virt_guest_live;
+static bool el2 = true, boot, s2r, cycle, sptm_virt_guest_live;
 static int chip_id = T6031;
 static bool in_el3(void) { return false; }
 static bool in_el2(void) { return el2; }
 static bool is_boot_cpu(void) { return boot; }
 static bool smp_s2r_published(void) { return s2r; }
+static bool smp_cycle_boot_armed(void) { return cycle; }
 ''' + body + r'''
 static void run(const char *name, bool b, int chip, bool live, bool wake)
 {
@@ -84,15 +87,18 @@ int main(void)
     run("sptm_live_boot", true, T6031, true, false);
     run("s2r_boot", true, T6031, false, true);
     run("s2r_secondary", false, T6031, false, true);
+    cycle = true;
+    run("cycle_boot", true, T6031, false, false);
+    run("cycle_secondary", false, T6031, false, false);
     return 0;
 }
 '''
     out = dict(line.split() for line in compile_and_run(tmp_path, "exc", harness).splitlines())
     daif = {k: int(v) for k, v in out.items()}
     assert daif["boot"] == DAIF_I  # IRQ waits for the AIC; FIQ, SError and debug stay open
-    for name in ("secondary", "t8152_boot", "sptm_live_boot"):
+    for name in ("secondary", "t8152_boot", "sptm_live_boot", "cycle_secondary"):
         assert daif[name] == DAIF_F | DAIF_I, name
-    for name in ("s2r_boot", "s2r_secondary"):
+    for name in ("s2r_boot", "s2r_secondary", "cycle_boot"):
         assert daif[name] == DAIF_F | DAIF_I | DAIF_A | DAIF_D, name
 
 

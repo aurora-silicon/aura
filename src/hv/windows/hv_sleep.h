@@ -102,5 +102,7 @@ u64 hv_sleep_ctl(u64 op);
 void hv_deep_wfi_guest(void);
 void hv_el2_wfi_fp_safe(void);
 void hv_sleep_idle_standby(void);
+bool hv_sleep_pre_s2r(bool *slc_off);
+void hv_sleep_post_s2r(bool was_prepared);
 
 #endif /* HV_WINDOWS_SLEEP_H */
