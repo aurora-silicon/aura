@@ -132,7 +132,6 @@ static const char *pro[] = {"aurora,t6030-dcp", "aurora,t6030-gpu"};
 static const char *max[] = {"aurora,t6031-dcp", "aurora,t6031-gpu"};
 static const char *max14[] = {"aurora,t6034-dcp", "aurora,t6034-gpu"};
 static const char *never[] = {"aurora,t8122-dcpext", "aurora,t6030-dcpext", "aurora,t6030-dispext",
-                              "aurora,t8122-gpu-asc-preflight",
                               "aurora,t8122-gpu-handoff-diag", "aurora,m3-defaults"};
 static int listed(const char *name, const char **list, int n)
 {
