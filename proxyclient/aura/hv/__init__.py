@@ -1832,6 +1832,12 @@ class HV(Reloadable):
         for r in self.adt["/arm-io"].ranges:
             print(f"Mapping MMIO range: {r.parent_addr:#x} .. {r.parent_addr + r.size:#x}")
             self.add_tracer(irange(r.parent_addr, r.size), "HW", TraceMode.OFF)
+        if self.windows and self.adt["/chosen"].chip_id == 0x6050:
+            # T6050 /arm-io/eic mmio-wd-isp (0x5c3b50000+0x8000) sits above
+            # /arm-io/ranges[0] (0x200000000..0x5c0000000); map only the WDT
+            # window without touching isp-exclave-s-proxy at 0x5c1800000..0x5c28b0000.
+            print("Mapping MMIO range: 0x5c3b50000 .. 0x5c3b58000 (T6050 ISP WDT)")
+            self.add_tracer(irange(0x5c3b50000, 0x8000), "HW", TraceMode.OFF)
 
         if self.windows:
             # Preserve C-owned HCR/HACR/MDCR and timer/PMU policy. The generic

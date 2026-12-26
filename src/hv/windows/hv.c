@@ -37,6 +37,7 @@
 #include "hv_soc_sleep.h"
 #include "hv_sw_vel2.h"
 #include "hv_trial.h"
+#include "windows_n1.h"
 #include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
@@ -2575,6 +2576,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         flags |= HV_WINDOWS_CPUFREQ;
     if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
+    if (chip_id == T6050 && board_id == 0x08)
+        flags |= HV_WINDOWS_GUEST_COMPAT | HV_WINDOWS_MTP | HV_WINDOWS_NESTED_EL2;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -2594,15 +2597,54 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 
     hv_start_step(PMU_WIN_START_MMIO);
-    /*
-     * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
-     * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
-     * below the guest RAM window computed next.
-     */
-    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
-        printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
-        standalone_mu_active = false;
-        return -1;
+    if (chip_id == T6050) {
+        /*
+         * Mirror proxyclient/aura/hv/__init__.py on T6050: map only /arm-io
+         * ranges, the ISP WDT window (avoiding isp-exclave-s-proxy at
+         * 0x5c1800000..0x5c28b0000), and RAM-LOW [ram_base, phys_base).
+         */
+        int arm_io = adt_path_offset(adt, "/arm-io");
+        u32 ranges_len = 0;
+        const u32 *ranges = (arm_io >= 0) ? adt_getprop(adt, arm_io, "ranges", &ranges_len) : NULL;
+        if (!ranges || ranges_len < 24) {
+            printf("HV: T6050 standalone failed to read /arm-io ranges\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+        int range_cnt = ranges_len / 24;
+        while (range_cnt--) {
+            u64 bus = ranges[2] | ((u64)ranges[3] << 32);
+            u64 size = ranges[4] | ((u64)ranges[5] << 32);
+            if (size && hv_map_hw(bus, bus, size) < 0) {
+                printf("HV: T6050 standalone failed to map /arm-io [0x%lx, +0x%lx)\n", bus, size);
+                standalone_mu_active = false;
+                return -1;
+            }
+            ranges += 6;
+        }
+        if (hv_map_hw(0x5c3b50000ULL, 0x5c3b50000ULL, 0x8000ULL) < 0) {
+            printf("HV: T6050 standalone failed to map ISP WDT\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+        if (ram_base && cur_boot_args.phys_base > ram_base &&
+            hv_map_hw(ram_base, ram_base, cur_boot_args.phys_base - ram_base) < 0) {
+            printf("HV: T6050 standalone failed to map RAM-LOW [0x%lx, 0x%lx)\n", ram_base,
+                   cur_boot_args.phys_base);
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else {
+        /*
+         * Identity-map MMIO below DRAM first: hooks and service pages set up on top of it must come
+         * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
+         * below the guest RAM window computed next.
+         */
+        if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+            printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
+            standalone_mu_active = false;
+            return -1;
+        }
     }
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
@@ -2690,7 +2732,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     cursor += adt_cap;
     cursor = ALIGN_UP(cursor, 64UL << 10);
     void *mu_base = (void *)cursor;
-    cursor += ALIGN_UP(mu_size, SZ_16K);
+    /* Reserve at least 32 MiB for Mu's FD span (PcdFdSize is 30 MiB on T6050 even
+     * when the raw .fd file is smaller) so guest_ba and nvstore_pa never overlap
+     * [FdBase, FdTop) or the AppendedHeader probe at FdTop. */
+    u64 mu_span = ALIGN_UP(mu_size, SZ_16K);
+    if (mu_span < (32UL << 20))
+        mu_span = 32UL << 20;
+    cursor += mu_span;
     struct boot_args *guest_ba = (struct boot_args *)cursor;
     cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
     u64 nvstore_pa = 0;
@@ -2720,7 +2768,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                                               sizeof(gpu_fw))) {
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
             }
-            if (chip_id == T8152) {
+            if (chip_id == T8152 || (chip_id == T6050 && board_id == 0x08)) {
                 u32 one = 1;
                 if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                                   HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
@@ -2728,6 +2776,18 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                     printf("HV: standalone failed to insert /chosen/%s\n",
                            HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
                 }
+            }
+        }
+        if (chip_id == T6050 && board_id == 0x08) {
+            u8 n1_desc[128];
+            if (hv_windows_n1_prepare(n1_desc, sizeof(n1_desc)) == 0) {
+                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                                  "aura,windows-n1-v1", n1_desc,
+                                                  sizeof(n1_desc))) {
+                    printf("HV: standalone failed to insert /chosen/aura,windows-n1-v1\n");
+                }
+            } else {
+                printf("HV: T6050 standalone N1 prepare failed (non-fatal)\n");
             }
         }
     }
@@ -2807,6 +2867,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
     memcpy(mu_base, mu_image, mu_size);
+    if (mu_span > mu_size)
+        memset((u8 *)mu_base + mu_size, 0, mu_span - mu_size);
 
     *guest_ba = cur_boot_args;
     guest_ba->phys_base = guest_phys_base;
@@ -2817,7 +2879,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     guest_ba->top_of_kernel_data = ALIGN_UP(cursor, SZ_16K);
 
     dc_civac_range(guest_adt, adt_cap);
-    dc_civac_range(mu_base, ALIGN_UP(mu_size, SZ_16K));
+    dc_civac_range(mu_base, mu_span);
     dc_civac_range(guest_ba, ALIGN_UP(sizeof(*guest_ba), SZ_16K));
     sysop("dsb sy");
     ic_ialluis();
@@ -2825,7 +2887,40 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     sysop("isb");
 
     hv_start_step(PMU_WIN_START_RAM);
-    if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
+    u64 mapped_ram_top = mem_top;
+    if (chip_id == T6050 && ram_base && mem_size_actual &&
+        mem_size_actual <= UINT64_MAX - ram_base && ram_base + mem_size_actual > mem_top) {
+        /*
+         * Mirror tethered proxyclient RAM-HIGH mapping on T6050: map all DRAM
+         * from guest_phys_base to ram_base + mem_size_actual, then punch out
+         * MCC TZ carveouts (region-id-4, region-id-2) while keeping
+         * guest_ba->mem_size bounded at mem_top. This leaves DCP/GPU high-DRAM
+         * regions mapped in Stage-2 without exposing TZ carveouts.
+         */
+        mapped_ram_top = ram_base + mem_size_actual;
+        if (hv_map_hw(guest_phys_base, guest_phys_base, mapped_ram_top - guest_phys_base) < 0) {
+            printf("HV: T6050 failed to map guest RAM-HIGH [0x%lx, 0x%lx)\n", guest_phys_base,
+                   mapped_ram_top);
+            standalone_mu_active = false;
+            return -1;
+        }
+        for (size_t i = 0; i < mcc_carveout_count; i++) {
+            u64 cb = mcc_carveouts[i].base;
+            u64 cs = mcc_carveouts[i].size;
+            if (!cs || cb + cs < cb)
+                continue;
+            u64 ce = cb + cs;
+            if (cb < guest_phys_base)
+                cb = guest_phys_base;
+            if (ce > mapped_ram_top)
+                ce = mapped_ram_top;
+            if (cb < ce && hv_unmap(cb, ce - cb) < 0) {
+                printf("HV: T6050 failed to unmap MCC carveout [0x%lx, 0x%lx)\n", cb, ce);
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+    } else if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;
         return -1;
@@ -2854,7 +2949,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                         continue;
                     if (((rbase | rsize) & (SZ_16K - 1)) || rbase + rsize > (1ULL << 42))
                         continue;
-                    if (rbase < guest_phys_base || rbase + rsize > mem_top) {
+                    if (rbase < guest_phys_base || rbase + rsize > mapped_ram_top) {
                         if (hv_map_hw(rbase, rbase, rsize) < 0)
                             printf("HV: T6050 GPU: failed to map %s 0x%lx+0x%lx\n",
                                    sgx_regions[i], rbase, rsize);
@@ -4121,6 +4216,8 @@ void hv_maybe_exit(void)
 
 static void hv_tick_host_io(struct exc_info *ctx)
 {
+    if (hv_standalone_mu_active())
+        return;
     usb_proxy_ctl_service(uartproxy_iodev);
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {

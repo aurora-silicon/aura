@@ -955,7 +955,13 @@ int payload_run(void)
         hv_s2r_extoff_boot();
         /* From here the PMU note says how far the start got. */
         pmu_set_win_note(PMU_WIN_START_STORAGE);
-        if (!nvme_shutdown()) {
+        if (chip_id == T8142 || chip_id == T6050) {
+            nvme_quiesce_for_next = true;
+            nvme_request_normal_shutdown();
+        }
+        bool nvme_ok = nvme_shutdown();
+        nvme_quiesce_for_next = false;
+        if (!nvme_ok) {
             rust_free_image(mu_img, mu_alloc_size);
             return -1;
         }

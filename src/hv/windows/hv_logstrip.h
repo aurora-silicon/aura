@@ -34,7 +34,8 @@ void hv_fb_logstrip_fatal(u32 seconds);
 void hv_fb_logstrip_refresh(void);
 
 #define HV_LOGSTRIP_GUEST_LINES 8
-#define HV_LOGSTRIP_HOST_LINES  5
+#define HV_LOGSTRIP_HOST_LINES  12
+#define HV_LOGSTRIP_MAX_LINES   12
 #define HV_LOGSTRIP_COLS        172
 
 /*

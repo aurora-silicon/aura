@@ -21,6 +21,7 @@
 
 #include "hv_audio_j813.h"
 #include "adt.h"
+#include "adt_gpio.h"
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv.h"
@@ -379,6 +380,42 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h, u32 amp_count)
             h->ext_amp_dcblk[0] = v[0];
             h->ext_amp_dcblk[1] = v[1];
             b->flags |= J813_AUDIO_FLAG_DCBLK_VALID;
+        }
+        u32 find_spid = 0;
+        if (ADT_GETPROP(adt, spk, "find-speaker-id", &find_spid) == sizeof(find_spid) &&
+            find_spid == 1U) {
+            static const char *const strap_props[2] = {"function-speaker-id0",
+                                                       "function-speaker-id1"};
+            u32 id = 0, resolved = 0;
+            for (u32 i = 0; i < 2U; i++) {
+                struct adt_gpio_pin pin;
+                if (adt_gpio_function_pin(adt, spk, strap_props[i], &pin) == 0) {
+                    u32 cfg = read32(pin.reg);
+                    u32 in = (cfg & ~(ADT_GPIO_PIN_MODE | ADT_GPIO_PIN_PERIPH)) |
+                             FIELD_PREP(ADT_GPIO_PIN_MODE, ADT_GPIO_PIN_MODE_IN) |
+                             ADT_GPIO_PIN_INPUT_EN;
+                    if (in != cfg)
+                        write32(pin.reg, in);
+                    u32 val = read32(pin.reg);
+                    u32 level = !!(val & ADT_GPIO_PIN_DATA) ^ !pin.active_high;
+                    id |= level << i;
+                    resolved++;
+                }
+            }
+            if (resolved > 0U) {
+                u32 vlen = 0;
+                const u8 *vids = adt_getprop(adt, spk, "valid-speaker-ids", &vlen);
+                bool listed = false;
+                if (vids) {
+                    for (u32 off = 0; off + 4U <= vlen; off += 4U) {
+                        if (le32_at(vids + off) == id)
+                            listed = true;
+                    }
+                }
+                b->speaker_id = listed ? id : 0xFFFFU;
+                printf("HV: T8142/T6050 Audio: sampled speaker_id=%u (listed=%u)\n", b->speaker_id,
+                       listed ? 1U : 0U);
+            }
         }
     }
 
