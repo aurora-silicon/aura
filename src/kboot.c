@@ -15349,7 +15349,8 @@ static int dt_t8152_dcp_node(u64 coproc)
  */
 static void dt_measure_t8152_dcp_handoff(u64 dram, u64 dram_size)
 {
-    if (dram > UINT64_MAX - dram_size)
+    if (dram > UINT64_MAX - dram_size || !ram_base || !mem_size_actual ||
+        ram_base > UINT64_MAX - mem_size_actual)
         return;
 
     int nub = adt_path_offset(adt, "/arm-io/dcp/iop-dcp-nub");
@@ -15366,8 +15367,15 @@ static void dt_measure_t8152_dcp_handoff(u64 dram, u64 dram_size)
     for (u32 i = 0; i < count; i++) {
         u64 base = seg[i].phys, size = seg[i].size;
         if (!size || base < dram || base > dram + dram_size || size > dram + dram_size - base ||
-            size > 64 * 1024 * 1024ULL - total)
+            base < ram_base || base > ram_base + mem_size_actual ||
+            size > ram_base + mem_size_actual - base || size > 64 * 1024 * 1024ULL - total)
             return;
+        /* MCC carveouts are unmapped by the MMU even when inside DRAM. */
+        for (size_t j = 0; j < mcc_carveout_count; j++) {
+            u64 start = mcc_carveouts[j].base, span = mcc_carveouts[j].size;
+            if (span > UINT64_MAX - start || (span && base < start + span && start < base + size))
+                return;
+        }
         total += size;
     }
 
