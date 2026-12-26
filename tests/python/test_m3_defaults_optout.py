@@ -328,9 +328,11 @@ static int display_configure_second(const char *s) { printf("DISPLAY2 %s\n", s);
 static bool display_set_afk_live(const char *s) { printf("AFKLIVE %s\n", s); return true; }
 #define T8132 0x8132
 #define T8152 0x8152
-/* display.c: the T8152 display hand-off before kboot_prepare_dt(); not this chip. */
+/* display.c and bringup_t8152.c: the T8152 hand-offs before kboot_prepare_dt(); not this chip. */
 typedef enum { DCP_HANDOFF = 3 } dcp_shutdown_mode;
 static int display_shutdown(dcp_shutdown_mode mode) { (void)mode; return 0; }
+static __attribute__((unused)) void t8152_usb_reset_early(const void *fdt) { (void)fdt; abort(); }
+static __attribute__((unused)) void t8152_usb_reset_early_wait(void) {}
 static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
 static int boot_storage_load_direct(const char *spec, struct kernel_header **k, void **f, bool *u,
@@ -341,6 +343,9 @@ static int boot_storage_load_direct(const char *spec, struct kernel_header **k, 
 }
 static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 static void boot_storage_clear_esp_log(void) {}
+#ifdef ESP_STAGE2
+static void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
+#endif
 /* A stage 1 configured with its target (stage1_config.c), or not (NULL) */
 static const char *stage1_target;
 static __attribute__((unused)) const char *stage1_config_target(void) { return stage1_target; }

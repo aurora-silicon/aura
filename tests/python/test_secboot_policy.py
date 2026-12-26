@@ -775,6 +775,7 @@ int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, vo
                              bool *used_esp_dtb, const char **cmdline_out);
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
+void boot_storage_log_payload_rejection(const char *uuid);
 """,
     "chainload.h": r"""
 #pragma once
@@ -940,6 +941,7 @@ int boot_storage_load_direct(const char *s, struct kernel_header **k, void **f, 
 { (void)s; (void)k; (void)f; (void)u; (void)c; return -1; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 void boot_storage_clear_esp_log(void) {}
+void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
 int chainload_load(const char *s, char **v, size_t *c, size_t cap)
 { (void)s; (void)v; (void)c; (void)cap; return -1; }
 void cpufreq_init(void) {}
@@ -988,6 +990,8 @@ int kboot_prepare_dt(void *fdt)
     return 0;
 }
 int kboot_boot(struct kernel_header *k) { (void)k; return 0; }
+void t8152_usb_reset_early(const void *fdt) { (void)fdt; }
+void t8152_usb_reset_early_wait(void) {}
 
 extern void sha256(const void *data, size_t len, u8 out[32]);
 void aura_sha256(const void *data, size_t size, u8 digest[32]) { sha256(data, size, digest); }

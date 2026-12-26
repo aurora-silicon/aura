@@ -235,6 +235,9 @@ static int kboot_reserve_usb_dma(void) { return 0; }
 static int display_shutdown(int mode) { (void)mode; return 0; }
 static void fb_set_active(bool active) { (void)active; }
 static bool proxy_fallback(const char *why) { (void)why; return false; }
+static const char *stage1_config_target(void) { return NULL; }
+static void stage1_explain_failure(const char *file) { (void)file; }
+static void reboot_without_next_stage(void) { assert(!"unexpected reboot"); }
 static void mdelay(int ms) { (void)ms; }
 static bool aic_init(void) { return true; }
 #define NOOP(name) static void name(void) {}
