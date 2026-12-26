@@ -3154,13 +3154,14 @@ static int hv_start_session(void *entry, u64 regs[4])
 
 #ifdef WINDOWS_AUDIO
     /*
-     * AOP audio on a host-launched J813 (hv_audio_j813.c): the RO handoff page and the dart-aop
-     * DMA arena for AppleAopAudio, on top of the host's mappings, as the standalone boot does.
-     * Its buffers come from Aura's heap, below guest RAM. J8MEDCAP reports it to the driver
-     * only once it is ready. Not fatal.
+     * AOP audio on a host-launched J813/J714s (hv_audio_j813.c): the RO handoff page and the
+     * dart-aop DMA arena for AppleAopAudio, on top of the host's mappings, as the standalone
+     * boot does. Its buffers come from Aura's heap, below guest RAM. J8MEDCAP reports it to the
+     * driver only once it is ready. Not fatal.
      */
-    if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
-        printf("HV: T8142: audio setup failed (non-fatal)\n");
+    if ((chip_id == T8142 || chip_id == T6050) && !hv_standalone_mu_active() &&
+        hv_audio_j813_prepare() < 0)
+        printf("HV: audio setup failed (non-fatal)\n");
 #endif
 
 #ifdef WINDOWS_TOUCHID
