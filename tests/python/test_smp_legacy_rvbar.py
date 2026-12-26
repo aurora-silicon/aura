@@ -11,7 +11,7 @@ def test_legacy_rvbar_lock_does_not_prune_cpus(tmp_path):
     source = (REPO / "src/smp.c").read_text()
     bodies = "\n".join(function(source, name) for name in (
         "smp_relay_locked_rvbar", "smp_prepare_rvbar", "smp_start_cpu",
-        "smp_start_secondaries"))
+        "smp_can_start_parallel", "smp_start_secondaries"))
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -27,6 +27,7 @@ _Static_assert(sizeof(u64) == 8, "production u64 ABI");
 #define SECONDARY_STACK_SIZE 64
 #define DUMMY_STACK_SIZE 64
 #define BIT(n) (1ULL << (n))
+#define SMP_MPIDR_MATCH_AFF01 BIT(32)
 #define RVBAR_LOCK 1
 #define RVBAR_ADDR 0x0000fffffffff000ULL
 #define PMGR_DIE_OFFSET 0x100000
@@ -46,6 +47,7 @@ static u64 pmgr_die_stride(void) { return PMGR_DIE_OFFSET; }
   do {                                                                         \
   } while (0)
 static int chip_id, boot_cpu_idx, target_cpu;
+static u64 boot_cpu_mpidr;
 static bool smp_initialized = true;
 static u64 installed_relay, relocated_from, smp_start_fail_mask,
     cpu_start_base = 0x1000;
@@ -55,6 +57,7 @@ static u64 rvbars[MAX_CPUS];
 struct cpu_info {
   bool valid;
   u8 die, cluster, core;
+  u32 reg;
   u64 impl_reg;
 };
 static struct cpu_info cpu_info[MAX_CPUS];
@@ -62,6 +65,9 @@ static int cpu_nodes[MAX_CPUS];
 static struct spin_table {
   u64 mpidr, flag, target, args[4], retval;
 } spin_table[MAX_CPUS];
+static struct smp_reset_stack {
+  u64 mpidr, stack;
+} smp_reset_stacks[MAX_CPUS];
 static u8 secondary_stacks[MAX_CPUS][SECONDARY_STACK_SIZE],
     secondary_stacks_el3[MAX_CPUS][SECONDARY_STACK_SIZE];
 static u8 dummy_stack[DUMMY_STACK_SIZE], dummy_stack_el1[DUMMY_STACK_SIZE];
@@ -83,10 +89,13 @@ static u32 read32(u64 a) {
   return 0;
 }
 static void write32(u64 a, u32 v) {
-  (void)v;
   write32_count++;
-  if (a >= cpu_start_base + 8 && a <= cpu_start_base + 12)
-    spin_table[target_cpu].flag = 1;
+  if (a >= cpu_start_base + 8 && a <= cpu_start_base + 12) {
+    int cluster = (int)((a - (cpu_start_base + 8)) / 4);
+    int core = __builtin_ctz(v);
+    int idx = cluster * 4 + core;
+    spin_table[idx].flag = 1;
+  }
 }
 static bool has_el3(void) { return false; }
 static bool smp_old_vector_owned(u64 a) {
@@ -139,8 +148,10 @@ static void setup(int chip, bool unlocked) {
   write64_count = write32_count = 0;
   memset(spin_table, 0, sizeof(spin_table));
   memset(cpu_info, 0, sizeof(cpu_info));
+  for (int i = 0; i < MAX_CPUS; i++)
+    smp_reset_stacks[i] = (struct smp_reset_stack){~0ULL, 0};
   for (int i = 0; i < 8; i++) {
-    cpu_info[i] = (struct cpu_info){true, 0, i / 4, i % 4, i};
+    cpu_info[i] = (struct cpu_info){true, 0, i / 4, i % 4, (u32)((i / 4) << 8 | (i % 4)), i};
     rvbars[i] = 0x800000001ULL;
   }
 }
@@ -153,6 +164,7 @@ int main(void) {
       for (unsigned lock = 0; lock <= 1; lock++) {
         setup(chips[c], true);
         boot_cpu_idx = boot_indices[b];
+        boot_cpu_mpidr = cpu_info[boot_cpu_idx].reg;
         spin_table[boot_cpu_idx].flag = 1;
         for (int i = 0; i < 8; i++)
           rvbars[i] = 0x800000000ULL | lock;

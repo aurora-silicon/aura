@@ -898,15 +898,14 @@ int payload_run(void)
         if (nvme_keep_running_for_linux)
             boot_storage_log_checkpoint("after_mitigations");
         if (enable_tso) {
+            int tso_errs[MAX_CPUS];
             kboot_delete_chosen("apple,tso");
-            do_enable_tso();
-            for (int i = 0; i < MAX_CPUS; i++) {
-                if (i == boot_cpu_idx)
-                    continue;
-                if (smp_is_alive(i) && smp_call_sync0(i, do_enable_tso)) {
-                    printf("TSO: CPU %d initialization failed, refusing payload handoff\n", i);
-                    goto boot_failed;
+            if (smp_call_all_sync0(do_enable_tso, tso_errs)) {
+                for (int i = 0; i < MAX_CPUS; i++) {
+                    if (tso_errs[i])
+                        printf("TSO: CPU %d initialization failed, refusing payload handoff\n", i);
                 }
+                goto boot_failed;
             }
             kboot_set_chosen("apple,tso", "");
         }

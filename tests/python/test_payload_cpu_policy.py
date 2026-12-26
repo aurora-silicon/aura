@@ -21,19 +21,24 @@ def test_payload_handoff_fails_closed_on_every_chip(tmp_path):
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 typedef uint64_t u64;
 typedef uint32_t u32;
 #define MAX_CPUS 4
 #define T8140 0x8140
 #define SMP_TIMEOUT -2
+#define SMP_SETUP_JOIN_MS 5000
+#define BIT(n) (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define sysop(op) ((void)0)
+#define dc_cvac_range(p, n) ((void)(p), (void)(n))
 #define smp_call0(cpu, fn) smp_call4(cpu, fn, 0, 0, 0, 0)
 static int chip_id, boot_cpu_idx, start_error, fail_mitigation_cpu, fail_tso_cpu, fail_mitigation_wait, fail_tso_wait, waiting_kind;
 static int mitigation_calls, tso_calls, advertised_tso;
 static bool enable_tso = true;
-struct mitigation { const char *name; bool vulnerable, mitigated; };
-static struct mitigation mitigations[] = {{"test", true, false}};
-static void apply_mitigations(void) {}
+struct mitigation { const char *name; bool vulnerable, mitigate, mitigated; };
+static struct mitigation mitigations[] = {{"test", true, false, false}};
+static u64 apply_mitigations(void) { return 0; }
 static void do_enable_tso(void) {}
 static void cpufreq_init(void) {}
 static bool nvme_keep_running_for_linux;
@@ -55,6 +60,46 @@ static int smp_wait(int cpu, u64 *retval)
 { return (waiting_kind == 1 ? cpu == fail_mitigation_wait : cpu == fail_tso_wait) ? -2 : 0; }
 static int smp_wait_timed(int cpu, u64 *retval, u32 timeout_ms)
 { assert(timeout_ms == 5000); return smp_wait(cpu, retval); }
+static int smp_call_all_sync0_timed(void *fn, bool run_on_boot, u32 timeout_ms, u64 *retvals,
+                                    int *errors)
+{
+    assert(timeout_ms == 5000);
+    if (retvals)
+        memset(retvals, 0, sizeof(*retvals) * MAX_CPUS);
+    if (errors)
+        memset(errors, 0, sizeof(*errors) * MAX_CPUS);
+    int dispatched[MAX_CPUS] = {0};
+    int ret = 0;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
+            continue;
+        dispatched[cpu] = smp_call4(cpu, fn, 0, 0, 0, 0);
+    }
+    if (run_on_boot) {
+        if (retvals)
+            retvals[boot_cpu_idx] = ((u64 (*)(void))fn)();
+        else
+            ((void (*)(void))fn)();
+    }
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
+            continue;
+        u64 val = 0;
+        int joined = smp_wait_timed(cpu, &val, timeout_ms);
+        int err = joined ? joined : (dispatched[cpu] == SMP_TIMEOUT ? 0 : dispatched[cpu]);
+        if (errors)
+            errors[cpu] = err;
+        if (!err && retvals)
+            retvals[cpu] = val;
+        if (err == SMP_TIMEOUT)
+            ret = SMP_TIMEOUT;
+        else if (err && !ret)
+            ret = err;
+    }
+    return ret;
+}
+static int smp_call_all_sync0(void *fn, int *errors)
+{ return smp_call_all_sync0_timed(fn, true, SMP_SETUP_JOIN_MS, NULL, errors); }
 static void kboot_delete_chosen(const char *key) { advertised_tso = 0; }
 static void kboot_set_chosen(const char *key, const char *value)
 { advertised_tso = value != NULL; }
@@ -86,14 +131,14 @@ int main(void)
         reset(); fail_tso_cpu = 1;
         assert(prepare_cpus() == -1);
         assert(!advertised_tso);
-        assert(tso_calls == 1);
+        assert(tso_calls == 3); /* Parallel fan-out dispatches every live CPU before joining. */
         reset(); fail_mitigation_wait = 1;
         assert(prepare_cpus() == -1);
-        assert(mitigation_calls == 1);
+        assert(mitigation_calls == 3);
         reset(); fail_tso_wait = 1;
         assert(prepare_cpus() == -1);
         assert(!advertised_tso);
-        assert(tso_calls == 1);
+        assert(tso_calls == 3);
         reset(); start_error = -1;
         assert(prepare_cpus() == -1);
         assert(mitigation_calls == 0);

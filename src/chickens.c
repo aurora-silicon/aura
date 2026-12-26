@@ -232,8 +232,9 @@ void init_cpu(void)
     int part = FIELD_GET(MIDR_PART, midr);
     int rev = (FIELD_GET(MIDR_REV_HIGH, midr) << 4) | FIELD_GET(MIDR_REV_LOW, midr);
 
-    bool quiet = ((chip_id == T8142 || chip_id == T8152) && !is_boot_cpu()) ||
-                 sptm_virt_guest_live || smp_s2r_published();
+    /* Secondaries enter init_cpu() with the MMU off (skipping console_lock), so keep them off
+     * the shared console on every chip, matching _cpu_reset_c() in startup.c. */
+    bool quiet = !is_boot_cpu() || sptm_virt_guest_live || smp_s2r_published();
     if (!quiet)
         printf("  CPU part: 0x%x rev: 0x%x\n", part, rev);
 
