@@ -210,6 +210,147 @@ static bool hv_aarch64_only(void)
     return (pfr0 & 0xf) == 1 && ((pfr0 >> 4) & 0xf) == 1;
 }
 
+/*
+ * Lock-free direct (Aff1, Aff0) -> physical CPU index lookup table for Apple
+ * Fast-IPI dispatch (SYS_IMP_APL_IPI_RR_LOCAL_EL1 / GLOBAL_EL1).
+ *
+ * Populated in cached .bss once SMP bringup completes (hv_init() and
+ * hv_start_session()) so guest IPIs execute in hv_handle_msr_unlocked()
+ * without acquiring the global bhl spinlock or scanning MAX_CPUS entries in
+ * uncached .bss.smp_shared spin_table[].
+ *
+ * Aff1 (MPIDR[15:8]) encodes cluster (bits [2:0]) and die (bits [6:3]: bit 3
+ * on M1-M3 Ultra, bit 4 on M5 Ultra). 64 x 16 covers Aff1 0..63 and up to 16
+ * cores/cluster across M1-M6 single- and multi-die SoCs. Any unmapped,
+ * out-of-range, or colliding target returns -1 so the trap falls through
+ * cleanly to locked hv_handle_msr().
+ */
+#define HV_IPI_MAX_AFF1      64u
+#define HV_IPI_MAX_AFF0      16u
+#define HV_IPI_MAP_EMPTY     ((s8) - 1)
+#define HV_IPI_MAP_COLLISION ((s8) - 2)
+
+_Static_assert(MAX_CPUS <= 64, "u64 hv_ipi_valid_mask requires MAX_CPUS <= 64");
+
+static s8 hv_ipi_cpu_map[HV_IPI_MAX_AFF1][HV_IPI_MAX_AFF0];
+static u32 hv_ipi_cpu_mpidr[MAX_CPUS];
+static u64 hv_ipi_valid_mask;
+static bool hv_ipi_map_ready;
+
+void hv_ipi_map_init(void)
+{
+    __atomic_store_n(&hv_ipi_map_ready, false, __ATOMIC_RELEASE);
+    memset(hv_ipi_cpu_map, (int)(u8)HV_IPI_MAP_EMPTY, sizeof(hv_ipi_cpu_map));
+    memset(hv_ipi_cpu_mpidr, 0, sizeof(hv_ipi_cpu_mpidr));
+    hv_ipi_valid_mask = 0;
+
+    for (int i = 0; i < MAX_CPUS; i++) {
+        /*
+         * Include boot_cpu_idx explicitly: on non-T8152 SoCs the boot CPU
+         * never comes up through the spin table, so smp_is_alive() is false
+         * for it even though its MPIDR is valid.
+         */
+        if (i != boot_cpu_idx && !smp_is_alive(i))
+            continue;
+
+        u32 mpidr = (u32)(smp_get_mpidr(i) & 0xffffffu);
+        u32 aff0 = mpidr & 0xffu;
+        u32 aff1 = (mpidr >> 8) & 0xffu;
+
+        hv_ipi_cpu_mpidr[i] = mpidr;
+        hv_ipi_valid_mask |= BIT(i);
+        if (aff1 < HV_IPI_MAX_AFF1 && aff0 < HV_IPI_MAX_AFF0) {
+            if (hv_ipi_cpu_map[aff1][aff0] == HV_IPI_MAP_EMPTY)
+                hv_ipi_cpu_map[aff1][aff0] = (s8)i;
+            else
+                hv_ipi_cpu_map[aff1][aff0] = HV_IPI_MAP_COLLISION;
+        }
+    }
+
+    __atomic_store_n(&hv_ipi_map_ready, true, __ATOMIC_RELEASE);
+}
+
+bool hv_ipi_kick_fast(int cpu)
+{
+    if (cpu < 0 || cpu >= MAX_CPUS || !hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi ||
+        !__atomic_load_n(&hv_ipi_map_ready, __ATOMIC_ACQUIRE))
+        return false;
+    if (!(hv_ipi_valid_mask & BIT(cpu)))
+        return false;
+
+    u32 mpidr = hv_ipi_cpu_mpidr[cpu];
+    sysop("dsb ishst");
+    msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, (mpidr & 0xffu) | ((mpidr & 0xff00u) << 8));
+    return true;
+}
+
+static int hv_ipi_lookup_target(bool global, u64 reg_val)
+{
+    if (!__atomic_load_n(&hv_ipi_map_ready, __ATOMIC_ACQUIRE))
+        return -1;
+
+    u32 aff0 = (u32)(reg_val & 0xffu);
+    u32 aff1;
+    u32 expected_mpidr;
+
+    if (global) {
+        aff1 = (u32)((reg_val >> 16) & 0xffu);
+        expected_mpidr = (aff1 << 8) | aff0;
+    } else {
+        u32 self_mpidr = (u32)(mrs(MPIDR_EL1) & 0xffff00u);
+        aff1 = (self_mpidr >> 8) & 0xffu;
+        expected_mpidr = self_mpidr | aff0;
+    }
+
+    if (aff1 >= HV_IPI_MAX_AFF1 || aff0 >= HV_IPI_MAX_AFF0)
+        return -1;
+
+    int cpu = hv_ipi_cpu_map[aff1][aff0];
+    if (cpu < 0 || cpu >= MAX_CPUS || !(hv_ipi_valid_mask & BIT(cpu)))
+        return -1;
+
+    if (global) {
+        if ((hv_ipi_cpu_mpidr[cpu] & 0xffffu) != expected_mpidr)
+            return -1;
+    } else {
+        if (hv_ipi_cpu_mpidr[cpu] != expected_mpidr)
+            return -1;
+    }
+
+    return cpu;
+}
+
+static bool hv_ipi_dispatch(int target, bool global, u64 reg_val)
+{
+    hv_el2_cause(HV_EL2_IRQ);
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+    __atomic_fetch_add(&pcpu[target].guest_ipi_send_count, 1, __ATOMIC_RELAXED);
+    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_SEND, target, reg_val);
+    if (hv_guest_ipi_queue_pre_config_carrier(target))
+        return true;
+#endif
+    __atomic_store_n(&pcpu[target].ipi_queued, true, __ATOMIC_RELEASE);
+    /*
+     * The target can take and clear the physical Fast-IPI as soon as the
+     * system-register write is sent.  Ensure the guest-origin tag store (and
+     * all prior guest stores to inner-shareable memory) are visible to the
+     * target before ringing the doorbell; otherwise the target may observe the
+     * FIQ before this cache line and discard the Windows IPI as an EL2-only
+     * rendezvous.
+     */
+    if (hv_fast_ipi()) {
+        sysop("dsb ishst");
+        if (global)
+            msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, reg_val);
+        else
+            msr(SYS_IMP_APL_IPI_RR_LOCAL_EL1, reg_val);
+    } else {
+        sysop("dsb sy");
+        hv_kick_cpu(target);
+    }
+    return true;
+}
+
 bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 {
     u64 reg = iss & (ESR_ISS_MSR_OP0 | ESR_ISS_MSR_OP2 | ESR_ISS_MSR_OP1 | ESR_ISS_MSR_CRn |
@@ -1279,6 +1420,28 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 return true;
             }
             return false;
+        case SYSREG_ISS(SYS_IMP_APL_IPI_RR_LOCAL_EL1):
+        case SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1): {
+            if (is_read || !(hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi))
+                return false;
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+            /*
+             * During the brief pre-CONFIG startup-carrier window, serialize
+             * with the locked AIC CONFIG handoff (which runs under bhl and
+             * migrates queued carrier SGIs into native EVENTs) by falling
+             * through to hv_handle_msr().  Once hv_native_aic_windows_ready()
+             * is true (monotonically set for the rest of the boot), every IPI
+             * takes the lock-free fastpath.
+             */
+            if (hv_native_aic_windows_active() && !hv_native_aic_windows_ready())
+                return false;
+#endif
+            bool global = (reg == SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1));
+            int target = hv_ipi_lookup_target(global, regs[rt]);
+            if (target < 0)
+                return false;
+            return hv_ipi_dispatch(target, global, regs[rt]);
+        }
         /* M1RACLES reg, handle here due to silly 12.0 "mitigation" */
         case SYSREG_ISS(sys_reg(3, 5, 15, 10, 1)):
             if (is_read)
@@ -1499,58 +1662,23 @@ bool hv_handle_msr(struct exc_info *ctx, u64 iss)
 
     switch (reg) {
         /* clang-format on */
-        case SYSREG_ISS(SYS_IMP_APL_IPI_RR_LOCAL_EL1): {
-            /* Polling fallback without Fast IPI: queue the tag; the target's tick delivers it. */
+        case SYSREG_ISS(SYS_IMP_APL_IPI_RR_LOCAL_EL1):
+        case SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1): {
+            /* Locked fallback for unmapped or out-of-range targets not in hv_ipi_cpu_map[]. */
             if (is_read || !(hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi))
                 return false;
-            u64 mpidr = (regs[rt] & 0xff) | (mrs(MPIDR_EL1) & 0xffff00);
-            for (int i = 0; i < MAX_CPUS; i++)
-                if (mpidr == smp_get_mpidr(i)) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-                    __atomic_fetch_add(&pcpu[i].guest_ipi_send_count, 1, __ATOMIC_RELAXED);
-                    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_SEND, i, regs[rt]);
-                    if (hv_guest_ipi_queue_pre_config_carrier(i))
-                        return true;
-#endif
-                    __atomic_store_n(&pcpu[i].ipi_queued, true, __ATOMIC_RELEASE);
-                    /*
-                     * The target can take and clear the physical Fast-IPI as
-                     * soon as the system-register write is visible.  Publish
-                     * the guest-origin tag first; otherwise the target may
-                     * observe the FIQ before this cache line and discard the
-                     * Windows IPI as an EL2-only rendezvous.
-                     */
-                    sysop("dsb sy");
-                    if (hv_fast_ipi())
-                        msr(SYS_IMP_APL_IPI_RR_LOCAL_EL1, regs[rt]);
-                    else
-                        hv_kick_cpu(i);
-                    return true;
-                }
-            return false;
-        }
-        case SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1):
-            if (is_read || !(hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi))
-                return false;
-            u64 mpidr = (regs[rt] & 0xff) | ((regs[rt] & 0xff0000) >> 8);
+            bool global = (reg == SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1));
+            u64 mpidr = global ? ((regs[rt] & 0xff) | ((regs[rt] & 0xff0000) >> 8))
+                               : ((regs[rt] & 0xff) | (mrs(MPIDR_EL1) & 0xffff00));
             for (int i = 0; i < MAX_CPUS; i++) {
-                if (mpidr == (smp_get_mpidr(i) & 0xffff)) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-                    __atomic_fetch_add(&pcpu[i].guest_ipi_send_count, 1, __ATOMIC_RELAXED);
-                    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_SEND, i, regs[rt]);
-                    if (hv_guest_ipi_queue_pre_config_carrier(i))
-                        return true;
-#endif
-                    __atomic_store_n(&pcpu[i].ipi_queued, true, __ATOMIC_RELEASE);
-                    sysop("dsb sy");
-                    if (hv_fast_ipi())
-                        msr(SYS_IMP_APL_IPI_RR_GLOBAL_EL1, regs[rt]);
-                    else
-                        hv_kick_cpu(i);
-                    return true;
-                }
+                if (i != boot_cpu_idx && !smp_is_alive(i))
+                    continue;
+                u64 cmp = global ? (smp_get_mpidr(i) & 0xffff) : smp_get_mpidr(i);
+                if (mpidr == cmp)
+                    return hv_ipi_dispatch(i, global, regs[rt]);
             }
             return false;
+        }
 #ifdef DEBUG_PMU_IRQ
         case SYSREG_ISS(SYS_IMP_APL_PMC0):
             if (!cpu_features->apple_sysregs_unlocked)

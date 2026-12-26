@@ -1311,7 +1311,7 @@ void hv_carrier_do_eoir1(u32 intid)
 
 static bool hv_guest_ipi_take_tag(void)
 {
-    if (!__atomic_exchange_n(&PERCPU(ipi_queued), false, __ATOMIC_ACQUIRE))
+    if (!__atomic_exchange_n(&PERCPU(ipi_queued), false, __ATOMIC_ACQ_REL))
         return false;
 
     /* Do not overwrite an older INFLIGHT transaction. */
@@ -3601,23 +3601,36 @@ void hv_exc_fiq(struct exc_info *ctx)
      * CPU is already stopped waiting for us.  Cost when idle: one acquire load.
      */
     /*
-     * Fast-path GICv3 SGI Fast-IPI delivery on secondary CPUs without taking the
-     * global big hypervisor lock: acknowledge the physical IPI edge, synchronize
-     * with isb, then re-verify no rendezvous or hv_want_cpu arrived concurrently.
+     * Fast-path GICv3 SGI / native-AIC Fast-IPI delivery without taking the
+     * global big hypervisor lock: acknowledge the physical IPI edge,
+     * synchronize with isb, then consume any guest tag published concurrently
+     * (ack-then-consume closes the window between the entry check above and
+     * clearing IPI_SR_EL1 so a concurrent lock-free sender cannot be stranded).
+     * Also applies to the tick-owner CPU when this FIQ is not a host tick.
      */
-    if (smp_id() != interruptible_cpu &&
-        (hv_gic_cpuif_active() || hv_native_aic_windows_ready()) &&
-        cpu_features->fast_ipi && hv_want_cpu == -1 && !hv_rendezvous_requested()) {
+    bool pure_fast_ipi = false;
+    if ((smp_id() != interruptible_cpu || !tick) &&
+        (hv_gic_cpuif_active() || hv_native_aic_windows_ready()) && cpu_features->fast_ipi &&
+        hv_want_cpu == -1 && !hv_rendezvous_requested()) {
         if (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING) {
             msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
             sysop("isb");
+            if (hv_guest_ipi_take_tag()) {
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+                HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_FIQ, PERCPU(ipi_pending), 2);
+                if (hv_native_aic_windows_ready())
+                    hv_native_aic_doorbell_sync();
+#endif
+            }
             hv_el2_cause(HV_EL2_IRQ);
+            pure_fast_ipi = true;
         }
     }
 
-    if (smp_id() != interruptible_cpu && !(mrs(ISR_EL1) & 0x40) && hv_want_cpu == -1 &&
-        !hv_rendezvous_requested()) {
-        // Non-interruptible CPU and it was just a timer tick / GIC SGI (or spurious), so just update FIQs
+    if ((smp_id() != interruptible_cpu || (pure_fast_ipi && !tick)) && !(mrs(ISR_EL1) & 0x40) &&
+        hv_want_cpu == -1 && !hv_rendezvous_requested()) {
+        // Non-interruptible CPU (or pure Fast-IPI on tick owner) and no other FIQ pending,
+        // so just update FIQs without acquiring bhl.
         hv_get_context(ctx);
         hv_update_fiq(ctx);
         if (tick) {

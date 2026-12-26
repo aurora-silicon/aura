@@ -49,6 +49,8 @@ struct hv_soc_caps {
     bool allows_no_fast_ipi;        /* May run without hardware Fast IPI (polling fallback) */
     bool supports_nv2;              /* Supports nested EL2 / NV2 */
     bool supports_cpufreq_hvc;      /* Supports Windows CPUFreq HVC/boot profile */
+    bool standalone_cpufreq_init;   /* Standalone Mu boot enables HV_WINDOWS_CPUFREQ */
+    bool standalone_cpufreq_marker; /* Standalone Mu sets /chosen/aura,windows-cpufreq-v1 */
     bool supports_t6031_boot_dvfs;  /* Applies cpufreq_t6031_windows_boot() */
     bool t6000_boot_pstate;         /* Applies cpufreq_t6000_windows_boot() */
     bool supports_t8142_ecpu_cfg;   /* Supports hv_windows_configure_ecpu() */

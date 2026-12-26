@@ -247,6 +247,8 @@ bool hv_fast_ipi(void)
 
 void hv_kick_cpu(int cpu)
 {
+    if (hv_ipi_kick_fast(cpu))
+        return;
     smp_send_ipi(cpu);
 }
 
@@ -1041,6 +1043,7 @@ int hv_init(void)
     hv_sleep_init();
     if (smp_start_secondaries() < 0)
         return -1;
+    hv_ipi_map_init();
     if (!hv_windows_check_el2_ctxr()) {
         hv_windows_quarantine();
         return -1;
@@ -2164,10 +2167,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 
     hv_standalone_prepare_board();
 
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
     u64 flags = HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30)
         flags |= HV_WINDOWS_FB_SHADOW;
-    if (chip_id == T8152)
+    if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
@@ -2311,7 +2315,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
-    if (chip_id == T8152) {
+    if (caps->standalone_cpufreq_marker) {
         u32 one = 1;
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           "aura,windows-cpufreq-v1", &one, sizeof(one))) {
@@ -2584,6 +2588,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
 
     hv_started_cpus[boot_cpu_idx] = true;
+    hv_ipi_map_init();
 
     msr(VBAR_EL1, _hv_vectors_start);
 
