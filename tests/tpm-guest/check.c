@@ -20,6 +20,9 @@ static u8 q_assembled[ATTEST_BUNDLE_MAX];
 static u64 q_sl1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_sl2_0[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_sl2_1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_sl1_b[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_sl2_b0[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
+static u64 q_sl2_b1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_scratch[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_gl1[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
 static u64 q_gl2[DART_G_PTE_COUNT] ALIGNED(DART_G_PG_SIZE);
@@ -316,11 +319,16 @@ static int check_attest_in_el2(void)
         .hw_write32 = q_dart_hw_write32,
         .clean_pt = NULL,
     };
-    u64 *sl2_vas[2] = {q_sl2_0, q_sl2_1};
-    u64 sl2_pas[2] = {0x8f0020000ULL, 0x8f0024000ULL};
-    if (attest_dart_guard_init(&q_dart_guard, true, 0, q_sl1, 0x8f0010000ULL, sl2_vas, sl2_pas, 2,
-                               DART_G_SHADOW_IOVA, 0x8f0030000ULL, q_scratch, q_sl2_1, &q_dops,
-                               NULL) != 0)
+    u64 *sl2_vas_a[2] = {q_sl2_0, q_sl2_1};
+    u64 sl2_pas_a[2] = {0x8f0020000ULL, 0x8f0024000ULL};
+    u64 *sl2_vas_b[2] = {q_sl2_b0, q_sl2_b1};
+    u64 sl2_pas_b[2] = {0x8f0030000ULL, 0x8f0034000ULL};
+    struct attest_dart_shadow_cfg banks[2] = {
+        {q_sl1, 0x8f0010000ULL, sl2_vas_a, sl2_pas_a, 2},
+        {q_sl1_b, 0x8f0014000ULL, sl2_vas_b, sl2_pas_b, 2},
+    };
+    if (attest_dart_guard_init(&q_dart_guard, true, 0, banks, DART_G_SHADOW_IOVA, 0x8f0040000ULL,
+                               q_scratch, q_sl2_1, &q_dops, NULL) != 0)
         return 25;
 
     u64 dv = DART_G_TCR_BYPASS_DART;

@@ -936,11 +936,15 @@ static void test_sep_el2_channel_and_demux(void)
 #define FAKE_GUEST_L2C_PA 0x820010000ULL
 #define FAKE_SAFE_DATA_PA 0x820100000ULL
 #define FAKE_EL2_AK_PA    0x800004000ULL
-#define FAKE_SHADOW_L1_PA 0x8f0010000ULL
-#define FAKE_SHADOW_L2_0  0x8f0020000ULL
-#define FAKE_SHADOW_L2_1  0x8f0024000ULL
-#define FAKE_SHADOW_L2_2  0x8f0028000ULL
-#define FAKE_SHADOW_BUF   0x8f0030000ULL
+#define FAKE_SHADOW_L1_PA   0x8f0010000ULL
+#define FAKE_SHADOW_L1_B_PA 0x8f0014000ULL
+#define FAKE_SHADOW_L2_0    0x8f0020000ULL
+#define FAKE_SHADOW_L2_1    0x8f0024000ULL
+#define FAKE_SHADOW_L2_2    0x8f0028000ULL
+#define FAKE_SHADOW_L2_B0   0x8f002c000ULL
+#define FAKE_SHADOW_L2_B1   0x8f0030000ULL
+#define FAKE_SHADOW_L2_B2   0x8f0034000ULL
+#define FAKE_SHADOW_BUF     0x8f0040000ULL
 
 struct fake_dart_env {
     u32 regs[FAKE_DART_REGS_SZ / 4U];
@@ -951,6 +955,18 @@ struct fake_dart_env {
     u64 guest_l2c[DART_G_PTE_COUNT];
     u32 cleans;
     u32 tlb_flushes;
+    u32 bypass_logs;
+    u32 last_bypass_sid;
+    u32 last_bypass_val;
+    u32 ttbr_writes;
+    u32 clean_seq;
+    u32 last_clean_seq;
+    u32 last_ttbr_seq;
+    u32 last_tlb_seq;
+    u32 seq;
+    bool forbid_live_clean;
+    const u64 *live_pages[5];
+    u32 n_live_pages;
 };
 
 static u64 test_mk_pte(u64 pa, u64 flags)
@@ -1007,16 +1023,36 @@ static void fake_dart_hw_write32(void *ctx, u32 off, u32 val)
     struct fake_dart_env *e = ctx;
     assert(off < FAKE_DART_REGS_SZ && (off & 3U) == 0);
     e->regs[off / 4U] = val;
-    if (off == DART_G_TLB_CMD)
+    e->seq++;
+    if (off == DART_G_TTBR_BASE) {
+        e->ttbr_writes++;
+        e->last_ttbr_seq = e->seq;
+    }
+    if (off == DART_G_TLB_CMD) {
         e->tlb_flushes++;
+        e->last_tlb_seq = e->seq;
+    }
 }
 
 static void fake_dart_clean_pt(void *ctx, const void *va, size_t len)
 {
     struct fake_dart_env *e = ctx;
-    (void)va;
     assert(len == DART_G_PG_SIZE);
+    if (e->forbid_live_clean) {
+        for (u32 i = 0; i < e->n_live_pages; i++)
+            assert(va != e->live_pages[i]);
+    }
     e->cleans++;
+    e->seq++;
+    e->last_clean_seq = e->seq;
+}
+
+static void fake_dart_log_bypass(void *ctx, u32 sid, u32 wval)
+{
+    struct fake_dart_env *e = ctx;
+    e->bypass_logs++;
+    e->last_bypass_sid = sid;
+    e->last_bypass_val = wval;
 }
 
 static void test_dart_sep_shadow_guard(void)
@@ -1027,6 +1063,7 @@ static void test_dart_sep_shadow_guard(void)
         .hw_read32 = fake_dart_hw_read32,
         .hw_write32 = fake_dart_hw_write32,
         .clean_pt = fake_dart_clean_pt,
+        .log_bypass = fake_dart_log_bypass,
     };
 
     struct fake_dart_env *env = calloc(1, sizeof(*env));
@@ -1035,12 +1072,23 @@ static void test_dart_sep_shadow_guard(void)
     u64 *sl2_0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
     u64 *sl2_1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
     u64 *sl2_2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl1_b = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl2_b0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl2_b1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+    u64 *sl2_b2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
     u64 *scratch = calloc(DART_G_PTE_COUNT, sizeof(u64));
     u64 *scratch_l2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
-    assert(env && g && sl1 && sl2_0 && sl2_1 && sl2_2 && scratch && scratch_l2);
+    assert(env && g && sl1 && sl2_0 && sl2_1 && sl2_2 && sl1_b && sl2_b0 && sl2_b1 && sl2_b2 &&
+           scratch && scratch_l2);
 
-    u64 *sl2_vas[3] = {sl2_0, sl2_1, sl2_2};
-    u64 sl2_pas[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
+    u64 *sl2_vas_a[3] = {sl2_0, sl2_1, sl2_2};
+    u64 sl2_pas_a[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
+    u64 *sl2_vas_b[3] = {sl2_b0, sl2_b1, sl2_b2};
+    u64 sl2_pas_b[3] = {FAKE_SHADOW_L2_B0, FAKE_SHADOW_L2_B1, FAKE_SHADOW_L2_B2};
+    struct attest_dart_shadow_cfg banks[2] = {
+        {sl1, FAKE_SHADOW_L1_PA, sl2_vas_a, sl2_pas_a, 3},
+        {sl1_b, FAKE_SHADOW_L1_B_PA, sl2_vas_b, sl2_pas_b, 3},
+    };
 
     /* Pre-seed boot-time TTBR[0] + PARAMS2 with BYPASS advertised in hardware. */
     env->regs[DART_G_PARAMS2 / 4U] = DART_G_PARAMS2_BYPASS | 0x10U;
@@ -1048,24 +1096,36 @@ static void test_dart_sep_shadow_guard(void)
     env->guest_l2a[0x80] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
     env->regs[DART_G_TTBR_BASE / 4U] = test_mk_ttbr(FAKE_GUEST_L1_PA);
 
-    assert(attest_dart_guard_init(g, true, 0, sl1, FAKE_SHADOW_L1_PA, sl2_vas, sl2_pas, 3,
-                                  DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, scratch_l2, &ops,
-                                  env) == 0);
+    assert(attest_dart_guard_init(g, true, 0, banks, DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch,
+                                  scratch_l2, &ops, env) == 0);
+    assert(g->active_bank == 0 && env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+    assert(env->last_clean_seq < env->last_ttbr_seq && env->last_ttbr_seq < env->last_tlb_seq);
+
+    /* Next sync (set_shadow_out) must build strictly in bank 1 without touching live bank 0. */
+    env->forbid_live_clean = true;
+    env->live_pages[0] = sl1;
+    env->live_pages[1] = sl2_0;
+    env->live_pages[2] = sl2_1;
+    env->live_pages[3] = sl2_2;
+    env->n_live_pages = 4;
     assert(attest_dart_guard_set_shadow_out(g, DART_G_SHADOW_OUT_IOVA,
                                             FAKE_SHADOW_BUF + 0x4000ULL) == 0);
+    env->forbid_live_clean = false;
 
-    /* Init + shadow_out pin both EL2 slots, switch HW to shadow_l1_pa, flush TLB. */
-    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+    /* Init + shadow_out pin both EL2 slots, switch HW to bank 1 (shadow_l1_b), flush TLB. */
+    assert(g->active_bank == 1 && env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_B_PA));
+    assert(env->last_clean_seq < env->last_ttbr_seq && env->last_ttbr_seq < env->last_tlb_seq);
     assert(env->tlb_flushes == 2);
     assert(attest_dart_guard_translate(g, 0x00200000ULL) == FAKE_SAFE_DATA_PA);
     assert(attest_dart_guard_translate(g, 0x10000200000ULL) == FAKE_SAFE_DATA_PA);
-    /* Reserved shadow_iova + shadow_out_iova are pinned in HW shadow_l2[0], refused to guest. */
+    /* Reserved shadow_iova + shadow_out_iova are pinned in active bank's l2[0], refused to guest. */
     u32 sh_l1_idx = (u32)((DART_G_SHADOW_IOVA >> DART_G_L1_SHIFT) & 0x7ffU);
     u32 sh_l2_idx = (u32)((DART_G_SHADOW_IOVA >> DART_G_PG_SHIFT) & 0x7ffU);
     u32 sh_out_l2_idx = (u32)((DART_G_SHADOW_OUT_IOVA >> DART_G_PG_SHIFT) & 0x7ffU);
-    assert(sl1[sh_l1_idx] == test_mk_pte(FAKE_SHADOW_L2_0, DART_G_PTE_VALID));
-    assert(sl2_0[sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
-    assert(sl2_0[sh_out_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
+    const struct attest_dart_shadow_bank *ab = &g->banks[g->active_bank];
+    assert(ab->l1[sh_l1_idx] == test_mk_pte(ab->l2_pa[0], DART_G_PTE_VALID));
+    assert(ab->l2[0][sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+    assert(ab->l2[0][sh_out_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
     assert(attest_dart_guard_translate(g, DART_G_SHADOW_IOVA) == 0);
     assert(attest_dart_guard_translate(g, DART_G_SHADOW_OUT_IOVA) == 0);
 
@@ -1074,7 +1134,7 @@ static void test_dart_sep_shadow_guard(void)
     assert(attest_dart_guard_mmio(g, DART_G_PARAMS2, &v, false, 2));
     assert(v == 0x10U);
 
-    /* Guest TTBR[0] readback returns virtual guest_l1_pa, NEVER EL2's shadow_l1_pa. */
+    /* Guest TTBR[0] readback returns virtual guest_l1_pa, NEVER EL2's shadow root PA. */
     assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, false, 2));
     assert(v == test_mk_ttbr(FAKE_GUEST_L1_PA));
 
@@ -1091,7 +1151,7 @@ static void test_dart_sep_shadow_guard(void)
     v = DART_G_TCR_REMAP_EN | DART_G_TCR_TRANSLATE;
     assert(attest_dart_guard_mmio(g, DART_G_TCR_BASE + 4U * 200U, &v, true, 2));
     assert(env->regs[(DART_G_TCR_BASE + 4U * 200U) / 4U] == 0);
-    assert(g->blocked_bypass == 3 && g->blocked_remap == 2);
+    assert(g->blocked_bypass == 3 && g->blocked_remap == 2 && env->bypass_logs == 3);
 
     /* Plain translate enable succeeds. */
     v = DART_G_TCR_TRANSLATE;
@@ -1112,7 +1172,7 @@ static void test_dart_sep_shadow_guard(void)
     /* Unsafe TTBR pointing into EL2 RAM refused. */
     v = test_mk_ttbr(FAKE_EL2_AK_PA);
     assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, true, 2));
-    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_B_PA));
 
     /* Guest plants: safe PTE + EL2 AK_priv PTE + hostile hijacks on both shadow IOVA slots. */
     env->guest_l1[sh_l1_idx] = test_mk_pte(FAKE_GUEST_L2B_PA, DART_G_PTE_VALID);
@@ -1121,16 +1181,25 @@ static void test_dart_sep_shadow_guard(void)
     env->guest_l2b[sh_out_l2_idx] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
     env->guest_l2b[0] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
 
+    /* TTBR write switches back to bank 0 without touching live bank 1. */
+    env->forbid_live_clean = true;
+    env->live_pages[0] = sl1_b;
+    env->live_pages[1] = sl2_b0;
+    env->live_pages[2] = sl2_b1;
+    env->live_pages[3] = sl2_b2;
+    env->n_live_pages = 4;
     v = test_mk_ttbr(FAKE_GUEST_L1_PA);
     assert(attest_dart_guard_mmio(g, DART_G_TTBR_BASE, &v, true, 2));
-    assert(env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
+    env->forbid_live_clean = false;
+    assert(g->active_bank == 0 && env->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA));
     assert(g->stripped_ptes == 3);
     /* Safe mappings survive; EL2 AK_priv stripped; both shadow IOVAs stay pinned to EL2 buffers. */
+    ab = &g->banks[g->active_bank];
     assert(attest_dart_guard_translate(g, 0x00200000ULL) == FAKE_SAFE_DATA_PA);
     assert(attest_dart_guard_translate(g, 0x00204000ULL) == 0);
     assert(attest_dart_guard_translate(g, (u64)sh_l1_idx << DART_G_L1_SHIFT) == FAKE_SAFE_DATA_PA);
-    assert(sl2_0[sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
-    assert(sl2_0[sh_out_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
+    assert(ab->l2[0][sh_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
+    assert(ab->l2[0][sh_out_l2_idx] == test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
     assert(attest_dart_guard_translate(g, DART_G_SHADOW_IOVA) == 0);
     assert(attest_dart_guard_translate(g, DART_G_SHADOW_OUT_IOVA) == 0);
 
@@ -1148,6 +1217,9 @@ static void test_dart_sep_shadow_guard(void)
     assert(attest_dart_guard_mmio(g, DART_G_TLB_CMD, &v, true, 2));
     assert(env->regs[(DART_G_TTBR_BASE + 4U * 20U) / 4U] == 0);
     assert(!g->guest_ttbr_valid[20]);
+    /* TLB_CMD flipped sep_sid to bank 1 after cleaning, and then flushed TLB. */
+    assert(g->active_bank == 1 && env->last_clean_seq < env->last_ttbr_seq &&
+           env->last_ttbr_seq < env->last_tlb_seq);
 
     /* Non-SEP T8110 DART: lazy boot-time HW TTBR adoption on SID=255 + >32 L2 entries (>1 GiB) +
      * CTC_FLUSH (0x600) catches mutated boot-inherited table! */
@@ -1161,8 +1233,7 @@ static void test_dart_sep_shadow_guard(void)
     env->guest_l2c[1] = 0;
     /* Pre-seed HW TTBR[255] as if iBoot left it active before guard init (zero init reads). */
     env->regs[(DART_G_TTBR_BASE + 4U * 255U) / 4U] = test_mk_ttbr(FAKE_GUEST_L1B_PA);
-    assert(attest_dart_guard_init(ng, false, 0, NULL, 0, NULL, NULL, 0, 0, 0, scratch, scratch_l2,
-                                  &ops, env) == 0);
+    assert(attest_dart_guard_init(ng, false, 0, NULL, 0, 0, scratch, scratch_l2, &ops, env) == 0);
     assert(!ng->synced_hw);
     /* Clean 40-L2-entry (>1 GiB) table survives CTC_FLUSH after lazy HW adoption. */
     v = 1U;
@@ -1175,9 +1246,25 @@ static void test_dart_sep_shadow_guard(void)
     assert(attest_dart_guard_mmio(ng, DART_G_CTC_FLUSH, &v, true, 2));
     assert(env->regs[(DART_G_TTBR_BASE + 4U * 255U) / 4U] == 0 && !ng->guest_ttbr_valid[255]);
 
+    /* Verify bypass logging reports Thunderbolt PCIe stream IDs 253 and 255. */
+    v = DART_G_TCR_BYPASS_DART;
+    assert(attest_dart_guard_mmio(ng, DART_G_TCR_BASE + 4U * 253U, &v, true, 2));
+    assert(ng->blocked_bypass == 1 && env->bypass_logs == 1 && env->last_bypass_sid == 253 &&
+           env->last_bypass_val == DART_G_TCR_BYPASS_DART &&
+           env->regs[(DART_G_TCR_BASE + 4U * 253U) / 4U] == 0);
+    v = DART_G_TCR_BYPASS_DAPF | DART_G_TCR_TRANSLATE;
+    assert(attest_dart_guard_mmio(ng, DART_G_TCR_BASE + 4U * 255U, &v, true, 2));
+    assert(ng->blocked_bypass == 2 && env->bypass_logs == 2 && env->last_bypass_sid == 255 &&
+           env->last_bypass_val == (DART_G_TCR_BYPASS_DAPF | DART_G_TCR_TRANSLATE) &&
+           env->regs[(DART_G_TCR_BASE + 4U * 255U) / 4U] == 0);
+
     free(ng);
     free(scratch_l2);
     free(scratch);
+    free(sl2_b2);
+    free(sl2_b1);
+    free(sl2_b0);
+    free(sl1_b);
     free(sl2_2);
     free(sl2_1);
     free(sl2_0);
@@ -1407,8 +1494,8 @@ static void test_platform_dma_guards(void)
         u64 *s3 = calloc(DART_G_PTE_COUNT, sizeof(u64));
         assert(e4 && g4 && s3);
         e4->regs[DART_G_PARAMS4 / 4U] = 16U;
-        assert(attest_dart_guard_init(g4, false, 0, NULL, 0, NULL, NULL, 0, 0, 0, scratch,
-                                      scratch_l2, &dops, e4) == 0);
+        assert(attest_dart_guard_init(g4, false, 0, NULL, 0, 0, scratch, scratch_l2, &dops, e4) ==
+               0);
         /* Without scratch_l3, TCR_FOUR_LEVEL is refused fail-closed. */
         v = DART_G_TCR_TRANSLATE | DART_G_TCR_FOUR_LEVEL;
         assert(attest_dart_guard_mmio(g4, DART_G_TCR_BASE, &v, true, 2));
@@ -1435,7 +1522,7 @@ static void test_platform_dma_guards(void)
         assert(attest_dart_guard_mmio(g4, DART_G_TLB_CMD, &v, true, 2));
         assert(e4->regs[DART_G_TTBR_BASE / 4U] == 0 && !g4->guest_ttbr_valid[0]);
 
-        /* 4b. 4-level dart-sep shadow L0 -> L1 -> L2 with BIT(40) L0 slot 0x10 + aux L0 slot 0. */
+        /* 4b. 4-level dart-sep double-buffered shadow L0 -> L1 -> L2 with BIT(40) L0 slot 0x10. */
         memset(e4, 0, sizeof(*e4));
         struct attest_dart_guard *sg4 = calloc(1, sizeof(*sg4));
         u64 *sl0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
@@ -1444,39 +1531,59 @@ static void test_platform_dma_guards(void)
         u64 *sl2_0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
         u64 *sl2_1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
         u64 *sl2_2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
-        assert(sg4 && sl0 && sl1 && sl1_aux && sl2_0 && sl2_1 && sl2_2);
-        u64 *sl2_vas[3] = {sl2_0, sl2_1, sl2_2};
-        u64 sl2_pas[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
-        assert(attest_dart_guard_init(sg4, true, 0, sl1, FAKE_SHADOW_L1_PA, sl2_vas, sl2_pas, 3,
-                                      DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF, scratch, scratch_l2,
-                                      &dops, e4) == 0);
+        u64 *sl0_b = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl1_b = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl1_aux_b = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl2_b0 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl2_b1 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        u64 *sl2_b2 = calloc(DART_G_PTE_COUNT, sizeof(u64));
+        assert(sg4 && sl0 && sl1 && sl1_aux && sl2_0 && sl2_1 && sl2_2 && sl0_b && sl1_b &&
+               sl1_aux_b && sl2_b0 && sl2_b1 && sl2_b2);
+        u64 *sl2_vas_a[3] = {sl2_0, sl2_1, sl2_2};
+        u64 sl2_pas_a[3] = {FAKE_SHADOW_L2_0, FAKE_SHADOW_L2_1, FAKE_SHADOW_L2_2};
+        u64 *sl2_vas_b[3] = {sl2_b0, sl2_b1, sl2_b2};
+        u64 sl2_pas_b[3] = {FAKE_SHADOW_L2_B0, FAKE_SHADOW_L2_B1, FAKE_SHADOW_L2_B2};
+        struct attest_dart_shadow_cfg banks4[2] = {
+            {sl1, FAKE_SHADOW_L1_PA, sl2_vas_a, sl2_pas_a, 3},
+            {sl1_b, FAKE_SHADOW_L1_B_PA, sl2_vas_b, sl2_pas_b, 3},
+        };
+        struct attest_dart_shadow_l0_cfg l0_banks4[2] = {
+            {sl0, FAKE_SHADOW_L1_PA + 0x40000ULL, sl1_aux, FAKE_SHADOW_L1_PA + 0x44000ULL},
+            {sl0_b, FAKE_SHADOW_L1_PA + 0x48000ULL, sl1_aux_b, FAKE_SHADOW_L1_PA + 0x4c000ULL},
+        };
+        assert(attest_dart_guard_init(sg4, true, 0, banks4, DART_G_SHADOW_IOVA, FAKE_SHADOW_BUF,
+                                      scratch, scratch_l2, &dops, e4) == 0);
         attest_dart_guard_set_scratch_l3(sg4, s3);
-        assert(attest_dart_guard_set_shadow_l0(sg4, sl0, FAKE_SHADOW_L1_PA + 0x40000ULL, sl1_aux,
-                                               FAKE_SHADOW_L1_PA + 0x44000ULL, 0x10U) == 0);
+        assert(attest_dart_guard_set_shadow_l0(sg4, l0_banks4, 0x10U) == 0);
         assert(attest_dart_guard_set_shadow_out(sg4, DART_G_SHADOW_OUT_IOVA,
                                                 FAKE_SHADOW_BUF + 0x4000ULL) == 0);
-        /* Switch sep_sid to 4-level mode via TCR write -> HW TTBR switches to shadow_l0_pa. */
+        /* Switch sep_sid to 4-level mode via TCR write -> HW TTBR switches to active bank's l0. */
         v = DART_G_TCR_TRANSLATE | DART_G_TCR_FOUR_LEVEL;
         assert(attest_dart_guard_mmio(sg4, DART_G_TCR_BASE, &v, true, 2));
         assert(sg4->guest_four_level[0]);
-        assert(e4->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA + 0x40000ULL));
+        assert(e4->regs[DART_G_TTBR_BASE / 4U] ==
+               test_mk_ttbr(sg4->banks[sg4->active_bank].l0_pa));
 
         /* Install guest 4-level root: L0[0x10] -> L1=guest_l1b -> L2=guest_l2a (safe + EL2 AK). */
+        u32 prev_bank = sg4->active_bank;
         e4->guest_l1[0x10] = test_mk_pte(FAKE_GUEST_L1B_PA, DART_G_PTE_VALID);
         e4->guest_l1b[0] = test_mk_pte(FAKE_GUEST_L2A_PA, DART_G_PTE_VALID);
         e4->guest_l2a[1] = test_mk_pte(FAKE_SAFE_DATA_PA, DART_G_PTE_LEAF_FLAGS);
         e4->guest_l2a[2] = test_mk_pte(FAKE_EL2_AK_PA, DART_G_PTE_LEAF_FLAGS);
         v = test_mk_ttbr(FAKE_GUEST_L1_PA);
         assert(attest_dart_guard_mmio(sg4, DART_G_TTBR_BASE, &v, true, 2));
-        assert(e4->regs[DART_G_TTBR_BASE / 4U] == test_mk_ttbr(FAKE_SHADOW_L1_PA + 0x40000ULL));
+        assert(sg4->active_bank == (prev_bank ^ 1U));
+        assert(e4->regs[DART_G_TTBR_BASE / 4U] ==
+               test_mk_ttbr(sg4->banks[sg4->active_bank].l0_pa));
         /* Safe BIT(40) IOVA resolves; EL2 AK stripped; both EL2 shadow slots refused to guest. */
         assert(attest_dart_guard_translate(sg4, 0x10000004000ULL) == FAKE_SAFE_DATA_PA);
         assert(attest_dart_guard_translate(sg4, 0x10000008000ULL) == 0);
         assert(attest_dart_guard_translate(sg4, 0x1003fffc000ULL) == 0);
         assert(attest_dart_guard_translate(sg4, 0x1003fff8000ULL) == 0);
-        assert(sl2_0[(DART_G_SHADOW_IOVA >> DART_G_PG_SHIFT) & 0x7ffU] ==
+        const struct attest_dart_shadow_bank *ab4 = &sg4->banks[sg4->active_bank];
+        assert(ab4->l2[0][(DART_G_SHADOW_IOVA >> DART_G_PG_SHIFT) & 0x7ffU] ==
                test_mk_pte(FAKE_SHADOW_BUF, DART_G_PTE_LEAF_FLAGS));
-        assert(sl2_0[(DART_G_SHADOW_OUT_IOVA >> DART_G_PG_SHIFT) & 0x7ffU] ==
+        assert(ab4->l2[0][(DART_G_SHADOW_OUT_IOVA >> DART_G_PG_SHIFT) & 0x7ffU] ==
                test_mk_pte(FAKE_SHADOW_BUF + 0x4000ULL, DART_G_PTE_LEAF_FLAGS));
 
         /* 4c. GPU UAT multi-width reads (1/2/4/16/32B) and atomic STP/DC-ZVA writes (16B/64B). */
@@ -1505,6 +1612,12 @@ static void test_platform_dma_guards(void)
         for (u32 k = 8; k < 16; k++)
             assert(uenv->ttbat[k] == 0);
 
+        free(sl2_b2);
+        free(sl2_b1);
+        free(sl2_b0);
+        free(sl1_aux_b);
+        free(sl1_b);
+        free(sl0_b);
         free(sl2_2);
         free(sl2_1);
         free(sl2_0);
@@ -2469,6 +2582,265 @@ static void test_sep_permanent_shadow_out_and_clock_timeout(void)
     free(gm);
 }
 
+/* ---- Non-blocking EL2 SEP state machine, busy/scratch & cancel tests ---- */
+
+struct async_sep_hw {
+    struct attest_sep_msg tx[16];
+    u32 tx_n;
+    struct attest_sep_msg rx[16];
+    u32 rx_head;
+    u32 rx_count;
+    u8 *shadow_out_buf;
+    u64 ticks;
+};
+
+static u32 async_hw_read32(void *ctx, u32 off)
+{
+    struct async_sep_hw *h = ctx;
+    if (off == ATTEST_SEP_MBOX_A2I_CTRL)
+        return 0;
+    if (off == ATTEST_SEP_MBOX_I2A_CTRL)
+        return h->rx_count ? 0 : ATTEST_SEP_MBOX_CTRL_EMPTY;
+    return 0;
+}
+
+static u64 async_hw_read64(void *ctx, u32 off)
+{
+    struct async_sep_hw *h = ctx;
+    if (off == ATTEST_SEP_MBOX_I2A_RECV0)
+        return h->rx_count ? h->rx[h->rx_head].msg0 : 0;
+    if (off == ATTEST_SEP_MBOX_I2A_RECV1) {
+        if (!h->rx_count)
+            return 0;
+        u64 m1 = h->rx[h->rx_head].msg1;
+        h->rx_head = (h->rx_head + 1U) & 15U;
+        h->rx_count--;
+        return m1;
+    }
+    return 0;
+}
+
+static void async_hw_write64(void *ctx, u32 off, u64 val)
+{
+    struct async_sep_hw *h = ctx;
+    if (off == ATTEST_SEP_MBOX_A2I_SEND0 && h->tx_n < 16)
+        h->tx[h->tx_n].msg0 = val;
+    else if (off == ATTEST_SEP_MBOX_A2I_SEND1 && h->tx_n < 16) {
+        h->tx[h->tx_n].msg1 = val;
+        h->tx_n++;
+    }
+}
+
+static u64 async_hw_now(void *ctx)
+{
+    return ((struct async_sep_hw *)ctx)->ticks;
+}
+
+static void async_hw_push_rx(struct async_sep_hw *h, u64 m0, u64 m1)
+{
+    u32 tail = (h->rx_head + h->rx_count) & 15U;
+    h->rx[tail].msg0 = m0;
+    h->rx[tail].msg1 = m1;
+    h->rx_count++;
+}
+
+static void async_write_fake_sks_reply(u8 *dst, const u8 *payload, size_t len)
+{
+    memset(dst, 0, 0x100);
+    wr_le32(dst + 0, 0x50U);
+    wr_le32(dst + 0x54, 0U);
+    wr_le32(dst + 0x58, (u32)len);
+    memcpy(dst + 0x5c, payload, len);
+}
+
+static void test_sep_async_busy_hold_and_cancel(void)
+{
+    struct mock_guest_mem *gm = calloc(1, sizeof(*gm));
+    u8 *sh_in = calloc(1, 0x4000);
+    u8 *sh_out = calloc(1, 0x4000);
+    u8 *ool = calloc(1, 0x1000);
+    u8 *bundle = calloc(1, ATTEST_BUNDLE_MAX);
+    assert(gm && sh_in && sh_out && ool && bundle);
+    gm->base_iova = 0x10000200000ULL;
+    gm->size = sizeof(gm->buf);
+
+    struct attest_sep_gate gate;
+    attest_sep_gate_init(&gate, 0x800000000ULL, 0x400000ULL, DART_G_SHADOW_IOVA, sh_in, 0x4000,
+                         mock_read_guest, gm);
+    gate.shadow_out_iova = DART_G_SHADOW_OUT_IOVA;
+    gate.shadow_out_buf = sh_out;
+    gate.shadow_out_cap = 0x4000;
+    gate.shadow_out_redirected = true;
+    gate.write_guest = mock_write_guest_buf;
+
+    u64 m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_ADDR << 16) |
+            ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000200000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_IN_SIZE << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (4096ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_ADDR << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | ((0x10000240000ULL >> 12) << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+    m = (u64)ATTEST_SEP_EP_CONTROL | ((u64)ATTEST_SEP_CTL_OUT_SIZE << 16) |
+        ((u64)ATTEST_SEP_EP_SKS_DEFAULT << 24) | (8192ULL << 32);
+    assert(attest_sep_gate_mbox_send(&gate, &m) == ATTEST_SEP_ALLOW);
+
+    struct async_sep_hw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.shadow_out_buf = sh_out;
+    static const struct attest_sep_hw_ops hw_ops = {
+        .read32 = async_hw_read32,
+        .read64 = async_hw_read64,
+        .write64 = async_hw_write64,
+        .now_ticks = async_hw_now,
+        .timeout_ticks = 1000,
+    };
+
+    /* Blocker 1: guest SKS in flight -> BUSY and sh_in untouched byte-for-byte. */
+    memset(sh_in, 0x5a, 256);
+    gate.guest_sks_in_flight = 1;
+    static const u8 refkey[6] = {0x31, 0x04, 0x05, 0x00, 0x05, 0x00};
+    u8 binding_d[32];
+    memset(binding_d, 0x33, sizeof(binding_d));
+    size_t ool_len = 0;
+    assert(attest_engine_build_oska_dak_ool(0x1001U, refkey, sizeof(refkey), binding_d, ool, 4096,
+                                            &ool_len) == 0);
+    u8 dev_out[128];
+    memset(dev_out, 0xee, sizeof(dev_out));
+    assert(attest_sep_channel_is_busy(&gate));
+    assert(attest_sep_channel_start(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out)) ==
+           ATTEST_ST_BUSY);
+    for (size_t i = 0; i < 256; i++)
+        assert(sh_in[i] == 0x5a);
+    gate.guest_sks_in_flight = 0;
+
+    /* Blocker 3: non-blocking start -> PENDING, guest SKS held, EL2 reply hidden from Linux,
+     * interleaved Touch ID reply delivered to Linux, held guest SKS flushed after completion. */
+    assert(attest_sep_channel_start(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out)) ==
+           ATTEST_ST_PENDING);
+    assert(hw.tx_n == 1 && gate.el2_req_state == ATTEST_SEP_REQ_WAIT_SKS);
+    u8 el2_seq = (u8)((hw.tx[0].msg0 >> 16) & 0xffU);
+    assert((el2_seq & 0xf0U) == ATTEST_SEP_EL2_SEQ_BASE);
+
+    /* Guest submits a benign UIK SKS op while EL2 waits -> held in guest_sks_q, not sent to HW. */
+    static const u8 uik_der[] = {
+        0x31, 0x1f, 0x30, 0x09, 0x0c, 0x01, 'o', 0x0c, 0x04, 'o',  's',
+        'k',  'a',  0x30, 0x08, 0x0c, 0x03, 's', 'k',  'g',  0x02, 0x01,
+        0x02, 0x30, 0x08, 0x0c, 0x03, 's',  'k', 't',  0x02, 0x01, 0x02,
+    };
+    memset(gm->buf, 0, sizeof(gm->buf));
+    wr_le32(gm->buf + 0, ATTEST_SKS_IMAGE_HEADER_SIZE);
+    wr_le32(gm->buf + ATTEST_SKS_IMAGE_OFF_VERSION, 1);
+    wr_le32(gm->buf + ATTEST_SKS_IMAGE_HEADER_WIRE + 20, sizeof(uik_der));
+    memcpy(gm->buf + ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN, uik_der,
+           sizeof(uik_der));
+    u32 pad = ((u32)0 - (u32)sizeof(uik_der)) & 3U;
+    u16 uik_len =
+        (u16)(ATTEST_SKS_IMAGE_HEADER_WIRE + ATTEST_SKS_PERFORM_FIXED_LEN + sizeof(uik_der) + pad);
+    u64 guest_sks_m0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT | ((u64)ATTEST_SKS_OP_PERFORM_OP << 8) |
+                       (0x60ULL << 16) | ((u64)uik_len << 48);
+    bool held = false;
+    assert(attest_sep_gate_mbox_commit(&gate, guest_sks_m0, 0, &hw_ops, &hw, &held) ==
+           ATTEST_SEP_ALLOW);
+    assert(held && gate.guest_sks_q_count == 1 && hw.tx_n == 1);
+
+    /* Still no reply -> poll returns PENDING. */
+    size_t out_len = 0;
+    assert(attest_sep_channel_poll(&gate, &hw_ops, &hw, &out_len) == ATTEST_ST_PENDING);
+
+    /* Interleaved guest Touch ID reply + EL2 reply arrive in HW FIFO; guest reads mbox_recv. */
+    static const u8 fake_dev[16] = {0x30, 0x0e, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    async_write_fake_sks_reply(sh_out, fake_dev, sizeof(fake_dev));
+    u64 touch_m0 = 0x0000123400010008ULL;
+    u64 el2_rsp0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                   ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                   ((u64)el2_seq << 16) | (0x100ULL << 48);
+    async_hw_push_rx(&hw, touch_m0, 0xaaaa5555ULL);
+    async_hw_push_rx(&hw, el2_rsp0, 0);
+
+    /* Guest receives ONLY touch_m0; EL2 reply is intercepted and hidden from Linux. */
+    u64 rv[2] = {0, 0};
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rv, 4, &hw_ops, &hw));
+    assert(rv[0] == touch_m0 && rv[1] == 0xaaaa5555ULL && gate.guest_rx_count == 0);
+    assert(gate.el2_req_state == ATTEST_SEP_REQ_DONE);
+
+    /* Poll collects exact DER blob, resets to IDLE, and flushes held guest UIK SKS op to HW! */
+    assert(attest_sep_channel_poll(&gate, &hw_ops, &hw, &out_len) == ATTEST_ST_OK);
+    assert(out_len == sizeof(fake_dev) && memcmp(dev_out, fake_dev, sizeof(fake_dev)) == 0);
+    assert(gate.guest_sks_q_count == 0 && gate.guest_sks_in_flight == 1 && hw.tx_n == 2);
+    assert(hw.tx[1].msg0 == guest_sks_m0);
+
+    /* Drain guest SKS reply so channel is idle again. */
+    u64 gsks_rsp0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                    ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                    (0x60ULL << 16);
+    async_hw_push_rx(&hw, gsks_rsp0, 0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rv, 4, &hw_ops, &hw));
+    assert(gate.guest_sks_in_flight == 0);
+
+    /* Cancel on CLOSE: late EL2 reply is dropped silently and caller dev_out stays untouched. */
+    memset(dev_out, 0xcc, sizeof(dev_out));
+    assert(attest_sep_channel_start(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out)) ==
+           ATTEST_ST_PENDING);
+    assert(hw.tx_n == 3);
+    u8 el2_seq2 = (u8)((hw.tx[2].msg0 >> 16) & 0xffU);
+    attest_sep_channel_cancel(&gate, &hw_ops, &hw);
+    assert(gate.el2_req_cancelled && attest_sep_channel_is_busy(&gate));
+    /* Queue a guest SKS op while cancelled EL2 reply is still in flight. */
+    assert(attest_sep_gate_mbox_commit(&gate, guest_sks_m0, 0, &hw_ops, &hw, &held) ==
+           ATTEST_SEP_ALLOW);
+    assert(held && gate.guest_sks_q_count == 1);
+    /* Late EL2 reply arrives: dropped cleanly, Linux sees EMPTY, dev_out stays 0xcc, guest flushed.
+     */
+    async_write_fake_sks_reply(sh_out, fake_dev, sizeof(fake_dev));
+    u64 late_rsp0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                    ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                    ((u64)el2_seq2 << 16) | (0x100ULL << 48);
+    async_hw_push_rx(&hw, late_rsp0, 0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_CTRL, rv, 2, &hw_ops, &hw));
+    assert((rv[0] & ATTEST_SEP_MBOX_CTRL_EMPTY) != 0);
+    assert(gate.el2_req_state == ATTEST_SEP_REQ_IDLE && !gate.el2_req_cancelled);
+    for (size_t i = 0; i < sizeof(dev_out); i++)
+        assert(dev_out[i] == 0xcc);
+    assert(gate.guest_sks_q_count == 0 && gate.guest_sks_in_flight == 1 && hw.tx_n == 4);
+
+    /* Non-blocking attest_engine_prepare_oska / finish_bundle + finish_provision_refkey. */
+    static const u32 idxs[ATTEST_PCR_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14};
+    struct fake_tpm_sep_env tpm_env;
+    memset(&tpm_env, 0, sizeof(tpm_env));
+    tpm_env.pcr_counter = 11;
+    for (u32 i = 0; i < ATTEST_PCR_COUNT; i++)
+        memset(tpm_env.pcrs[i], (int)idxs[i], 32);
+    static const struct attest_engine_ops eops = {
+        .tpm_exec = mock_live_tpm_exec,
+        .sep_oska_exec = NULL,
+    };
+    struct mock_live_sep_ctx lctx = {.tpm_env = &tpm_env};
+    struct attest_engine eng;
+    assert(attest_engine_init(&eng, &eops, &lctx, true) == 0);
+    u8 rk_buf[64];
+    memcpy(rk_buf, refkey, sizeof(refkey));
+    assert(attest_engine_finish_provision_refkey(&eng, 0x1001U, 2U, rk_buf, sizeof(rk_buf),
+                                                 sizeof(refkey)) == 0);
+    eng.sep_ready = true;
+    struct attest_engine_tx tx;
+    u8 nonce[32];
+    memset(nonce, 0x11, sizeof(nonce));
+    size_t prep_len = 0;
+    assert(attest_engine_prepare_oska(&eng, nonce, &tx, ool, 4096, &prep_len) == ATTEST_ST_OK);
+    u32 blen = 0;
+    assert(attest_engine_finish_bundle(&tx, fake_dev, sizeof(fake_dev), bundle, ATTEST_BUNDLE_MAX,
+                                       &blen) == ATTEST_ST_OK);
+    assert(attest_monitor_validate_bundle(bundle, blen) == 0);
+
+    free(bundle);
+    free(ool);
+    free(sh_out);
+    free(sh_in);
+    free(gm);
+}
+
 int main(void)
 {
     test_binding_vector_89();
@@ -2478,6 +2850,7 @@ int main(void)
     test_sep_el2_refkey_provision_and_attest();
     test_sep_designate_and_nonwedging_denial();
     test_sep_permanent_shadow_out_and_clock_timeout();
+    test_sep_async_busy_hold_and_cancel();
     test_dart_sep_shadow_guard();
     test_platform_dma_guards();
     test_attest_engine_e2e_89();

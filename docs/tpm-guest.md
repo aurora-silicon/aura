@@ -156,6 +156,10 @@ sha256)`, `tpmg_backend_tis_read/write(off, size[, val])`, serialised by one loc
 - A guest of the guest (KVM with HCR.VM) runs on its own stage 2, not composed with aura's: it can
   reach any physical address the guest's tables name. Logged once. Needs a shadow stage 2 (P2).
 - DMA: every DART and the GPU's UAT are the guest's (D3 P3).
+- T8110 DART bypass bits (`BYPASS_DART` / `BYPASS_DAPF`) are refused and logged on all streams to
+  preserve DMA containment. Thunderbolt PCIe ports that require bypass streams for interrupt writes
+  (for example, streams 253 and 255 on `t6040`) will enumerate but will not receive interrupts under
+  `TPM_GUEST=1`. No Thunderbolt PCIe device has been tested under `TPM_GUEST=1`.
 - The SEP is the guest's after the hand-off (D3 P2); the TPM's seed is taken before.
 - Apple IMPDEF EL1 registers are not trapped (no HCR.TIDCP allowlist yet).
 - No S2R, no hibernation; PSCI SYSTEM_OFF resets.

@@ -100,31 +100,57 @@ typedef void (*dart_guard_hw_write32_fn)(void *ctx, u32 off, u32 val);
 /* Cleans EL2 shadow page table memory to PoC so hardware DART sees updated PTEs. */
 typedef void (*dart_guard_clean_pt_fn)(void *ctx, const void *va, size_t len);
 
+/* Optional logging callback when a guest TCR bypass write is dropped. */
+typedef void (*dart_guard_log_bypass_fn)(void *ctx, u32 sid, u32 wval);
+
 struct dart_guard_ops {
     dart_guard_pa_safe_fn pa_safe;
     dart_guard_read_page_fn read_page;
     dart_guard_hw_read32_fn hw_read32;
     dart_guard_hw_write32_fn hw_write32;
     dart_guard_clean_pt_fn clean_pt;
+    dart_guard_log_bypass_fn log_bypass;
+};
+
+struct attest_dart_shadow_cfg {
+    u64 *l1;
+    u64 l1_pa;
+    u64 *const *l2_vas;
+    const u64 *l2_pas;
+    u32 l2_count;
+};
+
+struct attest_dart_shadow_l0_cfg {
+    u64 *l0;
+    u64 l0_pa;
+    u64 *l1_aux;
+    u64 l1_aux_pa;
+};
+
+struct attest_dart_shadow_bank {
+    u64 *l0;
+    u64 l0_pa;
+    u64 *l1;
+    u64 l1_pa;
+    u64 *l1_aux;
+    u64 l1_aux_pa;
+    u64 *l2[DART_G_SHADOW_L2_POOL];
+    u64 l2_pa[DART_G_SHADOW_L2_POOL];
+    u32 l2_count;
+    u32 ttbr_l1_val;
+    u32 ttbr_l0_val;
 };
 
 struct attest_dart_guard {
     bool is_sep_dart;
     u32 sep_sid;
 
-    /* EL2-owned shadow L1 + L2 pool (in unmapped EL2 carve-out; NULL for audit-only DARTs). */
-    u64 *shadow_l1;
-    u64 shadow_l1_pa;
-    u64 *shadow_l2[DART_G_SHADOW_L2_POOL];
-    u64 shadow_l2_pa[DART_G_SHADOW_L2_POOL];
-    u32 shadow_l2_count;
-
-    /* Optional 4-level shadow L0 + auxiliary L1 for 42-bit dart-sep (M4/M5). */
-    u64 *shadow_l0;
-    u64 shadow_l0_pa;
-    u64 *shadow_l1_aux;
-    u64 shadow_l1_aux_pa;
+    /* Double-buffered EL2-owned shadow tables (inactive bank built before TTBR flip). */
+    struct attest_dart_shadow_bank banks[2];
+    u32 active_bank;
+    bool hw_ttbr_installed;
     u32 shadow_l0_idx;
+    u32 shadow_ttbr_val;
     u32 shadow_ttbr_l0_val;
 
     /* Pinned EL2-private SKS shadow buffer mappings (is_sep_dart only). */
@@ -139,7 +165,6 @@ struct attest_dart_guard {
     bool guest_four_level[DART_G_MAX_SIDS];
     bool synced_hw;
     u32 num_sids;
-    u32 shadow_ttbr_val;
 
     /* Scratch pages in EL2 carve-out for reading guest L0/L1/L2 without stack blowup. */
     u64 *scratch_page;
@@ -159,12 +184,13 @@ struct attest_dart_guard {
 
 /*
  * Initializes a T8110 DART guard. For dart-sep, adopts any pre-existing safe
- * hardware TTBR[sep_sid], builds EL2's shadow L1/L2 with pinned shadow_iova,
- * installs shadow_l1_pa into HW TTBR[sep_sid], and invalidates sep_sid TLB.
+ * hardware TTBR[sep_sid], builds EL2's double-buffered shadow L1/L2 in bank 0
+ * with pinned shadow_iova, installs its PA into HW TTBR[sep_sid], and
+ * invalidates sep_sid TLB. Subsequent syncs build into the inactive bank,
+ * clean to PoC, flip HW TTBR, then flush TLB.
  */
 int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
-                           u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
-                           const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
+                           const struct attest_dart_shadow_cfg banks[2], u64 shadow_iova,
                            u64 shadow_buf_pa, u64 *scratch_page, u64 *scratch_l2,
                            const struct dart_guard_ops *ops, void *ops_ctx);
 
@@ -182,11 +208,12 @@ int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out
 void attest_dart_guard_set_scratch_l3(struct attest_dart_guard *g, u64 *scratch_l3);
 
 /*
- * Attaches EL2-owned 4-level shadow L0 (+ optional aux L1) for 42-bit dart-sep
- * streams where TCR_FOUR_LEVEL is enabled; pins shadow_l1 at shadow_l0_idx.
+ * Attaches double-buffered EL2-owned 4-level shadow L0 (+ optional aux L1) for
+ * 42-bit dart-sep streams where TCR_FOUR_LEVEL is enabled.
  */
-int attest_dart_guard_set_shadow_l0(struct attest_dart_guard *g, u64 *shadow_l0, u64 shadow_l0_pa,
-                                    u64 *shadow_l1_aux, u64 shadow_l1_aux_pa, u32 shadow_l0_idx);
+int attest_dart_guard_set_shadow_l0(struct attest_dart_guard *g,
+                                    const struct attest_dart_shadow_l0_cfg l0_banks[2],
+                                    u32 shadow_l0_idx);
 
 /*
  * Audits a 3-table-level (4-level DART) guest tree rooted at l0_pa (L0 -> L1 -> L2 -> leaf).

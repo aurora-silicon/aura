@@ -28,6 +28,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int64_t s64;
 #ifndef AURA_XTEXT
 #define AURA_XTEXT
 #endif
@@ -72,7 +73,18 @@ typedef uint64_t u64;
 #define ATTEST_SEP_EL2_CTL_TAG_MASK 0x0fU
 #define ATTEST_SEP_EL2_SEQ_BASE     0x10U
 #define ATTEST_SEP_EL2_SEQ_MASK     0x0fU
-#define ATTEST_SEP_GUEST_RX_CAP     16U
+#define ATTEST_SEP_GUEST_RX_CAP    16U
+#define ATTEST_SEP_GUEST_SKS_Q_CAP 4U
+
+enum attest_sep_req_state {
+    ATTEST_SEP_REQ_IDLE = 0,
+    ATTEST_SEP_REQ_CTL_OUT_SIZE,
+    ATTEST_SEP_REQ_CTL_OUT_ADDR,
+    ATTEST_SEP_REQ_WAIT_SKS,
+    ATTEST_SEP_REQ_RESTORE_OUT_SIZE,
+    ATTEST_SEP_REQ_RESTORE_OUT_ADDR,
+    ATTEST_SEP_REQ_DONE,
+};
 
 /* System key types (skt wire values). */
 #define ATTEST_SEP_SYSKEY_SIK  1U
@@ -164,6 +176,22 @@ struct attest_sep_gate {
     struct attest_sep_msg guest_rx[ATTEST_SEP_GUEST_RX_CAP];
     u8 guest_rx_head;
     u8 guest_rx_count;
+    /* Guest SKS / SKS-control writes held back while an EL2 SEP request is active. */
+    struct attest_sep_msg guest_sks_q[ATTEST_SEP_GUEST_SKS_Q_CAP];
+    u8 guest_sks_q_head;
+    u8 guest_sks_q_count;
+    /* Non-blocking EL2 SEP request state machine. */
+    enum attest_sep_req_state el2_req_state;
+    bool el2_req_cancelled;
+    bool el2_req_switched_out;
+    u64 el2_req_want_mask;
+    u64 el2_req_want_val;
+    u64 el2_req_start_ticks;
+    size_t el2_req_ool_len;
+    u8 *el2_req_out_buf;
+    size_t el2_req_out_cap;
+    size_t el2_req_out_len;
+    s64 el2_req_rc;
     u8 el2_ctl_tag_next;
     u8 el2_seq_next;
     bool shadow_out_redirected;
@@ -212,10 +240,43 @@ bool attest_sep_gate_mbox_recv(struct attest_sep_gate *gate, u32 off, u64 *val, 
                                const struct attest_sep_hw_ops *hw, void *hw_ctx);
 
 /*
- * Executes an EL2-originated SKS PERFORM_OPERATION (oska(9,2)) over the SEP ASC
- * mailbox using EL2's private shadow_iova / shadow_out_iova buffers, buffering
- * any interleaved non-matching guest replies into guest_rx and unconditionally
- * restoring Linux's EP_SKS outbound OOL registration before returning.
+ * Mediates guest writes to SEP ASC A2I_SEND0/SEND1 (atomically on SEND1 or stp):
+ * drains HW RX first, holds back guest SKS/SKS-control requests while EL2 owns
+ * the shadow buffers (or another guest SKS op is in flight), and otherwise checks
+ * and commits directly to hardware.
+ */
+enum attest_sep_verdict attest_sep_gate_mbox_commit(struct attest_sep_gate *gate, u64 msg0,
+                                                    u64 msg1, const struct attest_sep_hw_ops *hw,
+                                                    void *hw_ctx, bool *held_out);
+
+/*
+ * Non-blocking EL2 SEP SKS channel API (aurora-platform#89):
+ *   - is_busy(): true if guest SKS or an EL2 request is active/queued, or RX lacks headroom.
+ *   - pump(): drains HW RX (routing EL2 replies into the state machine and never to Linux),
+ *             enforces timeouts, and flushes held guest SKS requests when idle.
+ *   - start(): copies ool_in into shadow_buf, sends the first frame without waiting, returns
+ *              ATTEST_ST_PENDING, ATTEST_ST_BUSY, or ATTEST_ST_INTERNAL.
+ *   - poll(): pumps RX and returns ATTEST_ST_PENDING, ATTEST_ST_OK, or ATTEST_ST_INTERNAL.
+ *   - cancel(): detaches caller buffer; drops any late EL2 reply in pump() without exposing
+ *               it to Linux.
+ */
+bool attest_sep_channel_is_busy(const struct attest_sep_gate *gate);
+void attest_sep_channel_pump(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                             void *hw_ctx);
+s64 attest_sep_channel_start(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                             void *hw_ctx, const u8 *ool_in, size_t ool_len, u8 *out_buf,
+                             size_t out_cap);
+s64 attest_sep_channel_poll(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                            void *hw_ctx, size_t *out_len_out);
+void attest_sep_channel_cancel(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
+                               void *hw_ctx);
+
+/*
+ * Synchronous helper for host tests: executes an EL2-originated SKS
+ * PERFORM_OPERATION (oska(9,2)) over the SEP ASC mailbox using EL2's private
+ * shadow_iova / shadow_out_iova buffers, buffering any interleaved non-matching
+ * guest replies into guest_rx and restoring Linux's EP_SKS outbound OOL
+ * registration before returning.
  */
 int attest_sep_channel_oska_exec(struct attest_sep_gate *gate, const struct attest_sep_hw_ops *hw,
                                  void *hw_ctx, const u8 *ool_in, size_t ool_len, u8 *dev_out,

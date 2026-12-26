@@ -79,6 +79,12 @@ enum tpmg_dma_kind {
     TPMG_DMA_UAT,
 };
 
+enum tpmg_attest_stage {
+    TPMG_ATTEST_IDLE = 0,
+    TPMG_ATTEST_REFKEY_WAIT,
+    TPMG_ATTEST_OSKA_WAIT,
+};
+
 struct tpmg_dma_dev {
     u64 base;
     u64 size;
@@ -189,8 +195,15 @@ static struct {
     u64 tis_base;      /* Active TIS MMIO window (TPM_GUEST_TIS_BASE or free fallback on M4+) */
     struct attest_monitor *attest_mon;
     struct attest_engine *attest_eng;
+    struct attest_engine_tx *attest_tx;
+    u8 *attest_dev_buf;
     u8 *attest_refkey;
     u8 *attest_ool_scratch;
+    enum tpmg_attest_stage attest_stage;
+    u32 attest_rk_handle;
+    u32 attest_rk_src_handle;
+    u32 attest_rk_env_ver;
+    bool attest_rk_tried_src;
     struct attest_sep_gate *sep_gate;
     struct attest_dart_guard *sep_dart_guard;
     struct tpmg_dma_dev *dma_devs;
@@ -2576,7 +2589,10 @@ static u64 tpmg_sep_dart_translate(u64 iova)
     spin_lock(&tpmg_dart_lock);
     u64 pa = attest_dart_guard_translate(tpmg.sep_dart_guard, iova);
     if (!pa) {
-        attest_dart_guard_sync_shadow(tpmg.sep_dart_guard);
+        if (attest_dart_guard_sync_shadow(tpmg.sep_dart_guard) == 0)
+            write32(tpmg.sep_dart + DART_G_TLB_CMD,
+                    (DART_G_TLB_CMD_OP_SID << DART_G_TLB_CMD_OP_SHIFT) |
+                        (tpmg.sep_sid & DART_G_TLB_CMD_STREAM));
         pa = attest_dart_guard_translate(tpmg.sep_dart_guard, iova);
     }
     spin_unlock(&tpmg_dart_lock);
@@ -2741,17 +2757,11 @@ static bool tpmg_sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool wr
                 msg1 = val[0];
                 tpmg.sep_msg0_valid = false;
             }
-            enum attest_sep_verdict v = attest_sep_gate_mbox_send(tpmg.sep_gate, &msg0);
-            if (v == ATTEST_SEP_ALLOW) {
-                /* Clean EL2 shadow buffer to DRAM before SEP DMA reads via shadow_iova. */
-                if (tpmg.sep_shadow) {
-                    dc_cvac_range(tpmg.sep_shadow, SZ_16K);
-                    sysop("dsb sy");
-                }
-                write64(tpmg.sep_mbox + TPMG_A2I_SEND0, msg0);
-                write64(tpmg.sep_mbox + TPMG_A2I_SEND1, msg1);
-            } else {
-                tpmg_sep_sync_rx_irq();
+            bool held = false;
+            enum attest_sep_verdict v = attest_sep_gate_mbox_commit(
+                tpmg.sep_gate, msg0, msg1, &tpmg_sep_hw_ops, NULL, &held);
+            tpmg_sep_sync_rx_irq();
+            if (v != ATTEST_SEP_ALLOW) {
                 if (denied_logged++ < 16)
                     printf("TPMG-SEP: denied msg0=0x%lx v=%u pc=0x%lx\n", msg0, (unsigned)v,
                            ctx->elr);
@@ -2850,12 +2860,21 @@ static void tpmg_dart_clean_pt_cb(void *ctx, const void *va, size_t len)
     sysop("dsb sy");
 }
 
+static void tpmg_dart_log_bypass_cb(void *ctx, u32 sid, u32 wval)
+{
+    static u32 bypass_logged;
+    u64 base = *(const u64 *)ctx;
+    if (bypass_logged++ < 16)
+        printf("TPMG-DART: dropped bypass TCR base=0x%lx sid=%u val=0x%x\n", base, sid, wval);
+}
+
 static const struct dart_guard_ops tpmg_sep_dart_ops = {
     .pa_safe = tpmg_sep_pa_safe_cb,
     .read_page = tpmg_dart_read_page_cb,
     .hw_read32 = tpmg_dart_hw_read32_cb,
     .hw_write32 = tpmg_dart_hw_write32_cb,
     .clean_pt = tpmg_dart_clean_pt_cb,
+    .log_bypass = tpmg_dart_log_bypass_cb,
 };
 
 static const struct dart_guard_ops tpmg_dart_ops = {
@@ -2864,6 +2883,7 @@ static const struct dart_guard_ops tpmg_dart_ops = {
     .hw_read32 = tpmg_dart_hw_read32_cb,
     .hw_write32 = tpmg_dart_hw_write32_cb,
     .clean_pt = tpmg_dart_clean_pt_cb,
+    .log_bypass = tpmg_dart_log_bypass_cb,
 };
 
 static bool tpmg_sep_dart_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
@@ -2913,28 +2933,44 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
                          tpmg_sep_read_guest, NULL);
     attest_sep_gate_add_priv_range(tpmg.sep_gate, tpmg.carve_base, TPMG_CARVE_SIZE);
 
-    /* Allocate EL2 shadow L0 + 2x L1 + 3 scratch + 16 L2 tables in one 16 KiB-aligned slab. */
+    /* Allocate 3 scratch pages + 2 double-buffered shadow banks (L0 + L1 + L1_aux + 16 L2 each).
+     */
     if (read32(dart_pa + DART_G_PROTECT_START) & 1) {
         tpmg.sep_gate = NULL;
         return;
     }
+    const size_t bank_pages = 3U + DART_G_SHADOW_L2_POOL;
     struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
-    u8 *slab = memalign(SZ_16K, (6 + DART_G_SHADOW_L2_POOL) * SZ_16K);
-    u64 *sl2_vas[DART_G_SHADOW_L2_POOL];
-    u64 sl2_pas[DART_G_SHADOW_L2_POOL];
+    u8 *slab = memalign(SZ_16K, (3U + 2U * bank_pages) * SZ_16K);
+    u64 *sl2_vas[2][DART_G_SHADOW_L2_POOL];
+    u64 sl2_pas[2][DART_G_SHADOW_L2_POOL];
     if (!dg || !slab) {
         tpmg.sep_gate = NULL;
         return;
     }
-    u64 *sl0 = (u64 *)slab;
-    u64 *sl1 = (u64 *)(slab + SZ_16K);
-    u64 *sl1_aux = (u64 *)(slab + 2 * SZ_16K);
-    u64 *scratch = (u64 *)(slab + 3 * SZ_16K);
-    u64 *scratch_l2 = (u64 *)(slab + 4 * SZ_16K);
-    u64 *scratch_l3 = (u64 *)(slab + 5 * SZ_16K);
-    for (u32 i = 0; i < DART_G_SHADOW_L2_POOL; i++) {
-        sl2_vas[i] = (u64 *)(slab + (6 + i) * SZ_16K);
-        sl2_pas[i] = (u64)sl2_vas[i];
+    u64 *scratch = (u64 *)slab;
+    u64 *scratch_l2 = (u64 *)(slab + SZ_16K);
+    u64 *scratch_l3 = (u64 *)(slab + 2 * SZ_16K);
+    struct attest_dart_shadow_cfg bank_cfg[2];
+    struct attest_dart_shadow_l0_cfg l0_cfg[2];
+    for (u32 b = 0; b < 2; b++) {
+        u8 *base = slab + (3U + (size_t)b * bank_pages) * SZ_16K;
+        u64 *sl0 = (u64 *)base;
+        u64 *sl1 = (u64 *)(base + SZ_16K);
+        u64 *sl1_aux = (u64 *)(base + 2 * SZ_16K);
+        for (u32 i = 0; i < DART_G_SHADOW_L2_POOL; i++) {
+            sl2_vas[b][i] = (u64 *)(base + (3U + i) * SZ_16K);
+            sl2_pas[b][i] = (u64)sl2_vas[b][i];
+        }
+        bank_cfg[b].l1 = sl1;
+        bank_cfg[b].l1_pa = (u64)sl1;
+        bank_cfg[b].l2_vas = sl2_vas[b];
+        bank_cfg[b].l2_pas = sl2_pas[b];
+        bank_cfg[b].l2_count = DART_G_SHADOW_L2_POOL;
+        l0_cfg[b].l0 = sl0;
+        l0_cfg[b].l0_pa = (u64)sl0;
+        l0_cfg[b].l1_aux = sl1_aux;
+        l0_cfg[b].l1_aux_pa = (u64)sl1_aux;
     }
 
     u32 l0_idx = 0x10U; /* Default BIT(40) window (0x100_0000_0000) for 4-level M4+ dart-sep */
@@ -2942,14 +2978,13 @@ static void tpmg_sep_gate_setup(u64 img_base, u64 img_size)
     if (ADT_GETPROP(adt, dnode, "vm-base", &vm_base) == sizeof(vm_base) && vm_base >= (1ULL << 36))
         l0_idx = (u32)((vm_base >> 36) & 0x7ffULL);
 
-    if (attest_dart_guard_init(dg, true, sid, sl1, (u64)sl1, sl2_vas, sl2_pas,
-                               DART_G_SHADOW_L2_POOL, DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow,
+    if (attest_dart_guard_init(dg, true, sid, bank_cfg, DART_G_SHADOW_IOVA, (u64)tpmg.sep_shadow,
                                scratch, scratch_l2, &tpmg_sep_dart_ops, &tpmg.sep_dart) != 0) {
         tpmg.sep_gate = NULL;
         return;
     }
     attest_dart_guard_set_scratch_l3(dg, scratch_l3);
-    if (attest_dart_guard_set_shadow_l0(dg, sl0, (u64)sl0, sl1_aux, (u64)sl1_aux, l0_idx) != 0 ||
+    if (attest_dart_guard_set_shadow_l0(dg, l0_cfg, l0_idx) != 0 ||
         attest_dart_guard_set_shadow_out(dg, DART_G_SHADOW_OUT_IOVA, (u64)tpmg.sep_shadow_out) !=
             0 ||
         hv_map_hook(tpmg.sep_dart, tpmg_sep_dart_hook, SZ_16K) != 0 ||
@@ -3199,7 +3234,7 @@ static void tpmg_dma_walk_adt(int *cpath, int depth, u32 *unguarded)
                 if (base_ptr) {
                     if (is_t8110) {
                         struct attest_dart_guard *dg = calloc(1, sizeof(*dg));
-                        if (dg && attest_dart_guard_init(dg, false, 0, NULL, 0, NULL, NULL, 0, 0, 0,
+                        if (dg && attest_dart_guard_init(dg, false, 0, NULL, 0, 0,
                                                          tpmg.dma_scratch[0], tpmg.dma_scratch[1],
                                                          &tpmg_dart_ops, base_ptr) == 0) {
                             attest_dart_guard_set_scratch_l3(dg, tpmg.dma_scratch[2]);
@@ -3329,61 +3364,78 @@ static u64 tpmg_attest_now(void *ctx)
     return mrs(CNTPCT_EL0);
 }
 
-static void tpmg_attest_try_provision_sep(void)
+static s64 tpmg_attest_start_refkey(u32 handle, u32 env_ver)
 {
-    static u32 fail_logged;
+    size_t ool_len = 0;
+    if (attest_engine_build_create_refkey_ool_for_eng(tpmg.attest_eng, handle, env_ver,
+                                                      tpmg.attest_ool_scratch, 4096U,
+                                                      &ool_len) != 0)
+        return ATTEST_ST_INTERNAL;
 
-    if (!tpmg.dma_isolated || !tpmg.sep_gate || !tpmg.sep_dart_guard || !tpmg.attest_eng ||
-        !tpmg.attest_eng->ak_ready || tpmg.attest_eng->sep_ready || !tpmg.attest_refkey)
-        return;
-
-    /* Lock order: tpmg_attest_lock -> tpmg_sep_lock (never hold tpmg_tis_lock here). */
-    u32 handle = 0, src_handle = 0, env_ver = 0;
-    bool ready = false;
     spin_lock(&tpmg_sep_lock);
-    if (tpmg.sep_gate->guest_sks_designated_seen && tpmg.sep_gate->guest_sks_in_flight == 0 &&
-        tpmg.sep_gate->guest_sks_out_iova != 0 && tpmg.sep_gate->guest_sks_out_size != 0) {
-        handle = tpmg.sep_gate->guest_sks_keybag_handle;
-        src_handle = tpmg.sep_gate->guest_sks_source_handle;
-        env_ver = tpmg.sep_gate->guest_sks_envelope_ver;
-        ready = true;
-    }
+    s64 st = attest_sep_channel_start(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL,
+                                      tpmg.attest_ool_scratch, ool_len, tpmg.attest_refkey, 2048U);
+    tpmg_sep_sync_rx_irq();
     spin_unlock(&tpmg_sep_lock);
-    if (!ready)
-        return;
+    attest_memzero_explicit(tpmg.attest_ool_scratch, 4096U);
+    if (st == ATTEST_ST_PENDING)
+        tpmg.attest_stage = TPMG_ATTEST_REFKEY_WAIT;
+    return st;
+}
 
-    int rc =
-        attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey, 2048U);
-    if (rc != 0 && src_handle != 0 && src_handle != handle) {
-        handle = src_handle;
-        rc = attest_engine_provision_refkey(tpmg.attest_eng, handle, env_ver, tpmg.attest_refkey,
-                                            2048U);
+static s64 tpmg_attest_start_oska(void)
+{
+    spin_lock(&tpmg_sep_lock);
+    attest_sep_channel_pump(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL);
+    tpmg_sep_sync_rx_irq();
+    bool busy = attest_sep_channel_is_busy(tpmg.sep_gate);
+    spin_unlock(&tpmg_sep_lock);
+    if (busy)
+        return ATTEST_ST_BUSY;
+
+    size_t ool_len = 0;
+    s64 pst = attest_engine_prepare_oska(tpmg.attest_eng, tpmg.attest_tx_nonce, tpmg.attest_tx,
+                                         tpmg.attest_ool_scratch, 4096U, &ool_len);
+    if (pst != ATTEST_ST_OK) {
+        attest_memzero_explicit(tpmg.attest_ool_scratch, 4096U);
+        return pst;
     }
-    if (rc == 0) {
-        printf("TPMG-ATTEST: sep refkey provisioned handle=%d env=%u len=%zu\n", (s32)handle,
-               env_ver, tpmg.attest_eng->el2_refkey_len);
-    } else if (fail_logged++ < 8) {
-        printf("TPMG-ATTEST: sep refkey provision failed handle=%d env=%u rc=%d err=%u st=%u\n",
-               (s32)handle, env_ver, rc, (unsigned)tpmg.sep_gate->last_el2_err,
-               (unsigned)tpmg.sep_gate->last_el2_status);
-    }
+
+    spin_lock(&tpmg_sep_lock);
+    s64 st = attest_sep_channel_start(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL,
+                                      tpmg.attest_ool_scratch, ool_len, tpmg.attest_dev_buf,
+                                      ATTEST_DEVICE_MAX);
+    tpmg_sep_sync_rx_irq();
+    spin_unlock(&tpmg_sep_lock);
+    attest_memzero_explicit(tpmg.attest_ool_scratch, 4096U);
+    if (st == ATTEST_ST_PENDING)
+        tpmg.attest_stage = TPMG_ATTEST_OSKA_WAIT;
+    else
+        attest_memzero_explicit(tpmg.attest_tx, sizeof(*tpmg.attest_tx));
+    return st;
 }
 
 static void tpmg_attest_get_state(void *ctx, struct attest_state_snapshot *out)
 {
     UNUSED(ctx);
-    tpmg_attest_try_provision_sep();
+    bool sep_capable = false;
+    if (tpmg.sep_gate) {
+        spin_lock(&tpmg_sep_lock);
+        sep_capable = tpmg.sep_gate->guest_sks_designated_seen &&
+                      tpmg.sep_gate->guest_sks_out_iova != 0 &&
+                      tpmg.sep_gate->guest_sks_out_size != 0;
+        spin_unlock(&tpmg_sep_lock);
+    }
     /* Fixed lock order: tpmg_attest_lock -> tpmg_tis_lock. */
     spin_lock(&tpmg_tis_lock);
     out->boot_epoch = 1;
     out->key_gen = 1;
     out->pcr_gen = tpmg.pcr_gen;
-    /* Fail closed unless full DMA isolation, SEP gate, dart-sep shadow, AK, and EL2 SEP key hold.
-     */
+    /* Fail closed unless full DMA isolation, SEP gate, dart-sep shadow, AK, and SEP bag hold. */
     out->prereqs_met = tpmg_eng_ops.sep_oska_exec != NULL && tpmg.dma_isolated &&
                        tpmg.sep_gate != NULL && tpmg.sep_dart_guard != NULL &&
                        tpmg.attest_eng != NULL && tpmg.attest_eng->ak_ready &&
-                       tpmg.attest_eng->sep_ready;
+                       (tpmg.attest_eng->sep_ready || sep_capable);
     spin_unlock(&tpmg_tis_lock);
 }
 
@@ -3392,9 +3444,19 @@ static s64 tpmg_attest_begin_collect(void *ctx, u64 tx_id, const u8 nonce[ATTEST
 {
     UNUSED(ctx);
     UNUSED(tx_id);
-    if (!tpmg_eng_ops.sep_oska_exec || !snap || !snap->prereqs_met || !tpmg.attest_eng)
+    if (!tpmg_eng_ops.sep_oska_exec || !snap || !snap->prereqs_met || !tpmg.attest_eng ||
+        !tpmg.sep_gate || !tpmg.attest_tx || !tpmg.attest_dev_buf)
         return ATTEST_ST_PREREQ;
+    spin_lock(&tpmg_sep_lock);
+    attest_sep_channel_pump(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL);
+    tpmg_sep_sync_rx_irq();
+    bool busy = attest_sep_channel_is_busy(tpmg.sep_gate);
+    spin_unlock(&tpmg_sep_lock);
+    if (busy)
+        return ATTEST_ST_BUSY;
     memcpy(tpmg.attest_tx_nonce, nonce, ATTEST_NONCE_LEN);
+    tpmg.attest_stage = TPMG_ATTEST_IDLE;
+    tpmg.attest_rk_tried_src = false;
     tpmg.attest_tx_active = true;
     return ATTEST_ST_OK;
 }
@@ -3402,20 +3464,117 @@ static s64 tpmg_attest_begin_collect(void *ctx, u64 tx_id, const u8 nonce[ATTEST
 static s64 tpmg_attest_poll_collect(void *ctx, u64 tx_id, u8 *bundle_out, u32 bundle_cap,
                                     u32 *bundle_len_out)
 {
+    static u32 fail_logged;
     UNUSED(ctx);
     UNUSED(tx_id);
     if (!tpmg_eng_ops.sep_oska_exec || !tpmg.attest_tx_active || !tpmg.attest_eng ||
-        !tpmg.attest_eng->sep_ready)
+        !tpmg.sep_gate || !tpmg.attest_tx || !tpmg.attest_dev_buf)
         return ATTEST_ST_PREREQ;
-    return attest_engine_run(tpmg.attest_eng, tpmg.attest_tx_nonce, bundle_out, bundle_cap,
-                             bundle_len_out);
+
+    if (tpmg.attest_stage == TPMG_ATTEST_IDLE) {
+        if (!tpmg.attest_eng->sep_ready) {
+            u32 handle = 0, src_handle = 0, env_ver = 0;
+            bool ready = false;
+            spin_lock(&tpmg_sep_lock);
+            attest_sep_channel_pump(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL);
+            tpmg_sep_sync_rx_irq();
+            if (tpmg.sep_gate->guest_sks_designated_seen &&
+                tpmg.sep_gate->guest_sks_out_iova != 0 &&
+                tpmg.sep_gate->guest_sks_out_size != 0) {
+                handle = tpmg.sep_gate->guest_sks_keybag_handle;
+                src_handle = tpmg.sep_gate->guest_sks_source_handle;
+                env_ver = tpmg.sep_gate->guest_sks_envelope_ver;
+                ready = true;
+            }
+            spin_unlock(&tpmg_sep_lock);
+            if (!ready)
+                return ATTEST_ST_PREREQ;
+            tpmg.attest_rk_handle = handle;
+            tpmg.attest_rk_src_handle = src_handle;
+            tpmg.attest_rk_env_ver = env_ver;
+            tpmg.attest_rk_tried_src = false;
+            return tpmg_attest_start_refkey(handle, env_ver);
+        }
+        return tpmg_attest_start_oska();
+    }
+
+    if (tpmg.attest_stage == TPMG_ATTEST_REFKEY_WAIT) {
+        size_t rk_len = 0;
+        spin_lock(&tpmg_sep_lock);
+        s64 pst = attest_sep_channel_poll(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL, &rk_len);
+        tpmg_sep_sync_rx_irq();
+        spin_unlock(&tpmg_sep_lock);
+        if (pst == ATTEST_ST_PENDING)
+            return ATTEST_ST_PENDING;
+        if (pst == ATTEST_ST_OK &&
+            attest_engine_finish_provision_refkey(tpmg.attest_eng, tpmg.attest_rk_handle,
+                                                  tpmg.attest_rk_env_ver, tpmg.attest_refkey, 2048U,
+                                                  rk_len) == 0) {
+            printf("TPMG-ATTEST: sep refkey provisioned handle=%d env=%u len=%zu\n",
+                   (s32)tpmg.attest_rk_handle, tpmg.attest_rk_env_ver,
+                   tpmg.attest_eng->el2_refkey_len);
+            tpmg.attest_stage = TPMG_ATTEST_IDLE;
+            return tpmg_attest_start_oska();
+        }
+        attest_memzero_explicit(tpmg.attest_refkey, 2048U);
+        tpmg.attest_stage = TPMG_ATTEST_IDLE;
+        if (!tpmg.attest_rk_tried_src && tpmg.attest_rk_src_handle != 0 &&
+            tpmg.attest_rk_src_handle != tpmg.attest_rk_handle) {
+            tpmg.attest_rk_tried_src = true;
+            tpmg.attest_rk_handle = tpmg.attest_rk_src_handle;
+            return tpmg_attest_start_refkey(tpmg.attest_rk_handle, tpmg.attest_rk_env_ver);
+        }
+        if (fail_logged++ < 8)
+            printf("TPMG-ATTEST: sep refkey provision failed handle=%d env=%u st=%lld err=%u "
+                   "sks_st=%u\n",
+                   (s32)tpmg.attest_rk_handle, tpmg.attest_rk_env_ver, (long long)pst,
+                   (unsigned)tpmg.sep_gate->last_el2_err, (unsigned)tpmg.sep_gate->last_el2_status);
+        return ATTEST_ST_PREREQ;
+    }
+
+    if (tpmg.attest_stage == TPMG_ATTEST_OSKA_WAIT) {
+        size_t dev_len = 0;
+        spin_lock(&tpmg_sep_lock);
+        s64 pst = attest_sep_channel_poll(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL, &dev_len);
+        tpmg_sep_sync_rx_irq();
+        spin_unlock(&tpmg_sep_lock);
+        if (pst == ATTEST_ST_PENDING)
+            return ATTEST_ST_PENDING;
+        tpmg.attest_stage = TPMG_ATTEST_IDLE;
+        if (pst != ATTEST_ST_OK) {
+            attest_memzero_explicit(tpmg.attest_tx, sizeof(*tpmg.attest_tx));
+            attest_memzero_explicit(tpmg.attest_dev_buf, ATTEST_DEVICE_MAX);
+            return ATTEST_ST_INTERNAL;
+        }
+        s64 bst = attest_engine_finish_bundle(tpmg.attest_tx, tpmg.attest_dev_buf, dev_len,
+                                              bundle_out, bundle_cap, bundle_len_out);
+        attest_memzero_explicit(tpmg.attest_tx, sizeof(*tpmg.attest_tx));
+        attest_memzero_explicit(tpmg.attest_dev_buf, ATTEST_DEVICE_MAX);
+        return bst;
+    }
+
+    return ATTEST_ST_INTERNAL;
 }
 
 static void tpmg_attest_close_tx(void *ctx, u64 tx_id)
 {
     UNUSED(ctx);
     UNUSED(tx_id);
+    if (tpmg.sep_gate && tpmg.attest_stage != TPMG_ATTEST_IDLE) {
+        spin_lock(&tpmg_sep_lock);
+        attest_sep_channel_cancel(tpmg.sep_gate, &tpmg_sep_hw_ops, NULL);
+        tpmg_sep_sync_rx_irq();
+        spin_unlock(&tpmg_sep_lock);
+    }
+    if (tpmg.attest_stage == TPMG_ATTEST_REFKEY_WAIT && tpmg.attest_eng &&
+        !tpmg.attest_eng->sep_ready && tpmg.attest_refkey)
+        attest_memzero_explicit(tpmg.attest_refkey, 2048U);
+    if (tpmg.attest_tx)
+        attest_memzero_explicit(tpmg.attest_tx, sizeof(*tpmg.attest_tx));
+    if (tpmg.attest_dev_buf)
+        attest_memzero_explicit(tpmg.attest_dev_buf, ATTEST_DEVICE_MAX);
     attest_memzero_explicit(tpmg.attest_tx_nonce, sizeof(tpmg.attest_tx_nonce));
+    tpmg.attest_stage = TPMG_ATTEST_IDLE;
     tpmg.attest_tx_active = false;
 }
 
@@ -3433,11 +3592,16 @@ static void tpmg_attest_setup(void)
         return;
     tpmg.attest_mon = calloc(1, sizeof(*tpmg.attest_mon));
     tpmg.attest_eng = calloc(1, sizeof(*tpmg.attest_eng));
+    tpmg.attest_tx = calloc(1, sizeof(*tpmg.attest_tx));
+    tpmg.attest_dev_buf = calloc(1, ATTEST_DEVICE_MAX);
     tpmg.attest_refkey = calloc(1, 2048U);
     tpmg.attest_ool_scratch = calloc(1, 4096U);
-    if (!tpmg.attest_mon || !tpmg.attest_eng || !tpmg.attest_refkey || !tpmg.attest_ool_scratch) {
+    if (!tpmg.attest_mon || !tpmg.attest_eng || !tpmg.attest_tx || !tpmg.attest_dev_buf ||
+        !tpmg.attest_refkey || !tpmg.attest_ool_scratch) {
         tpmg.attest_mon = NULL;
         tpmg.attest_eng = NULL;
+        tpmg.attest_tx = NULL;
+        tpmg.attest_dev_buf = NULL;
         tpmg.attest_refkey = NULL;
         tpmg.attest_ool_scratch = NULL;
         return;
@@ -3534,10 +3698,6 @@ static int tpmg_build_stage2(void)
            ipa_end, img, img_end, tpmg.carve_base, tpmg.carve_base + TPMG_CARVE_SIZE, tis_base,
            npages);
     tpmg_sep_gate_setup(img, img_end - img);
-    if (tpmg.attest_eng && tpmg.sep_shadow) {
-        tpmg.attest_eng->ool_scratch = tpmg.sep_shadow;
-        tpmg.attest_eng->ool_scratch_cap = SZ_16K;
-    }
     tpmg_dma_guards_setup();
 
 #ifdef TPMG_DC_CONSOLE

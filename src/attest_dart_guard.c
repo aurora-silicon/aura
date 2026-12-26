@@ -42,9 +42,24 @@ static void dart_clean(struct attest_dart_guard *g, const void *va, size_t len)
         g->ops->clean_pt(g->ops_ctx, va, len);
 }
 
+static bool dart_banks_disjoint(const struct attest_dart_shadow_bank *a,
+                                const struct attest_dart_shadow_bank *b)
+{
+    if (a->l1_pa == b->l1_pa)
+        return false;
+    for (u32 i = 0; i < a->l2_count; i++) {
+        if (a->l2_pa[i] == b->l1_pa)
+            return false;
+        for (u32 j = 0; j < b->l2_count; j++) {
+            if (a->l2_pa[i] == b->l2_pa[j] || b->l2_pa[j] == a->l1_pa)
+                return false;
+        }
+    }
+    return true;
+}
+
 int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 sep_sid,
-                           u64 *shadow_l1, u64 shadow_l1_pa, u64 *const *shadow_l2_vas,
-                           const u64 *shadow_l2_pas, u32 shadow_l2_count, u64 shadow_iova,
+                           const struct attest_dart_shadow_cfg banks[2], u64 shadow_iova,
                            u64 shadow_buf_pa, u64 *scratch_page, u64 *scratch_l2,
                            const struct dart_guard_ops *ops, void *ops_ctx)
 {
@@ -52,12 +67,26 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
         !scratch_page || !scratch_l2 || scratch_page == scratch_l2)
         return -1;
     if (is_sep_dart) {
-        if (sep_sid >= DART_G_MAX_SIDS || !shadow_l1 || (shadow_l1_pa & (DART_G_PG_SIZE - 1)) ||
-            (shadow_l1_pa >> DART_G_PG_SHIFT) > 0x0fffffffULL || !shadow_l2_vas || !shadow_l2_pas ||
-            shadow_l2_count < 2 || shadow_l2_count > DART_G_SHADOW_L2_POOL ||
-            (shadow_iova & (DART_G_PG_SIZE - 1)) || (shadow_buf_pa & (DART_G_PG_SIZE - 1)) ||
-            shadow_iova == 0 || (shadow_iova & ~DART_G_LOW_MASK) != 0 || shadow_buf_pa == 0)
+        if (sep_sid >= DART_G_MAX_SIDS || !banks || (shadow_iova & (DART_G_PG_SIZE - 1)) ||
+            (shadow_buf_pa & (DART_G_PG_SIZE - 1)) || shadow_iova == 0 ||
+            (shadow_iova & ~DART_G_LOW_MASK) != 0 || shadow_buf_pa == 0)
             return -1;
+        for (u32 b = 0; b < 2; b++) {
+            if (!banks[b].l1 || (banks[b].l1_pa & (DART_G_PG_SIZE - 1)) ||
+                (banks[b].l1_pa >> DART_G_PG_SHIFT) > 0x0fffffffULL || !banks[b].l2_vas ||
+                !banks[b].l2_pas || banks[b].l2_count < 2 ||
+                banks[b].l2_count > DART_G_SHADOW_L2_POOL)
+                return -1;
+            for (u32 i = 0; i < banks[b].l2_count; i++) {
+                if (!banks[b].l2_vas[i] || (banks[b].l2_pas[i] & (DART_G_PG_SIZE - 1)) ||
+                    banks[b].l2_pas[i] == banks[b].l1_pa)
+                    return -1;
+                for (u32 j = i + 1; j < banks[b].l2_count; j++) {
+                    if (banks[b].l2_pas[i] == banks[b].l2_pas[j])
+                        return -1;
+                }
+            }
+        }
     }
 
     memset(g, 0, sizeof(*g));
@@ -70,18 +99,21 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
     g->ops_ctx = ops_ctx;
 
     if (is_sep_dart) {
-        g->shadow_l1 = shadow_l1;
-        g->shadow_l1_pa = shadow_l1_pa;
-        g->shadow_l2_count = shadow_l2_count;
         g->shadow_iova = shadow_iova;
         g->shadow_buf_pa = shadow_buf_pa;
-        for (u32 i = 0; i < shadow_l2_count; i++) {
-            if (!shadow_l2_vas[i] || (shadow_l2_pas[i] & (DART_G_PG_SIZE - 1)))
-                return -1;
-            g->shadow_l2[i] = shadow_l2_vas[i];
-            g->shadow_l2_pa[i] = shadow_l2_pas[i];
+        for (u32 b = 0; b < 2; b++) {
+            g->banks[b].l1 = banks[b].l1;
+            g->banks[b].l1_pa = banks[b].l1_pa;
+            g->banks[b].l2_count = banks[b].l2_count;
+            for (u32 i = 0; i < banks[b].l2_count; i++) {
+                g->banks[b].l2[i] = banks[b].l2_vas[i];
+                g->banks[b].l2_pa[i] = banks[b].l2_pas[i];
+            }
+            g->banks[b].ttbr_l1_val = dart_pa_to_ttbr(banks[b].l1_pa);
         }
-        g->shadow_ttbr_val = dart_pa_to_ttbr(shadow_l1_pa);
+        if (!dart_banks_disjoint(&g->banks[0], &g->banks[1]))
+            return -1;
+        g->shadow_ttbr_val = g->banks[0].ttbr_l1_val;
 
         /* Adopt any safe boot-time TCR/TTBR[sep_sid] so existing SEP mappings remain intact. */
         u32 cur_tcr = ops->hw_read32(ops_ctx, DART_G_TCR_BASE + 4U * sep_sid);
@@ -89,20 +121,21 @@ int attest_dart_guard_init(struct attest_dart_guard *g, bool is_sep_dart, u32 se
         u32 cur_ttbr = ops->hw_read32(ops_ctx, DART_G_TTBR_BASE + 4U * sep_sid);
         if (cur_ttbr & DART_G_TTBR_VALID) {
             u64 cur_pa = dart_ttbr_to_pa(cur_ttbr);
-            if (cur_pa != shadow_l1_pa && ops->pa_safe(ops_ctx, cur_pa, DART_G_PG_SIZE)) {
+            if (cur_pa != g->banks[0].l1_pa && cur_pa != g->banks[1].l1_pa &&
+                ops->pa_safe(ops_ctx, cur_pa, DART_G_PG_SIZE)) {
                 g->guest_l1_pa[sep_sid] = cur_pa;
                 g->guest_ttbr_valid[sep_sid] = true;
             }
         }
 
         /*
-         * For 3-level dart-sep, build clean shadow L1/L2 and switch HW TTBR immediately.
-         * For 4-level dart-sep, attest_dart_guard_set_shadow_l0() installs shadow_l0_pa.
+         * For 3-level dart-sep, build clean shadow L1/L2 in bank 0, clean to PoC,
+         * switch HW TTBR, then invalidate sep_sid TLB.
+         * For 4-level dart-sep, attest_dart_guard_set_shadow_l0() installs L0.
          */
         if (!g->guest_four_level[sep_sid]) {
             if (attest_dart_guard_sync_shadow(g) != 0)
                 return -1;
-            ops->hw_write32(ops_ctx, DART_G_TTBR_BASE + 4U * sep_sid, g->shadow_ttbr_val);
             ops->hw_write32(ops_ctx, DART_G_TLB_CMD,
                             (DART_G_TLB_CMD_OP_SID << DART_G_TLB_CMD_OP_SHIFT) |
                                 (sep_sid & DART_G_TLB_CMD_STREAM));
@@ -119,33 +152,45 @@ void attest_dart_guard_set_scratch_l3(struct attest_dart_guard *g, u64 *scratch_
     g->scratch_l3 = scratch_l3;
 }
 
-int attest_dart_guard_set_shadow_l0(struct attest_dart_guard *g, u64 *shadow_l0, u64 shadow_l0_pa,
-                                    u64 *shadow_l1_aux, u64 shadow_l1_aux_pa, u32 shadow_l0_idx)
+int attest_dart_guard_set_shadow_l0(struct attest_dart_guard *g,
+                                    const struct attest_dart_shadow_l0_cfg l0_banks[2],
+                                    u32 shadow_l0_idx)
 {
-    if (!g || !g->is_sep_dart || !g->shadow_l1 || !g->ops || !g->scratch_l3 || !shadow_l0 ||
-        (shadow_l0_pa & (DART_G_PG_SIZE - 1)) ||
-        (shadow_l0_pa >> DART_G_PG_SHIFT) > 0x0fffffffULL || shadow_l0_idx >= DART_G_PTE_COUNT)
+    if (!g || !g->is_sep_dart || !g->banks[0].l1 || !g->banks[1].l1 || !g->ops || !g->scratch_l3 ||
+        !l0_banks || shadow_l0_idx >= DART_G_PTE_COUNT)
         return -1;
-    if (shadow_l1_aux && (shadow_l1_aux_pa & (DART_G_PG_SIZE - 1)))
+    for (u32 b = 0; b < 2; b++) {
+        if (!l0_banks[b].l0 || (l0_banks[b].l0_pa & (DART_G_PG_SIZE - 1)) ||
+            (l0_banks[b].l0_pa >> DART_G_PG_SHIFT) > 0x0fffffffULL)
+            return -1;
+        if (l0_banks[b].l1_aux && (l0_banks[b].l1_aux_pa & (DART_G_PG_SIZE - 1)))
+            return -1;
+        if (l0_banks[b].l0_pa == g->banks[0].l1_pa || l0_banks[b].l0_pa == g->banks[1].l1_pa)
+            return -1;
+    }
+    if (l0_banks[0].l0_pa == l0_banks[1].l0_pa)
+        return -1;
+    if (l0_banks[0].l1_aux && l0_banks[1].l1_aux && l0_banks[0].l1_aux_pa == l0_banks[1].l1_aux_pa)
         return -1;
 
-    g->shadow_l0 = shadow_l0;
-    g->shadow_l0_pa = shadow_l0_pa;
-    g->shadow_l1_aux = shadow_l1_aux;
-    g->shadow_l1_aux_pa = shadow_l1_aux_pa;
+    for (u32 b = 0; b < 2; b++) {
+        g->banks[b].l0 = l0_banks[b].l0;
+        g->banks[b].l0_pa = l0_banks[b].l0_pa;
+        g->banks[b].l1_aux = l0_banks[b].l1_aux;
+        g->banks[b].l1_aux_pa = l0_banks[b].l1_aux_pa;
+        g->banks[b].ttbr_l0_val = dart_pa_to_ttbr(l0_banks[b].l0_pa);
+    }
     g->shadow_l0_idx = shadow_l0_idx;
-    g->shadow_ttbr_l0_val = dart_pa_to_ttbr(shadow_l0_pa);
 
-    if (g->guest_ttbr_valid[g->sep_sid] && g->guest_l1_pa[g->sep_sid] == shadow_l0_pa) {
+    if (g->guest_ttbr_valid[g->sep_sid] &&
+        (g->guest_l1_pa[g->sep_sid] == g->banks[0].l0_pa ||
+         g->guest_l1_pa[g->sep_sid] == g->banks[1].l0_pa)) {
         g->guest_l1_pa[g->sep_sid] = 0;
         g->guest_ttbr_valid[g->sep_sid] = false;
     }
 
     if (attest_dart_guard_sync_shadow(g) != 0)
         return -1;
-    g->ops->hw_write32(g->ops_ctx, DART_G_TTBR_BASE + 4U * g->sep_sid,
-                       g->guest_four_level[g->sep_sid] ? g->shadow_ttbr_l0_val
-                                                       : g->shadow_ttbr_val);
     g->ops->hw_write32(g->ops_ctx, DART_G_TLB_CMD,
                        (DART_G_TLB_CMD_OP_SID << DART_G_TLB_CMD_OP_SHIFT) |
                            (g->sep_sid & DART_G_TLB_CMD_STREAM));
@@ -250,7 +295,7 @@ static void dart_t8110_lazy_sync_hw(struct attest_dart_guard *g)
 int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out_iova,
                                      u64 shadow_out_pa)
 {
-    if (!g || !g->is_sep_dart || !g->shadow_l1 || !g->ops)
+    if (!g || !g->is_sep_dart || !g->banks[0].l1 || !g->ops)
         return -1;
     if ((shadow_out_iova & (DART_G_PG_SIZE - 1)) || (shadow_out_pa & (DART_G_PG_SIZE - 1)) ||
         shadow_out_iova == 0 || (shadow_out_iova & ~DART_G_LOW_MASK) != 0 || shadow_out_pa == 0 ||
@@ -271,8 +316,9 @@ int attest_dart_guard_set_shadow_out(struct attest_dart_guard *g, u64 shadow_out
     return 0;
 }
 
-static void dart_sync_l1_table(struct attest_dart_guard *g, u64 guest_l1_pa, u64 *dst_l1,
-                               bool pin_shadow, u64 *pinned_l2, u64 pinned_l2_pa, u32 *next_l2)
+static void dart_sync_l1_table(struct attest_dart_guard *g, struct attest_dart_shadow_bank *bank,
+                               u64 guest_l1_pa, u64 *dst_l1, bool pin_shadow, u64 *pinned_l2,
+                               u64 pinned_l2_pa, u32 *next_l2)
 {
     u32 shadow_l1_idx = (u32)((g->shadow_iova >> DART_G_L1_SHIFT) & 0x7ffULL);
     u32 shadow_l2_idx = (u32)((g->shadow_iova >> DART_G_PG_SHIFT) & 0x7ffULL);
@@ -314,12 +360,12 @@ static void dart_sync_l1_table(struct attest_dart_guard *g, u64 guest_l1_pa, u64
                 dst_l2 = pinned_l2;
                 dst_l2_pa = pinned_l2_pa;
             } else {
-                if (*next_l2 >= g->shadow_l2_count) {
+                if (*next_l2 >= bank->l2_count) {
                     g->stripped_ptes++;
                     continue;
                 }
-                dst_l2 = g->shadow_l2[*next_l2];
-                dst_l2_pa = g->shadow_l2_pa[*next_l2];
+                dst_l2 = bank->l2[*next_l2];
+                dst_l2_pa = bank->l2_pa[*next_l2];
                 (*next_l2)++;
                 memset(dst_l2, 0, DART_G_PG_SIZE);
             }
@@ -367,85 +413,98 @@ static void dart_sync_l1_table(struct attest_dart_guard *g, u64 guest_l1_pa, u64
 
 int attest_dart_guard_sync_shadow(struct attest_dart_guard *g)
 {
-    if (!g || !g->is_sep_dart || !g->shadow_l1 || g->shadow_l2_count < 2)
+    if (!g || !g->is_sep_dart)
         return -1;
 
-    u64 *pinned_l2 = g->shadow_l2[0];
-    u64 pinned_l2_pa = g->shadow_l2_pa[0];
+    u32 next = g->hw_ttbr_installed ? (g->active_bank ^ 1U) : 0U;
+    struct attest_dart_shadow_bank *b = &g->banks[next];
+    if (!b->l1 || b->l2_count < 2)
+        return -1;
+    if (g->guest_four_level[g->sep_sid] && (!b->l0 || !g->scratch_l3))
+        return -1;
+
+    u64 *pinned_l2 = b->l2[0];
+    u64 pinned_l2_pa = b->l2_pa[0];
     memset(pinned_l2, 0, DART_G_PG_SIZE);
     u32 next_l2 = 1;
 
     if (!g->guest_four_level[g->sep_sid]) {
         u64 guest_l1 = g->guest_ttbr_valid[g->sep_sid] ? g->guest_l1_pa[g->sep_sid] : 0;
-        dart_sync_l1_table(g, guest_l1, g->shadow_l1, true, pinned_l2, pinned_l2_pa, &next_l2);
-        g->shadow_syncs++;
-        return 0;
-    }
+        dart_sync_l1_table(g, b, guest_l1, b->l1, true, pinned_l2, pinned_l2_pa, &next_l2);
+    } else {
+        memset(b->l0, 0, DART_G_PG_SIZE);
+        u64 pinned_guest_l1 = 0;
+        bool used_aux = false;
+        u64 guest_l0 = g->guest_ttbr_valid[g->sep_sid] ? g->guest_l1_pa[g->sep_sid] : 0;
 
-    if (!g->shadow_l0 || !g->scratch_l3)
-        return -1;
-
-    memset(g->shadow_l0, 0, DART_G_PG_SIZE);
-    u64 pinned_guest_l1 = 0;
-    bool used_aux = false;
-    u64 guest_l0 = g->guest_ttbr_valid[g->sep_sid] ? g->guest_l1_pa[g->sep_sid] : 0;
-
-    if (guest_l0 != 0 && g->ops->pa_safe(g->ops_ctx, guest_l0, DART_G_PG_SIZE) &&
-        g->ops->read_page(g->ops_ctx, guest_l0, g->scratch_l3)) {
-        for (u32 i = 0; i < DART_G_PTE_COUNT; i++) {
-            u64 l0e = g->scratch_l3[i];
-            if (!(l0e & DART_G_PTE_VALID))
-                continue;
-            u64 gl1_pa = dart_pte_to_pa(l0e);
-            if (!g->ops->pa_safe(g->ops_ctx, gl1_pa, DART_G_PG_SIZE)) {
-                g->stripped_ptes++;
-                continue;
-            }
-            if (i == g->shadow_l0_idx) {
-                pinned_guest_l1 = gl1_pa;
-            } else if (g->shadow_l1_aux && !used_aux) {
-                used_aux = true;
-                dart_sync_l1_table(g, gl1_pa, g->shadow_l1_aux, false, pinned_l2, pinned_l2_pa,
-                                   &next_l2);
-                g->shadow_l0[i] = dart_pa_to_pte(g->shadow_l1_aux_pa, DART_G_PTE_VALID);
-            } else {
-                g->stripped_ptes++;
+        if (guest_l0 != 0 && g->ops->pa_safe(g->ops_ctx, guest_l0, DART_G_PG_SIZE) &&
+            g->ops->read_page(g->ops_ctx, guest_l0, g->scratch_l3)) {
+            for (u32 i = 0; i < DART_G_PTE_COUNT; i++) {
+                u64 l0e = g->scratch_l3[i];
+                if (!(l0e & DART_G_PTE_VALID))
+                    continue;
+                u64 gl1_pa = dart_pte_to_pa(l0e);
+                if (!g->ops->pa_safe(g->ops_ctx, gl1_pa, DART_G_PG_SIZE)) {
+                    g->stripped_ptes++;
+                    continue;
+                }
+                if (i == g->shadow_l0_idx) {
+                    pinned_guest_l1 = gl1_pa;
+                } else if (b->l1_aux && !used_aux) {
+                    used_aux = true;
+                    dart_sync_l1_table(g, b, gl1_pa, b->l1_aux, false, pinned_l2, pinned_l2_pa,
+                                       &next_l2);
+                    b->l0[i] = dart_pa_to_pte(b->l1_aux_pa, DART_G_PTE_VALID);
+                } else {
+                    g->stripped_ptes++;
+                }
             }
         }
+
+        dart_sync_l1_table(g, b, pinned_guest_l1, b->l1, true, pinned_l2, pinned_l2_pa, &next_l2);
+        b->l0[g->shadow_l0_idx] = dart_pa_to_pte(b->l1_pa, DART_G_PTE_VALID);
+        dart_clean(g, b->l0, DART_G_PG_SIZE);
     }
 
-    dart_sync_l1_table(g, pinned_guest_l1, g->shadow_l1, true, pinned_l2, pinned_l2_pa, &next_l2);
-    g->shadow_l0[g->shadow_l0_idx] = dart_pa_to_pte(g->shadow_l1_pa, DART_G_PTE_VALID);
-    dart_clean(g, g->shadow_l0, DART_G_PG_SIZE);
-
+    /* Publish only after the entire inactive bank is built and cleaned to PoC. */
+    g->active_bank = next;
+    g->shadow_ttbr_val = b->ttbr_l1_val;
+    g->shadow_ttbr_l0_val = b->ttbr_l0_val;
+    g->hw_ttbr_installed = true;
+    g->ops->hw_write32(g->ops_ctx, DART_G_TTBR_BASE + 4U * g->sep_sid,
+                       g->guest_four_level[g->sep_sid] ? b->ttbr_l0_val : b->ttbr_l1_val);
     g->shadow_syncs++;
     return 0;
 }
 
 u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova)
 {
-    if (!g || !g->is_sep_dart || !g->shadow_l1)
+    if (!g || !g->is_sep_dart)
+        return 0;
+
+    const struct attest_dart_shadow_bank *b = &g->banks[g->active_bank];
+    if (!b->l1)
         return 0;
 
     u64 low = iova & DART_G_LOW_MASK;
     u64 low_pg = low & ~(DART_G_PG_SIZE - 1);
-    const u64 *l1 = g->shadow_l1;
+    const u64 *l1 = b->l1;
 
     if (g->guest_four_level[g->sep_sid]) {
-        if (!g->shadow_l0)
+        if (!b->l0)
             return 0;
         u32 l0_idx = (u32)((iova >> 36) & 0x7ffULL);
         if (l0_idx == g->shadow_l0_idx &&
             (low_pg == g->shadow_iova || (g->shadow_out_pa != 0 && low_pg == g->shadow_out_iova)))
             return 0;
-        u64 l0e = g->shadow_l0[l0_idx];
+        u64 l0e = b->l0[l0_idx];
         if (!(l0e & DART_G_PTE_VALID))
             return 0;
         u64 l1_pa = dart_pte_to_pa(l0e);
-        if (l1_pa == g->shadow_l1_pa)
-            l1 = g->shadow_l1;
-        else if (g->shadow_l1_aux && l1_pa == g->shadow_l1_aux_pa)
-            l1 = g->shadow_l1_aux;
+        if (l1_pa == b->l1_pa)
+            l1 = b->l1;
+        else if (b->l1_aux && l1_pa == b->l1_aux_pa)
+            l1 = b->l1_aux;
         else
             return 0;
     } else {
@@ -463,9 +522,9 @@ u64 attest_dart_guard_translate(const struct attest_dart_guard *g, u64 iova)
     u64 l2_pa = dart_pte_to_pa(l1e);
 
     const u64 *l2 = NULL;
-    for (u32 k = 0; k < g->shadow_l2_count; k++) {
-        if (g->shadow_l2_pa[k] == l2_pa) {
-            l2 = g->shadow_l2[k];
+    for (u32 k = 0; k < b->l2_count; k++) {
+        if (b->l2_pa[k] == l2_pa) {
+            l2 = b->l2[k];
             break;
         }
     }
@@ -531,6 +590,8 @@ bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool
         u32 sid = (off - DART_G_TCR_BASE) / 4U;
         if (wval & (DART_G_TCR_BYPASS_DART | DART_G_TCR_BYPASS_DAPF)) {
             g->blocked_bypass++;
+            if (g->ops->log_bypass)
+                g->ops->log_bypass(g->ops_ctx, sid, wval);
             return true;
         }
         if (g->is_sep_dart && (wval & DART_G_TCR_REMAP_EN)) {
@@ -539,7 +600,7 @@ bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool
         }
         bool new_four = (wval & DART_G_TCR_FOUR_LEVEL) != 0;
         if (new_four) {
-            if (!g->scratch_l3 || (g->is_sep_dart && sid == g->sep_sid && !g->shadow_l0)) {
+            if (!g->scratch_l3 || (g->is_sep_dart && sid == g->sep_sid && !g->banks[0].l0)) {
                 g->blocked_bad_ttbr++;
                 return true;
             }
@@ -547,12 +608,15 @@ bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool
         if (new_four != g->guest_four_level[sid]) {
             if (g->is_sep_dart && sid == g->sep_sid) {
                 g->guest_four_level[sid] = new_four;
-                attest_dart_guard_sync_shadow(g);
-                g->ops->hw_write32(g->ops_ctx, DART_G_TTBR_BASE + 4U * sid,
-                                   new_four ? g->shadow_ttbr_l0_val : g->shadow_ttbr_val);
+                if (attest_dart_guard_sync_shadow(g) != 0) {
+                    g->blocked_bad_ttbr++;
+                    return true;
+                }
+                g->ops->hw_write32(g->ops_ctx, off, wval);
                 g->ops->hw_write32(g->ops_ctx, DART_G_TLB_CMD,
                                    (DART_G_TLB_CMD_OP_SID << DART_G_TLB_CMD_OP_SHIFT) |
                                        (sid & DART_G_TLB_CMD_STREAM));
+                return true;
             } else {
                 if (g->guest_ttbr_valid[sid] &&
                     !audit_guest_table_safe(g, sid, g->guest_l1_pa[sid], new_four)) {
@@ -576,7 +640,7 @@ bool attest_dart_guard_mmio(struct attest_dart_guard *g, u32 off, u64 *val, bool
             g->guest_l1_pa[sid] = l1_pa;
             g->guest_ttbr_valid[sid] = valid;
             attest_dart_guard_sync_shadow(g);
-            wval = g->guest_four_level[sid] ? g->shadow_ttbr_l0_val : g->shadow_ttbr_val;
+            return true;
         } else {
             if (valid && !audit_guest_table_safe(g, sid, l1_pa, g->guest_four_level[sid])) {
                 g->blocked_bad_ttbr++;

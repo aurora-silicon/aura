@@ -645,6 +645,32 @@ int attest_engine_build_create_refkey_ool(u32 keybag_handle, u32 envelope_ver, u
                                       ool_len_out);
 }
 
+int attest_engine_build_create_refkey_ool_for_eng(struct attest_engine *eng, u32 keybag_handle,
+                                                  u32 envelope_ver, u8 *ool_out, size_t ool_cap,
+                                                  size_t *ool_len_out)
+{
+    u64 ts_us = (eng && eng->ops && eng->ops->now_us) ? eng->ops->now_us(eng->ops_ctx) : 0ULL;
+    return build_create_refkey_ool_ts(keybag_handle, envelope_ver, ts_us, ool_out, ool_cap,
+                                      ool_len_out);
+}
+
+int attest_engine_finish_provision_refkey(struct attest_engine *eng, u32 keybag_handle,
+                                          u32 envelope_ver, u8 *refkey_buf, size_t refkey_cap,
+                                          size_t rk_len)
+{
+    if (!eng || !refkey_buf || refkey_cap < 2U)
+        return -1;
+    size_t cap = refkey_cap > 2048U ? 2048U : refkey_cap;
+    if (rk_len < 2U || rk_len > cap || refkey_buf[0] != 0x31U ||
+        !der_single_tlv_exact(refkey_buf, rk_len)) {
+        attest_memzero_explicit(refkey_buf, refkey_cap);
+        return -1;
+    }
+    eng->sks_envelope_ver = envelope_ver;
+    attest_engine_set_sep_key(eng, keybag_handle, refkey_buf, rk_len);
+    return 0;
+}
+
 int attest_engine_provision_refkey(struct attest_engine *eng, u32 keybag_handle, u32 envelope_ver,
                                    u8 *refkey_buf, size_t refkey_cap)
 {
@@ -653,24 +679,21 @@ int attest_engine_provision_refkey(struct attest_engine *eng, u32 keybag_handle,
 
     u8 ool[160];
     size_t ool_len = 0;
-    u64 ts_us = eng->ops->now_us ? eng->ops->now_us(eng->ops_ctx) : 0ULL;
-    if (build_create_refkey_ool_ts(keybag_handle, envelope_ver, ts_us, ool, sizeof(ool),
-                                   &ool_len) != 0)
+    if (attest_engine_build_create_refkey_ool_for_eng(eng, keybag_handle, envelope_ver, ool,
+                                                      sizeof(ool), &ool_len) != 0)
         return -1;
 
     size_t cap = refkey_cap > 2048U ? 2048U : refkey_cap;
     size_t rk_len = 0;
     int rc = eng->ops->sep_oska_exec(eng->ops_ctx, ool, ool_len, refkey_buf, cap, &rk_len);
     attest_memzero_explicit(ool, sizeof(ool));
-    if (rc != 0 || rk_len < 2U || rk_len > cap || refkey_buf[0] != 0x31U ||
-        !der_single_tlv_exact(refkey_buf, rk_len)) {
+    if (rc != 0) {
         attest_memzero_explicit(refkey_buf, refkey_cap);
         return -1;
     }
 
-    eng->sks_envelope_ver = envelope_ver;
-    attest_engine_set_sep_key(eng, keybag_handle, refkey_buf, rk_len);
-    return 0;
+    return attest_engine_finish_provision_refkey(eng, keybag_handle, envelope_ver, refkey_buf,
+                                                 refkey_cap, rk_len);
 }
 
 static int build_oska_dak_ool_env(u32 keybag_handle, u32 envelope_ver, u64 timestamp_us,
@@ -750,6 +773,70 @@ int attest_engine_parse_sks_reply(const u8 *img, size_t img_len, const u8 **blob
     *blob_out = body + 8;
     *blob_len_out = blen;
     return 0;
+}
+
+s64 attest_engine_prepare_oska(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN],
+                               struct attest_engine_tx *tx_out, u8 *ool_out, size_t ool_cap,
+                               size_t *ool_len_out)
+{
+    if (!eng || !nonce || !tx_out || !ool_out || !ool_len_out)
+        return ATTEST_ST_BAD_ARGS;
+    if (!eng->ak_ready || !eng->sep_ready || !eng->ops || !eng->ops->tpm_exec)
+        return ATTEST_ST_PREREQ;
+
+    u8 pcrs[ATTEST_PCR_COUNT][32];
+    if (attest_engine_read_pcrs(eng, pcrs) != 0)
+        return ATTEST_ST_INTERNAL;
+
+    u8 pcr_composite[32], binding_d[32];
+    if (attest_compute_binding_d(nonce, eng->ak_spki, pcrs, NULL, pcr_composite, binding_d) != 0)
+        return ATTEST_ST_INTERNAL;
+
+    tx_out->tpms_len = 0;
+    tx_out->sig_len = 0;
+    if (attest_engine_quote(eng, nonce, pcr_composite, tx_out->tpms, sizeof(tx_out->tpms),
+                            &tx_out->tpms_len, tx_out->sig, sizeof(tx_out->sig),
+                            &tx_out->sig_len) != 0)
+        return ATTEST_ST_INTERNAL;
+
+    u64 ts_us = eng->ops->now_us ? eng->ops->now_us(eng->ops_ctx) : 0ULL;
+    if (build_oska_dak_ool_env(eng->sks_keybag_handle, eng->sks_envelope_ver, ts_us,
+                               eng->el2_refkey, eng->el2_refkey_len, binding_d, ool_out, ool_cap,
+                               ool_len_out) != 0) {
+        attest_memzero_explicit(tx_out, sizeof(*tx_out));
+        return ATTEST_ST_INTERNAL;
+    }
+    return ATTEST_ST_OK;
+}
+
+s64 attest_engine_finish_bundle(const struct attest_engine_tx *tx, const u8 *dev_cert,
+                                size_t dev_len, u8 *bundle_out, u32 bundle_cap,
+                                u32 *bundle_len_out)
+{
+    if (!tx || !dev_cert || !bundle_out || !bundle_len_out)
+        return ATTEST_ST_BAD_ARGS;
+    if (dev_len == 0 || dev_len > ATTEST_DEVICE_MAX)
+        return ATTEST_ST_INTERNAL;
+
+    u32 prefix_len = ATTEST_BUNDLE_HDR_LEN + tx->tpms_len + tx->sig_len;
+    u64 total = (u64)prefix_len + dev_len;
+    if (total > ATTEST_BUNDLE_MAX || total > (u64)bundle_cap)
+        return ATTEST_ST_TOO_LARGE;
+
+    wr_le32(bundle_out + 0, tx->tpms_len);
+    wr_le32(bundle_out + 4, tx->sig_len);
+    wr_le32(bundle_out + 8, (u32)dev_len);
+    memcpy(bundle_out + ATTEST_BUNDLE_HDR_LEN, tx->tpms, tx->tpms_len);
+    memcpy(bundle_out + ATTEST_BUNDLE_HDR_LEN + tx->tpms_len, tx->sig, tx->sig_len);
+    if (bundle_out + prefix_len != dev_cert)
+        memmove(bundle_out + prefix_len, dev_cert, dev_len);
+
+    if (attest_monitor_validate_bundle(bundle_out, (u32)total) != 0) {
+        attest_memzero_explicit(bundle_out, (size_t)total);
+        return ATTEST_ST_INTERNAL;
+    }
+    *bundle_len_out = (u32)total;
+    return ATTEST_ST_OK;
 }
 
 s64 attest_engine_run(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN], u8 *bundle_out,

@@ -105,6 +105,13 @@ int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_L
                         const u8 expected_pcr_digest[32], u8 *tpms_out, u32 tpms_cap,
                         u32 *tpms_len_out, u8 *sig_out, u32 sig_cap, u32 *sig_len_out);
 
+struct attest_engine_tx {
+    u8 tpms[ATTEST_TPMS_MAX];
+    u8 sig[ATTEST_SIG_MAX];
+    u32 tpms_len;
+    u32 sig_len;
+};
+
 /*
  * Builds a canonical key-sorted SKS V1 PERFORM_OP OOL image for ephemeral EL2 ref-key creation
  * ("o"="oc", "bc"=9, "kt"=5 for envelope v2 Variant5 or "kt"=4 for envelope v3 Sepos13) matching
@@ -112,6 +119,19 @@ int attest_engine_quote(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_L
  */
 int attest_engine_build_create_refkey_ool(u32 keybag_handle, u32 envelope_ver, u8 *ool_out,
                                           size_t ool_cap, size_t *ool_len_out);
+
+/* Same as attest_engine_build_create_refkey_ool(), stamped with eng->ops->now_us(). */
+int attest_engine_build_create_refkey_ool_for_eng(struct attest_engine *eng, u32 keybag_handle,
+                                                  u32 envelope_ver, u8 *ool_out, size_t ool_cap,
+                                                  size_t *ool_len_out);
+
+/*
+ * Validates an asynchronously provisioned DER SET ref-key in refkey_buf and arms eng->sep_ready.
+ * Wipes refkey_buf and fails closed on any error.
+ */
+int attest_engine_finish_provision_refkey(struct attest_engine *eng, u32 keybag_handle,
+                                          u32 envelope_ver, u8 *refkey_buf, size_t refkey_cap,
+                                          size_t rk_len);
 
 /*
  * Provisions an EL2-owned ephemeral SEP ref-key via sep_oska_exec() into caller-supplied EL2 RAM
@@ -139,6 +159,19 @@ int attest_engine_build_oska_dak_ool(u32 keybag_handle, const u8 *refkey, size_t
  */
 int attest_engine_parse_sks_reply(const u8 *img, size_t img_len, const u8 **blob_out,
                                   size_t *blob_len_out);
+
+/*
+ * Non-blocking #89 steps:
+ *   - prepare_oska(): reads 13 PCRs, computes d, runs TPM2_Quote into tx_out, and builds the
+ *     EL2 oska(9,2) OOL image into ool_out without touching SEP.
+ *   - finish_bundle(): packs and validates the 3-part bundle once SEP returns dev_cert.
+ */
+s64 attest_engine_prepare_oska(struct attest_engine *eng, const u8 nonce[ATTEST_NONCE_LEN],
+                               struct attest_engine_tx *tx_out, u8 *ool_out, size_t ool_cap,
+                               size_t *ool_len_out);
+s64 attest_engine_finish_bundle(const struct attest_engine_tx *tx, const u8 *dev_cert,
+                                size_t dev_len, u8 *bundle_out, u32 bundle_cap,
+                                u32 *bundle_len_out);
 
 /*
  * Executes one complete #89 bound attestation transaction:
