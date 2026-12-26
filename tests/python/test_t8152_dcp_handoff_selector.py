@@ -141,3 +141,17 @@ int main(void)
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-",
                     "-o", str(binary)], input=harness, text=True, check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_external_disp0_accepts_and_publishes_vram_framebuffer():
+    one = definition("static int dt_set_t8152_dcp_handoff_one(unsigned int unused)")
+    assert 'adt_path_offset(adt, "/arm-io/disp0")' in one
+    assert 'adt_getprop(adt, disp0, "external", NULL)' in one
+    assert 'adt_path_offset_trace(adt, "/vram", vram_path)' in one
+    assert 'dt_get_or_add_reserved_mem(name, "framebuffer", true, fb_base, fb_size)' in one
+    assert 'dt_device_add_mem_region("disp0", fdt_get_phandle(dt, node), "framebuffer")' in one
+    assert ".retained_base = external ? dt_t8152_retained_lo : 0" in one
+    page = definition("static int t8152_dcp_page(u64 iova, u64 physical, void *opaque)")
+    assert "physical >= maps->fb_base && physical - maps->fb_base < maps->fb_size" in page
+    assert "physical >= maps->retained_base &&" in page
+
