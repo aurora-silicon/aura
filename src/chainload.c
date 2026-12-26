@@ -215,6 +215,7 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
 
     printf("chainload: Preparing image...\n");
     next_stage.entry = NULL;
+    nvme_next_takes_over = false;
     if (!image || !size || ro_status < 0 ||
         cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
         return -1;
@@ -542,6 +543,10 @@ int chainload_image(void *image, size_t size, char **vars, size_t var_cnt)
     next_stage.args[3] = copy_size;
     next_stage.args[4] = new_base + entry;
     next_stage.restore_logo = false;
+#ifndef ESP_STAGE2
+    /* Stage 1 closes ANS once more after this, for the image placed here. */
+    nvme_next_takes_over = target_flags & CHAINLOAD_HDR_F_LIVE_ANS;
+#endif
     return 0;
 
 bad_adt_range:

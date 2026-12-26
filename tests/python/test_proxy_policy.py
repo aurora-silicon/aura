@@ -72,7 +72,14 @@ static bool secboot_enforcing(void) { return false; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
-static int uartproxy_run(void *start) { assert(shown); proxies++; longjmp(out, 1); }
+static bool ans_running; /* left so by Stage 1, for this stage */
+static bool nvme_shutdown(void) { ans_running = false; return true; }
+static int uartproxy_run(void *start)
+{
+    assert(shown && !ans_running);
+    proxies++;
+    longjmp(out, 1);
+}
 static _Noreturn void flush_and_reboot(void) { assert(shown); reboots++; longjmp(out, 1); }
 '''
 
@@ -82,6 +89,50 @@ def t8152_source():
     start = MAIN.index("static void t8152_debugport_check(void)")
     return (MAIN[failure:MAIN.index("void run_actions(void)", failure)] +
             MAIN[start:MAIN.index("void aura_main(void)", start)])
+
+
+def test_j873g_stage1_asks_iboot_whether_the_last_boot_failed(tmp_path):
+    """Stage 1 may leave the SSD running only after a boot that did not fail (nvme.c). The answer
+    has to come before a payload, and opens no recovery window as it does on other chips."""
+    harness = J873G_STUBS + r'''
+#define CHAINLOADING 1
+#define STAGE1 1
+typedef unsigned char u8;
+static bool proxy_fallback(const char *why) { (void)why; return false; }
+static bool stage1_boot_record_valid; /* what opens the recovery window */
+static bool nvme_previous_boot_ok;
+static int unreadable, record;
+static int pmu_read_boot_record(u8 *counts, u8 *stage)
+{
+    assert(!payloads);
+    *counts = record;
+    *stage = record >> 8;
+    return unreadable;
+}
+''' + t8152_source() + r'''
+static bool ok_after(int result, int counts_and_stage)
+{
+    unreadable = result;
+    record = counts_and_stage;
+    payloads = 0;
+    payload_ok = nvme_previous_boot_ok = true;
+    t8152_run_proxy();
+    assert(payloads == 1 && !stage1_boot_record_valid);
+    return nvme_previous_boot_ok;
+}
+
+int main(void)
+{
+    assert(ok_after(0, 0));
+    /* One failed boot, or three. The stage it had reached does not matter. */
+    assert(!ok_after(0, 0x1001) && !ok_after(0, 0x3001) && !ok_after(0, 3));
+    /* A panic of a kernel that ran is no reason: the high digit counts those. */
+    assert(ok_after(0, 0x3010));
+    assert(!ok_after(-1, 0));
+    return 0;
+}
+'''
+    build_and_run(tmp_path, "j873g-boot-record", harness)
 
 
 def test_j873g_enforcing_stage_never_runs_the_proxy(tmp_path):
@@ -99,6 +150,7 @@ static void boot(bool arg, bool may, bool ok)
     payload_ok = ok;
     payloads = proxies = reboots = waited = 0;
     shown = false;
+    ans_running = true;
     if (!setjmp(out))
         t8152_run_proxy();
 }

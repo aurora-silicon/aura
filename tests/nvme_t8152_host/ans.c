@@ -14,6 +14,7 @@
 #undef printf
 
 struct ans_behaviour ans;
+u32 ans_adt = BIT(0);
 
 void *adt;
 u32 chip_id = T8152;
@@ -189,6 +190,10 @@ unsigned ans_unanswered(void)
 {
     return fw.unanswered;
 }
+bool ans_shut_down(void)
+{
+    return fw.shut_down;
+}
 
 void ans_crash(void)
 {
@@ -278,7 +283,8 @@ static void submit(unsigned q, u32 tag)
         u64 *base = sq ? &ctrl.sq[1] : &ctrl.cq[1];
         RULE(c->opcode <= 5 && c->cdw10 << 16 == 1 << 16, "unknown admin command");
         /* An SQ needs its CQ, which cannot go before it. */
-        if (create ? *base || (sq && !ctrl.cq[1]) : !*base || (!sq && ctrl.sq[1]))
+        if (create ? *base || (sq && !ctrl.cq[1]) || (ctrl.starts > 1 && c->opcode == ans.refuses)
+                   : !*base || (!sq && ctrl.sq[1]))
             status = 1;
         else
             *base = create ? c->prp1 : 0;
@@ -380,7 +386,8 @@ static void write_cc(u32 val)
         ctrl.was_ready = false;
         ctrl.tail[0] = 0;
         ctrl.phase[0] = 1;
-        ctrl.ready_at = ans.never_ready && ctrl.starts > 1 ? 0 : now + ans.start;
+        ctrl.ready_at = ans.never_ready && ctrl.starts > 1 ? 0 : now + ans.start + ans.recovery;
+        ans.recovery = 0;
     } else if (was && !(val & EN)) {
         ctrl.was_ready = ctrl.ready_at && now >= ctrl.ready_at;
         ctrl.stopped_at = now + ans.disable;
@@ -391,12 +398,14 @@ static void write_cc(u32 val)
     }
 }
 
-#define NVME 0x325cc0000UL
+#define NVME          0x325cc0000UL
+#define THIS_LAYOUT() RULE(ans_adt == BIT(0), "a register of T8152's on another Mac")
 
 u32 read32(u64 addr)
 {
     u32 off = addr - NVME;
 
+    THIS_LAYOUT();
     tick(1);
     assert(addr >= NVME && addr - NVME < sizeof(ctrl.reg));
     if (off == CSTS)
@@ -415,6 +424,7 @@ void write32(u64 addr, u32 val)
     bool queue = (off & ~4U) == ASQ || (off & ~4U) == ACQ || off == AQA || off == IOQA ||
                  off == TCBS_NUM || (off >= TCBS_ADMIN && off < TCBS_IO + 8);
 
+    THIS_LAYOUT();
     assert(addr >= NVME && addr - NVME < sizeof(ctrl.reg));
     if (off == CC) {
         write_cc(val);
@@ -514,6 +524,12 @@ unsigned ans_broken_rules(void)
 {
     return broken;
 }
+void ans_recover(void)
+{
+    /* A J873g's log of such a boot: ready after 1183 ms, quiesced 2.87 s after the handshake */
+    ans.recovery = 1180000;
+    ans.work = 2870000;
+}
 
 void ans_reset(void)
 {
@@ -585,7 +601,10 @@ int adt_get_reg(const void *a, int *path, const char *prop, int idx, u64 *addr, 
 const void *adt_get_property(const void *a, int node, const char *name)
 {
     (void)a;
-    return node == 1 && !strcmp(name, "nvme-secure-reg-layout") ? "" : NULL;
+    return node == 1 && ((ans_adt & BIT(0) && !strcmp(name, "nvme-secure-reg-layout")) ||
+                         (ans_adt & BIT(1) && !strcmp(name, "nvme-secure-bar")))
+               ? ""
+               : NULL;
 }
 const void *adt_getprop(const void *a, int node, const char *name, u32 *len)
 {

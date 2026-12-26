@@ -160,6 +160,9 @@ static int pcie_ans_power_off(void)
 static bool rtkit_idle(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_late(rtkit_dev_t *r) { return true; }
 static bool rtkit_idle_wait(rtkit_dev_t *r, u32 timeout_usec) { return true; }
+/* T8152 is test_nvme_t8152_handover.py's. */
+static struct { void *entry; } next_stage;
+static void rtkit_inherit(rtkit_dev_t *r) { assert(0); }
 static bool rtkit_boot_warm(rtkit_dev_t *r, u32 mask)
 {
     assert(r);
@@ -459,6 +462,8 @@ int main(int argc, char **argv)
     } else if ((failure >= 2 && failure <= 5) || failure == 8) {
         assert(queue_frees == 0 && asc_frees == 0 && resets == 0);
         assert(!nvme_initialized);
+        /* A controller whose set-up failed is shut down (T8152's is not, once it was taken over). */
+        assert(shutdown_calls == (failure >= 3 && failure <= 5));
         unsigned saved_allocated = allocated;
         int saved_publications = publications, saved_commands = commands;
         /* Clearing the mock fault or changing handoff policy cannot recover DMA. */

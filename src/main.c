@@ -412,6 +412,14 @@ static void t8152_run_proxy(void)
     /* The DCPEXT0/DPTX_PHY power gates are PMGR2 devices; without this the
      * HDMI phy stays gated and the first register access aborts. */
     pmgr_init();
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
+    /*
+     * iBoot's count of failed boots, before anything clears it. stage1_read_boot_record() would
+     * also turn on the recovery window of LAB_PROXY builds, which nobody has tried on T8152.
+     */
+    u8 counts, error_stage;
+    nvme_previous_boot_ok = !pmu_read_boot_record(&counts, &error_stage) && !(counts & 0xf);
+#endif
 #ifdef USE_FB
     if (display_init() < 0)
         printf("display: initialization failed, continuing with firmware framebuffer\n");
@@ -446,6 +454,8 @@ static void t8152_run_proxy(void)
         }
         printf("No valid payload found\n");
     }
+    /* A host, or a guest it starts, wakes ANS itself: close what Stage 1 may have left running. */
+    nvme_shutdown();
     /* No return to the boot from here on: show the log, also what it holds already. */
     fb_set_active(true);
 #if defined(STAGE1) && defined(USE_FB) && !defined(NO_DISPLAY)
