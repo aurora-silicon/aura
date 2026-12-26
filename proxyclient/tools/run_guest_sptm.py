@@ -60,6 +60,8 @@ Environment (all optional; 1 enables a switch):
   AURA_GPU_STOP_REBOOT     reboot via watchdog on a stop park instead of entering the proxy
   AURA_GPU_STOP_MSG=<v>    park right after the guest writes v to the GPU (a mailbox message)
   AURA_GPU_PRINT_MAX=<n>   print at most n GPU accesses on aura's console (default 20000)
+  AURA_GPU_RING_MIB=<n>    the GPU trace ring's size (default 64; 16 if the heap has no room)
+  AURA_GPU_PMP=0           trace the GPU alone, without the PMP's dashboard and mailbox
   AURA_SEP_TRACE           record the SEP mailbox and each endpoint's OOL buffers into the ring
                            (AURACTL=1 builds; read with auractl; debug only)
   AURA_SEP_MAXB=<n>        bytes copied per OOL buffer at most (default 128 KiB)
@@ -178,6 +180,8 @@ KNOWN_ENV = {
     "AURA_GPU_STOP_REBOOT",
     "AURA_GPU_STOP_MSG",
     "AURA_GPU_PRINT_MAX",
+    "AURA_GPU_RING_MIB",
+    "AURA_GPU_PMP",
     "AURA_SEP_MAXB",
     "AURA_SAMPLE_HZ",
     "AURA_SAMPLE_MAX",
@@ -861,6 +865,10 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
         p.write64(sym["sptm_virt_gpu_stop_msg"], env_int("AURA_GPU_STOP_MSG"))
     if os.environ.get("AURA_GPU_PRINT_MAX"):
         p.write32(sym["sptm_virt_gpu_print_max"], env_int("AURA_GPU_PRINT_MAX"))
+    if os.environ.get("AURA_GPU_RING_MIB"):
+        p.write32(sym["sptm_virt_gpu_ring_mib"], env_int("AURA_GPU_RING_MIB"))
+    if os.environ.get("AURA_GPU_PMP"):
+        p.write32(sym["sptm_virt_gpu_pmp"], env_int("AURA_GPU_PMP"))
     if os.environ.get("AURA_SEP_MAXB"):
         p.write32(sym["sptm_virt_sep_maxb"], env_int("AURA_SEP_MAXB"))
     if env_on("AURA_S2R_DCP_PKT"):
