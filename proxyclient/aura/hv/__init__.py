@@ -112,21 +112,8 @@ class HV(Reloadable):
         self.windows_framebuffer = "native"
         self.windows_guest_compatibility = "none"
         self.windows_abort_reason = None
-        # Lower-EL SError policy (run_guest --windows-serror): "abort" exits the guest (the
-        # default, as before); "continue" logs the frame and resumes the guest, at most
-        # WINDOWS_SERROR_CONTINUE_MAX times per session, then aborts.
-        self.windows_serror = "abort"
-        self.windows_serrors_continued = 0
-        # The carrier's "HV: fatal:" console lines of this session (its guest SError report
-        # among them), kept for run_guest's summary after an abort; and the breaks sent while
-        # waiting for the guest exit (_windows_wait_guest_exit).
-        self.windows_fatal_lines = []
         self.windows_exit_breaks = 0
-        # The carrier's last NVMe close/reset verdict line on its console (CLEAN, FAILED, or
-        # the park of flush_and_reboot), for a launcher that can no longer ask it.
-        self.windows_nvme_console = None
         self.windows_usb = "disabled"
-        self.windows_gpu = "off"
         self.windows_usb_removed = []
         self.windows_n1 = "disabled"
         self.windows_mtp = "disabled"
@@ -151,20 +138,9 @@ class HV(Reloadable):
         self.xfer_dev = None
         self.xfer_transport = None
         self.xfer_info = None
-        self.windows_guest_ram = None    # T8152: (base, top) of the only guest RAM
-        self.windows_ipi = "poll"        # T8152: "fast" only after Phase 3 measurement (c)
         # T8152: "software" (required since measurement (f)); None picks it there, "carrier" elsewhere
         self.windows_gic_cpuif = None
-        self.windows_wfi = "poll"        # T8152: "wfi" refused (measurement (a): WFI_WIPES)
         self.windows_nested_el2 = False
-        # T8152 D1: {"plan": windows.AhciPlan, "boot": "disk"|"ramdisk"} when the carrier
-        # emulates the AHCI disk; windows_guest_ram must then end at plan.store_base.
-        self.windows_ahci = None
-        # T8152 I0: "off" or the --windows-input sources ("host"); the carrier's input device.
-        self.windows_input = "off"
-        # T8152 G6-S: the scanout service's refresh in mHz (0 = off); --windows-scanout.
-        self.windows_scanout = 0
-        self.windows_hidden = []
         self.pac_mask = self.PAC_MASK
         self.user_pac_mask = self.PAC_MASK
         self.vbar_el1 = None
@@ -1024,20 +1000,13 @@ class HV(Reloadable):
             self.iface.writemem(self.exc_info, new_info)
             self._info_data = new_info
 
-    WINDOWS_SERROR_CONTINUE_MAX = 8
-    # After EXC_RET.EXIT_GUEST the carrier joins the CPUs, tears USB down and closes the disks
-    # (the NVMe close waits at most 12 s for the controller lock, then a 10 s flush and the
-    # shutdown), printing as it goes.  This long with no byte from it means it is stuck
-    # (2026-11-17, carrier 353b3cf5: 13 min after a forwarded guest SError, until ^C).  Then
-    # the launcher sends the break ^C sends, at most WINDOWS_EXIT_BREAKS times, and gives up.
+    # After EXC_RET.EXIT_GUEST the carrier joins the CPUs and shuts down devices.
+    # If silent for this long, send the proxy break ('!') up to WINDOWS_EXIT_BREAKS times.
     WINDOWS_EXIT_QUIET_S = 60
     WINDOWS_EXIT_BREAKS = 2
-    WINDOWS_FATAL_LINES_MAX = 600
 
     def handle_exception(self, reason, code, info):
         if self.windows:
-            if self._windows_serror_continue(reason, code, info):
-                return
             self._abort_windows_guest(reason, code, info)
             return
         self.exc_info = info
@@ -1199,46 +1168,6 @@ class HV(Reloadable):
             f"the carrier did not finish the guest exit: silent for "
             f"{self.WINDOWS_EXIT_QUIET_S} s after the exit request and after each of "
             f"{self.WINDOWS_EXIT_BREAKS} breaks (abort reason {self.windows_abort_reason})")
-
-    def _windows_tty_line(self, line):
-        """iface.tty_line_hook during a Windows hv.start(): keep the carrier's fatal report."""
-        text = line.decode("utf-8", "replace").rstrip("\r")
-        at = text.find("HV: fatal:")
-        if at >= 0 and len(self.windows_fatal_lines) < self.WINDOWS_FATAL_LINES_MAX:
-            self.windows_fatal_lines.append(text[at:])
-        elif ("AHCI NVMe:" in text and ("CLEAN" in text or "FAILED" in text)) or \
-                "NVMe shutdown not confirmed" in text:
-            self.windows_nvme_console = text.split("] ", 1)[-1]
-
-    def windows_fatal_summary(self):
-        """The lines of the carrier's fatal report that say what happened: the SError line,
-        the verdict, the NVMe/AHCI activity record and the attribution's conclusion and
-        CANDIDATEs.  Empty when the carrier printed no fatal report this session."""
-        keys = ("guest SError on cpu", "SError vs previous exit", "AHCI NVMe",
-                "attribution: CANDIDATE", "candidate(s) reach", "no guest address near",
-                "the host decides", "not contained")
-        return [l for l in self.windows_fatal_lines if any(k in l for k in keys)]
-
-    def _windows_serror_continue(self, reason, code, info):
-        """--windows-serror continue: a guest SError (the carrier has already printed its
-        report) is logged with its frame and the guest resumed where it was taken.  The SError
-        is consumed by being taken; what the failed access did is unknown, so this is for
-        collecting more reports, not for a usable session.  Bounded: after
-        WINDOWS_SERROR_CONTINUE_MAX the next one aborts as usual.  Any other exception aborts."""
-        if (self.windows_serror != "continue" or int(reason) != int(START.EXCEPTION_LOWER)
-                or int(code) != int(EXC.SERROR)):
-            return False
-        if self.windows_serrors_continued >= self.WINDOWS_SERROR_CONTINUE_MAX:
-            self.log(f"Guest SError: {self.windows_serrors_continued} already continued this "
-                     f"session (limit {self.WINDOWS_SERROR_CONTINUE_MAX}); aborting")
-            return False
-        self.windows_serrors_continued += 1
-        self.log(f"Guest SError {self.windows_serrors_continued}/"
-                 f"{self.WINDOWS_SERROR_CONTINUE_MAX} at {info:#x}: --windows-serror continue, "
-                 f"resuming the guest")
-        self._log_windows_exc_info(info)
-        self.p.exit(EXC_RET.HANDLED)
-        return True
 
     def _log_windows_exc_info(self, info):
         """For a guest exception, `info` is the carrier's struct exc_info on the trapping CPU's
@@ -1752,13 +1681,13 @@ class HV(Reloadable):
         self.adt = load_adt(self.u.get_adt())
         if self.windows:
             from ..windows import (CONFIGURATION, CONFIG_FRAMEBUFFER_SHADOW,
-                                   CONFIG_T8142_EXPERIMENTAL, CONFIG_GUEST_COMPAT,
+                                   CONFIG_GUEST_COMPAT,
                                    CONFIG_SERIAL_CAPTURE, CONFIG_SERIAL_CDC, CONFIG_MTP,
                                    CONFIG_CPUFREQ, CONFIG_TSO, CONFIG_NESTED_EL2,
                                    CONFIG_SOFT_GIC_TRAPALL, MTP_DISABLED_PROPERTY,
                                    MTP_PROFILES, ecpu_boot_state_khz,
-                                   mtp_reserved_base, mtp_reserved_size, CONFIG_T8152_FAST_IPI, CONFIG_T8152_SOFT_GIC,
-                                   CONFIG_T8152_WFI, T8152_CHIP, T8152_CPUS, T8152_PMU_UNDEF,
+                                   mtp_reserved_base, mtp_reserved_size,
+                                   T8152_CHIP, T8152_PMU_UNDEF,
                                    USB_ADT_PROFILES, NV2_CHIPS, CPUFREQ_BOOT_PROFILES,
                                    WindowsLaunchRefused, validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
@@ -1767,55 +1696,15 @@ class HV(Reloadable):
             if self.windows_gic_cpuif is None:
                 self.windows_gic_cpuif = "software" if self.windows_t8152 else "carrier"
             if self.windows_t8152:
-                if self.windows_guest_ram is None:
-                    raise ValueError("T8152 needs an explicit guest RAM window")
-                if self.windows_framebuffer != "bgra-shadow":
-                    raise ValueError("T8152 needs framebuffer bgra-shadow")
                 if self.windows_guest_compatibility not in ("none", T8152_PMU_UNDEF):
                     raise ValueError("T8152 takes guest compatibility none or t8152-pmu-undef")
             elif self.windows_guest_compatibility == T8152_PMU_UNDEF:
                 raise ValueError("t8152-pmu-undef is a T8152 guest compatibility")
-            elif (self.windows_guest_ram is not None or self.windows_ipi != "poll" or
-                  (self.windows_gic_cpuif != "carrier" and
-                   self.adt["/chosen"].chip_id not in NV2_CHIPS) or
-                  self.windows_wfi != "poll" or
-                  self.windows_ahci is not None or
-                  self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES) or
-                  self.windows_input != "off" or self.windows_scanout):
-                raise ValueError("guest RAM window, IPI mode, GIC cpuif, the AHCI disk, USB "
-                                 "passthrough and the input device are T8152 options")
-            if self.windows_input != "off":
-                from ..windows import parse_windows_input
-                if not parse_windows_input(self.windows_input):
-                    raise ValueError("windows_input must be off, host, host+kbd or host+kbd+tp")
-                if self.windows_gic_cpuif != "software":
-                    raise ValueError("T8152 input: the input interrupt needs the software GIC "
-                                     "CPU interface")
-                if self.windows_serial != "cdc":
-                    raise ValueError("T8152 input: the host feed needs --windows-serial cdc")
-            if self.windows_scanout:
-                from ..windows import SCANOUT_MIN_MHZ, SCANOUT_MAX_MHZ
-                if not SCANOUT_MIN_MHZ <= self.windows_scanout <= SCANOUT_MAX_MHZ:
-                    raise ValueError("windows_scanout is a refresh in mHz, 1000..240000")
-                if self.windows_gic_cpuif != "software":
-                    raise ValueError("T8152 scanout: the vblank interrupt needs the software GIC "
-                                     "CPU interface")
-                if self.windows_framebuffer != "bgra-shadow":
-                    raise ValueError("T8152 scanout: flips need the BGRA shadow framebuffer")
+            elif (self.windows_gic_cpuif != "carrier" and
+                  self.adt["/chosen"].chip_id not in NV2_CHIPS):
+                raise ValueError("gic_cpuif software is only supported on T8152 and FEAT_NV2 chips")
             if self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES):
-                from ..windows import parse_windows_usb
-                if not parse_windows_usb(self.windows_usb):
-                    raise ValueError("windows_usb must be disabled or name drd1/drd3")
-                if self.windows_gic_cpuif != "software":
-                    raise ValueError("T8152 USB: the xHCI interrupt needs the software GIC CPU "
-                                     "interface")
-            if self.windows_ahci is not None:
-                plan = self.windows_ahci["plan"]
-                if self.windows_guest_ram != (plan.window_base, plan.store_base):
-                    raise ValueError("T8152 AHCI: guest RAM must be [window base, store base)")
-                if self.windows_gic_cpuif != "software":
-                    raise ValueError("T8152 AHCI: the disk interrupt needs the software GIC "
-                                     "CPU interface")
+                raise ValueError("windows_usb must be disabled, passthrough-adt, or a known USB ADT profile")
             need_caps2 = (self.windows_t8152 or self.windows_nested_el2 or
                           self.windows_gic_cpuif != "carrier")
             caps = validate_capabilities(self.p.hv_windows_capabilities(), self.windows_framebuffer,
@@ -1825,24 +1714,11 @@ class HV(Reloadable):
                                          xfer=self.windows_xfer,
                                          ecpu_boot_state=self.windows_ecpu_boot_state,
                                          tso=self.windows_tso,
-                                         t8152=self.windows_t8152, ipi=self.windows_ipi,
+                                         t8152=self.windows_t8152,
                                          gic_cpuif=self.windows_gic_cpuif,
                                          caps2=(self.p.hv_windows_capabilities2()
                                                 if need_caps2 else None),
                                          nested_el2=self.windows_nested_el2)
-            if self.windows_t8152:
-                if self.windows_wfi != "poll":
-                    raise ValueError("T8152: WFI does not preserve state (measurement (a): "
-                                     "WFI_WIPES); use --windows-wfi poll")
-                # The resident refuses too (hv_t8152_preflight); this only says it earlier.
-                # Read-only: P_SMP_IS_ALIVE reads the spin table and starts nothing.
-                dead = [cpu for cpu in range(T8152_CPUS) if not self.p.smp_is_alive(cpu)]
-                if dead:
-                    raise WindowsLaunchRefused(
-                        f"T8152: only {T8152_CPUS - len(dead)} of {T8152_CPUS} CPUs are live in "
-                        f"the resident's dispatch loop (not live: {dead}); the guest needs all "
-                        "12. Start the secondaries once in a fresh carrier session; after a "
-                        "failed start a second start does nothing, so reload the carrier")
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
                 chosen_chip = self.adt["/chosen"].chip_id
@@ -1893,29 +1769,10 @@ class HV(Reloadable):
                     khz = ecpu_boot_state_khz(self.windows_ecpu_boot_state, chosen.chip_id,
                                               getattr(chosen, "board_id", None), self.adt.model,
                                               self.adt["/arm-io/pmgr"].getprop("voltage-states1-sram"))
-                if self.windows_ipi == "fast":
-                    flags |= CONFIG_T8152_FAST_IPI
                 if self.windows_nested_el2:
                     flags |= CONFIG_NESTED_EL2
-                if self.windows_t8152 and (self.windows_gic_cpuif == "software" or
-                                           self.windows_nested_el2):
-                    flags |= CONFIG_T8152_SOFT_GIC
-                elif not self.windows_nested_el2 and self.windows_gic_cpuif == "software":
+                if not self.windows_nested_el2 and self.windows_gic_cpuif == "software":
                     flags |= CONFIG_SOFT_GIC_TRAPALL
-                if self.windows_wfi == "wfi":
-                    flags |= CONFIG_T8152_WFI
-                if self.windows_ahci is not None:
-                    from ..windows import CONFIG_T8152_AHCI
-                    flags |= CONFIG_T8152_AHCI
-                if self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES):
-                    from ..windows import CONFIG_T8152_USB
-                    flags |= CONFIG_T8152_USB
-                if self.windows_input != "off":
-                    from ..windows import CONFIG_T8152_INPUT
-                    flags |= CONFIG_T8152_INPUT
-                if self.windows_scanout:
-                    from ..windows import CONFIG_T8152_SCANOUT
-                    flags |= CONFIG_T8152_SCANOUT
                 if self.p.hv_windows_configure(flags) != 0:
                     raise WindowsLaunchRefused("Windows hypervisor configuration rejected")
                 # Applied once by hv_start() before guest entry; never retried on this resident.
@@ -1971,23 +1828,10 @@ class HV(Reloadable):
         if self.windows and self.windows_serial == "capture":
             self.iface.set_event_handler(EVENT.WINDOWS_SERIAL, self.handle_windows_serial)
 
-        if self.windows and self.windows_t8152:
-            # T8152 stage 2 is an allowlist: no /arm-io range is passed through,
-            # except the AIC for the native-AIC carrier.  The resident maps it
-            # Device-nGnRnE and refuses anything on its denylist (hv_t8152.c).
-            aic_base, aic_size = self.adt["/arm-io/aic"].get_reg(0)
-            print(f"T8152: passing through only the AIC {aic_base:#x} .. {aic_base + aic_size:#x}")
-            self.add_tracer(irange(aic_base, aic_size), "HW", TraceMode.OFF)
-        else:
-            # Map MMIO ranges as HW by default. This is not an isolating mode: the guest gets
-            # every /arm-io device, ANS and every DART (USB, PCIe, MTP) included, so it can
-            # read and write the whole internal disk, macOS's container included, and DMA
-            # wherever its DARTs reach, Aura's own memory included. Only T8152 above denies
-            # devices. Where the guest drives ANS itself (J514s), the resident's reset path
-            # shuts that controller down first (hv_soc_caps guest_owns_ans).
-            for r in self.adt["/arm-io"].ranges:
-                print(f"Mapping MMIO range: {r.parent_addr:#x} .. {r.parent_addr + r.size:#x}")
-                self.add_tracer(irange(r.parent_addr, r.size), "HW", TraceMode.OFF)
+        # Map MMIO ranges as HW by default across all chips (M1-M6 unified path).
+        for r in self.adt["/arm-io"].ranges:
+            print(f"Mapping MMIO range: {r.parent_addr:#x} .. {r.parent_addr + r.size:#x}")
+            self.add_tracer(irange(r.parent_addr, r.size), "HW", TraceMode.OFF)
 
         if self.windows:
             # Preserve C-owned HCR/HACR/MDCR and timer/PMU policy. The generic
@@ -2198,22 +2042,16 @@ class HV(Reloadable):
         self.p.hv_start_secondary(index, entry)
 
     def _strip_windows_usb_nodes(self):
-        """Remove every usb-drd*/dart-usb* node from the guest ADT (Mu needs none; Windows sees
-        only ACPI).  /chosen says whether the carrier passes a port through (D4):
-        aura,windows-usb-disabled = 1 when off, aura,windows-usb = the port mask (diagnostic)
-        when on.  The handshake Mu acts on, aura,windows-usb-v1, is never written here: only
-        set_windows_usb_handshake() after ATTACH succeeded adds it."""
+        """Remove every usb-drd*/dart-usb* node from the guest ADT when USB is disabled;
+        preserve non-proxy USB-C/USB4 ADT nodes when USB passthrough is enabled."""
         import re
-        from ..windows import (USB_ADT_PROFILES, USB_DISABLED_PROPERTY,
-                               USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
-                               parse_windows_usb, usb_port_mask)
+        from ..windows import USB_ADT_PROFILES, USB_DISABLED_PROPERTY
         if self.windows_usb in USB_ADT_PROFILES or self.windows_usb == "passthrough-adt":
-            # These keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
+            # Keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
             # (the proxy port itself is stripped below in setup_adt() via self.iodev - IODEV.USB0).
             chosen = self.adt["/chosen"]
-            for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
-                chosen._properties.pop(marker, None)
-                chosen._types.pop(marker, None)
+            chosen._properties.pop(USB_DISABLED_PROPERTY, None)
+            chosen._types.pop(USB_DISABLED_PROPERTY, None)
             prop_name = ("aura,windows-usb-passthrough-adt"
                          if self.windows_usb == "passthrough-adt"
                          else f"aura,windows-usb-{self.windows_usb}")
@@ -2222,7 +2060,6 @@ class HV(Reloadable):
             self.windows_usb_removed = []
             print(f"Windows USB {self.windows_usb}: preserving non-proxy USB-C/USB4 ADT nodes for guest")
             return
-        mask = usb_port_mask(parse_windows_usb(self.windows_usb))
         removed = set()
         for node in list(self.adt["/arm-io"]):
             if re.fullmatch(r"(?:usb-drd|dart-usb)\d+", node.name):
@@ -2266,77 +2103,16 @@ class HV(Reloadable):
         for key in ("stdout-path", "stdin-path", "linux,stdout-path"):
             if key in chosen._properties and removed_reference(chosen._properties[key]):
                 del chosen._properties[key]
-        for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
-            chosen._properties.pop(marker, None)
-            chosen._types.pop(marker, None)
-        marker = USB_PROPERTY if mask else USB_DISABLED_PROPERTY
-        chosen._properties[marker] = mask if mask else 1
-        chosen._types[marker] = (Int32ul, False)
+        chosen._properties[USB_DISABLED_PROPERTY] = 1
+        chosen._types[USB_DISABLED_PROPERTY] = (Int32ul, False)
         self.windows_usb_removed = sorted(removed) + ["/aliases/" + key for key in sorted(aliases_removed)]
         for path in self.windows_usb_removed:
-            print(f"Windows guest ADT: removed {path}" if mask else
-                  f"Windows USB disabled: removed {path}")
-
-    def set_windows_usb_handshake(self, value):
-        """D4: after the resident's ATTACH returned 0, add /chosen/aura,windows-usb-v1 (40
-        bytes, aura.windows.usb_handshake) so Mu publishes XHC1.  The guest sees it when
-        start() uploads the ADT; the capacity is re-checked here, before entry."""
-        from ..windows import USB_HANDSHAKE_PROPERTY, USB_HANDSHAKE_SIZE
-        if not self.windows or self.windows_usb == "disabled":
-            raise ValueError("the USB handshake needs a Windows launch with --windows-usb")
-        if not isinstance(value, bytes) or len(value) != USB_HANDSHAKE_SIZE:
-            raise ValueError("the USB handshake is 40 bytes")
-        chosen = self.adt["/chosen"]
-        chosen._properties[USB_HANDSHAKE_PROPERTY] = value
-        chosen._types[USB_HANDSHAKE_PROPERTY] = (Bytes(len(value)), False)
-        try:
-            self._windows_adt_blob()
-        except ValueError:
-            chosen._properties.pop(USB_HANDSHAKE_PROPERTY, None)
-            chosen._types.pop(USB_HANDSHAKE_PROPERTY, None)
-            raise
-
-    def set_windows_gpu_handshake(self, value):
-        """G0: after the resident's ADMIT returned 0, add /chosen/aura,windows-gpu-v1 (16 bytes,
-        aura.windows.gpu_handshake: handoff page IPA and size) so Mu publishes GPU0."""
-        from ..windows import GPU_HANDSHAKE_PROPERTY, GPU_HANDSHAKE_SIZE
-        if not self.windows or self.windows_gpu == "off":
-            raise ValueError("the GPU handshake needs a Windows launch with --windows-gpu")
-        if not isinstance(value, bytes) or len(value) != GPU_HANDSHAKE_SIZE:
-            raise ValueError("the GPU handshake is 16 bytes")
-        chosen = self.adt["/chosen"]
-        chosen._properties[GPU_HANDSHAKE_PROPERTY] = value
-        chosen._types[GPU_HANDSHAKE_PROPERTY] = (Bytes(len(value)), False)
-        try:
-            self._windows_adt_blob()
-        except ValueError:
-            chosen._properties.pop(GPU_HANDSHAKE_PROPERTY, None)
-            chosen._types.pop(GPU_HANDSHAKE_PROPERTY, None)
-            raise
-
-    def set_windows_input_handshake(self, value):
-        """I0: after the resident's ATTACH returned 0, add /chosen/aura,windows-input-v1 (24
-        bytes, aura.windows.input_handshake) so Mu publishes INP0.  The guest sees it when
-        start() uploads the ADT; the capacity is re-checked here, before entry."""
-        from ..windows import INPUT_HANDSHAKE_PROPERTY, INPUT_HANDSHAKE_SIZE
-        if not self.windows or self.windows_input == "off":
-            raise ValueError("the input handshake needs a Windows launch with --windows-input")
-        if not isinstance(value, bytes) or len(value) != INPUT_HANDSHAKE_SIZE:
-            raise ValueError("the input handshake is 24 bytes")
-        chosen = self.adt["/chosen"]
-        chosen._properties[INPUT_HANDSHAKE_PROPERTY] = value
-        chosen._types[INPUT_HANDSHAKE_PROPERTY] = (Bytes(len(value)), False)
-        try:
-            self._windows_adt_blob()
-        except ValueError:
-            chosen._properties.pop(INPUT_HANDSHAKE_PROPERTY, None)
-            chosen._types.pop(INPUT_HANDSHAKE_PROPERTY, None)
-            raise
+            print(f"Windows USB disabled: removed {path}")
 
     def set_windows_n1_handshake(self, value):
-        """J804 N1: after P_HV_WINDOWS_N1_PREPARE returned 0, add /chosen/aura,windows-n1-v1
-        (128 bytes, NW1H v1) so Mu publishes ACPI\\AURA8040.  The guest sees it when start()
-        uploads the ADT; the capacity is re-checked here, before entry."""
+        """N1: after P_HV_WINDOWS_N1_PREPARE returned 0, add /chosen/aura,windows-n1-v1
+        (128 bytes, NW1H v1).  The guest sees it when start() uploads the ADT; the capacity
+        is re-checked here, before entry."""
         from ..windows import N1_BYTES, N1_PROPERTY
         if not self.windows:
             raise ValueError("the N1 handshake needs a Windows launch")
@@ -2352,71 +2128,18 @@ class HV(Reloadable):
             chosen._types.pop(N1_PROPERTY, None)
             raise
 
-    def windows_scanout_attach(self):
-        """G6-S, after hv.init() and before start(): QUERY the contract, ATTACH at the refresh
-        asked for, and only then write /chosen/aura,windows-scanout-v1 (32 bytes) so Mu gives
-        GPU0 the page and SPI 992.  Raises ValueError on any refusal (the resident then refuses
-        guest entry: reload the carrier)."""
-        from ..windows import (SCANOUT_HANDSHAKE_PROPERTY, SCANOUT_OP_ATTACH, SCANOUT_OP_QUERY,
-                               SCANOUT_Q, describe_scanout_attach, scanout_handshake,
-                               validate_scanout_contract)
-        if not self.windows or not self.windows_scanout:
-            raise ValueError("the scanout service needs a Windows launch with --windows-scanout")
-        validate_scanout_contract(
-            lambda name: self.p.hv_windows_scanout(SCANOUT_OP_QUERY, SCANOUT_Q[name]))
-        ret = self.p.hv_windows_scanout(SCANOUT_OP_ATTACH, self.windows_scanout)
-        if ret != 0:
-            raise ValueError(f"the resident refused the scanout service: "
-                             f"{describe_scanout_attach(ret)} (its console says why)")
-        value = scanout_handshake(self.windows_scanout)
-        chosen = self.adt["/chosen"]
-        chosen._properties[SCANOUT_HANDSHAKE_PROPERTY] = value
-        chosen._types[SCANOUT_HANDSHAKE_PROPERTY] = (Bytes(len(value)), False)
-        try:
-            self._windows_adt_blob()
-        except ValueError:
-            chosen._properties.pop(SCANOUT_HANDSHAKE_PROPERTY, None)
-            chosen._types.pop(SCANOUT_HANDSHAKE_PROPERTY, None)
-            raise
-
-    def _hide_windows_t8152_nodes(self):
-        from ..windows import t8152_hidden_nodes
-        self.windows_hidden = t8152_hidden_nodes(self.adt)
-        for path in sorted(self.windows_hidden, key=len, reverse=True):
-            if path in self.adt:
-                del self.adt[path]
-                print(f"T8152: hidden from the guest: {path}")
-        chosen = self.adt["/chosen"]
-        marker = "aura,windows-nvram-hidden"
-        chosen._properties[marker] = 1
-        chosen._types[marker] = (Int32ul, False)
-
-    def _windows_t8152_ahci_property(self):
-        """D1: /chosen/aura,windows-ahci-v1 tells Mu's J804AhciDxe that the carrier emulates the
-        AHCI disk (ABAR, GSIV, boot preference, store range).  Without it Mu never touches the
-        ABAR.  The guest sees this ADT only after the store is attached (HV.start)."""
-        from ..windows import AHCI_PROPERTY, ahci_handshake
-        chosen = self.adt["/chosen"]
-        if self.windows_ahci is None:
-            chosen._properties.pop(AHCI_PROPERTY, None)
-            chosen._types.pop(AHCI_PROPERTY, None)
-            return
-        if self.windows_ahci.get("backend") == "nvme":
-            # D5: no DRAM store, so the 24-byte form (ABAR, size, GSIV, boot) Mu accepts.
-            from ..windows import ahci_nvme_handshake
-            value = ahci_nvme_handshake(self.windows_ahci["boot"])
-        else:
-            value = ahci_handshake(self.windows_ahci["plan"], self.windows_ahci["boot"])
-        chosen._properties[AHCI_PROPERTY] = value
-        chosen._types[AHCI_PROPERTY] = (Bytes(len(value)), False)
-
     def _publish_windows_gpu_fw(self, chosen):
-        """Measure M5 gfx-asc + gfx1-asc __TEXT and publish /chosen/aura,windows-gpu-fw-v1."""
-        from ..windows import GPU_FW_BYTES, GPU_FW_PROPERTY, measure_t8142_gpu_fw
+        """Measure M5/M6 gfx-asc + gfx1-asc __TEXT and publish /chosen/aura,windows-gpu-fw-v1."""
+        from ..windows import (GPU_FW_BYTES, GPU_FW_PROPERTY,
+                               measure_t8142_gpu_fw, measure_t8152_gpu_fw)
         chosen._properties.pop(GPU_FW_PROPERTY, None)
         chosen._types.pop(GPU_FW_PROPERTY, None)
         self.windows_gpu_fw = None
-        if chosen.chip_id not in (0x8142, 0x6050, 0x6051):
+        if chosen.chip_id == 0x8152:
+            measurer = measure_t8152_gpu_fw
+        elif chosen.chip_id in (0x8142, 0x6050, 0x6051):
+            measurer = measure_t8142_gpu_fw
+        else:
             return
         readmem = getattr(self.iface, "readmem", None)
         if not callable(readmem):
@@ -2424,7 +2147,7 @@ class HV(Reloadable):
         cached = getattr(self.iface, "_aura_windows_gpu_fw", None)
         if cached is None:
             try:
-                cached = measure_t8142_gpu_fw(self.adt, readmem)
+                cached = measurer(self.adt, readmem)
             except Exception as err:
                 print(f"HV: GPU firmware measurement skipped: {err}")
                 return
@@ -2446,9 +2169,6 @@ class HV(Reloadable):
     def setup_adt(self):
         if self.windows:
             self._strip_windows_usb_nodes()
-            if self.adt["/chosen"].chip_id == 0x8152:
-                self._hide_windows_t8152_nodes()
-                self._windows_t8152_ahci_property()
             from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY, MTP_PROFILES,
                                    PSCI_SUSPEND_PROPERTY, S0IX_PROPERTY, HIBER_WRITE_PROPERTY,
                                    CPUFREQ_PROPERTY, cpufreq_handoff_marker,
@@ -2511,9 +2231,9 @@ class HV(Reloadable):
                     raise ValueError("N1 handoff requires the J813 target")
                 chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
                 chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
-            elif self.windows_n1 == "j804-v1":
-                if chosen.chip_id != 0x8152 or getattr(chosen, "board_id", None) != 0x22:
-                    raise ValueError("N1 handoff profile j804-v1 requires the J804 target")
+            elif self.windows_n1 in ("j804-v1", "t8152-v1"):
+                if chosen.chip_id != 0x8152:
+                    raise ValueError(f"N1 handoff profile {self.windows_n1} requires a T8152 target")
                 chosen._properties[N1_PROPERTY] = bytes(N1_BYTES)
                 chosen._types[N1_PROPERTY] = (Bytes(N1_BYTES), False)
             elif self.windows_n1 in ("j815-v1", "j815-acquire-v1"):
@@ -2682,15 +2402,7 @@ class HV(Reloadable):
 
         print(f"Total region size: 0x{image_size:x} bytes")
 
-        t8152 = self.windows and getattr(self, "windows_t8152", False)
-        if t8152:
-            # The guest owns exactly its window; nothing of aura's heap (region-id-353).
-            ram_lo, ram_hi = self.windows_guest_ram
-            if self.p.hv_windows_guest_ram(ram_lo, ram_hi - ram_lo, self.u.heap_top) != 0:
-                raise RuntimeError("resident refused the T8152 guest RAM window (see its console)")
-            self.phys_base = phys_base = guest_base = ram_lo
-        else:
-            self.phys_base = phys_base = guest_base = self.u.heap_top
+        self.phys_base = phys_base = guest_base = self.u.heap_top
         self.ram_base = self.phys_base & ~0xffffffff
         self.ram_size = self.u.ba.mem_size_actual
         guest_base += 16 << 20 # ensure guest starts within a 16MB aligned region of mapped RAM
@@ -2705,7 +2417,7 @@ class HV(Reloadable):
         if self.windows and nvstore_size:
             self.windows_nvstore_pa = guest_base + nvstore_off
             self.windows_nvstore_size = nvstore_size
-        mem_top = ram_hi if t8152 else self.u.ba.phys_base + self.u.ba.mem_size
+        mem_top = self.u.ba.phys_base + self.u.ba.mem_size
         mem_size = mem_top - phys_base
         if self.windows and (entryoffset < 0 or entryoffset >= len(image) or entryoffset % 4 or
                              guest_base + image_size > mem_top or mem_size <= 0):
@@ -2754,13 +2466,9 @@ class HV(Reloadable):
             self._windows_adt_blob()
 
         print(f"Mapping guest physical memory...")
-        if t8152:
-            # Exactly the window: no RAM-LOW, nothing above it, no carve-out to unmap.
-            self.add_tracer(irange(ram_lo, ram_hi - ram_lo), "RAM-HIGH", TraceMode.OFF)
-        else:
-            self.add_tracer(irange(self.ram_base, self.u.ba.phys_base - self.ram_base), "RAM-LOW", TraceMode.OFF)
-            self.add_tracer(irange(phys_base, self.u.ba.mem_size_actual - phys_base + self.ram_base), "RAM-HIGH", TraceMode.OFF)
-            self.unmap_carveouts()
+        self.add_tracer(irange(self.ram_base, self.u.ba.phys_base - self.ram_base), "RAM-LOW", TraceMode.OFF)
+        self.add_tracer(irange(phys_base, self.u.ba.mem_size_actual - phys_base + self.ram_base), "RAM-HIGH", TraceMode.OFF)
+        self.unmap_carveouts()
 
         print(f"Loading kernel image (0x{len(image):x} bytes)...")
         if self.windows:
@@ -3018,10 +2726,7 @@ class HV(Reloadable):
             self.started_cpus[cpu_node.cpu_id] = (getattr(cpu_node, "die_id", 0), cpu_node.cluster_id, cpu_node.cpu_id)
             self.sysreg[cpu_node.cpu_id] = {}
             if self.windows:
-                self.windows_fatal_lines = []
                 self.windows_exit_breaks = 0
-                self.windows_nvme_console = None
-                self.iface.tty_line_hook = self._windows_tty_line
                 result = self._windows_hv_start()
             else:
                 result = self.p.hv_start(self.entry, self.guest_base + self.bootargs_off)

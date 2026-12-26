@@ -16,11 +16,10 @@
 #endif
 #include "xnuboot.h"
 #ifdef AURA_WINDOWS
-#include "hv/windows/hv.h"
-#include "hv/windows/hv_ahci_nvme.h"
-#include "hv/windows/hv_gpu.h"
-#include "hv/windows/hv_usb.h"
 #include "nvme.h"
+
+#include "hv/windows/hv.h"
+#include "hv/windows/hv_platform.h"
 #endif
 
 bool is_mac;
@@ -275,20 +274,11 @@ void flush_and_reboot(void)
         printf("reset re-entered; parking this CPU\n");
         goto park;
     }
-    /* D4: an attached xHCI must not keep DMA-ing into guest RAM through a live DART. */
-    hv_usb_emergency_stop();
-    /* G1: no guest access reaches the GPU from here on (the GPU itself is not touched). */
-    hv_gpu_emergency_stop();
 #if defined(ESP_STAGE2)
-    printf("reset: USB and GPU stopped; closing NVMe\n");
+    printf("reset: closing NVMe\n");
     hv_fb_logstrip_refresh();
 #endif
-    /*
-     * D5: with the AHCI disk on the internal NVMe, its backend closes here: a bounded wait for
-     * the controller lock, then the normal shutdown, or CC.SHN directly.  Without the backend
-     * this is nvme_shutdown() as before.  Reset only once the controller confirmed it.
-     */
-    if (!hv_ahci_nvme_reset_close() && !guest_restart_here()) {
+    if (!nvme_shutdown() && !guest_restart_here()) {
         printf("NVMe shutdown not confirmed: not resetting. Parking. Holding power to exit is a "
                "hard reset: the NVMe writes of this session may be lost or reordered, so restore "
                "the Windows partition from the image or check it (chkdsk from WinPE) before the "
@@ -346,12 +336,10 @@ void spin_lock(spinlock_t *lock)
 
 #ifdef AURA_WINDOWS
     /*
-     * T8152 carrier: wait without WFE. The hypervisor lock is taken while a guest's
-     * SIMD/FP registers are live in hardware, a timer-woken WFI wipes them there
-     * (Phase 3 measurement (a)), and a WFE that really sleeps is not measured yet.
+     * When hardware WFI/WFE can wipe live guest register state, spin without WFE.
      * Re-reading the lock is always a correct wait (Arm ARM: WFE is only a hint).
      */
-    u64 no_wfe = chip_id == T8152;
+    u64 no_wfe = hv_soc_caps_get()->wfi_wipes_state;
 #else
     u64 no_wfe = 0;
 #endif

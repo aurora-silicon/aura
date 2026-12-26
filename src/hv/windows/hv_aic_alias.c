@@ -231,120 +231,12 @@ static const struct hv_aic_alias hv_aic_aliases_t8103[] = {
 };
 
 /*
- * T8152 (J804) D4: usb-drd1's xHCI line 1692 is published as 995 and usb-drd3's 1834 as 997
- * (index 0 of each node's ADT `interrupts`, level-high).  A walk of the J804 ADT found 520
- * distinct lines, 242 inside [32,1020), and none in 980..999; 995/997 are also distinct from
- * the carrier's virtual AHCI SPI 990 and from 996, kept for ANS.  An entry is live only while
- * hv_usb.c holds that port attached (hv_aic_alias_t8152_usb): with USB off, 995 is not owned,
- * so a guest GICD_ISENABLER write for it can never unmask AIC 1692.
+ * T8152 (M6) canonical AIC3 alias table.
+ * Bit-identical to T8152FamilyPkg/AcpiTables/CSRT.aslc and
+ * Glass/drivers/AppleAic/aic3_platform.c for all 16 aliases >= 1020, plus the
+ * < 1020 identity ownership entries (SPMI, G18G GPU mailboxes, DCP mailbox).
  */
-static const struct hv_aic_alias hv_aic_aliases_t8152_usb[] = {
-    {995, 1692}, /* usb-drd1: left-rear USB-C, dwc3 xHCI */
-    {997, 1834}, /* usb-drd3: right USB-C, dwc3 xHCI */
-};
-/*
- * G0 (WINDOWS-GPU-PLAN.md): four slots for the GPU ASC lines, the two ADT `interrupts` of
- * gfx-asc and of gfx1-asc, lifted at run time by the admission (gpu_t8152_admit.c), never
- * compiled in.  They are below 1020, so each is published under its own number; a slot still
- * makes the line owned, which identity-on-miss never does.  Nothing in G0 makes them live:
- * completion is polled until a later milestone publishes them (hv_aic_alias_t8152_gpu).
- */
-#define T8152_GPU_SLOTS 4
-#define T8152_GPU_SLOT0 ARRAY_SIZE(hv_aic_aliases_t8152_usb)
-#define T8152_ANE_SLOTS 1
-#define T8152_ANE_SLOT0 (T8152_GPU_SLOT0 + T8152_GPU_SLOTS)
-
-/*
- * The live table: one fixed slot per USB port, then the GPU slots, then the ANE slot; a withdrawn
- * slot holds ~0 in both fields (never an INTID or an AIC line).  Slots are rewritten in place,
- * published number last on the way in and first on the way out, so a CPU reading the table while
- * the storm guard in hv_usb.c withdraws one port never sees an entry move or a half-built one
- * claim ownership.
- */
-#define T8152_ALIAS_NONE 0xffffffffu
-static struct hv_aic_alias
-    hv_aic_aliases_t8152[ARRAY_SIZE(hv_aic_aliases_t8152_usb) + T8152_GPU_SLOTS + T8152_ANE_SLOTS] =
-        {
-            {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
-            {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
-            {T8152_ALIAS_NONE, T8152_ALIAS_NONE}, {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
-            {T8152_ALIAS_NONE, T8152_ALIAS_NONE},
-};
-
-static void t8152_alias_set(u32 slot, u32 published, u32 physical, bool live)
-{
-    struct hv_aic_alias *e = &hv_aic_aliases_t8152[slot];
-    if (live) {
-        __atomic_store_n(&e->physical, physical, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->published, published, __ATOMIC_RELEASE);
-    } else {
-        __atomic_store_n(&e->published, T8152_ALIAS_NONE, __ATOMIC_RELEASE);
-        __atomic_store_n(&e->physical, T8152_ALIAS_NONE, __ATOMIC_RELEASE);
-    }
-}
-
-static void t8152_alias_slot(u32 slot, bool live)
-{
-    t8152_alias_set(slot, hv_aic_aliases_t8152_usb[slot].published,
-                    hv_aic_aliases_t8152_usb[slot].physical, live);
-}
-
-void hv_aic_alias_t8152_usb(u32 port_mask)
-{
-    t8152_alias_slot(0, port_mask & BIT(1));
-    t8152_alias_slot(1, port_mask & BIT(3));
-}
-
-/*
- * The block the carrier keeps for its own published numbers: the virtual AHCI SPI and the
- * USB/ANS aliases all sit in it (see above), and nothing physical may be published there.
- */
-#define T8152_CARRIER_SPI_LO 980
-#define T8152_CARRIER_SPI_HI 1000
-
-/*
- * A GPU line may be published under its own number only if Windows' arbiter accepts it
- * ([32, 1020)), it is outside the carrier's block and none of the USB alias lines, and the
- * four are distinct.
- */
-static bool t8152_gpu_line_ok(const u32 lines[T8152_GPU_SLOTS], u32 i)
-{
-    u32 l = lines[i];
-    if (l < 32 || l >= 1020 || (l >= T8152_CARRIER_SPI_LO && l < T8152_CARRIER_SPI_HI))
-        return false;
-    for (u32 k = 0; k < ARRAY_SIZE(hv_aic_aliases_t8152_usb); k++)
-        if (l == hv_aic_aliases_t8152_usb[k].physical)
-            return false;
-    for (u32 k = 0; k < i; k++)
-        if (l == lines[k])
-            return false;
-    return true;
-}
-
-int hv_aic_alias_t8152_gpu(const u32 lines[4], bool live)
-{
-    for (u32 i = 0; i < T8152_GPU_SLOTS; i++)
-        t8152_alias_set(T8152_GPU_SLOT0 + i, 0, 0, false);
-    if (!live)
-        return 0;
-    if (chip_id != T8152)
-        return -1;
-    for (u32 i = 0; i < T8152_GPU_SLOTS; i++)
-        if (!t8152_gpu_line_ok(lines, i))
-            return -1;
-    for (u32 i = 0; i < T8152_GPU_SLOTS; i++)
-        t8152_alias_set(T8152_GPU_SLOT0 + i, lines[i], lines[i], true);
-    return 0;
-}
-
-/*
- * T8152 (J804) unified 4-tier direct-hardware alias table.
- * Bit-identical to T8152FamilyPkg/AcpiTables/CSRT.aslc (and T8152J804Topology.h)
- * and Glass/drivers/AppleAic/aic3_platform.c for all 16 aliases >= 1020, plus the
- * two < 1020 SPMI identity entries. Only active while hv_aic_alias_t8152_unified(true)
- * is armed; legacy carrier sessions keep dynamic-slot-only ownership.
- */
-static const struct hv_aic_alias hv_aic_aliases_t8152_unified[] = {
+static const struct hv_aic_alias hv_aic_aliases_t8152[] = {
     {995, 1692}, /* usb-drd1: left-front Type-C xHCI */
     {996, 1349}, /* ans: internal NVMe storage */
     {997, 1834}, /* usb-drd3: right Type-C xHCI */
@@ -367,29 +259,6 @@ static const struct hv_aic_alias hv_aic_aliases_t8152_unified[] = {
     {261, 261},  /* gfx1-asc: G18G post-office mailbox #2 recv-not-empty */
     {264, 264},  /* dcp: display post-office mailbox #5 recv-not-empty */
 };
-static bool hv_aic_t8152_unified_live;
-
-void hv_aic_alias_t8152_unified(bool live)
-{
-    __atomic_store_n(&hv_aic_t8152_unified_live, live && chip_id == T8152, __ATOMIC_RELEASE);
-}
-
-int hv_aic_alias_t8152_ane(u32 line, bool live)
-{
-    t8152_alias_set(T8152_ANE_SLOT0, 0, 0, false);
-    if (!live)
-        return 0;
-    if (chip_id != T8152)
-        return -1;
-    if (line < 32 || line >= 1020 ||
-        (line >= T8152_CARRIER_SPI_LO && line < T8152_CARRIER_SPI_HI))
-        return -1;
-    for (u32 k = 0; k < ARRAY_SIZE(hv_aic_aliases_t8152_usb); k++)
-        if (line == hv_aic_aliases_t8152_usb[k].physical)
-            return -1;
-    t8152_alias_set(T8152_ANE_SLOT0, line, line, true);
-    return 0;
-}
 
 /*
  * T8122 / J613 (MacBook Air 13-inch, M3, AIC3, 1600 IRQs, m1n1 timer SWIRQs at
@@ -720,20 +589,6 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
         *count = ARRAY_SIZE(hv_aic_aliases_t6020);
         return hv_aic_aliases_t6020;
     }
-    /*
-     * T8152 (J804) publishes only what a milestone attached: D4's USB lines while hv_usb.c
-     * holds the port (above), nothing otherwise.  Planned, from the same walk (of 960..1019
-     * only 1009, 1011, 1013 and 1015..1017 are taken, so 980..999 is free):
-     *
-     *   M4  996 -> 1349  ans (NVMe), the line the J804 DTS uses
-     *   D4  995 -> 1692  usb-drd1, 997 -> 1834  usb-drd3 (live now, attach-gated)
-     *   G0  the four GPU ASC lines under their own numbers (slots only; not live in G0)
-     *   M7  MTP 1500/1501
-     *
-     * Re-run the free-line walk on the live ADT before each run.  A published
-     * number must also never be one of aura's reserved timer software lines at
-     * aic->nr_irq - 2 * 24 .. aic->nr_irq - 1 (2352..2399 with 0x960).
-     */
     if (chip_id == T8152) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8152);
         return hv_aic_aliases_t8152;
@@ -783,13 +638,6 @@ u32 hv_aic_alias_to_physical(u32 published)
             return table[i].physical;
     }
 
-    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
-        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
-            if (hv_aic_aliases_t8152_unified[i].published == published)
-                return hv_aic_aliases_t8152_unified[i].physical;
-        }
-    }
-
     return published;
 }
 
@@ -803,13 +651,6 @@ bool hv_aic_alias_is_owned(u32 published)
             return true;
     }
 
-    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
-        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
-            if (hv_aic_aliases_t8152_unified[i].published == published)
-                return true;
-        }
-    }
-
     return false;
 }
 
@@ -821,13 +662,6 @@ u32 hv_aic_alias_to_published(u32 physical)
     for (u32 i = 0; i < count; i++) {
         if (table[i].physical == physical)
             return table[i].published;
-    }
-
-    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
-        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
-            if (hv_aic_aliases_t8152_unified[i].physical == physical)
-                return hv_aic_aliases_t8152_unified[i].published;
-        }
     }
 
     return physical;
@@ -845,13 +679,5 @@ bool hv_aic_alias_lookup_physical(u32 physical, u32 *published)
         }
     }
 
-    if (chip_id == T8152 && __atomic_load_n(&hv_aic_t8152_unified_live, __ATOMIC_ACQUIRE)) {
-        for (u32 i = 0; i < ARRAY_SIZE(hv_aic_aliases_t8152_unified); i++) {
-            if (hv_aic_aliases_t8152_unified[i].physical == physical) {
-                *published = hv_aic_aliases_t8152_unified[i].published;
-                return true;
-            }
-        }
-    }
     return false;
 }

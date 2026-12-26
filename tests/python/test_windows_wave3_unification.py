@@ -193,7 +193,7 @@ def test_hv_removes_duplicate_t8103_smc_trap_and_adds_t6051():
         "void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)",
     ):
         bug_fn = func_body(undef, bug_sig)
-        assert "chip_id == T8152" in bug_fn, bug_sig
+        assert "chip_id == T8152" not in bug_fn, bug_sig
         assert "chip_id != T6051" not in bug_fn, bug_sig
 
     secboot = no_comments((WIN / "hv_secboot.c").read_text())

@@ -142,7 +142,8 @@ def test_hv_init_allows_t6050_software_gic_and_gpu_fw():
     assert 0x6051 in windows.NV2_CHIPS
     hv_init = (REPO / "proxyclient/aura/hv/__init__.py").read_text()
     assert 'self.adt["/chosen"].chip_id not in NV2_CHIPS' in hv_init
-    assert "if chosen.chip_id not in (0x8142, 0x6050, 0x6051):" in hv_init
+    assert "elif chosen.chip_id in (0x8142, 0x6050, 0x6051):" in hv_init
+    assert "if chosen.chip_id == 0x8152:" in hv_init
 
 
 def test_nvme_wake_handoff_powers_ans_before_probing_asc():

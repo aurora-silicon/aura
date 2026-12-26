@@ -305,12 +305,20 @@ static bool power(const char *path)
            (!(length % 4) && pmgr_adt_power_enable(path) >= 0 && pmgr_adt_is_powered(path) == 1);
 }
 
+#ifdef AURA_WINDOWS
+static bool mtp_is_ascwrap_v8(void)
+{
+    int node = adt_path_offset(adt, MTP_PATH);
+    return node >= 0 && adt_is_compatible(adt, node, "iop,ascwrap-v8");
+}
+#endif
+
 bool hv_windows_mtp_map_guest(void)
 {
     if (!hv_windows_mtp_enabled())
         return true;
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22)
+    if (mtp_is_ascwrap_v8())
         return hv_mtp_t8152_unified_map_guest();
 #endif
     if (!mtp.res_valid || !__atomic_load_n(&mtp.ready, __ATOMIC_ACQUIRE) ||
@@ -325,7 +333,7 @@ bool hv_windows_mtp_map_guest(void)
 bool hv_windows_mtp_stop(void)
 {
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22)
+    if (mtp_is_ascwrap_v8())
         return hv_mtp_t8152_unified_stop();
 #endif
     if (!mtp.owned)
@@ -360,8 +368,8 @@ bool hv_windows_mtp_prepare(void)
     if (!hv_windows_mtp_enabled())
         return true;
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22)
-        return hv_mtp_t8152_unified_prepare();
+    if (mtp_is_ascwrap_v8())
+        return hv_mtp_t8152_unified_prepare(mtp_stage_pa_for_soc(chip_id));
 #endif
     if (mtp.attempted)
         return false;
@@ -475,7 +483,7 @@ fail:
 void hv_windows_mtp_poll(void)
 {
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22) {
+    if (mtp_is_ascwrap_v8()) {
         hv_mtp_t8152_unified_poll();
         return;
     }
@@ -500,9 +508,9 @@ void hv_windows_mtp_poll(void)
 void hv_windows_mtp_report(void)
 {
 #ifdef AURA_WINDOWS
-    if (chip_id == T8152 && board_id == 0x22) {
+    if (mtp_is_ascwrap_v8()) {
         if (hv_mtp_t8152_unified_failed() && hv_windows_mtp_enabled()) {
-            printf("mtp-handoff: J804 unified MTP failed; aborting guest\n");
+            printf("mtp-handoff: ascwrap-v8 unified MTP failed; aborting guest\n");
             hv_windows_abort_guest();
         }
         return;

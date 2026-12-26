@@ -157,8 +157,9 @@ static u64 mock_wfi_tick_step = 5000ULL;
 
 struct hv_soc_caps {
     bool supports_standby_wake;
+    bool wfi_wipes_state;
 };
-static struct hv_soc_caps mock_soc_caps = { .supports_standby_wake = true };
+static struct hv_soc_caps mock_soc_caps = { .supports_standby_wake = true, .wfi_wipes_state = false };
 static bool mock_fast_ipi = true;
 
 static const struct hv_soc_caps *hv_soc_caps_get(void) { return &mock_soc_caps; }
@@ -1108,23 +1109,21 @@ def test_psci_cpu_suspend_m1_m3_deep_wfi_lockless_and_nv2_elr():
 def test_universal_chosen_and_nvstore_invariance():
     hv = no_comments((WIN / "hv.c").read_text())
     fn = body(hv, "int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)")
-    # Fixed 512 MiB guest RAM base applies to all non-T8152 chips when winhib=1
-    assert "if (chip_id != T8152 && hv_windows_hib_requested)" in fn
+    # Fixed 512 MiB guest RAM base applies universally (including T8152) when winhib=1
+    assert "if (hv_windows_hib_requested)" in fn
+    assert "chip_id != T8152" not in fn
     # Unconditional 512 KiB nvstore_pa reservation when winhib=1
     assert "if (has_nvstore || hv_windows_hib_requested)" in fn
     assert "AURA_AUTHVARS_STORE_SIZE" in fn
-    # Sleep / hib /chosen properties are published outside the T8142/T6050/T6051-only block
-    t8142_blk = fn[fn.index("if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051) {"):fn.index("} else if (chip_id == T8152) {")]
-    assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in t8142_blk
-    assert "HV_WINDOWS_S0IX_PROPERTY" not in t8142_blk
-    assert "HV_WINDOWS_HIBER_WRITE_PROPERTY" not in t8142_blk
+    # Sleep / hib /chosen properties are published once on the unified standalone path
+    assert "} else if (chip_id == T8152) {" not in fn
     assert fn.index("HV_WINDOWS_PSCI_SUSPEND_PROPERTY") < fn.index("if (hv_windows_s0ix_requested)")
     assert fn.index("if (hv_windows_s0ix_requested)") < fn.index("HV_WINDOWS_S0IX_PROPERTY")
     assert fn.index("if (hv_windows_hib_requested)") < fn.index("HV_WINDOWS_HIBER_WRITE_PROPERTY")
 
-    # hv_guest_nvme_reset_close covers all non-T8152 winhib=1 boots
+    # hv_guest_nvme_reset_close covers all guest_owns_ans and winhib=1 boots universally
     gate = body(hv, "bool hv_guest_nvme_reset_close(void)")
-    assert "chip_id != T8152 && hv_windows_hib_requested" in gate
+    assert "hv_soc_caps_get()->guest_owns_ans || hv_windows_hib_requested" in gate
 
 
 def test_proxyclient_winsleep_and_winhib_flags_and_chosen():
