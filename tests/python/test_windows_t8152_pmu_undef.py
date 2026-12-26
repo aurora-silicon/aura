@@ -114,7 +114,7 @@ def test_t8152_recovery_stays_inside_mapped_guest_ram():
     assert "hv_pt_is_ram(pa)" in helper and "hv_t8152_guest_ram" not in helper
     for signature in [
         "static bool hv_emulate_t8142_pending_undef(",
-        "static bool hv_patch_t8142_undef_vector(u64 slot)",
+        "static bool hv_patch_undef_vector_in(u64 vbar, u64 slot)",
         "void hv_verify_t8142_undef_vectors(void)",
         "static bool hv_unpatch_t8142_undef_vector(u64 va)",
         "static bool hv_read_guest32(u64 va, u32 *out)",
