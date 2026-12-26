@@ -44,13 +44,14 @@ for n, (gate, cpu) in enumerate(((610, 69), (611, 82), (612, 76), (613, 79))):
     PMGR[cpu] = (f"DISPEXT{n}_CPU", False, 0)
 
 
-def model(external=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True, twin=None,
-          domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050"):
+def model(external=True, has_disp0=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True,
+          twin=None, domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050"):
     arm_io = []
-    disp0 = {"compatible": strs("disp0,t605x")}
-    if external:
-        disp0["external"] = u32(1)
-    arm_io.append({"name": "disp0", "props": disp0})
+    if has_disp0:
+        disp0 = {"compatible": strs("disp0,t605x")}
+        if external:
+            disp0["external"] = u32(1)
+        arm_io.append({"name": "disp0", "props": disp0})
     arm_io.append({"name": "display-crossbar0", "props": {
         "AAPL,phandle": u32(XBAR), "ufp-endpoints": inputs,
         "dfp-endpoints": strs(*[f"atc{n}" for n in range(8)], "lpdptx-phy0", "lpdptx-phy1")}})
@@ -284,6 +285,21 @@ def test_internal_panel_keeps_the_internal_engine(tmp_path):
     """A laptop's disp0 has no "external": its panel stays on the internal engine."""
     out, r = route(tmp_path, model(external=False))
     assert r["result"] == "-1", out
+
+
+def test_desktop_without_disp0_routes_hdmi(tmp_path):
+    """A desktop without /arm-io/disp0 (e.g. J873s Mac mini M5 Pro) routes to dcpext0."""
+    out, r = route(tmp_path, model(has_disp0=False))
+    assert r["result"] == "0", out
+    assert r["dcp"] == "/arm-io/dcpext0"
+    assert r["dcp_dart"] == "/arm-io/dart-dcpext0"
+    assert r["disp_dart"] == "/arm-io/dart-dispext0"
+    assert r["phy"] == "/arm-io/lpdptx-phy0"
+    assert r["gpio"] == "/arm-io/dp2hdmi-gpio0"
+    assert r["pmgr"] == "DISPEXT0_CPU"
+    assert r["alias"] == "dcpext0"
+    assert r["source"] == "1"
+    assert r["die"] == "0"
 
 
 def test_a_phy_the_driver_does_not_drive(tmp_path):
