@@ -179,16 +179,21 @@ smc_dev_t *smc_init_timed(u32 timeout_usec)
 }
 
 /*
- * As smc_init_timed(), for a caller that knows the SMC firmware is already running with a guest's
- * session (e.g., Windows power-off/restart after the guest's SMC drivers used it): an already-running
- * IOP is adopted directly without resetting its endpoint map. `timeout_usec` must not be 0, and
- * also bounds every subsequent command on the adopted handle.
+ * As smc_init_timed(), for a caller that may find a guest's session on the SMC (e.g., Windows
+ * power-off/restart after the guest's SMC drivers used it): a running SMC is taken over directly,
+ * without resetting its endpoint map. When it doesn't answer (no guest driver started it since
+ * aura's last smc_shutdown() put it to sleep), it is woken with the usual handshake instead.
+ * `timeout_usec` must not be 0, and also bounds every subsequent command on the handle.
  */
 smc_dev_t *smc_init_adopt_timed(u32 timeout_usec)
 {
     if (!timeout_usec)
         return NULL;
     smc_dev_t *smc = smc_init_common(timeout_usec, true, true);
+    if (!smc) {
+        printf("SMC: no live session to take over, trying the handshake\n");
+        smc = smc_init_common(timeout_usec, true, false);
+    }
     if (smc)
         smc_set_timeout(smc, timeout_usec);
     return smc;
@@ -218,7 +223,7 @@ static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt, bool direc
     bool adopted = false;
     bool booted;
     if (direct_adopt)
-        booted = rtkit_adopt_running_timed(smc->rtkit, timeout_usec, &adopted);
+        booted = adopted = rtkit_adopt_running_timed(smc->rtkit, timeout_usec);
     else if (allow_adopt)
         booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted);
     else
@@ -230,7 +235,7 @@ static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt, bool direc
     }
     smc->adopted = adopted;
 
-    if (!(direct_adopt && adopted) && !rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
+    if (!direct_adopt && !rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
         printf("SMC: failed start SMC endpoint\n");
         goto out_rtkit;
     }

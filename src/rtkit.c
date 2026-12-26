@@ -1611,27 +1611,27 @@ bool rtkit_boot_or_adopt_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted
 }
 
 /*
- * Direct adoption for callers that know a guest OS (Windows) was actively driving
- * the IOP: an already-running IOP may have pending async notifications or syslog
- * traffic in its outbox, which would break a fresh HELLO/EPMAP attempt. Drain up to
- * 64 stale outbox entries and adopt directly; the caller still confirms liveness on
- * its own endpoint (e.g., SMC_INITIALIZE). Normal boots stay on rtkit_boot_or_adopt_timed().
+ * Direct adoption for callers that expect a session a guest OS (Windows) was actively driving:
+ * such an IOP may have pending async notifications or syslog traffic in its outbox, which would
+ * break a fresh HELLO/EPMAP attempt. Drain up to 64 stale outbox entries and adopt directly.
+ * A running CPU doesn't prove a live session (an IOP put to sleep by rtkit_quiesce() keeps its
+ * run bit and answers nothing until it is woken): the caller must confirm it on its own endpoint
+ * (e.g., SMC_INITIALIZE), and use rtkit_boot_or_adopt_timed() when no answer comes or this
+ * returns false. Normal boots stay on rtkit_boot_or_adopt_timed().
  */
-bool rtkit_adopt_running_timed(rtkit_dev_t *rtk, u32 timeout_usec, bool *adopted)
+bool rtkit_adopt_running_timed(rtkit_dev_t *rtk, u32 timeout_usec)
 {
-    *adopted = false;
-    if (asc_cpu_running(rtk->asc)) {
-        struct asc_message dummy;
-        for (unsigned int i = 0; i < 64 && asc_can_recv(rtk->asc); i++)
-            asc_recv(rtk->asc, &dummy);
-        rtk->timeout_usec = timeout_usec;
-        rtk->iop_power = RTKIT_POWER_ON;
-        rtk->ap_power = RTKIT_POWER_ON;
-        rtkit_printf("adopting live guest IOP session directly\n");
-        *adopted = true;
-        return true;
-    }
-    return rtkit_boot_or_adopt_timed(rtk, timeout_usec, adopted);
+    struct asc_message dummy;
+
+    if (!asc_cpu_running(rtk->asc))
+        return false;
+    for (unsigned int i = 0; i < 64 && asc_can_recv(rtk->asc); i++)
+        asc_recv(rtk->asc, &dummy);
+    rtk->timeout_usec = timeout_usec;
+    rtk->iop_power = RTKIT_POWER_ON;
+    rtk->ap_power = RTKIT_POWER_ON;
+    rtkit_printf("adopting live guest IOP session directly\n");
+    return true;
 }
 
 bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout_usec)
