@@ -18,8 +18,10 @@ def test_tree_less_pass_skips_encoder_filters(tmp_path):
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+typedef uint32_t u32;
 #define T8132 0x8132
 #define T8140 0x8140
 static int chip_id = 0x6050;
