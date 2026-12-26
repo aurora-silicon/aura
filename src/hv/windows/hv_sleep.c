@@ -386,6 +386,22 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0x9b000,
     },
     {
+        /* Single-die M5 Max Sotra C: shares T6050's Sotra PMGR/sleep bases. */
+        .chip_id = T6051,
+        .name = "T6051",
+        .sleep_arch = HV_SLEEP_ARCH_M5_C1_6_EL2,
+        .cluster_pwrgate_addrs = {0x28062c000ULL, 0x28062c0c0ULL},
+        .cluster_pwrgate_count = 2,
+        .slc_mode = HV_SLC_NONE,
+        .commit_pa = 0x288f04000ULL,
+        .wdt_pa = 0x28836c000ULL,
+        .wake_pa = 0x288004000ULL,
+        .ps_pa = 0x280600000ULL,
+        .ps_aon_pa = 0x288300000ULL,
+        .sram_keep_off = 0x0,
+        .sram_keep_size = 0x9b000,
+    },
+    {
         .chip_id = T8152,
         .name = "T8152",
         .sleep_arch = HV_SLEEP_ARCH_M5_C1_6_EL2,
@@ -400,6 +416,10 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_off = 0x3a000,
         .sram_keep_size = 0x79000,
     },
+    /*
+     * Dual-die Ultra chips (T6002, T6022, T6032) stay disabled here until Die 1
+     * CPM/SLC/DCS bases and multi-die power-gating sequencing are verified.
+     */
 };
 
 /*
@@ -1155,7 +1175,7 @@ void hv_deep_wfi_guest(void)
  */
 void hv_el2_wfi_fp_safe(void)
 {
-    if (chip_id == T8152)
+    if (hv_soc_caps_get()->wfi_wipes_state)
         return;
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
         return;
@@ -1355,7 +1375,8 @@ static u64 hv_sleep_enter_idle(void)
 {
     if (!__atomic_load_n(&hv_sleep_prepared, __ATOMIC_ACQUIRE) || mrs(ISR_EL1) != 0 ||
         (mrs(HCR_EL2) & (HCR_VI | HCR_VF)) != 0 ||
-        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) != 0 || chip_id == T8152)
+        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) != 0 ||
+        hv_soc_caps_get()->wfi_wipes_state || !hv_soc_caps_get()->supports_standby_wake)
         return 0;
 
     u64 t0 = mrs(CNTVCT_EL0);
@@ -1365,7 +1386,7 @@ static u64 hv_sleep_enter_idle(void)
 #else
         hv_deep_wfi_guest();
 #endif
-    } else if (chip_id != T8152) {
+    } else if (!hv_soc_caps_get()->wfi_wipes_state) {
 #ifdef HV_SLEEP_HOST_TEST
         hv_sleep_host_el2_wfi_hook();
 #else
@@ -1391,7 +1412,7 @@ static u64 hv_sleep_enter_idle(void)
  */
 void hv_sleep_idle_standby(void)
 {
-    if (chip_id == T8152)
+    if (hv_soc_caps_get()->wfi_wipes_state || !hv_soc_caps_get()->supports_standby_wake)
         return;
 
     u64 t0 = mrs(CNTVCT_EL0);

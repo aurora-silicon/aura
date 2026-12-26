@@ -38,16 +38,16 @@ struct hv_soc_caps {
     /* CPU & interrupt architecture */
     bool absent_pmuv3;              /* Architectural PMUv3 absent/UNDEF at EL1 */
     bool soft_gic_cpuif;            /* Uses trapped software GIC CPU interface */
+    bool soft_gic_trapall;          /* Always uses trap-all ICH_HCR_EL2 software GIC CPUIF */
     bool smc_trap_chicken;          /* HCR_EL2.TSC is inert: trap SMC via HID1/EHID20 */
     bool poll_timer_rearm;          /* No ECV: detect guest timer rearm by a changed CVAL */
     u32 gic_timer_p_ppi;            /* GTDT Non-Secure EL1 physical timer PPI (0 -> 30) */
     u32 gic_timer_v_ppi;            /* GTDT EL1 virtual timer PPI (0 -> 27) */
     bool force_arch_actlr_el12;     /* Must use architectural ACTLR_EL12 (never IMPDEF alias) */
     bool require_wfi_wfe_trap;      /* Require HCR_EL2.TWI and HCR_EL2.TWE */
+    bool wfi_wipes_state;           /* Hardware WFI wipes GPR/SIMD state (never run raw WFI) */
     bool allows_no_fast_ipi;        /* May run without hardware Fast IPI (polling fallback) */
     bool supports_nv2;              /* Supports nested EL2 / NV2 */
-    bool supports_t8152_vdevs;      /* Supports T8152 soft-GIC / AHCI / USB / input / scanout */
-    bool supports_j804_board_vdevs; /* Supports J804 board-specific USB/input/scanout tables */
     bool supports_cpufreq_hvc;      /* Supports Windows CPUFreq HVC/boot profile */
     bool supports_t6031_boot_dvfs;  /* Applies cpufreq_t6031_windows_boot() */
     bool t6000_boot_pstate;         /* Applies cpufreq_t6000_windows_boot() */
@@ -70,8 +70,7 @@ struct hv_soc_caps {
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */
     bool init_t6031_dapf;           /* Program dart-aop and preloaded dart-ave0/1 DAPFs */
     bool alias_port2_axi2af;        /* Alias atc-phy2 axi2af 0xF00000000 -> 0xF00100000 */
-    bool arm_hv_fatal;              /* Arm EL2 fatal SError reporter */
-    bool needs_t8152_preflight;     /* Run hv_t8152_preflight() / hv_t8152_verify() */
+    bool vuart_no_physical_uart;    /* vUART never touches physical uart0 or AIC */
     int preferred_tick_cpu;         /* Default host-tick offload CPU, or -1 */
 };
 

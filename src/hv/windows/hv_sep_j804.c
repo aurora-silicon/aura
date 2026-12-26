@@ -34,9 +34,7 @@
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_ahci_nvme.h"
 #include "hv_s2r_sep.h"
-#include "hv_t8152.h"
 #include "malloc.h"
 #include "memory.h"
 #include "mtp_dart_t8152.h"
@@ -53,7 +51,6 @@ extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
 #define J804_SEP_DART_TCR(sid)   (0x1000UL + 4UL * (sid))
 #define J804_SEP_DART_TTBR(sid)  (0x1400UL + 4UL * (sid))
 #define J804_SEP_DART_GEN3_ROUTE 0x4604UL
-#define J804_SEP_DART_TLBI       0x200000880UL
 
 #define SEP_T8020_DART_CONFIG         0x60UL
 #define SEP_T8020_DART_LOCK           BIT(15)
@@ -63,11 +60,7 @@ extern void aura_sha256(const void *data, size_t size, u8 digest[32]);
 #define SEP_T8020_DART_TTBR(sid, idx) (0x200UL + 16UL * (sid) + 4UL * (idx))
 #define SEP_T8020_DART_TTBR_VALID     BIT(31)
 
-#define J804_PMGR_PS_SPI_P_PA 0x300700D40UL
-#define J804_PMGR_PS_SPI2_PA  0x3007010C0UL
-
 #define J804_SEP_MBOX_SIZE 0x80UL
-#define SEP_SPI2_SIZE      0x4000UL
 
 #define MESA_SENSOR_ID_R3 0x3352U /* "R3" */
 #define MESA_SENSOR_ID_V3 0x3356U /* "V3" */
@@ -236,7 +229,7 @@ static const struct sep_hw *sep_hw_discover(void)
     u64 spi_base = 0, spi_size = 0;
     if (adt_path_offset_trace(adt, hw.spi_path, spi_trace) < 0 ||
         adt_get_reg(adt, spi_trace, "reg", 0, &spi_base, &spi_size) < 0 || !spi_base ||
-        spi_size < SEP_SPI2_SIZE)
+        spi_size < 0x4000UL)
         return NULL;
     hw.spi_base = spi_base;
 
@@ -323,12 +316,6 @@ static const struct sep_hw *sep_hw_discover(void)
     } else {
         hw.ps_spi_p = pmgr_psreg_by_name(0, "SPI_P");
         hw.ps_spi2 = pmgr_psreg_by_name(0, "SPI2");
-        if (chip_id == T8152) {
-            if (!hw.ps_spi_p)
-                hw.ps_spi_p = J804_PMGR_PS_SPI_P_PA;
-            if (!hw.ps_spi2)
-                hw.ps_spi2 = J804_PMGR_PS_SPI2_PA;
-        }
     }
     if (!hw.ps_spi_p || !hw.ps_spi2)
         return NULL;
@@ -419,8 +406,6 @@ static const struct sep_hw *sep_hw_discover(void)
             adt_get_reg(adt, tlbi_trace, "reg", 0, &ap_base, &ap_size) == 0 && ap_base &&
             ap_size >= 16 && ap_off <= ap_size - 16 && !(ap_off & 15)) {
             hw.tlbi_aperture = ap_base + ap_off;
-        } else if (chip_id == T8152) {
-            hw.tlbi_aperture = J804_SEP_DART_TLBI;
         } else {
             return NULL;
         }
@@ -1248,30 +1233,6 @@ static bool sep_mbox_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
     return true;
 }
 
-static bool sep_spi2_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
-{
-    UNUSED(ctx);
-    u64 base = ALIGN_DOWN(addr, SEP_SPI2_SIZE);
-    u64 off = addr - base;
-    if (width != 2 || (off & 3) || off >= 0x200UL) {
-        if (!write) {
-            val[0] = 0;
-            if (width > 3)
-                val[1] = 0;
-        }
-        return true;
-    }
-
-    u64 pa = base + off;
-    if (write) {
-        write32(pa, (u32)val[0]);
-    } else {
-        u32 v = 0;
-        val[0] = safe_read32(pa, &v) ? v : 0;
-    }
-    return true;
-}
-
 static bool sep_gpio_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     UNUSED(ctx);
@@ -1619,40 +1580,26 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
             return true;
         }
         case HV_SEP_XART_OP_READ_BLOCK: {
-            if (!xart_discovered || arg0 >= APFS_GL_BLOCKS)
+            if (!xart_discovered || !xart_snapshot || arg0 >= APFS_GL_BLOCKS)
                 return true;
             if ((arg1 & (APFS_BLOCK - 1)) || arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
                 return true;
-            if (xart_snapshot)
-                memcpy(sep_xart_bounce, xart_snapshot + arg0 * APFS_BLOCK, APFS_BLOCK);
-            else if (!hv_ahci_nvme_xart_read(xart_gl_first_lba + arg0, sep_xart_bounce))
-                return true;
+            memcpy(sep_xart_bounce, xart_snapshot + arg0 * APFS_BLOCK, APFS_BLOCK);
             memcpy(sep_arena_buf + arg1, sep_xart_bounce, APFS_BLOCK);
             sysop("dsb sy");
             regs[1] = 0;
             return true;
         }
         case HV_SEP_XART_OP_WRITE_BLOCK: {
-            if (xart_snapshot) {
-                /*
-                 * Native window: the guest already wrote, flushed and read back this block on
-                 * the SSD. Keep EL2's copy coherent for the SEP's next read. Never touch NVMe.
-                 */
-                if (!xart_discovered || !xart_native_armed || arg0 >= APFS_GL_BLOCKS ||
-                    (arg1 & (APFS_BLOCK - 1)) || arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
-                    return true;
-                memcpy(xart_snapshot + arg0 * APFS_BLOCK, sep_arena_buf + arg1, APFS_BLOCK);
-                regs[1] = 0;
+            /*
+             * Native window: the guest already wrote, flushed and read back this block on
+             * the SSD. Keep EL2's copy coherent for the SEP's next read. Never touch NVMe.
+             */
+            if (!xart_discovered || !xart_snapshot || !xart_native_armed ||
+                arg0 >= APFS_GL_BLOCKS || (arg1 & (APFS_BLOCK - 1)) ||
+                arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
                 return true;
-            }
-            if (!xart_discovered || !xart_write_ok || !xart_writes_armed ||
-                arg0 >= APFS_GL_BLOCKS)
-                return true;
-            if ((arg1 & (APFS_BLOCK - 1)) || arg1 > HV_MESA_ARENA_SIZE - APFS_BLOCK)
-                return true;
-            memcpy(sep_xart_bounce, sep_arena_buf + arg1, APFS_BLOCK);
-            if (!hv_ahci_nvme_xart_write(xart_gl_first_lba + arg0, sep_xart_bounce))
-                return true;
+            memcpy(xart_snapshot + arg0 * APFS_BLOCK, sep_arena_buf + arg1, APFS_BLOCK);
             regs[1] = 0;
             return true;
         }
@@ -1667,13 +1614,6 @@ bool hv_sep_j804_xart_hvc(u64 regs[4])
                 regs[1] = 0;
                 return true;
             }
-            if (arg0 != HV_SEP_XART_ARM_MAGIC || !xart_discovered || !xart_write_ok ||
-                xart_snapshot || hv_ahci_nvme_read_only())
-                return true;
-            nvme_xart_set_writable(true);
-            xart_writes_armed = true;
-            printf("HV: T8152 SEP: xART .gl writes ARMED (APFS single-owner extent verified)\n");
-            regs[1] = 0;
             return true;
         }
         default:
@@ -1888,7 +1828,7 @@ static bool derive_windows_os_uuid(u8 out[16])
 int hv_sep_j804_prepare(void)
 {
     const struct sep_hw *hw = sep_hw_get();
-    if (!hw || (hw->chip == T8152 && !hv_t8152_policy_armed()))
+    if (!hw)
         return 0;
     if (sep_prepared)
         return 0;
@@ -1915,11 +1855,6 @@ int hv_sep_j804_prepare(void)
         printf("HV: %s SEP: invalid SEPFW carveout; skipping Touch ID\n", hw->name);
         return 0;
     }
-
-    /* Deny SEPFW carveout from Windows Stage-2 on allow-listed T8152. */
-    if (hw->chip == T8152)
-        (void)hv_t8152_gpu_deny(sepfw[0], ALIGN_UP(sepfw[0] + sepfw[1], SZ_16K),
-                                "SEP firmware carveout");
 
     u64 lpol[2] = {0, 0}, ibot[2] = {0, 0};
     if (ADT_GETPROP_ARRAY(adt, man_node, "lpol", lpol) != sizeof(lpol) || !lpol[0] || !lpol[1] ||
@@ -2021,18 +1956,16 @@ int hv_sep_j804_prepare(void)
                hw->name, (u32)APFS_GL_BLOCKS, xart_gl_byte_off);
     }
 
-    if (hw->chip != T8152) {
-        /* Ensure parent SIO/SPI_P/SPI and Mesa power/ready GPIO PMGR domains are awake for Windows. */
-        (void)pmgr_adt_power_enable(hw->spi_path);
-        (void)pmgr_adt_power_enable(hw->pwr_gpio_path);
-        if (hw->ready_gpio_path[0] && strcmp(hw->ready_gpio_path, hw->pwr_gpio_path) != 0)
-            (void)pmgr_adt_power_enable(hw->ready_gpio_path);
+    /* Ensure parent SIO/SPI_P/SPI and Mesa power/ready GPIO PMGR domains are awake for Windows. */
+    (void)pmgr_adt_power_enable(hw->spi_path);
+    (void)pmgr_adt_power_enable(hw->pwr_gpio_path);
+    if (hw->ready_gpio_path[0] && strcmp(hw->ready_gpio_path, hw->pwr_gpio_path) != 0)
+        (void)pmgr_adt_power_enable(hw->ready_gpio_path);
 
-        if (hv_unmap(ALIGN_DOWN(hw->dart_base, SZ_16K), SZ_16K) < 0 ||
-            hv_unmap(ALIGN_DOWN(hw->mbox_phys, SZ_16K), SZ_16K) < 0) {
-            printf("HV: %s SEP: failed to unmap dart-sep/asc_mbox from stage 2\n", hw->name);
-            return -1;
-        }
+    if (hv_unmap(ALIGN_DOWN(hw->dart_base, SZ_16K), SZ_16K) < 0 ||
+        hv_unmap(ALIGN_DOWN(hw->mbox_phys, SZ_16K), SZ_16K) < 0) {
+        printf("HV: %s SEP: failed to unmap dart-sep/asc_mbox from stage 2\n", hw->name);
+        return -1;
     }
 
     int dart_rc = -1;
@@ -2057,29 +1990,17 @@ int hv_sep_j804_prepare(void)
 
     dc_civac_range(sep_handoff_buf, HV_MESA_HANDOFF_SIZE);
     sysop("dsb sy");
-    if ((hw->chip == T8152 &&
-         hv_t8152_allow(HV_MESA_HANDOFF_BASE, (u64)sep_handoff_buf, HV_MESA_HANDOFF_SIZE, true,
-                        "Borealis SEP handoff (NTAS00B0)") < 0) ||
-        hv_map_hw_ro(HV_MESA_HANDOFF_BASE, (u64)sep_handoff_buf, HV_MESA_HANDOFF_SIZE) < 0) {
+    if (hv_map_hw_ro(HV_MESA_HANDOFF_BASE, (u64)sep_handoff_buf, HV_MESA_HANDOFF_SIZE) < 0) {
         printf("HV: %s SEP: failed to map RO handoff into stage 2\n", hw->name);
         return -1;
     }
 
-    if ((hw->chip == T8152 &&
-         hv_t8152_allow(HV_MESA_ARENA_IPA, (u64)sep_arena_buf, HV_MESA_ARENA_SIZE, false,
-                        "Borealis SEP DMA arena (NTAS00B0)") < 0) ||
-        hv_map_hw(HV_MESA_ARENA_IPA, (u64)sep_arena_buf, HV_MESA_ARENA_SIZE) < 0) {
+    if (hv_map_hw(HV_MESA_ARENA_IPA, (u64)sep_arena_buf, HV_MESA_ARENA_SIZE) < 0) {
         printf("HV: %s SEP: failed to map 4 MiB arena into stage 2\n", hw->name);
         return -1;
     }
 
-    /*
-     * J804 traps SPI2 (its stage 2 is an allow-list). Elsewhere it stays plain identity-mapped
-     * MMIO: a capture frame is ~29 KB through a 16-byte FIFO the sensor fills at 8 MHz, and a
-     * trap per register access drains it too slowly, losing bytes.
-     */
-    if ((hw->chip == T8152 && hv_map_hook(hw->spi_base, sep_spi2_hook, SEP_SPI2_SIZE) < 0) ||
-        hv_map_hook(HV_MESA_MBOX_ALIAS_BASE, sep_mbox_hook, HV_MESA_MBOX_ALIAS_SIZE) < 0 ||
+    if (hv_map_hook(HV_MESA_MBOX_ALIAS_BASE, sep_mbox_hook, HV_MESA_MBOX_ALIAS_SIZE) < 0 ||
         hv_map_hook(HV_MESA_GPIO_ALIAS_BASE, sep_gpio_hook, HV_MESA_GPIO_ALIAS_SIZE) < 0) {
         printf("HV: %s SEP: failed to register Stage-2 hooks\n", hw->name);
         return -1;

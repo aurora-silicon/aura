@@ -45,15 +45,15 @@ def test_j514s_caps_row():
         assert field(row, name) == "true", name
 
 
-def test_only_listed_boards_claim_the_guest_owns_ans():
-    # The flag makes the reset path park unless CC.SHN completes: it must not spread to a board
-    # whose guest never touched ANS (T8152 denies it) without explicit ANS ownership support.
-    # T8142: nvme_guest_controller_shutdown() reads its split register layout (reg[9]).
+def test_only_explicit_guest_ans_boards_claim_guest_owns_ans():
+    # The flag makes the reset path park unless CC.SHN completes: only SoCs with explicit
+    # guest ANS ownership (including unified T8152) set it.
     rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "guest_owns_ans") == "true"]
     assert [(field(r, "chip_id"), field(r, "board_id")) for r in rows] == [
         ("T8142", "0x24"), ("T8142", "0x26"), ("T8142", "0"),
         ("T6030", "0x04"), ("T6030", "0"),
         ("T8122", "0x30"), ("T8122", "0"),
+        ("T8152", "0"),
         ("T8132", "0x2c"), ("T8132", "0x2a"), ("T8132", "0"),
         ("T6040", "0x06"), ("T6040", "0"),
         ("T6041", "0x06"), ("T6041", "0"),
@@ -349,9 +349,8 @@ int main(void)
 def test_reset_shuts_the_guest_controller_down_before_reboot():
     utils = (REPO / "src/utils.c").read_text()
     body = section(utils, "void flush_and_reboot(", "void spin_init(")
-    own = body.index("hv_ahci_nvme_reset_close()")
     guest = body.index("hv_guest_nvme_reset_close()")
-    assert own < guest < body.index("reboot();")
+    assert guest < body.index("reboot();")
     assert "goto park" in body[guest:body.index("reboot();")]
     hv = (REPO / "src/hv/windows/hv.c").read_text()
     gate = section(hv, "bool hv_guest_nvme_reset_close(void)", "\n}\n")

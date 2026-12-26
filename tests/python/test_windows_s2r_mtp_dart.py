@@ -315,7 +315,7 @@ def test_handoff_glue():
     rests = _body(handoff, "static bool mtp_rests(void)")
     assert "&mtp.ap_word" in rests and "&mtp.ap_want" in rests
     save = _body(handoff, "bool hv_windows_mtp_soc_save(void)")
-    assert "mtp_rests()" in save and "&mtp.busy" in save and "mtp.board->dart_sid" in save
+    assert "mtp_rests()" in save and "&mtp.busy" in save and "mtp.res.dart_sid" in save
     woke = _body(handoff, "bool hv_windows_mtp_soc_woke(void)")
     # 5: both look at the faults since they began, with the guard on and given back
     for fn, call in ((save, "hv_s2r_mtp_dart_save("), (woke, "hv_s2r_mtp_dart_woke(")):

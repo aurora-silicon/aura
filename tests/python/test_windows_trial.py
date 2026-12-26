@@ -234,9 +234,9 @@ def test_a_fault_is_recorded_before_anything_can_stall():
     proxy = exc[exc.index('static void _hv_exc_proxy('):]
     assert proxy.index('hv_windows_exit_fault(') < proxy.index('hv_rendezvous();')
     el2 = (REPO / 'src/exception.c').read_text()
-    for kind, report in (('HV_EXIT_OWN_SYNC', '"EL2 synchronous exception"'),
-                         ('HV_EXIT_OWN_SERROR', '"SError at EL2"')):
-        assert el2.index(kind) < el2.index(report)
+    for kind in ('HV_EXIT_OWN_SYNC', 'HV_EXIT_OWN_SERROR'):
+        at = el2.index(kind)
+        assert at < el2.index('Unhandled exception, rebooting', at) < el2.index('flush_and_reboot', at)
 
 
 def test_the_guests_own_exit_is_on_record_first():

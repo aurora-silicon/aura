@@ -190,10 +190,14 @@ def test_an_serrors_record_is_written_before_more_is_read():
         < fault.index('wdt_arm_backstop(HV_TRIAL_FAULT_S);') < fault.index('hv_windows_exit_serror(')
     # the reads can trap, which takes the registers of the exception in hand
     serror = body(HV, 'hv_windows_exit_serror')
-    first, last = serror.index('hv_fatal_apl_err_read('), serror.rindex('hv_fatal_apl_err_read(')
+    read = serror.index('hv_windows_l2c_err_read(')
     for reg in ('ELR_EL2', 'SPSR_EL2', 'ESR_EL2', 'FAR_EL2'):
-        assert serror.index(f'mrs({reg})') < first and last < serror.index(f'msr({reg},')
-    assert 'msr(SYS_IMP_APL_L2C' not in serror
+        assert serror.index(f'mrs({reg})') < read < serror.index(f'msr({reg},')
+    guarded = body(HV, 'hv_windows_l2c_err_read')
+    assert guarded.index('exc_guard = GUARD_MARK | GUARD_SILENT') < guarded.index('mrs(') < \
+        guarded.rindex('mrs(') < guarded.index('exc_guard = saved')
+    # a write would clear the error
+    assert 'msr(SYS_IMP_APL_L2C' not in serror and 'msr(' not in guarded
 
 
 def test_what_an_serror_says_can_be_read_back(tmp_path):

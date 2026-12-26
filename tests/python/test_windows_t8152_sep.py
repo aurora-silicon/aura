@@ -131,14 +131,6 @@ bool adt_is_compatible(const void *adt, int nodeoffset, const char *compat);
         for (node = adt_first_child_offset(adt, node); _child_count-- > 0 && node >= 0;            \\
              node = adt_next_sibling_offset(adt, node))
 """,
-    "hv_t8152.h": """
-#pragma once
-#include "types.h"
-bool hv_t8152_policy_armed(void);
-int hv_t8152_gpu_deny(u64 start, u64 end, const char *name);
-int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool ro, const char *name);
-int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name);
-""",
     "hv.h": """
 #pragma once
 #include "types.h"
@@ -148,13 +140,6 @@ int hv_unmap(u64 from, u64 size);
 int hv_map_hw(u64 from, u64 to, u64 size);
 int hv_map_hw_ro(u64 from, u64 to, u64 size);
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size);
-""",
-    "hv_ahci_nvme.h": """
-#pragma once
-#include "types.h"
-bool hv_ahci_nvme_read_only(void);
-bool hv_ahci_nvme_xart_read(u64 lba, void *buf);
-bool hv_ahci_nvme_xart_write(u64 lba, const void *buf);
 """,
     "nvme.h": """
 #pragma once
@@ -541,9 +526,7 @@ SEP_HARNESS = r"""
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_ahci_nvme.h"
 #include "hv_sep_j804.h"
-#include "hv_t8152.h"
 #include "mock_adt.h"
 #include "nvme.h"
 #include "soc.h"
@@ -701,39 +684,38 @@ static void build_j804_adt(void)
     mock_add_reg(tlbi, 0x200000000UL, 0x4000UL);
 }
 
-static u64 denied_start, denied_end;
-static struct { u64 ipa, pa, size; bool ro; } allowed[8];
-static unsigned allowed_n;
+static struct { u64 from, size; } unmaps[16];
+static unsigned unmaps_n;
 static struct { u64 base, size; hv_hook_t *fn; } hooks[8];
 static unsigned hooks_n;
 static u64 handoff_pa, arena_pa;
 
-bool hv_t8152_policy_armed(void) { return true; }
-int hv_t8152_gpu_deny(u64 start, u64 end, const char *name)
-{ (void)name; denied_start = start; denied_end = end; return 0; }
-int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool ro, const char *name)
+int hv_unmap(u64 from, u64 size)
 {
-    (void)name;
-    assert(allowed_n < 8);
-    allowed[allowed_n].ipa = ipa;
-    allowed[allowed_n].pa = pa;
-    allowed[allowed_n].size = size;
-    allowed[allowed_n].ro = ro;
-    allowed_n++;
-    if (ipa == HV_MESA_HANDOFF_BASE) handoff_pa = pa;
-    if (ipa == HV_MESA_ARENA_IPA) arena_pa = pa;
+    assert(unmaps_n < 16);
+    unmaps[unmaps_n].from = from;
+    unmaps[unmaps_n].size = size;
+    unmaps_n++;
     return 0;
 }
-int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
-{ (void)base; (void)size; (void)name; return 0; }
-int hv_unmap(u64 from, u64 size) { (void)from; (void)size; return 0; }
-int hv_map_hw(u64 from, u64 to, u64 size) { (void)from; (void)to; (void)size; return 0; }
-int hv_map_hw_ro(u64 from, u64 to, u64 size) { (void)from; (void)to; (void)size; return 0; }
-void nvme_clear_fence(void) {}
-bool nvme_identify_ns(u32 nsid, void *buf) { (void)nsid; (void)buf; return false; }
-bool nvme_read_blocks(u32 nsid, u64 lba, void *buf, u32 count)
-{ (void)nsid; (void)lba; (void)buf; (void)count; return false; }
-bool nvme_xart_read_block(u64 lba, void *buf) { (void)lba; (void)buf; return false; }
+int hv_map_hw(u64 from, u64 to, u64 size)
+{
+    (void)size;
+    if (from == HV_MESA_ARENA_IPA) arena_pa = to;
+    return 0;
+}
+int hv_map_hw_ro(u64 from, u64 to, u64 size)
+{
+    (void)size;
+    if (from == HV_MESA_HANDOFF_BASE) handoff_pa = to;
+    return 0;
+}
+static u64 fenced_first, fenced_last;
+static bool fenced_writable;
+void nvme_clear_fence(void) { fenced_first = fenced_last = 0; fenced_writable = false; }
+bool nvme_identify_ns(u32 nsid, void *buf);
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buf, u32 count);
+bool nvme_xart_read_block(u64 lba, void *buf);
 dart_dev_t *dart_init(uintptr_t base, u8 device, bool keep_pts, enum dart_type_t type)
 { (void)base; (void)device; (void)keep_pts; (void)type; return NULL; }
 int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
@@ -749,15 +731,9 @@ int hv_map_hook(u64 from, hv_hook_t *hook, u64 size)
     return 0;
 }
 
-static bool fake_ro = true;
-static unsigned ahci_writes;
-bool hv_ahci_nvme_read_only(void) { return fake_ro; }
-bool hv_ahci_nvme_xart_read(u64 lba, void *buf) { (void)lba; memset(buf, 0x5A, 4096); return true; }
-bool hv_ahci_nvme_xart_write(u64 lba, const void *buf)
-{ (void)lba; (void)buf; ahci_writes++; return true; }
 void nvme_set_xart_fence(u32 nsid, u64 first, u64 last, bool writable)
-{ (void)nsid; (void)first; (void)last; (void)writable; }
-void nvme_xart_set_writable(bool writable) { (void)writable; }
+{ (void)nsid; fenced_first = first; fenced_last = last; fenced_writable = writable; }
+void nvme_xart_set_writable(bool writable) { fenced_writable = writable; }
 
 /* Minimal synthetic GPT+APFS image to exercise AHCI-path xART discovery + HVC wrap checks. */
 #define J804_SYNTH_BLOCKS 2048U
@@ -786,6 +762,23 @@ static bool j804_disk_read(void *opaque, u64 lba, u32 count, void *buf)
     if (lba >= J804_SYNTH_BLOCKS || count > J804_SYNTH_BLOCKS - lba) return false;
     memcpy(buf, j804_disk[lba], (size_t)count * 4096);
     return true;
+}
+bool nvme_identify_ns(u32 nsid, void *buf)
+{
+    if (nsid != 1) return false;
+    memset(buf, 0, 4096);
+    j804_wr64((u8 *)buf, 0, J804_SYNTH_BLOCKS);
+    j804_wr32((u8 *)buf, 128, 12U << 16);
+    return true;
+}
+bool nvme_read_blocks(u32 nsid, u64 lba, void *buf, u32 count)
+{
+    return nsid == 1 && j804_disk_read(NULL, lba, count, buf);
+}
+bool nvme_xart_read_block(u64 lba, void *buf)
+{
+    assert(lba >= fenced_first && lba <= fenced_last);
+    return j804_disk_read(NULL, lba, 1, buf);
 }
 static void j804_build_valid_xart_disk(void)
 {
@@ -894,9 +887,10 @@ int main(void)
     assert(hv_sep_j804_prepare() == 0);
     assert(hv_sep_j804_ready());
 
-    /* Verify SEPFW carveout denied */
-    assert(denied_start == (u64)(uintptr_t)(fake_dram + 0x10000));
-    assert(denied_end == (u64)(uintptr_t)(fake_dram + 0x18000));
+    /* Verify dart-sep and asc_mbox unmapped from stage 2 (unified M1-M6 path) */
+    assert(unmaps_n == 2);
+    assert(unmaps[0].from == 0x288C80000UL && unmaps[0].size == SZ_16K);
+    assert(unmaps[1].from == 0x28A710000UL && unmaps[1].size == SZ_16K);
 
     /* Verify dart-sep SID 1 and SID 2 completely untouched, SID 0 enabled + TLBI fired */
     assert(read32(0x288C81004UL) == 0x00000001U);
@@ -930,21 +924,14 @@ int main(void)
     assert(h->sid1_tcr_before == h->sid1_tcr_after && h->sid1_ttbr_before == h->sid1_ttbr_after);
     assert(h->sid2_tcr_before == h->sid2_tcr_after && h->sid2_ttbr_before == h->sid2_ttbr_after);
 
-    /* Verify SPI2, mailbox, and GPIO hooks */
-    assert(hooks_n == 3);
-    hv_hook_t *spi2_hook = hooks[0].fn;
-    hv_hook_t *mbox_hook = hooks[1].fn;
-    hv_hook_t *gpio_hook = hooks[2].fn;
-    assert(hooks[0].base == 0x331108000UL && hooks[1].base == HV_MESA_MBOX_ALIAS_BASE &&
-           hooks[2].base == HV_MESA_GPIO_ALIAS_BASE);
+    /* Verify mailbox and GPIO hooks (SPI2 is passed through natively in unified /arm-io) */
+    assert(hooks_n == 2);
+    hv_hook_t *mbox_hook = hooks[0].fn;
+    hv_hook_t *gpio_hook = hooks[1].fn;
+    assert(hooks[0].base == HV_MESA_MBOX_ALIAS_BASE &&
+           hooks[1].base == HV_MESA_GPIO_ALIAS_BASE);
 
     u64 val[2] = {0, 0};
-    val[0] = 0x12345678U;
-    assert(spi2_hook(NULL, 0x331108004UL, val, true, 2) && read32(0x331108004UL) == 0x12345678U);
-    val[0] = 0;
-    assert(spi2_hook(NULL, 0x331108004UL, val, false, 2) && val[0] == 0x12345678U);
-    val[0] = 0xCAFEBABEU;
-    assert(spi2_hook(NULL, 0x331108200UL, val, false, 2) && val[0] == 0);
     assert(mbox_hook(NULL, HV_MESA_MBOX_ALIAS_BASE + 0x20, val, false, 2) && val[0] == 0x401U);
     val[0] = val[1] = 0;
     assert(mbox_hook(NULL, HV_MESA_MBOX_ALIAS_BASE + 0x00, val, false, 4));
@@ -984,27 +971,25 @@ int main(void)
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_ARM_WRITES; r[2] = 0; r[3] = 0;
     assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
 
-    /* Discover AHCI xART extent, arm writes, and verify 64-bit arg1 wrap guard on READ & WRITE */
-    static u8 scratch_4k[4096];
+    /* Snapshot xART extent via unified native NVMe path, arm native window, verify wrap guards */
     j804_build_valid_xart_disk();
-    hv_sep_j804_discover_xart_nvme(j804_disk_read, NULL, J804_SYNTH_BLOCKS, scratch_4k);
-    /* Read-only AHCI must still refuse arming */
+    assert(hv_sep_j804_snapshot_xart_nvme() == 0);
+    /* Legacy carrier AHCI arm magic is refused; native window magic arms coherent snapshot writes */
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_ARM_WRITES;
     r[2] = HV_SEP_XART_ARM_MAGIC; r[3] = 0;
     assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
-    fake_ro = false;
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_ARM_WRITES;
-    r[2] = HV_SEP_XART_ARM_MAGIC; r[3] = 0;
+    r[2] = HV_SEP_XART_ARM_NATIVE_MAGIC; r[3] = 0;
     assert(hv_sep_j804_xart_hvc(r) && r[1] == 0);
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_READ_BLOCK;
     r[2] = 0; r[3] = 0xFFFFFFFFFFFFF000ULL;
     assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_WRITE_BLOCK;
     r[2] = 0; r[3] = 0xFFFFFFFFFFFFF000ULL;
-    assert(hv_sep_j804_xart_hvc(r) && r[1] != 0 && ahci_writes == 0);
+    assert(hv_sep_j804_xart_hvc(r) && r[1] != 0);
     r[0] = HV_WINDOWS_J804_SEP_XART_CALL; r[1] = HV_SEP_XART_OP_WRITE_BLOCK;
     r[2] = 0; r[3] = HV_MESA_ARENA_SIZE - 4096;
-    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0 && ahci_writes == 1);
+    assert(hv_sep_j804_xart_hvc(r) && r[1] == 0);
 
     puts("SEP J804 HOST TEST OK");
     return 0;
@@ -1024,9 +1009,7 @@ T6030_HARNESS = r"""
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_ahci_nvme.h"
 #include "hv_sep_j804.h"
-#include "hv_t8152.h"
 #include "mock_adt.h"
 #include "nvme.h"
 #include "soc.h"
@@ -1135,13 +1118,6 @@ static void build_t6030_adt(void)
     mock_add_gate(0, 275, "SPI_P", false, 0x350700238UL, 0);
     mock_add_gate(0, 283, "SPI2", false, 0x350700270UL, 275);
 }
-
-bool hv_t8152_policy_armed(void) { return false; }
-int hv_t8152_gpu_deny(u64 start, u64 end, const char *name) { (void)start; (void)end; (void)name; return 0; }
-int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool ro, const char *name)
-{ (void)ipa; (void)pa; (void)size; (void)ro; (void)name; return 0; }
-int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
-{ (void)base; (void)size; (void)name; return 0; }
 
 static struct { u64 from, size; } unmaps[16];
 static unsigned unmaps_n;
@@ -1379,10 +1355,6 @@ bool nvme_xart_read_block(u64 lba, void *buf)
     assert(lba >= fenced_first && lba <= fenced_last);
     return nvme_read_blocks(1, lba, buf, 1);
 }
-bool hv_ahci_nvme_read_only(void) { return true; }
-bool hv_ahci_nvme_xart_read(u64 lba, void *buf) { (void)lba; (void)buf; return false; }
-bool hv_ahci_nvme_xart_write(u64 lba, const void *buf)
-{ (void)lba; (void)buf; ahci_write_called = true; return false; }
 
 int main(void)
 {
@@ -1518,9 +1490,7 @@ UNIVERSAL_HARNESS = r"""
 #include "dart.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_ahci_nvme.h"
 #include "hv_sep_j804.h"
-#include "hv_t8152.h"
 #include "mock_adt.h"
 #include "nvme.h"
 #include "soc.h"
@@ -1607,18 +1577,6 @@ static u64 handoff_pa, arena_pa;
 static struct { u64 base, size; hv_hook_t *fn; } hooks[8];
 static unsigned hooks_n;
 
-bool hv_t8152_policy_armed(void) { return chip_id == T8152; }
-int hv_t8152_gpu_deny(u64 start, u64 end, const char *name)
-{ (void)start; (void)end; (void)name; return 0; }
-int hv_t8152_allow(u64 ipa, u64 pa, u64 size, bool ro, const char *name)
-{
-    (void)size; (void)ro; (void)name;
-    if (ipa == HV_MESA_HANDOFF_BASE) handoff_pa = pa;
-    if (ipa == HV_MESA_ARENA_IPA) arena_pa = pa;
-    return 0;
-}
-int hv_t8152_borealis_mmio_allow(u64 base, u64 size, const char *name)
-{ (void)base; (void)size; (void)name; return 0; }
 int hv_unmap(u64 from, u64 size)
 {
     assert(unmaps_n < 16);
@@ -1657,9 +1615,6 @@ bool nvme_identify_ns(u32 nsid, void *buf) { (void)nsid; (void)buf; return false
 bool nvme_read_blocks(u32 nsid, u64 lba, void *buf, u32 count)
 { (void)nsid; (void)lba; (void)buf; (void)count; return false; }
 bool nvme_xart_read_block(u64 lba, void *buf) { (void)lba; (void)buf; return false; }
-bool hv_ahci_nvme_read_only(void) { return true; }
-bool hv_ahci_nvme_xart_read(u64 lba, void *buf) { (void)lba; (void)buf; return false; }
-bool hv_ahci_nvme_xart_write(u64 lba, const void *buf) { (void)lba; (void)buf; return false; }
 
 /* Mock DART supporting T8110, T8020, and T6000 with full call log */
 struct dart_dev { uintptr_t base; enum dart_type_t type; };
@@ -2183,15 +2138,24 @@ static void test_v8_mbox_params(void)
     int dart_sep = mock_add_node(arm_io, "dart-sep");
     mock_set_str(dart_sep, "compatible", "dart,gen3");
     mock_add_reg(dart_sep, 0x288C80000UL, 0x20000UL);
-    /* Omit dart-tlbi-aperture & PMGR gates -> T8152 fallbacks (TLBI + PS_SPI_P/PS_SPI2) */
+    /* Omitting dart-tlbi-aperture & PMGR gates must now fail closed (no hardcoded J804 PAs) */
+    assert(!hv_sep_j804_board_supported());
+
+    /* Provide live ADT dart-tlbi-aperture & PMGR SPI_P/SPI2 gates at non-J804 addresses */
+    hv_sep_j804_host_reset();
+    mock_set_u64(dart_sep, "tlbi-aperture-offset", 0x900ULL);
+    int tlbi_ap = mock_add_node(arm_io, "dart-tlbi-aperture");
+    mock_add_reg(tlbi_ap, 0x410000000UL, 0x4000UL);
+    mock_add_gate(0, 10, "SPI_P", false, 0x400700D40UL, 0);
+    mock_add_gate(0, 11, "SPI2", false, 0x4007010C0UL, 10);
     *find_reg(0x288C80200UL, true) = 0x0;
     *find_reg(0x288C80C00UL, true) = 0x6;
     *find_reg(0x288C84604UL, true) = 0x2U;
-    *find_reg(0x300700D40UL, true) = 0x55;
-    *find_reg(0x3007010C0UL, true) = 0x66;
+    *find_reg(0x400700D40UL, true) = 0x55;
+    *find_reg(0x4007010C0UL, true) = 0x66;
 
     assert(hv_sep_j804_prepare() == 0 && hv_sep_j804_ready());
-    assert(tlbi_calls == 1 && last_tlbi_ap == 0x200000880UL);
+    assert(tlbi_calls == 1 && last_tlbi_ap == 0x410000900UL);
 
     hv_hook_t *gpio_hook = find_hook(HV_MESA_GPIO_ALIAS_BASE);
     assert(gpio_hook != NULL);

@@ -10,7 +10,7 @@
  * note (pmu_counter.h), which survive the reset that loses the panel, the console and DRAM.
  *
  *  0      kind << 4 | CPU
- *  1      where the CPU was: a host tick stage (hv_fatal.h), or the exit note's step
+ *  1      where the CPU was: a host tick stage (HV_EXIT_STAGE_*), or the exit note's step
  *  2..7   PC, low 48 bits; relative to aura's image for aura's own faults
  *  8..11  ESR, low 32 bits
  *  12..16 address, low 40 bits: the IPA of a guest abort, FAR of an aura abort, AFSR1 of an SError
@@ -96,6 +96,19 @@ static inline u32 hv_exit_seen_bit(u32 insn, u64 out)
 }
 
 #define HV_EXIT_RECORD_LEN 18
+
+/* `where` in a host tick: what hv_tick() was doing. */
+#define HV_EXIT_STAGE_FB       'c' /* moving a band of the framebuffer */
+#define HV_EXIT_STAGE_REPORT   'r' /* hv_fb_report() */
+#define HV_EXIT_STAGE_TRACK    'k' /* hv_track_t8142_undef_vector() */
+#define HV_EXIT_STAGE_VERIFY   'v' /* hv_verify_t8142_undef_vectors() */
+#define HV_EXIT_STAGE_MODULES  'm' /* hv_scan_t8142_guest_modules() */
+#define HV_EXIT_STAGE_PROCESS  'p' /* hv_report_t8142_process() and the other reports */
+#define HV_EXIT_STAGE_MTP      'u' /* the MTP mailbox */
+#define HV_EXIT_STAGE_BUGCHECK 'b' /* hv_check_t8142_bugcheck() */
+#define HV_EXIT_STAGE_RECOVER  'R' /* hv_recover_t8142_sysreg_undef() */
+#define HV_EXIT_STAGE_IO       'i' /* hv_tick_host_io() */
+#define HV_EXIT_STAGE_DONE     '.' /* the tick is over */
 
 struct hv_exit_record {
     u8 kind;

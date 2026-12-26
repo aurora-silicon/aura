@@ -4,12 +4,8 @@
 #include "arm_cpu_regs.h"
 #include "cpu_regs.h"
 #include "hv.h"
-#include "hv_ane_j804.h"
-#include "hv_avd_j804.h"
-#include "hv_ave_j804.h"
-#include "hv_borealis_j804.h"
+#include "hv_dart_gen3_tlbi.h"
 #include "hv_gic_cpuif.h"
-#include "hv_isp_j804.h"
 #include "hv_platform.h"
 #include "hv_secboot.h"
 #include "hv_sep_j804.h"
@@ -17,12 +13,12 @@
 #include "hv_sw_vel2.h"
 #include "hv_undef_trap.h"
 #include "hv_vgic.h"
-#include "windows_n1.h"
 #include "malloc.h"
 #include "memory.h"
 #include "smp.h"
 #include "string.h"
 #include "utils.h"
+#include "windows_n1.h"
 
 /*
  * VNCR / AVNCR page offsets (ARM FEAT_NV2 + Apple T8140/T8142 verified in src/nv2.c).
