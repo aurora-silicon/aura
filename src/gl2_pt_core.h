@@ -708,7 +708,10 @@ struct gl2_pt_dma_state {
 	uint32_t reset_vec_count;
 	struct gl2_pt_dma_reset_vec reset_vecs[GL2_PT_MAX_CPUS];
 	uint32_t sep_lock;
-	uint32_t sep_flags;
+	uint8_t sep_flags;
+	uint8_t sep_sks_inflight;
+	uint8_t sep_sks_inflight_sel;
+	uint8_t sep_sks_inflight_seq;
 	uint64_t sep_mbox_pa;
 	uint64_t sep_dart_pa;
 	uint64_t sep_sks_stage_pa;

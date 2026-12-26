@@ -49,6 +49,7 @@
 
 /* Lock-free overlap checks used by Stage-1/Stage-2 leaf validators and RETYPE */
 GL2_UNITY_HELPER bool gl2_pt_dma_mmio_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
+GL2_UNITY_HELPER bool gl2_pt_dma_sep_mbox_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 GL2_UNITY_HELPER bool gl2_pt_dma_sart_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 GL2_UNITY_HELPER bool gl2_pt_dma_is_gpu_fw_mem(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 GL2_UNITY_HELPER uint64_t gl2_pt_dma_busy_cause(const struct gl2_pt_state *pt, uint64_t pa);
@@ -169,10 +170,13 @@ GL2_UNITY_HELPER int64_t gl2_pt_dma_uat_tlbi(struct gl2_pt_state *pt, uint32_t c
 			    uint64_t op_and_flags, uint64_t arg1,
 			    uint64_t arg2);
 
-/* Mediated SEP ASC mailbox TX (0x0157, ABI v1.19) */
+/* Mediated SEP ASC mailbox TX/RX (0x0157..0x0158, ABI v1.19) */
 GL2_UNITY_LOCAL int64_t gl2_pt_dma_sep_mbox_send(struct gl2_pt_state *pt, uint32_t cpu_id,
-				 uint64_t mmio_va, uint64_t msg0, uint64_t msg1,
+				 uint64_t mmio_pa, uint64_t msg0, uint64_t msg1,
 				 uint8_t attest_digest[32], uint8_t *attest_valid);
+GL2_UNITY_LOCAL int64_t gl2_pt_dma_sep_mbox_recv(struct gl2_pt_state *pt, uint32_t cpu_id,
+				 uint64_t mmio_pa, uint64_t flags,
+				 uint64_t *val_out);
 
 struct gl2_pt_dma_adopt_err {
 	uint64_t pa_base; /* Failing IOMMU reg[0] PA (0 if global) */

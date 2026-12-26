@@ -14992,6 +14992,9 @@ struct sep_test_mmio {
 	uint64_t send0_val;
 	uint64_t send1_val;
 	uint32_t send_writes;
+	uint64_t recv0_val;
+	uint64_t recv1_val;
+	uint32_t recv_pops;
 	uint32_t dart_tcr;
 	uint32_t dart_ttbr;
 	uint32_t dart_cfg20c;
@@ -15002,6 +15005,19 @@ struct sep_test_mmio {
 	uint32_t a2i_ctrl;
 	uint32_t i2a_ctrl;
 };
+
+static void sep_test_tlbi(void *opaque)
+{
+	(void)opaque;
+	memset(g_host_mon_tlb_valid, 0, sizeof(g_host_mon_tlb_valid));
+}
+
+static void sep_test_queue_rx(struct sep_test_mmio *m, uint64_t msg0, uint32_t msg1)
+{
+	m->recv0_val = msg0;
+	m->recv1_val = (uint64_t)msg1;
+	m->i2a_ctrl &= ~(1U << 17);
+}
 
 static uint32_t sep_test_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 {
@@ -15014,6 +15030,19 @@ static uint32_t sep_test_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 		return m->a2i_ctrl;
 	if (pa == m->mbox_pa + 0x114ULL)
 		return m->i2a_ctrl;
+	if (pa == m->mbox_pa + 0x830ULL)
+		return (uint32_t)(m->recv0_val & 0xFFFFFFFFULL);
+	if (pa == m->mbox_pa + 0x834ULL)
+		return (uint32_t)(m->recv0_val >> 32);
+	if (pa == m->mbox_pa + 0x838ULL)
+		return (uint32_t)(m->recv1_val & 0xFFFFFFFFULL);
+	if (pa == m->mbox_pa + 0x83CULL) {
+		uint32_t hi = (uint32_t)(m->recv1_val >> 32);
+
+		m->i2a_ctrl |= (1U << 17);
+		m->recv_pops++;
+		return hi;
+	}
 	if (pa >= m->dart_pa && pa - m->dart_pa < 0x4000ULL) {
 		uint64_t off = pa - m->dart_pa;
 		if (off == 0x08ULL) return 0x0202U;
@@ -15271,8 +15300,8 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 		.dart_cfg20c = 0x800005f7U,
 	};
 	const struct gl2_pt_host_ops shops = {
-		.tlbi_all = host_tlbi_all,
-		.tlbi_local = host_tlbi_local,
+		.tlbi_all = sep_test_tlbi,
+		.tlbi_local = sep_test_tlbi,
 		.mmio_read32 = sep_test_read32,
 		.mmio_write32 = sep_test_write32,
 		.mmio_write64 = sep_test_write64,
@@ -15284,6 +15313,7 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	pfn_va(env, 41)[0] = mk_table_pte(pfn_pa(42));
 	pfn_va(env, 42)[0] = mk_table_pte(pfn_pa(43));
 	map_valid_monitor_window(env, 43, 10);
+	/* Even a read-only EL2 mapping of sep_mbox_pa MUST be refused at ADOPT! */
 	pfn_va(env, 43)[0] = mk_l3_pte(sep_mbox_pa, PTE_SLOT11_KRO);
 	pfn_va(env, 43)[1] = mk_l3_pte(sep_dart_pa, PTE_SLOT11_KRO);
 	pfn_va(env, 43)[2] = mk_l3_pte(oth_dart_pa, PTE_SLOT11_KRO);
@@ -15293,7 +15323,17 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	assert(gl2_pt_activate_and_adopt(pt, 0, pfn_pa(40),
 					 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
 					 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
+					 va + (10ULL << GL2_PT_PAGE_SHIFT)) == GL2_PT_ERR_ACCES);
+
+	/* Replace slot 0 with the adjacent RO_SEALED apple,sep wrapper slice: ADOPT succeeds! */
+	pfn_va(env, 43)[0] = mk_l3_pte(sep_base_pa, PTE_SLOT11_KRO);
+	assert(gl2_pt_activate_and_adopt(pt, 0, pfn_pa(40),
+					 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+					 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
 					 va + (10ULL << GL2_PT_PAGE_SHIFT)) == GL2_PT_OK);
+	/* Post-ADOPT Stage-1 read-only mapping of sep_mbox_pa is also refused */
+	assert(gl2_pt_write_entry(pt, 0, pfn_pa(43), 3,
+				  mk_l3_pte(sep_mbox_pa, PTE_SLOT11_KRO), 3) == GL2_PT_ERR_ACCES);
 
 	uint64_t feat = 0ULL;
 	assert(gl2_pt_version(pt, 0, &feat) == 0x00010013LL);
@@ -15346,69 +15386,98 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 					    0x800005f7U, 0) == GL2_PT_OK);
 	assert(smmio.dart_cfg20c == 0x800005f7U);
 
-	/* 2. SEP_MBOX_SEND MMIO VA & EP_CONTROL OOL_IN lock verification */
-	const uint64_t mbox_send0_va = va + 0x800ULL;
+	/* 2. SEP_MBOX_SEND / SEP_MBOX_RECV MMIO PA & EP_CONTROL OOL_IN lock verification */
+	const uint64_t mbox_send0_pa = sep_mbox_pa + 0x800ULL;
+	const uint64_t mbox_recv0_pa = sep_mbox_pa + 0x830ULL;
 	uint8_t attest_digest[32];
 	uint8_t attest_valid = 0U;
+	uint64_t rx_val = 0ULL;
 	memset(attest_digest, 0, sizeof(attest_digest));
 
-	/* Wrong offset (+0x808 instead of +0x800) or non-mbox VA rejected */
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x808ULL, 0ULL, 0ULL,
+	/* Wrong offset (+0x808 / +0x838) or non-mbox PA rejected */
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, sep_mbox_pa + 0x808ULL, 0ULL, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + GL2_PT_PAGE_SIZE + 0x800ULL, 0ULL, 0ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, sep_dart_pa + 0x800ULL, 0ULL, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_recv(pt, 0, sep_mbox_pa + 0x838ULL, 0ULL,
+					&rx_val) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_recv(pt, 0, sep_dart_pa + 0x830ULL, 0ULL,
+					&rx_val) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 1ULL,
+					&rx_val) == GL2_PT_ERR_INVAL);
 
-	/* Mediated A2I_CONTROL (+0x110) and I2A_CONTROL (+0x114) bit-0 toggle only */
+	/* Mediated A2I_CONTROL (+0x110) and I2A_CONTROL (+0x114) bit-0 toggle & 32-bit read */
 	smmio.i2a_ctrl = 0x00020001U;
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 2ULL, 0ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, sep_mbox_pa + 0x114ULL, 2ULL, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 0ULL, 1ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, sep_mbox_pa + 0x114ULL, 0ULL, 1ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 0ULL, 0ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, sep_mbox_pa + 0x114ULL, 0ULL, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_OK);
 	assert(smmio.i2a_ctrl == 0x00020000U);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, va + 0x114ULL, 1ULL, 0ULL,
+	assert(gl2_pt_dma_sep_mbox_recv(pt, 0, sep_mbox_pa + 0x114ULL, 0ULL,
+					&rx_val) == GL2_PT_OK && rx_val == 0x00020000ULL);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, sep_mbox_pa + 0x114ULL, 1ULL, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_OK);
 	assert(smmio.i2a_ctrl == 0x00020001U);
+	/* Empty RX FIFO returns rc == GL2_PT_OK (0) without popping */
+	assert(gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL,
+					&rx_val) == GL2_PT_OK && rx_val == 0ULL &&
+	       smmio.recv_pops == 0U);
 
 	/* EP_CONTROL (ep=0x00): OOL_IN_ADDR (ty=2) and OOL_IN_SIZE (ty=4) for param=0x12 (EP_SKS) denied */
 	uint64_t ctrl_in_addr_sks = (0x02ULL << 16) | (0x12ULL << 24);
 	uint64_t ctrl_in_size_sks = (0x04ULL << 16) | (0x12ULL << 24);
 	uint64_t ctrl_out_addr_sks = (0x03ULL << 16) | (0x12ULL << 24);
 	uint64_t ctrl_in_addr_xart = (0x02ULL << 16) | (0x13ULL << 24);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, ctrl_in_addr_sks, 0ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, ctrl_in_addr_sks, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, ctrl_in_size_sks, 0ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, ctrl_in_size_sks, 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 	assert(smmio.send_writes == 0U);
 	/* OOL_OUT_ADDR for EP_SKS and OOL_IN_ADDR for EP_XART (0x13) allowed */
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, ctrl_out_addr_sks, 0x1111ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, ctrl_out_addr_sks, 0x1111ULL,
 					attest_digest, &attest_valid) == GL2_PT_OK);
 	assert(smmio.send_writes == 2U && smmio.send0_val == ctrl_out_addr_sks &&
 	       smmio.send1_val == 0x1111ULL);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, ctrl_in_addr_xart, 0x2222ULL,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, ctrl_in_addr_xart, 0x2222ULL,
 					attest_digest, &attest_valid) == GL2_PT_OK);
 
-	/* 3. EP_SKS (ep=0x12) PERFORM_OP (ty=0x22): shadow copy + canonical DER policy */
+	/* 3. EP_SKS (ep=0x12) PERFORM_OP (ty=0x22) + single-in-flight TX/RX gate */
 	uint8_t *stage = (uint8_t *)pfn_va(env, 340);
 	uint8_t *hw_in = (uint8_t *)pfn_va(env, 342);
 	uint8_t kvs[256];
 	size_t kp;
 	uint16_t img_len;
-	const uint8_t seq = 7U;
-	#define MK_SKS_PERFORM_MSG0(len) \
-		(0x12ULL | (0x22ULL << 8) | ((uint64_t)seq << 16) | ((uint64_t)(len) << 48))
+	const uint8_t seq = 0x67U;
+	#define MK_SKS_MSG0(sel_v, seq_v, len_v) \
+		(0x12ULL | ((uint64_t)(sel_v) << 8) | ((uint64_t)(seq_v) << 16) | \
+		 ((uint64_t)(len_v) << 48))
+	#define MK_SKS_PERFORM_MSG0(len) MK_SKS_MSG0(0x22U, seq, (len))
+	#define POP_SKS_REPLY(sel_v, seq_v) do { \
+		sep_test_queue_rx(&smmio, MK_SKS_MSG0((sel_v) | 0x80U, (seq_v), 0U), 0x55AAU); \
+		assert(gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL, &rx_val) == \
+		       (int64_t)(GL2_PT_SEP_RECV_POPPED | 0x55AAULL)); \
+		assert(rx_val == MK_SKS_MSG0((sel_v) | 0x80U, (seq_v), 0U)); \
+		assert(pt->dma.sep_sks_inflight == 0U); \
+	} while (0)
 
-	/* Forbidden ops: osko, osks, oa, osc — Blocker 7: refused request MUST NEVER touch hw_in! */
+	/* Reply bit (0x80) set on outgoing SKS request is refused */
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa,
+					MK_SKS_MSG0(0x22U | 0x80U, seq, 0U), 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+
+	/* Forbidden ops: osko, osks, oa, osc — refused request MUST NEVER touch hw_in or arm inflight! */
 	uint8_t *mon_in = (uint8_t *)pfn_va(env, 344);
 	const char *bad_ops[] = { "osko", "osks", "oa", "osc" };
 	memset(hw_in, 0xEE, 0x8000U);
 	for (size_t i = 0; i < 4; i++) {
 		kp = sep_der_put_kv_str(kvs, "o", bad_ops[i]);
 		img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-		assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+		assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 						0ULL, attest_digest, &attest_valid) ==
 		       GL2_PT_ERR_ACCES);
+		assert(pt->dma.sep_sks_inflight == 0U);
 		for (size_t b = 0; b < 0x8000U; b++) {
 			assert(hw_in[b] == 0xEEU);
 			assert(mon_in[b] == 0x00U);
@@ -15419,41 +15488,99 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	kp = sep_der_put_kv_str(kvs, "o", "osko");
 	kp += sep_der_put_kv_str(kvs + kp, "o", "ogd");
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 
 	/* Trailing bytes inside image_len denied; stale bytes past image_len scrubbed to 0 in hw_in */
 	kp = sep_der_put_kv_str(kvs, "o", "ogd");
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va,
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa,
 					MK_SKS_PERFORM_MSG0((uint16_t)(img_len + 4U)),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 
-	/* Benign ops allowed, copied into sep_sks_hw_in_pa, and tail past img_len zero-scrubbed */
+	/* Benign ops allowed, copied into sep_sks_hw_in_pa, tail scrubbed, and single-in-flight enforced */
 	const char *ok_ops[] = { "oc", "od", "ock", "oskgp", "omd", "oecd", "ogd" };
 	for (size_t i = 0; i < sizeof(ok_ops) / sizeof(ok_ops[0]); i++) {
 		kp = sep_der_put_kv_str(kvs, "o", ok_ops[i]);
 		img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
 		stage[0x7FFF] = 0xAAU;
 		memset(hw_in, 0xCC, 0x8000U);
-		assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+		assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 						0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
+		assert(pt->dma.sep_sks_inflight == 1U);
 		assert(memcmp(hw_in, stage, img_len) == 0);
 		assert(hw_in[0x7FFF] == 0U);
+
+		if (i == 0U) {
+			/* Blocker #7 regression test: while PERFORM_OP is in flight, a hostile
+			 * non-PERFORM_OP (e.g. 0x4d GET_CAPABILITIES) or second PERFORM_OP MUST
+			 * fail with -EBUSY without overwriting a single byte of hw_in! */
+			uint8_t saved_hw[512];
+
+			memcpy(saved_hw, hw_in, img_len);
+			memset(stage, 0x99, 0x8000U);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa,
+							MK_SKS_MSG0(0x4dU, 0x68U, 64U), 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_BUSY);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa,
+							MK_SKS_PERFORM_MSG0(img_len), 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_BUSY);
+			assert(memcmp(hw_in, saved_hw, img_len) == 0);
+			/* EP_CONTROL SLEEP (ty=0x0c) and hib_quiesce also refused while in flight */
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa,
+							(0x08ULL << 8) | (0x0cULL << 16) |
+							(0x02ULL << 24), 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_BUSY);
+			assert(gl2_pt_dma_hib_quiesce(pt) == GL2_PT_ERR_BUSY);
+
+			/* Non-SKS replies and mismatched sel/seq SKS replies keep inflight armed */
+			sep_test_queue_rx(&smmio, 0x0000000000010800ULL, 0U);
+			assert(gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL, &rx_val) ==
+			       (int64_t)GL2_PT_SEP_RECV_POPPED);
+			assert(pt->dma.sep_sks_inflight == 1U);
+			sep_test_queue_rx(&smmio, MK_SKS_MSG0(0x4dU | 0x80U, seq, 0U), 0U);
+			assert(gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL, &rx_val) ==
+			       (int64_t)GL2_PT_SEP_RECV_POPPED);
+			assert(pt->dma.sep_sks_inflight == 1U);
+			sep_test_queue_rx(&smmio, MK_SKS_MSG0(0x22U | 0x80U, seq ^ 1U, 0U), 0U);
+			assert(gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL, &rx_val) ==
+			       (int64_t)GL2_PT_SEP_RECV_POPPED);
+			assert(pt->dma.sep_sks_inflight == 1U);
+		}
+		POP_SKS_REPLY(0x22U, seq);
+		/* Matching reply scrubs hw_in to zero */
+		for (size_t b = 0; b < img_len; b++)
+			assert(hw_in[b] == 0U);
 	}
+
+	/* Non-PERFORM_OP selector (0x4d GET_CAPABILITIES) passes req_len bytes + tail scrub + inflight */
+	memset(stage, 0x5AU, 0x8000U);
+	memset(hw_in, 0xCCU, 0x8000U);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_MSG0(0x4dU, 0x69U, 88U),
+					0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
+	assert(pt->dma.sep_sks_inflight == 1U);
+	for (size_t b = 0; b < 88U; b++)
+		assert(hw_in[b] == 0x5AU);
+	for (size_t b = 88U; b < 0x8000U; b++)
+		assert(hw_in[b] == 0U);
+	POP_SKS_REPLY(0x4dU, 0x69U);
 
 	/* oskc / oskc2: allowed iff skt == 2 (UIK) */
 	kp = sep_der_put_kv_str(kvs, "o", "oskc");
 	kp += sep_der_put_kv_u8(kvs + kp, "skt", 1U);
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 
 	kp = sep_der_put_kv_str(kvs, "o", "oskc2");
 	kp += sep_der_put_kv_u8(kvs + kp, "skt", 2U);
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
+	POP_SKS_REPLY(0x22U, seq);
 
 	/* oska: skt==2 (UIK) allowed without consuming attest_digest; skt==1 denied;
 	 * skt==9 (DAK) allowed iff skg==2 (COMMITTED) && attest_valid && salt==attest_digest, ONE-SHOT
@@ -15468,17 +15595,18 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	kp += sep_der_put_kv_u8(kvs + kp, "skt", 1U);
 	kp += sep_der_put_kv_u8(kvs + kp, "skg", 1U);
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 
 	kp = sep_der_put_kv_str(kvs, "o", "oska");
 	kp += sep_der_put_kv_u8(kvs + kp, "skt", 2U);
 	kp += sep_der_put_kv_u8(kvs + kp, "skg", 2U);
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
 	assert(attest_valid == 1U);
 	assert(memcmp(attest_digest, digest32, 32U) == 0);
+	POP_SKS_REPLY(0x22U, seq);
 
 	kp = sep_der_put_kv_str(kvs, "o", "oska");
 	kp += sep_der_put_kv_u8(kvs + kp, "skt", 9U);
@@ -15486,31 +15614,41 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	kp += sep_der_put_kv_bytes(kvs + kp, "salt", digest32, 32U);
 	img_len = sep_build_sks_perform_ool(stage, seq, kvs, kp);
 
+	/* Full A2I FIFO (BIT(16)) returns -EAGAIN without consuming one-shot attest_valid! */
+	smmio.a2i_ctrl = (1U << 16);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
+					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_AGAIN);
+	assert(attest_valid == 1U && pt->dma.sep_sks_inflight == 0U);
+	smmio.a2i_ctrl = 0U;
+
 	/* Denied when attest_valid == 0 */
 	memcpy(attest_digest, digest32, 32U);
 	attest_valid = 0U;
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 
 	/* Denied when salt differs by 1 bit */
 	attest_valid = 1U;
 	attest_digest[31] ^= 1U;
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
-	assert(attest_valid == 1U); /* failed attempt does not consume valid digest? Wait: even if preserved, restore exact digest */
+	assert(attest_valid == 1U);
 	memcpy(attest_digest, digest32, 32U);
 
 	/* First call with matching digest SUCCEEDS and atomically clears attest_valid + zeroes digest */
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_OK);
 	assert(attest_valid == 0U);
 	for (size_t i = 0; i < 32; i++)
 		assert(attest_digest[i] == 0U);
+	POP_SKS_REPLY(0x22U, seq);
 
-	/* Immediate replay of the exact same oska frame MUST be denied! */
-	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_va, MK_SKS_PERFORM_MSG0(img_len),
+	/* Replay of the exact same oska frame even after reply MUST be denied! */
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(img_len),
 					0ULL, attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	#undef POP_SKS_REPLY
 	#undef MK_SKS_PERFORM_MSG0
+	#undef MK_SKS_MSG0
 
 	/* 4. S4 gl2_pt_dma_hib_quiesce keeps live dart-sep TCR/TTBR active while zeroing other DARTs,
 	 *    refuses non-AUTO_ENABLE mid-transition or BUSY domains, and accepts AUTO_ENABLE idle (0x1400024f) */
