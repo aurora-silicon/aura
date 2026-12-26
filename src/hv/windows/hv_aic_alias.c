@@ -684,6 +684,23 @@ static const struct hv_aic_alias hv_aic_aliases_t6040[] = {
     {954, 954}, /* acio-cpu2: ACIO2 RTKit mailbox recv-empty (< 1020 identity) */
 };
 
+/*
+ * T6020 / T6021 (M2 Pro / M2 Max, AIC2): ALI2 alias table matching Mu
+ * Silicon/Apple/T602XFamilyPkg/AcpiTables/CSRT.aslc.
+ */
+static const struct hv_aic_alias hv_aic_aliases_t6020[] = {
+    {37, 1274}, /* xhc1: boot USB */
+    {38, 1832}, /* ans: internal NVMe storage */
+    {39, 1292}, /* xhc2: USB-C port */
+    {40, 1218}, /* mca: admac-sio */
+    {41, 1211}, /* mca: cluster 0 */
+    {42, 1213}, /* mca: cluster 2 */
+    {43, 1221}, /* mca: i2c2 */
+    {45, 1231}, /* sio: dart-sio */
+    {46, 1146}, /* agx: GPU ASC mailbox */
+    {47, 1198}, /* uart0: debug UART COM0 */
+};
+
 static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
 {
     /*
@@ -695,9 +712,13 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
         *count = ARRAY_SIZE(hv_aic_aliases_t8142);
         return hv_aic_aliases_t8142;
     }
-    if (chip_id == T6050) {
+    if (chip_id == T6050 || chip_id == T6051) {
         *count = ARRAY_SIZE(hv_aic_aliases_t6050);
         return hv_aic_aliases_t6050;
+    }
+    if (chip_id == T6020 || chip_id == T6021) {
+        *count = ARRAY_SIZE(hv_aic_aliases_t6020);
+        return hv_aic_aliases_t6020;
     }
     /*
      * T8152 (J804) publishes only what a milestone attached: D4's USB lines while hv_usb.c

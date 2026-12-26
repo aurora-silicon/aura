@@ -201,19 +201,6 @@ static void hv_configure_guest_wfi_mode(void)
            value & CYC_OVRD_DISABLE_WFI_RET ? "disabled" : "enabled", smp_id(), value);
 }
 
-static void hv_enable_trap_smc(void)
-{
-    if (!cpu_features->apple_sysregs_unlocked)
-        return;
-    if (chip_id == T8103) {
-        if (is_ecore())
-            reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
-        else
-            reg_set(SYS_IMP_APL_HID1, HID1_TRAP_SMC);
-        sysop("isb");
-    }
-}
-
 static bool hv_shutdown_failed;
 static bool hv_windows_initialized;
 static bool hv_windows_ready;
@@ -1014,7 +1001,7 @@ static void hv_t8103_prepare_board(bool standalone);
 
 static void hv_trap_smc_chicken(void)
 {
-    if (!hv_soc_caps_get()->smc_trap_chicken)
+    if (!cpu_features->apple_sysregs_unlocked || !hv_soc_caps_get()->smc_trap_chicken)
         return;
     if (is_ecore())
         reg_set(SYS_IMP_APL_EHID20, EHID20_TRAP_SMC);
@@ -1060,14 +1047,15 @@ int hv_init(void)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
     /*
-     * T8132/T8142/T6050: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier
-     * aura stage that read its ESP (Stage 1 before a host chainload) powered ANS off; start it
-     * again and quiesce it for Mu. T6040/T6041 are intentionally omitted here because
+     * T8132/T8142/T6050/T6051: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An
+     * earlier aura stage that read its ESP (Stage 1 before a host chainload) powered ANS off;
+     * start it again and quiesce it for Mu. T6040/T6041 are intentionally omitted here because
      * nvme_post_m4_keeps_live() keeps ANS running across stages on M4 Pro/Max without powering
      * it off (and RTKit quiesce times out there). A failure is reported here and Mu reports its
      * own storage bring-up.
      */
-    if ((chip_id == T8132 || chip_id == T8142 || chip_id == T6050) && nvme_prepare_wake_handoff())
+    if ((chip_id == T8132 || chip_id == T8142 || chip_id == T6050 || chip_id == T6051) &&
+        nvme_prepare_wake_handoff())
         printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
                chip_id);
 
@@ -1349,7 +1337,6 @@ int hv_init(void)
     }
 
     hv_configure_guest_wfi_mode();
-    hv_enable_trap_smc();
 
     sysop("dsb ishst");
     sysop("tlbi alle1is");
@@ -2406,7 +2393,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 
     memset(guest_adt, 0, adt_cap);
     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
-    if (chip_id == T8142 || chip_id == T6050) {
+    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051) {
         struct windows_gpu_fw gpu_fw;
         if (hv_windows_gpu_fw_measure(&gpu_fw) &&
             !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
@@ -2885,7 +2872,7 @@ static int hv_start_session(void *entry, u64 regs[4])
                 if (hv_sep_j804_snapshot_xart_nvme() < 0)
                     printf("HV: Touch ID xART snapshot unavailable (non-fatal)\n");
                 if (started_here) {
-                    if (chip_id == T8142 || chip_id == T6050) {
+                    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051) {
                         nvme_quiesce_for_next = true;
                         nvme_request_normal_shutdown();
                         (void)nvme_shutdown();
@@ -3089,7 +3076,6 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
 #endif
 
     hv_configure_guest_wfi_mode();
-    hv_enable_trap_smc();
 
     // For M3 and up, CNTHCTL_EL2 must be written after the counter redirection
     if (cpu_features->counter_redirect) {

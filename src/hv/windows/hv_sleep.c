@@ -385,6 +385,22 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0x9b000,
     },
     {
+        /* Single-die M5 Max Sotra C: shares T6050's Sotra PMGR/sleep bases. */
+        .chip_id = T6051,
+        .name = "T6051",
+        .sleep_arch = HV_SLEEP_ARCH_M5_C1_6_EL2,
+        .cluster_pwrgate_addrs = {0x28062c000ULL, 0x28062c0c0ULL},
+        .cluster_pwrgate_count = 2,
+        .slc_mode = HV_SLC_NONE,
+        .commit_pa = 0x288f04000ULL,
+        .wdt_pa = 0x28836c000ULL,
+        .wake_pa = 0x288004000ULL,
+        .ps_pa = 0x280600000ULL,
+        .ps_aon_pa = 0x288300000ULL,
+        .sram_keep_off = 0x0,
+        .sram_keep_size = 0x9b000,
+    },
+    {
         .chip_id = T8152,
         .name = "T8152",
         .sleep_arch = HV_SLEEP_ARCH_M5_C1_6_EL2,
@@ -399,6 +415,10 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_off = 0x3a000,
         .sram_keep_size = 0x79000,
     },
+    /*
+     * Dual-die Ultra chips (T6002, T6022, T6032) stay disabled here until Die 1
+     * CPM/SLC/DCS bases and multi-die power-gating sequencing are verified.
+     */
 };
 
 /*

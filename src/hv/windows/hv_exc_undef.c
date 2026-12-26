@@ -15,6 +15,7 @@ const char *hv_absent_pmu_chip(void)
            : chip_id == T6040 ? "T6040"
            : chip_id == T6041 ? "T6041"
            : chip_id == T6050 ? "T6050"
+           : chip_id == T6051 ? "T6051"
                               : "T8142";
 }
 
@@ -1802,10 +1803,10 @@ static void hv_report_t8142_bugcheck(struct exc_info *ctx)
 
     /*
      * KiBugCheckData is resolved dynamically from ntoskrnl's PE export table
-     * on M4 (T8132/T6040/T6041) and M5 (T8142/T6050).
+     * on M4 (T8132/T6040/T6041) and M5 (T8142/T6050/T6051).
      */
     if ((chip_id != T8132 && chip_id != T6040 && chip_id != T6041 && chip_id != T8142 &&
-         chip_id != T6050) ||
+         chip_id != T6050 && chip_id != T6051) ||
         reported || !t8142_kernel_base)
         return;
 
