@@ -39,6 +39,7 @@ bool hv_windows_nested_el2_enabled(void);
 void hv_windows_disable_nested_el2(void);
 void hv_vgic3_set_it_lines(u32 it_lines);
 void hv_refresh_pmccntr_fastpath(void);
+void hv_refresh_cntpct_fastpath_cpu(void);
 void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
 bool hv_windows_can_prepare_device(void);

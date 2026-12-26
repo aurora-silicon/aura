@@ -438,6 +438,11 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
              * compare values use 1 GHz. Share the qualified host scale/epoch. */
             regs[rt] = get_ticks();
             return true;
+        case SYSREG_ISS(sys_reg(3, 3, 14, 0, 2)): /* CNTVCT_EL0 */
+            if (!is_read)
+                return false;
+            regs[rt] = get_ticks() - mrs(CNTVOFF_EL2);
+            return true;
             /* Architectural timer, for ECV */
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 #define SYSREG_MAP_REFLECT(sr, to, physical, control)                                              \

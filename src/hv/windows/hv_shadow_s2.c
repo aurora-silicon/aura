@@ -3,6 +3,7 @@
 #include "hv_shadow_s2.h"
 #include "arm_cpu_regs.h"
 #include "cpu_regs.h"
+#include "heapblock.h"
 #include "hv.h"
 #include "hv_sw_vel2.h"
 #include "malloc.h"
@@ -22,13 +23,18 @@
 #ifndef SZ_2M
 #define SZ_2M (2UL << 20)
 #endif
-#define SHADOW_PAGE_SHIFT   12
-#define SHADOW_ENTRIES      512UL
-#define SHADOW_POOL_PAGES   6144U
-#define SHADOW_MAX_ROOTS    16U
-#define SHADOW_PAGE_NONE    0xffffU
-#define SHADOW_BATCH_MAX    32U
-#define SHADOW_IPA_TLBI_MAX 64U
+#define SHADOW_PAGE_SHIFT         12
+#define SHADOW_ENTRIES            512UL
+#define SHADOW_POOL_PAGES_MIN     2048U  /* 8 MiB x2 floor when heap is tight */
+#define SHADOW_POOL_PAGES_DEFAULT 6144U  /* 24 MiB x2 legacy baseline */
+#define SHADOW_POOL_PAGES_MAX     16384U /* 64 MiB x2 ceiling (fits u16 indices) */
+#define SHADOW_HEAP_RESERVE       (8UL << 20)
+#define SHADOW_MAX_ROOTS          16U
+#define SHADOW_PAGE_NONE          0xffffU
+#define SHADOW_BATCH_MAX          32U
+#define SHADOW_IPA_TLBI_MAX       64U
+
+_Static_assert(SHADOW_POOL_PAGES_MAX < SHADOW_PAGE_NONE, "shadow pool exceeds u16 page index");
 
 #define SHADOW_PTE_VALID   BIT(0)
 #define SHADOW_PTE_TABLE   BIT(1)
@@ -55,6 +61,7 @@
 
 struct shadow_root {
     bool in_use;
+    bool evicting;
     u16 hw_vmid; /* 1..SHADOW_MAX_ROOTS (VMID 0 reserved for L0 Stage-2) */
     u64 l1_vttbr;
     u64 *l1_table;
@@ -74,13 +81,15 @@ struct shadow_cpu_cache {
     u64 l1_vttbr;
     u64 hw_vttbr;
     u64 hw_vtcr;
+    u8 root_slot;
 } __attribute__((aligned(64)));
 
 static DECLARE_SPINLOCK(shadow_lock);
 static u8 *shadow_pools[2];
+static u32 shadow_pool_pages;
 static u32 shadow_active_pool;
 static u32 shadow_pool_next;
-static u16 shadow_page_next[SHADOW_POOL_PAGES];
+static u16 *shadow_page_next;
 static u16 shadow_free_head = SHADOW_PAGE_NONE;
 static u32 shadow_pages_used;
 static u64 shadow_pool_epoch;
@@ -118,7 +127,7 @@ static void shadow_clear_root_locked(struct shadow_root *r)
 /* Bumped (under shadow_lock) by every invalidation; a fault that sees it move does not install. */
 static u64 shadow_inv_seq;
 /* Upper bound of the recorded L1 leaf size (log2) in each pool page used as an L3 table. */
-static u8 shadow_page_maxleaf[SHADOW_POOL_PAGES];
+static u8 *shadow_page_maxleaf;
 /* Code in PTE bits [58:55] -> log2 of the L1 leaf size (4K, 16K, 64K, 2M, 32M, 512M, 1G, ...). */
 static const u8 shadow_leaf_log2_tbl[16] = {12, 14, 16, 21, 25, 29, 30, 36,
                                             39, 42, 48, 48, 48, 48, 48, 48};
@@ -155,7 +164,7 @@ static u64 *shadow_alloc_page_locked(struct shadow_root *r)
     if (shadow_free_head != SHADOW_PAGE_NONE) {
         idx = shadow_free_head;
         shadow_free_head = shadow_page_next[idx];
-    } else if (shadow_pool_next < SHADOW_POOL_PAGES) {
+    } else if (shadow_pool_next < shadow_pool_pages) {
         idx = (u16)shadow_pool_next++;
     } else {
         return NULL;
@@ -183,7 +192,7 @@ static inline u32 shadow_page_idx(const void *p)
 static inline u32 shadow_table_maxleaf(const void *l3)
 {
     u32 idx = shadow_page_idx(l3);
-    return idx < SHADOW_POOL_PAGES ? shadow_page_maxleaf[idx] : 64U;
+    return idx < shadow_pool_pages ? shadow_page_maxleaf[idx] : 64U;
 }
 
 static inline void shadow_note_leaf_locked(struct shadow_root *r, u64 *l3, u32 lg)
@@ -192,7 +201,7 @@ static inline void shadow_note_leaf_locked(struct shadow_root *r, u64 *l3, u32 l
         r->max_leaf_log2 = (u8)lg;
     if (l3) {
         u32 idx = shadow_page_idx(l3);
-        if (idx < SHADOW_POOL_PAGES && lg > shadow_page_maxleaf[idx])
+        if (idx < shadow_pool_pages && lg > shadow_page_maxleaf[idx])
             shadow_page_maxleaf[idx] = (u8)lg;
     }
 }
@@ -261,19 +270,47 @@ static void shadow_recycle_all_locked(bool keep_bindings)
         __atomic_store_n(&shadow_root_gen, shadow_root_gen + 1, __ATOMIC_RELEASE);
 }
 
+static u32 shadow_choose_pool_pages(size_t l1_bytes)
+{
+    uintptr_t lim = heapblock_limit();
+    uintptr_t high = heapblock_high_water();
+    u32 pages = SHADOW_POOL_PAGES_MAX;
+
+    if (lim) {
+        size_t avail = (lim > high) ? (size_t)(lim - high) : 0;
+        size_t overhead = l1_bytes + SHADOW_HEAP_RESERVE;
+        if (avail <= overhead) {
+            /* Tight heap: keep a 2 MiB floor for runtime allocations. */
+            overhead = l1_bytes + (2UL << 20);
+        }
+        size_t budget = (avail > overhead) ? (avail - overhead) : 0;
+        size_t per_page = 2 * SHADOW_PAGE_SIZE + sizeof(u16) + sizeof(u8);
+        u32 fit = (u32)(budget / per_page);
+        fit &= ~255U; /* 1 MiB per-pool granularity */
+        if (fit > SHADOW_POOL_PAGES_MAX)
+            fit = SHADOW_POOL_PAGES_MAX;
+        pages = fit;
+    }
+
+    while (pages >= SHADOW_POOL_PAGES_MIN) {
+        size_t pool_bytes = (size_t)pages * SHADOW_PAGE_SIZE;
+        size_t meta_bytes =
+            ALIGN_UP((size_t)pages * sizeof(u16), 64) + ALIGN_UP((size_t)pages * sizeof(u8), 64);
+        size_t need = l1_bytes + 2 * pool_bytes + meta_bytes + (128UL << 10);
+        if (heapblock_malloc_fits(need))
+            return pages;
+        if (pages <= SHADOW_POOL_PAGES_MIN)
+            break;
+        pages = (pages > SHADOW_POOL_PAGES_MIN + 512U) ? (pages - 512U) : SHADOW_POOL_PAGES_MIN;
+    }
+
+    return 0;
+}
+
 void hv_shadow_s2_init(void)
 {
     spin_lock(&shadow_lock);
     if (shadow_pools[0]) {
-        spin_unlock(&shadow_lock);
-        return;
-    }
-
-    shadow_pools[0] = memalign(SZ_16K, (size_t)SHADOW_POOL_PAGES * SHADOW_PAGE_SIZE);
-    shadow_pools[1] = memalign(SZ_16K, (size_t)SHADOW_POOL_PAGES * SHADOW_PAGE_SIZE);
-    if (!shadow_pools[0] || !shadow_pools[1]) {
-        printf("HV NV2: failed to allocate shadow Stage-2 pools (%u KiB x2)\n",
-               (SHADOW_POOL_PAGES * 4U));
         spin_unlock(&shadow_lock);
         return;
     }
@@ -297,13 +334,39 @@ void hv_shadow_s2_init(void)
     shadow_l1_entries = 1ULL << (ia_bits - 30);
     shadow_l1_bytes = (size_t)shadow_l1_entries * sizeof(u64);
     shadow_l1_stride = shadow_l1_bytes < SHADOW_PAGE_SIZE ? SHADOW_PAGE_SIZE : shadow_l1_bytes;
-    shadow_l1_tables = memalign(shadow_l1_stride, SHADOW_MAX_ROOTS * shadow_l1_stride);
-    if (!shadow_l1_tables) {
-        printf("HV NV2: failed to allocate shadow Stage-2 L1 tables (%zu KiB)\n",
-               (SHADOW_MAX_ROOTS * shadow_l1_stride) / 1024);
+
+    size_t l1_total = SHADOW_MAX_ROOTS * shadow_l1_stride;
+    u32 pages = shadow_choose_pool_pages(l1_total);
+    if (!pages) {
+        printf("HV NV2: insufficient heap for shadow Stage-2 pools (min %u KiB x2)\n",
+               SHADOW_POOL_PAGES_MIN * 4U);
         spin_unlock(&shadow_lock);
         return;
     }
+
+    size_t pool_bytes = (size_t)pages * SHADOW_PAGE_SIZE;
+    u8 *p0 = memalign(SZ_16K, pool_bytes);
+    u8 *p1 = p0 ? memalign(SZ_16K, pool_bytes) : NULL;
+    u16 *next_tbl = p1 ? memalign(64, (size_t)pages * sizeof(u16)) : NULL;
+    u8 *maxleaf_tbl = next_tbl ? memalign(64, (size_t)pages * sizeof(u8)) : NULL;
+    u64 *l1_tbls = maxleaf_tbl ? memalign(shadow_l1_stride, l1_total) : NULL;
+    if (!l1_tbls) {
+        free(maxleaf_tbl);
+        free(next_tbl);
+        free(p1);
+        free(p0);
+        printf("HV NV2: failed to allocate shadow Stage-2 pools (%u KiB x2 + %zu KiB L1)\n",
+               pages * 4U, l1_total / 1024);
+        spin_unlock(&shadow_lock);
+        return;
+    }
+
+    shadow_pools[0] = p0;
+    shadow_pools[1] = p1;
+    shadow_page_next = next_tbl;
+    shadow_page_maxleaf = maxleaf_tbl;
+    shadow_pool_pages = pages;
+    shadow_l1_tables = l1_tbls;
 
     shadow_hw_vtcr = BIT(31) | FIELD_PREP(VTCR_PS, pa_range) | FIELD_PREP(VTCR_TG0, 0) |
                      FIELD_PREP(VTCR_SH0, 3) | FIELD_PREP(VTCR_ORGN0, 1) |
@@ -314,6 +377,7 @@ void hv_shadow_s2_init(void)
         u64 *tbl = (u64 *)((u8 *)shadow_l1_tables + (size_t)i * shadow_l1_stride);
         memset(tbl, 0, shadow_l1_stride);
         shadow_roots[i].in_use = false;
+        shadow_roots[i].evicting = false;
         shadow_roots[i].hw_vmid = (u16)(i + 1);
         shadow_roots[i].l1_vttbr = 0;
         shadow_roots[i].l1_table = tbl;
@@ -333,61 +397,121 @@ void hv_shadow_s2_init(void)
     __atomic_store_n(&shadow_root_gen, 1, __ATOMIC_RELEASE);
     spin_unlock(&shadow_lock);
 
-    printf("HV NV2: 4 KiB Shadow Stage-2 ready (pool=%u pages x2, ia=%lu, l1=%zuKiB, "
+    printf("HV NV2: 4 KiB Shadow Stage-2 ready (pool=%u pages x2 [%u MiB], ia=%lu, l1=%zuKiB, "
            "hw_vtcr=0x%lx, TGRAN4_2=%lu)\n",
-           SHADOW_POOL_PAGES, ia_bits, shadow_l1_bytes / 1024, shadow_hw_vtcr, (mmfr0 >> 40) & 0xf);
+           shadow_pool_pages, (shadow_pool_pages * 4U) / 1024U, ia_bits, shadow_l1_bytes / 1024,
+           shadow_hw_vtcr, (mmfr0 >> 40) & 0xf);
 }
 
-static struct shadow_root *shadow_find_or_alloc_locked(u64 l1_vttbr)
+static inline void shadow_touch_root_locked(struct shadow_root *r)
 {
+    if (r->last_used != shadow_use_seq)
+        r->last_used = ++shadow_use_seq;
+}
+
+static struct shadow_root *shadow_find_or_alloc_ex_locked(u64 l1_vttbr, bool *evicted_out)
+{
+    if (evicted_out)
+        *evicted_out = false;
     if (!shadow_pools[0])
         return NULL;
 
+    u32 cpu = smp_id();
+    if (cpu < MAX_CPUS) {
+        u8 hint = shadow_cpu_caches[cpu].root_slot;
+        if (hint < SHADOW_MAX_ROOTS && shadow_roots[hint].in_use &&
+            shadow_roots[hint].l1_vttbr == l1_vttbr) {
+            shadow_touch_root_locked(&shadow_roots[hint]);
+            return &shadow_roots[hint];
+        }
+    }
+
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
         if (shadow_roots[i].in_use && shadow_roots[i].l1_vttbr == l1_vttbr) {
-            shadow_roots[i].last_used = ++shadow_use_seq;
+            shadow_touch_root_locked(&shadow_roots[i]);
+            if (cpu < MAX_CPUS)
+                shadow_cpu_caches[cpu].root_slot = (u8)i;
             return &shadow_roots[i];
         }
     }
 
     int slot = -1;
     for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
-        if (!shadow_roots[i].in_use) {
+        if (!shadow_roots[i].in_use && !shadow_roots[i].evicting) {
             slot = (int)i;
             break;
         }
     }
 
     if (slot < 0) {
-        /* Evict the least-recently-used shadow root, flush its HW VMID, and reclaim pages. */
-        slot = 0;
-        for (u32 i = 1; i < SHADOW_MAX_ROOTS; i++) {
-            if (shadow_roots[i].last_used < shadow_roots[slot].last_used)
+        /*
+         * Evict the least-recently-used shadow root. Clear its L1 root table
+         * and detach its L2/L3 pages under shadow_lock, then release
+         * shadow_lock while broadcasting tlbi vmalls12e1is so other cores do
+         * not stall behind the cross-core TLB shootdown.
+         */
+        for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
+            if (!shadow_roots[i].in_use || shadow_roots[i].evicting)
+                continue;
+            if (slot < 0 || shadow_roots[i].last_used < shadow_roots[slot].last_used)
                 slot = (int)i;
         }
+        if (slot < 0)
+            return NULL;
+
         struct shadow_root *ev = &shadow_roots[slot];
         u16 ev_head = SHADOW_PAGE_NONE, ev_tail = SHADOW_PAGE_NONE;
         u32 ev_cnt = 0;
         u64 ev_epoch = shadow_pool_epoch;
+        u64 ev_hw_vttbr = shadow_make_hw_vttbr(ev);
+
         shadow_clear_root_locked(ev);
         shadow_detach_root_pages_locked(ev, &ev_head, &ev_tail, &ev_cnt);
+        ev->in_use = false;
+        ev->l1_vttbr = 0;
+        ev->evicting = true;
+        shadow_inv_seq++;
+        __atomic_store_n(&shadow_root_gen, shadow_root_gen + 1, __ATOMIC_RELEASE);
         sysop("dsb ishst");
+        spin_unlock(&shadow_lock);
+
         u64 saved = mrs(VTTBR_EL2);
-        msr(VTTBR_EL2, shadow_make_hw_vttbr(ev));
+        msr(VTTBR_EL2, ev_hw_vttbr);
         sysop("isb");
         __asm__ volatile("tlbi vmalls12e1is" ::: "memory");
         sysop("dsb ish");
         msr(VTTBR_EL2, saved);
         sysop("isb");
+
+        spin_lock(&shadow_lock);
         shadow_reclaim_pages_locked(ev_head, ev_tail, ev_cnt, ev_epoch);
-        __atomic_store_n(&shadow_root_gen, shadow_root_gen + 1, __ATOMIC_RELEASE);
+        ev->evicting = false;
+        if (evicted_out)
+            *evicted_out = true;
+
+        /* Another CPU may have bound l1_vttbr into another slot during TLBI. */
+        for (u32 i = 0; i < SHADOW_MAX_ROOTS; i++) {
+            if (shadow_roots[i].in_use && shadow_roots[i].l1_vttbr == l1_vttbr) {
+                shadow_touch_root_locked(&shadow_roots[i]);
+                if (cpu < MAX_CPUS)
+                    shadow_cpu_caches[cpu].root_slot = (u8)i;
+                return &shadow_roots[i];
+            }
+        }
     }
 
     struct shadow_root *r = &shadow_roots[slot];
     r->in_use = true;
     r->l1_vttbr = l1_vttbr;
     r->last_used = ++shadow_use_seq;
+    if (cpu < MAX_CPUS)
+        shadow_cpu_caches[cpu].root_slot = (u8)slot;
     return r;
+}
+
+static struct shadow_root *shadow_find_or_alloc_locked(u64 l1_vttbr)
+{
+    return shadow_find_or_alloc_ex_locked(l1_vttbr, NULL);
 }
 
 void hv_shadow_s2_get(u64 l1_vttbr, u64 l1_vtcr, u64 *hw_vttbr_out, u64 *hw_vtcr_out)
@@ -626,8 +750,8 @@ static bool shadow_walk_l1(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool is_write,
     return false;
 }
 
-static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u64 size, u64 attrs,
-                                   bool *was_valid, u64 **l3_out)
+static bool shadow_map_leaf_ex_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u64 size,
+                                      u64 attrs, bool *was_valid, u64 **l3_out, bool barrier)
 {
     *was_valid = false;
     if (l3_out)
@@ -648,6 +772,7 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
             r->l1_first = i1;
         if (i1 >= r->l1_end)
             r->l1_end = i1 + 1;
+        sysop("dsb ishst");
         l1[i1] = ((u64)l2 & SHADOW_PTE_OA_MASK) | SHADOW_PTE_TABLE | SHADOW_PTE_VALID;
     }
     u64 *l2 = (u64 *)(l1[i1] & SHADOW_PTE_OA_MASK);
@@ -656,14 +781,16 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
         u64 pte = (pa & GENMASK(47, 21)) | attrs | SHADOW_PTE_VALID;
         if (!(l2[i2] & SHADOW_PTE_VALID)) {
             l2[i2] = pte;
-            sysop("dsb ishst");
+            if (barrier)
+                sysop("dsb ishst");
             return true;
         }
         if ((l2[i2] & SHADOW_PTE_TABLE) == 0) {
             if (l2[i2] != pte) {
                 *was_valid = true;
                 l2[i2] = pte;
-                sysop("dsb ishst");
+                if (barrier)
+                    sysop("dsb ishst");
             }
             return true;
         }
@@ -673,6 +800,7 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
         u64 *l3 = shadow_alloc_page_locked(r);
         if (!l3)
             return false;
+        sysop("dsb ishst");
         l2[i2] = ((u64)l3 & SHADOW_PTE_OA_MASK) | SHADOW_PTE_TABLE | SHADOW_PTE_VALID;
     } else if ((l2[i2] & SHADOW_PTE_TABLE) == 0) {
         *was_valid = true;
@@ -697,10 +825,18 @@ static bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa, u64 pa, u6
             *was_valid = true;
     }
     l3[i3] = pte;
-    sysop("dsb ishst");
+    if (barrier)
+        sysop("dsb ishst");
     if (l3_out)
         *l3_out = l3;
     return true;
+}
+
+static inline __attribute__((unused)) bool shadow_map_leaf_locked(struct shadow_root *r, u64 l2_ipa,
+                                                                  u64 pa, u64 size, u64 attrs,
+                                                                  bool *was_valid, u64 **l3_out)
+{
+    return shadow_map_leaf_ex_locked(r, l2_ipa, pa, size, attrs, was_valid, l3_out, true);
 }
 
 enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2_ipa, bool is_write,
@@ -762,33 +898,16 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
                 (((u64)leaf.xn) << 53);
     attrs |= shadow_sw_leaf(leaf.block_size);
 
-    if (__builtin_expect(__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0, 0))
-        hv_shadow_s2_init();
-
-    bool was_valid = false;
-    u64 *l3_tbl = NULL;
-    spin_lock(&shadow_lock);
-    if (__atomic_load_n(&shadow_inv_seq, __ATOMIC_RELAXED) != seq0) {
-        spin_unlock(&shadow_lock);
-        return HV_S2_MAPPED; /* nothing installed: L2 retries the access and walks again */
-    }
-    struct shadow_root *r = shadow_find_or_alloc_locked(l1_vttbr);
-    if (!r || !shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid, &l3_tbl)) {
-        shadow_recycle_all_locked(true);
-        r = shadow_find_or_alloc_locked(l1_vttbr);
-        if (r)
-            shadow_map_leaf_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid, &l3_tbl);
-    }
-
     /*
-     * 4 KiB L3 batch pre-faulting: while holding shadow_lock and with both L1's
-     * L3 page and Shadow's L3 page hot in cache, populate up to SHADOW_BATCH_MAX-1
-     * adjacent valid identical-attr L1 entries that lie within the same L0 HW
-     * block/page (zero extra L0 PT walks, only filling empty shadow slots).
+     * Snapshot up to SHADOW_BATCH_MAX-1 adjacent identical-attr L1 L3 entries
+     * OUTSIDE shadow_lock so guest-RAM reads never extend global lock hold time.
+     * Any concurrent invalidation bumps shadow_inv_seq and discards the batch.
      */
-    if (map_size == SHADOW_PAGE_SIZE && l3_tbl && leaf.l1_l3_table_pa && (l0_memattr & 0xcU) != 0 &&
+    u64 batch_ptes[SHADOW_BATCH_MAX];
+    u32 batch_cnt = 0;
+    u32 i3 = (u32)((l2_ipa >> 12) & 0x1ffU);
+    if (map_size == SHADOW_PAGE_SIZE && leaf.l1_l3_table_pa && (l0_memattr & 0xcU) != 0 &&
         l0.span_size >= SHADOW_PAGE_SIZE) {
-        u32 i3 = (u32)((l2_ipa >> 12) & 0x1ffU);
         u32 l1_idx = leaf.l1_l3_idx;
         u32 rem_sh = (u32)(SHADOW_ENTRIES - i3);
         u32 rem_l1 = (u32)(SHADOW_ENTRIES - l1_idx);
@@ -802,11 +921,8 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
         const u64 attr_mask = BIT(10) | GENMASK(9, 2) | GENMASK(54, 53) | 3ULL;
         u64 want_attr = leaf.l1_raw_desc & attr_mask;
         const volatile u64 *l1_l3 = (const volatile u64 *)leaf.l1_l3_table_pa;
-        u32 batched = 0;
 
         for (u32 k = 1; k < limit; k++) {
-            if (l3_tbl[i3 + k] & SHADOW_PTE_VALID)
-                break;
             u64 d = l1_l3[l1_idx + k];
             if ((d & attr_mask) != want_attr)
                 break;
@@ -814,15 +930,52 @@ enum hv_s2_fault_res hv_shadow_s2_handle_fault(u64 l1_vttbr, u64 l1_vtcr, u64 l2
             if ((next_l1_ipa & span_mask) != base_span)
                 break;
             u64 next_pa = next_l1_ipa + pa_delta;
-            l3_tbl[i3 + k] =
+            batch_ptes[batch_cnt++] =
                 (next_pa & SHADOW_PTE_OA_MASK) | attrs | SHADOW_PTE_PAGE | SHADOW_PTE_VALID;
-            batched++;
         }
-        if (batched)
-            sysop("dsb ishst");
     }
-    if (r)
+
+    if (__builtin_expect(__atomic_load_n(&shadow_root_gen, __ATOMIC_ACQUIRE) == 0, 0))
+        hv_shadow_s2_init();
+
+    bool was_valid = false;
+    bool evicted = false;
+    u64 *l3_tbl = NULL;
+    spin_lock(&shadow_lock);
+    if (__atomic_load_n(&shadow_inv_seq, __ATOMIC_RELAXED) != seq0) {
+        spin_unlock(&shadow_lock);
+        return HV_S2_MAPPED; /* nothing installed: L2 retries the access and walks again */
+    }
+    struct shadow_root *r = shadow_find_or_alloc_ex_locked(l1_vttbr, &evicted);
+    if (evicted && __atomic_load_n(&shadow_inv_seq, __ATOMIC_RELAXED) != seq0 + 1) {
+        spin_unlock(&shadow_lock);
+        return HV_S2_MAPPED; /* concurrent invalidation during unlocked eviction TLBI */
+    }
+    if (!r) {
+        spin_unlock(&shadow_lock);
+        return HV_S2_MAPPED;
+    }
+    bool mapped =
+        shadow_map_leaf_ex_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid, &l3_tbl, false);
+    if (!mapped) {
+        shadow_recycle_all_locked(true);
+        r = shadow_find_or_alloc_ex_locked(l1_vttbr, NULL);
+        if (r)
+            mapped = shadow_map_leaf_ex_locked(r, l2_ipa, l0_pa, map_size, attrs, &was_valid,
+                                               &l3_tbl, false);
+    }
+
+    if (mapped) {
+        if (l3_tbl && batch_cnt) {
+            for (u32 k = 0; k < batch_cnt; k++) {
+                if (l3_tbl[i3 + 1 + k] & SHADOW_PTE_VALID)
+                    break;
+                l3_tbl[i3 + 1 + k] = batch_ptes[k];
+            }
+        }
+        sysop("dsb ishst");
         shadow_note_leaf_locked(r, l3_tbl, shadow_pte_leaf_log2(attrs));
+    }
 
     u64 hw_vttbr = r ? shadow_make_hw_vttbr(r) : 0;
     spin_unlock(&shadow_lock);
@@ -1108,7 +1261,7 @@ void hv_shadow_s2_stats(u64 *used_pages, u64 *total_pages, u64 *flushes, u64 *ac
         if (used_pages)
             *used_pages = 0;
         if (total_pages)
-            *total_pages = SHADOW_POOL_PAGES;
+            *total_pages = SHADOW_POOL_PAGES_DEFAULT;
         if (flushes)
             *flushes = 0;
         if (active_roots)
@@ -1120,7 +1273,7 @@ void hv_shadow_s2_stats(u64 *used_pages, u64 *total_pages, u64 *flushes, u64 *ac
     if (used_pages)
         *used_pages = shadow_pages_used;
     if (total_pages)
-        *total_pages = SHADOW_POOL_PAGES;
+        *total_pages = shadow_pool_pages;
     if (flushes)
         *flushes = shadow_flush_count;
     if (active_roots) {

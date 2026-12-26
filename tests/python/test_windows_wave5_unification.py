@@ -531,22 +531,25 @@ def test_phase2_platform_caps_and_semantic_gates():
     assert len(t8152_rows) == 1, "J804 board_id=0x22 row must be deleted; keep single generic T8152"
     row = t8152_rows[0]
     assert field(row, "board_id") == "0"
-    for flag in ("absent_pmuv3", "ecv_broken", "trap_el1_cntp_timer", "quiesce_guest_vtimer",
-                 "soft_gic_cpuif", "soft_gic_trapall", "require_wfi_wfe_trap",
+    for flag in ("absent_pmuv3", "ecv_broken", "trap_el1_cntp_timer", "lower_tick_when_fb_paused",
+                 "quiesce_guest_vtimer", "soft_gic_cpuif", "soft_gic_trapall", "require_wfi_trap",
                  "allows_no_fast_ipi", "force_arch_actlr_el12", "wfi_wipes_state",
                  "vuart_no_physical_uart", "supports_nv2", "supports_cpufreq_hvc",
-                 "supports_mtp_handoff", "release_non_proxy_usb", "restore_hpm_irqs",
-                 "map_el2_adt_alias", "log_tso_boot_sysregs", "guest_owns_ans"):
+                 "supports_mtp_handoff", "supports_sysreg_fastpath", "release_non_proxy_usb",
+                 "restore_hpm_irqs", "map_el2_adt_alias", "log_tso_boot_sysregs",
+                 "guest_owns_ans"):
         assert field(row, flag) == "true", flag
+    assert field(row, "require_wfe_trap") != "true"
     assert field(row, "gic_timer_p_ppi") == "17"
     assert field(row, "gic_timer_v_ppi") == "18"
     assert field(row, "supports_standby_wake") != "true"
     assert field(row, "supports_deep_wfi_cap") != "true"
 
-    # M5 bare-metal EL1 keeps soft_gic_trapall false so hv_handle_t8142_gic_cpuif stays intact.
+    # M5 bare-metal EL1 keeps soft_gic_trapall false and enables the zero-spill sysreg fastpath.
     for chip in ("T8142", "T6050", "T6051"):
         for r in [x for x in rows if field(x, "chip_id") == chip]:
             assert field(r, "soft_gic_trapall") != "true", chip
+            assert field(r, "supports_sysreg_fastpath") == "true", chip
 
     # Semantic cap replacements (zero raw T8152 checks in these files).
     for rel, required in [
@@ -568,7 +571,8 @@ def test_phase2_platform_caps_and_semantic_gates():
                       "hv_input_", "hv_usb_", "hv_gpu_", "hv_cppc_", "hv_power_",
                       "hv_borealis_", "hv_fatal_", "hv_status_", "hv_pmp_j804_"):
         assert forbidden not in hv_c, forbidden
-    assert "require_wfi_wfe_trap" in func_body(hv_c, "void hv_write_hcr(u64 val)")
+    hcr_fn = func_body(hv_c, "void hv_write_hcr(u64 val)")
+    assert "require_wfi_trap" in hcr_fn and "require_wfe_trap" in hcr_fn
     assert "chip_id != T8152" not in hv_c
 
     undef_c = no_comments((WIN / "hv_exc_undef.c").read_text())

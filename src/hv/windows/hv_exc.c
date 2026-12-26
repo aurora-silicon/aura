@@ -2689,11 +2689,11 @@ static bool hv_handle_wfx(struct exc_info *ctx)
     /* ISS[1:0] "TI": 0b00 WFI, 0b01 WFE, 0b10 WFIT, 0b11 WFET. */
     if (FIELD_GET(ESR_ISS, ctx->esr) & 1) {
         /*
-         * When HCR_EL2.TWE is enforced (require_wfi_wfe_trap), WFE and WFET may
+         * When HCR_EL2.TWE is enforced (require_wfe_trap), WFE and WFET may
          * complete at any time (Arm ARM, wait for event), so finish at once
          * without sleeping: the guest loops and re-checks.
          */
-        return hv_soc_caps_get()->require_wfi_wfe_trap;
+        return hv_soc_caps_get()->require_wfe_trap;
     }
 
     wfi_trap_count[smp_id()]++;
@@ -3546,7 +3546,7 @@ void hv_exc_fiq(struct exc_info *ctx)
      * Modern Standby is prepared so every core enters WFI_MODE(3) retention in
      * hv_guest_idle_wait(), then restore native zero-trap WFI on resume.
      */
-    if (tick && cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_wfe_trap &&
+    if (tick && cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_trap &&
         !hv_nv2_cpu_armed()) {
         u64 hcr = mrs(HCR_EL2);
         bool want_twi = hv_sleep_is_prepared();

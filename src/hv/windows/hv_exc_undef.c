@@ -670,6 +670,14 @@ void hv_verify_t8142_undef_vectors(void)
     if (hv_nv2_cpu_in_vel2() && hv_nv2_cpu_has_vm_state())
         return;
 
+    if (!hv_soc_caps_get()->slow_primary_tick) {
+        static u64 next_verify;
+        u64 now = get_ticks();
+        if (now < next_verify)
+            return;
+        next_verify = now + mrs(CNTFRQ_EL0);
+    }
+
     u64 cur_vttbr = hv_nv2_current_vttbr();
     spin_lock(&t8142_vec_lock);
     for (u32 i = 0; i < t8142_undef_vec_count; i++) {
@@ -1979,6 +1987,14 @@ static void hv_scan_guest_modules(void)
 
     if (!hv_absent_pmuv3() || !t8142_kernel_base)
         return;
+
+    if (!hv_soc_caps_get()->slow_primary_tick) {
+        static u64 next_scan;
+        u64 now = get_ticks();
+        if (now < next_scan)
+            return;
+        next_scan = now + mrs(CNTFRQ_EL0);
+    }
 
     /* Walk every tick during early boot (first 60 ticks), then every 15 ticks
      * in steady state so bhl housekeeping doesn't stall loaded cores every 1 s. */

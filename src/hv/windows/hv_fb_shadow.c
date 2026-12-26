@@ -455,8 +455,8 @@ u64 hv_fb_shadow_ctl(u64 action)
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
         if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0) {
             if (caps->lower_tick_when_fb_paused) {
-                __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / HV_TICK_RATE,
-                                 __ATOMIC_RELEASE);
+                u64 rate = (caps->allows_no_fast_ipi && !hv_fast_ipi()) ? 250 : HV_TICK_RATE;
+                __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / rate, __ATOMIC_RELEASE);
             }
             printf("HV: fb shadow conversion resumed\n");
         }

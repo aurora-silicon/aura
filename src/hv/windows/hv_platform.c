@@ -30,6 +30,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_t8142_ecpu_cfg = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -57,6 +58,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_t8142_ecpu_cfg = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -93,6 +95,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_t8142_ecpu_cfg = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -287,12 +290,28 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* Generic T8152 (M6) — unified ADT-driven Windows platform */
+        /*
+         * Generic T8152 (M6) — unified ADT-driven Windows platform.
+         *
+         * Hardware constraints:
+         * - WFI (require_wfi_trap + wfi_wipes_state): hardware WFI wipes GPRs,
+         *   NZCV, and SIMD on E/M/P cores, so HCR_EL2.TWI stays mandatory and
+         *   cpu_wfi_stateless() never executes raw WFI.
+         * - WFE (require_wfe_trap = false): WFE runs natively in smp.c secondary
+         *   wait loops and sptm_virt.c EL1 guests with HCR_EL2.TWE clear, so
+         *   Windows WFE spinlocks do not trap to EL2.
+         * - Fast IPI (allows_no_fast_ipi = true, features_m6.fast_ipi = false):
+         *   hardware Fast-IPI delivery is not yet qualified on M6 silicon, so
+         *   guest IPIs/vSGIs poll at HV_WFI_WAKE_RATE (250 Hz) while
+         *   lower_tick_when_fb_paused drops the primary tick to 100 Hz once
+         *   direct scanout pauses the BGRA shadow.
+         */
         .chip_id = T8152,
         .board_id = 0,
         .name = "T8152",
         .ecv_broken = true,
         .trap_el1_cntp_timer = true,
+        .lower_tick_when_fb_paused = true,
         .quiesce_guest_vtimer = true,
         .absent_pmuv3 = true,
         .soft_gic_cpuif = true,
@@ -300,7 +319,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .force_arch_actlr_el12 = true,
-        .require_wfi_wfe_trap = true,
+        .require_wfi_trap = true,
         .wfi_wipes_state = true,
         .allows_no_fast_ipi = true,
         .supports_nv2 = true,
@@ -310,6 +329,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_mtp_handoff = true,
         .supports_deep_wfi_cap = false,
         .supports_standby_wake = false,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .guest_owns_ans = true,
@@ -724,6 +744,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -750,6 +771,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
@@ -776,6 +798,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .supports_cpufreq_hvc = true,
         .supports_mtp_handoff = true,
         .supports_standby_wake = true,
+        .supports_sysreg_fastpath = true,
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
