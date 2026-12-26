@@ -57,7 +57,7 @@ def test_one_predicate_names_the_absent_pmuv3_chips():
 
     rows = caps_rows(source("hv_platform.c"))
     absent_chips = {field(r, "chip_id") for r in rows if field(r, "absent_pmuv3") == "true"}
-    assert absent_chips == {"T8142", "T8152", "T6050", "T6051"}
+    assert absent_chips == {"T8142", "T8152", "T6050", "T6051", "T8132"}
     # Single generic T8152 (board_id == 0) row enables unified CPUFREQ and MTP handoff.
     t8152_rows = [r for r in rows if field(r, "chip_id") == "T8152"]
     assert len(t8152_rows) == 1 and field(t8152_rows[0], "board_id") == "0"
@@ -114,7 +114,7 @@ def test_t8152_recovery_stays_inside_mapped_guest_ram():
     assert "hv_pt_is_ram(pa)" in helper and "hv_t8152_guest_ram" not in helper
     for signature in [
         "static bool hv_emulate_t8142_pending_undef(",
-        "static bool hv_patch_t8142_undef_vector(u64 slot)",
+        "static bool hv_patch_undef_vector_in(u64 vbar, u64 slot)",
         "void hv_verify_t8142_undef_vectors(void)",
         "static bool hv_unpatch_t8142_undef_vector(u64 va)",
         "static bool hv_read_guest32(u64 va, u32 *out)",

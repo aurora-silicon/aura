@@ -457,6 +457,7 @@ void hv_nv2_cpu_arm(void)
     c->armed = true;
     if (!has_hw_nv2)
         hv_sw_vel2_cpu_arm(cpu);
+    hv_refresh_cntpct_fastpath_cpu();
     printf("HV NV2: armed CPU %d at virtual EL2 (%s, vncr=0x%lx hcr=0x%lx)\n",
            cpu, has_hw_nv2 ? "hw" : "sw", vncr, hcr);
 }
@@ -490,7 +491,7 @@ bool hv_nv2_cpu_disarm(void)
 
     u64 hcr = mrs(HCR_EL2) & ~(HCR_NV | HCR_NV1 | HCR_NV2 | HCR_AT | HCR_TID2 | HCR_TTLB |
                                HCR_VF | HCR_IMO);
-    if (cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_wfe_trap)
+    if (cpu_features->apple_sysregs_unlocked && !hv_soc_caps_get()->require_wfi_trap)
         hcr &= ~HCR_TWI;
     hv_write_hcr(hcr);
     if (hv_nv2_has_hw_nv2()) {
@@ -1336,6 +1337,7 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
     c->child = true;
     c->vm = vm;
     c->n_entry++;
+    hv_refresh_cntpct_fastpath_cpu();
     hv_nv2_sync_ctx(ctx);
     return true;
 }
@@ -1409,6 +1411,7 @@ static void hv_nv2_child_exit(struct hv_nv2_cpu *c, struct exc_info *ctx, int ki
     c->child = false;
     c->vm = false;
     c->n_exit++;
+    hv_refresh_cntpct_fastpath_cpu();
     hv_nv2_sync_ctx(ctx);
 }
 #undef NV2_WRITE_IF
@@ -2715,6 +2718,7 @@ bool hv_nv2_handle_l1_sysreg(struct exc_info *ctx, u64 esr)
                 value = (c->cnthctl & ~shared) | (mrs(NV2_CNTKCTL_EL12) & shared);
             } else {
                 c->cnthctl = value;
+                hv_refresh_cntpct_fastpath_cpu();
                 if (e2h)
                     msr(NV2_CNTKCTL_EL12, value & shared);
             }
