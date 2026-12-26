@@ -613,6 +613,7 @@ int pmgr_adt_power_disable_under(const char *path, const char *name)
         return -1;
 
     for (u32 i = 0; i < n_devices; i++) {
+        u8 die = FIELD_GET(PMGR_DIE_ID, devices[i]);
         u16 id = FIELD_GET(PMGR_DEVICE_ID, devices[i]);
         while (id && !pmgr_find_device(id, &device) && (device->flags & PMGR_FLAG_VIRTUAL)) {
             pmgr_adt_get_parents(device, parents);
@@ -620,13 +621,13 @@ int pmgr_adt_power_disable_under(const char *path, const char *name)
         }
         bool seen = false;
         for (size_t j = 0; j < count; j++)
-            seen |= ids[j] == id;
+            seen |= dies[j] == die && ids[j] == id;
         if (!id || seen || !pmgr_depends_on(id, root, 0))
             continue;
         if (count == ARRAY_SIZE(ids))
             return -1;
         has_root |= id == root;
-        dies[count] = FIELD_GET(PMGR_DIE_ID, devices[i]);
+        dies[count] = die;
         ids[count++] = id;
     }
     if (!has_root) {
@@ -636,9 +637,9 @@ int pmgr_adt_power_disable_under(const char *path, const char *name)
 
     while (count) {
         size_t i = 0;
-        /* A gate no other remaining one depends on. The topology is validated acyclic. */
+        /* Parent IDs refer to gates on the same die. The topology is validated acyclic. */
         for (size_t j = 0; j < count; j++)
-            if (j != i && pmgr_depends_on(ids[j], ids[i], 0))
+            if (j != i && dies[j] == dies[i] && pmgr_depends_on(ids[j], ids[i], 0))
                 i = j, j = (size_t)-1;
         if (pmgr_find_device(ids[i], &device) ||
             pmgr_set_mode(pmgr_device_get_addr(dies[i], device), PMGR_PS_PWRGATE))
