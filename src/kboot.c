@@ -1933,13 +1933,11 @@ static int dt_set_uboot_config(void)
     if (!uboot_config[0][0])
         return 0;
 
-    int root = fdt_path_offset(dt, "/");
-    if (root < 0)
-        bail("FDT: root node not found in devtree\n");
-
-    int node = fdt_add_subnode(dt, root, "config");
+    int node = kboot_fdt_path_exact(dt, "/config");
+    if (node == -FDT_ERR_NOTFOUND)
+        node = fdt_add_subnode(dt, 0, "config");
     if (node < 0)
-        bail("FDT: could not add /config node\n");
+        bail("FDT: could not find or add /config node\n");
 
     for (int i = 0; i < MAX_UBOOT_CONFIGS; i++) {
         if (!uboot_config[i][0])
