@@ -61,7 +61,7 @@ static void smc_shutdown(smc_dev_t *s) {}
 static int dart_set_bypass_fdt(void *dt, u32 phandle, u8 sid)
 { assert(phandle == 2 && sid == expected_sid); bypasses++; return 0; }
 ''' + production + r'''
-static void setup(void *dt, bool j713, int fault)
+static void setup_radio(void *dt, bool j713, int fault, bool nested)
 {
  layout = j713 ? RADIO : LAN;
  assert(!fdt_create_empty_tree(dt, 8192));
@@ -74,7 +74,14 @@ static void setup(void *dt, bool j713, int fault)
  assert(dart >= 0 && !fdt_setprop_string(dt, dart, "compatible", "apple,t8132-dart"));
  assert(!fdt_setprop_u32(dt, dart, "phandle", 2));
  assert(!fdt_setprop_u32(dt, dart, "#iommu-cells", 1));
- int host = fdt_add_subnode(dt, 0, "pcie");
+ int parent = 0;
+ if (nested) {
+  int soc = fdt_add_subnode(dt, 0, "soc");
+  assert(soc >= 0);
+  parent = fdt_add_subnode(dt, soc, "bus");
+  assert(parent >= 0);
+ }
+ int host = fdt_add_subnode(dt, parent, "pcie");
  assert(host >= 0 && !fdt_setprop_string(dt, host, "compatible", "apple,t8132-pcie"));
  fdt32_t map[] = {cpu_to_fdt32(0x100), cpu_to_fdt32(2), cpu_to_fdt32(16), cpu_to_fdt32(1)};
  assert(!fdt_setprop(dt, host, "iommu-map", map, sizeof(map)));
@@ -88,6 +95,10 @@ static void setup(void *dt, bool j713, int fault)
  fdt32_t reg[] = {cpu_to_fdt32(0x10000), 0, 0, 0, 0};
  assert(!fdt_setprop(dt, endpoint, "reg", reg, sizeof(reg)));
 }
+static void setup(void *dt, bool j713, int fault)
+{
+ setup_radio(dt, j713, fault, false);
+}
 static void check_admission(void *dt, bool valid)
 {
  writes = bypasses = 0;
@@ -95,6 +106,21 @@ static void check_admission(void *dt, bool valid)
  assert(writes == valid);
  assert(pcie_handoff_fdt(dt) == (valid ? 1 : -1));
  assert(bypasses == valid);
+}
+static void test_disabled_bus(void *dt)
+{
+ const char *ancestors[] = {"/soc/bus", "/soc"};
+ for (unsigned i = 0; i < ARRAY_SIZE(ancestors); i++) {
+  setup_radio(dt, true, 0, true);
+  int bus = fdt_path_offset(dt, ancestors[i]);
+  assert(bus >= 0 && !fdt_setprop_string(dt, bus, "status", "disabled"));
+  writes = bypasses = 0;
+  int prepared = pcie_prepare_fdt(dt);
+  int handed_off = pcie_handoff_fdt(dt);
+  assert(!prepared && !handed_off && !writes && !bypasses);
+  assert(!fdt_setprop_string(dt, bus, "status", "okay"));
+  check_admission(dt, true);
+ }
 }
 static void test_iommu_admission(void *dt)
 {
@@ -351,6 +377,7 @@ int main(void)
   /* A disabled controller cannot have an endpoint re-admitted by handoff. */
   assert(!pcie_prepare_fdt(blob) && !pcie_handoff_fdt(blob));
  }
+ test_disabled_bus(blob);
  test_iommu_admission(blob);
  test_managed_streams(blob);
  test_ordinary_port(blob);
