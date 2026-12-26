@@ -16,7 +16,6 @@
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv.h"
-#include "hv_usb_dart.h"
 #include "malloc.h"
 #include "memory.h"
 #include "pcie_port.h"
@@ -82,12 +81,25 @@
 #define DART_TCR_BYPASS      (BIT(1) | BIT(2))
 #define DART_EXCEPTION       0x4000
 
+/* 4-level T8110 DART identity page table layout (16 KiB pages, 42-bit IAS). */
+#define SDXC_DART_PAGE        0x4000UL
+#define SDXC_DART_PTES        2048u
+#define SDXC_DART_IAS         42
+#define SDXC_DART_L1_SHIFT    36
+#define SDXC_DART_L2_SHIFT    25
+#define SDXC_DART_LEAF_SHIFT  14
+#define SDXC_DART_PTE_VALID   0x1UL
+#define SDXC_DART_PTE_FLAGS   0xeUL                /* NO_READ | NO_WRITE | NO_CACHE */
+#define SDXC_DART_PTE_ADDR    0x0000003ffffffc00UL /* GENMASK(37, 10) */
+#define SDXC_DART_PTE_SP_END  0x000fff0000000000UL /* GENMASK(51, 40) */
+#define SDXC_DART_PTE_SP_STRT 0xfff0000000000000UL /* GENMASK(63, 52) */
+#define SDXC_DART_TCR_ON      0x9u                 /* TRANSLATE_ENABLE | FOUR_LEVEL */
+
 /* Up to 1024 16 KiB tables (16 MiB arena): covers 32 GiB RAM (24 GiB uses ~722 tables). */
 #define SDXC_DART_MAX_TABLES 1024u
-#define SDXC_DART_PTES       USB_DART_PTES
 #define SDXC_DART_TABLE_SZ   (SDXC_DART_PTES * sizeof(u64))
-#define SDXC_DART_IAS_LIMIT  (1UL << USB_DART_IAS)
-#define SDXC_DART_L2_SPAN    (1UL << USB_DART_L2_SHIFT)
+#define SDXC_DART_IAS_LIMIT  (1UL << SDXC_DART_IAS)
+#define SDXC_DART_L2_SPAN    (1UL << SDXC_DART_L2_SHIFT)
 
 #define GL9755_VENDOR_DEVICE 0x975517a0u
 #define SDXC_SID             0u
@@ -430,16 +442,86 @@ static int sdxc_t8110_tlbi(u32 sid)
     return poll32(sdxc_dart_base + DART_TLB_CMD, BIT(31), 0, 100000) ? -1 : 0;
 }
 
+static inline u64 sdxc_dart_leaf_pte(u64 pa)
+{
+    return SDXC_DART_PTE_SP_END | ((pa >> 4) & SDXC_DART_PTE_ADDR) | SDXC_DART_PTE_VALID;
+}
+
+static inline u64 sdxc_dart_table_pte(u64 table_pa)
+{
+    return ((table_pa >> 4) & SDXC_DART_PTE_ADDR) | SDXC_DART_PTE_VALID;
+}
+
+static inline int sdxc_dart_ttbr(u64 root_pa, u32 *ttbr)
+{
+    if ((root_pa & (SDXC_DART_PAGE - 1)) || root_pa >= SDXC_DART_IAS_LIMIT)
+        return -1;
+    *ttbr = (u32)(((root_pa >> 14) << 2) | 1u);
+    return 0;
+}
+
+static const u64 *sdxc_dart_next_table(const u64 *arena, u64 arena_pa, u32 n_tables, u64 pte)
+{
+    if (!(pte & SDXC_DART_PTE_VALID) || (pte & ~(SDXC_DART_PTE_ADDR | SDXC_DART_PTE_VALID)))
+        return NULL;
+    u64 pa = (pte & SDXC_DART_PTE_ADDR) << 4;
+    if (pa < arena_pa || (pa - arena_pa) % SDXC_DART_TABLE_SZ ||
+        (pa - arena_pa) / SDXC_DART_TABLE_SZ >= n_tables)
+        return NULL;
+    return arena + (pa - arena_pa) / SDXC_DART_TABLE_SZ * SDXC_DART_PTES;
+}
+
+static int sdxc_dart_walk(const u64 *arena, u64 arena_pa, u32 n_tables, u64 root_pa, u64 dva,
+                          u64 *pa_out)
+{
+    u64 idx_mask = SDXC_DART_PTES - 1;
+    if (!arena || !n_tables || dva >= SDXC_DART_IAS_LIMIT)
+        return -1;
+    const u64 *l1 = sdxc_dart_next_table(arena, arena_pa, n_tables, sdxc_dart_table_pte(root_pa));
+    if (!l1)
+        return -1;
+    const u64 *l2 =
+        sdxc_dart_next_table(arena, arena_pa, n_tables, l1[(dva >> SDXC_DART_L1_SHIFT) & idx_mask]);
+    if (!l2)
+        return -1;
+    const u64 *leaf =
+        sdxc_dart_next_table(arena, arena_pa, n_tables, l2[(dva >> SDXC_DART_L2_SHIFT) & idx_mask]);
+    if (!leaf)
+        return -1;
+    u64 pte = leaf[(dva >> SDXC_DART_LEAF_SHIFT) & idx_mask];
+    if (!(pte & SDXC_DART_PTE_VALID) || (pte & SDXC_DART_PTE_FLAGS) ||
+        (pte & SDXC_DART_PTE_SP_STRT) || (pte & SDXC_DART_PTE_SP_END) != SDXC_DART_PTE_SP_END)
+        return -1;
+    *pa_out = ((pte & SDXC_DART_PTE_ADDR) << 4) | (dva & (SDXC_DART_PAGE - 1));
+    return 0;
+}
+
+static int sdxc_dart_self_check(const u64 *arena, u64 arena_pa, u32 n_tables, u64 root_pa,
+                                u64 start, u64 end)
+{
+    u64 pa = 0;
+    int bad = 0;
+    bad += (sdxc_dart_walk(arena, arena_pa, n_tables, root_pa, start, &pa) != 0 || pa != start);
+    bad += (sdxc_dart_walk(arena, arena_pa, n_tables, root_pa, end - SDXC_DART_PAGE, &pa) != 0 ||
+            pa != end - SDXC_DART_PAGE);
+    if (start >= SDXC_DART_PAGE)
+        bad += (sdxc_dart_walk(arena, arena_pa, n_tables, root_pa, start - SDXC_DART_PAGE, &pa) == 0);
+    if (end < SDXC_DART_IAS_LIMIT)
+        bad += (sdxc_dart_walk(arena, arena_pa, n_tables, root_pa, end, &pa) == 0);
+    bad += (sdxc_dart_walk(arena, arena_pa, n_tables, root_pa, arena_pa, &pa) == 0);
+    return bad;
+}
+
 static int sdxc_build_identity_map(u64 start, u64 end, u64 **out_arena, u32 *out_n, u32 *out_ttbr)
 {
     if (start >= end || end > SDXC_DART_IAS_LIMIT ||
-        ((start | end) & (USB_DART_PAGE - 1)))
+        ((start | end) & (SDXC_DART_PAGE - 1)))
         return -1;
 
-    u64 l1_first = start >> USB_DART_L1_SHIFT;
-    u64 l1_count = ((end - 1) >> USB_DART_L1_SHIFT) - l1_first + 1;
-    u64 blk_first = start >> USB_DART_L2_SHIFT;
-    u64 blk_last = (end - 1) >> USB_DART_L2_SHIFT;
+    u64 l1_first = start >> SDXC_DART_L1_SHIFT;
+    u64 l1_count = ((end - 1) >> SDXC_DART_L1_SHIFT) - l1_first + 1;
+    u64 blk_first = start >> SDXC_DART_L2_SHIFT;
+    u64 blk_last = (end - 1) >> SDXC_DART_L2_SHIFT;
     u64 leaves = blk_last - blk_first + 1;
     u64 need = 1 + l1_count + leaves;
     if (need > SDXC_DART_MAX_TABLES) {
@@ -449,7 +531,7 @@ static int sdxc_build_identity_map(u64 start, u64 end, u64 **out_arena, u32 *out
     }
 
     size_t bytes = (size_t)need * SDXC_DART_TABLE_SZ;
-    u64 *arena = memalign(USB_DART_PAGE, bytes);
+    u64 *arena = memalign(SDXC_DART_PAGE, bytes);
     if (!arena)
         return -1;
     u64 arena_pa = (u64)arena;
@@ -465,28 +547,28 @@ static int sdxc_build_identity_map(u64 start, u64 end, u64 **out_arena, u32 *out
     u64 *root = arena;
     u64 idx_mask = SDXC_DART_PTES - 1;
     for (u64 blk = blk_first; blk <= blk_last; blk++) {
-        u64 l1_idx = blk >> (USB_DART_L1_SHIFT - USB_DART_L2_SHIFT);
+        u64 l1_idx = blk >> (SDXC_DART_L1_SHIFT - SDXC_DART_L2_SHIFT);
         u64 l2_slot = 1 + (l1_idx - l1_first);
         u64 leaf_slot = 1 + l1_count + (blk - blk_first);
         u64 *l2 = arena + l2_slot * SDXC_DART_PTES;
         u64 *leaf = arena + leaf_slot * SDXC_DART_PTES;
 
-        root[l1_idx & idx_mask] = usb_dart_table_pte(arena_pa + l2_slot * SDXC_DART_TABLE_SZ);
-        l2[blk & idx_mask] = usb_dart_table_pte(arena_pa + leaf_slot * SDXC_DART_TABLE_SZ);
+        root[l1_idx & idx_mask] = sdxc_dart_table_pte(arena_pa + l2_slot * SDXC_DART_TABLE_SZ);
+        l2[blk & idx_mask] = sdxc_dart_table_pte(arena_pa + leaf_slot * SDXC_DART_TABLE_SZ);
 
-        u64 lo = blk << USB_DART_L2_SHIFT;
+        u64 lo = blk << SDXC_DART_L2_SHIFT;
         u64 hi = lo + SDXC_DART_L2_SPAN;
         if (lo < start)
             lo = start;
         if (hi > end)
             hi = end;
-        for (u64 pa = lo; pa < hi; pa += USB_DART_PAGE)
-            leaf[(pa >> USB_DART_LEAF_SHIFT) & idx_mask] = usb_dart_leaf_pte(pa);
+        for (u64 pa = lo; pa < hi; pa += SDXC_DART_PAGE)
+            leaf[(pa >> SDXC_DART_LEAF_SHIFT) & idx_mask] = sdxc_dart_leaf_pte(pa);
     }
 
     u32 ttbr = 0;
-    if (usb_dart_self_check(arena, arena_pa, (u32)need, arena_pa, start, end) ||
-        usb_dart_ttbr(arena_pa, &ttbr)) {
+    if (sdxc_dart_self_check(arena, arena_pa, (u32)need, arena_pa, start, end) ||
+        sdxc_dart_ttbr(arena_pa, &ttbr)) {
         free(arena);
         return -1;
     }
@@ -525,7 +607,7 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
 
     write32(sdxc_dart_base + DART_DISABLE_STREAMS, 0xffffffffu);
     write32(sdxc_dart_base + DART_TTBR(SDXC_SID), ttbr);
-    write32(sdxc_dart_base + DART_TCR(SDXC_SID), USB_DART_TCR_ON);
+    write32(sdxc_dart_base + DART_TCR(SDXC_SID), SDXC_DART_TCR_ON);
     u32 en_mask = BIT(SDXC_SID);
     /* T6050 dart-apcie1 ADT requires bypass-16 and bypass-18 for Intr2Axi MSI writes. */
     if (sids > 18u) {
@@ -553,7 +635,7 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
     u32 en = read32(sdxc_dart_base + DART_ENABLE_STREAMS);
     u32 tcr_rb = read32(sdxc_dart_base + DART_TCR(SDXC_SID));
     u32 ttbr_rb = read32(sdxc_dart_base + DART_TTBR(SDXC_SID));
-    if ((en & BIT(SDXC_SID)) == 0 || tcr_rb != USB_DART_TCR_ON || ttbr_rb != ttbr) {
+    if ((en & BIT(SDXC_SID)) == 0 || tcr_rb != SDXC_DART_TCR_ON || ttbr_rb != ttbr) {
         printf("HV: T6050 SDXC: dart-apcie1 verify failed (en=%#x tcr=%#x ttbr=%#x)\n", en, tcr_rb,
                ttbr_rb);
         write32(sdxc_dart_base + DART_DISABLE_STREAMS, BIT(SDXC_SID));
@@ -638,8 +720,8 @@ int hv_sdxc_t6050_prepare(u64 guest_ram_base, u64 guest_ram_size)
         return 0;
     sdxc_attempted = true;
 
-    u64 ram_base = ALIGN_DOWN(guest_ram_base, USB_DART_PAGE);
-    u64 ram_end = ALIGN_UP(guest_ram_base + guest_ram_size, USB_DART_PAGE);
+    u64 ram_base = ALIGN_DOWN(guest_ram_base, SDXC_DART_PAGE);
+    u64 ram_end = ALIGN_UP(guest_ram_base + guest_ram_size, SDXC_DART_PAGE);
     if (!guest_ram_size || ram_end <= ram_base) {
         printf("HV: T6050 SDXC: invalid guest RAM window\n");
         return 0;
