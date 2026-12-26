@@ -20,6 +20,7 @@
 #include "hv_audio_j813.h"
 #include "hv_ctxr.h"
 #include "hv_dart_gen3_tlbi.h"
+#include "hv_hib_layout.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_secboot.h"
@@ -518,6 +519,7 @@ bool hv_windows_guest_entered(void)
 }
 
 static bool hv_windows_hib_requested;
+static u64 hv_windows_hib_fb;
 
 bool hv_guest_nvme_reset_close(void)
 {
@@ -1952,11 +1954,11 @@ void hv_windows_set_s0ix(bool on)
 /*
  * Windows hibernation (S4), T8142, opt-in with winhib=1.  Three things change on such a boot:
  *
- *  - the guest RAM window starts at a fixed offset from the start of RAM
- *    (HV_WINDOWS_HIB_GUEST_OFFSET) instead of just above aura's heap, so the memory map Windows
- *    saved in the image is the one it finds at resume.  If aura's heap ever reaches that far the
- *    window moves up as before and the boot says so: winresume then sees a different map and
- *    discards the image rather than restoring it;
+ *  - guest RAM and the framebuffer get addresses that are the same on every boot
+ *    (hv_hib_layout.h) instead of ones that follow aura's heap, so the memory map and the
+ *    framebuffer Windows saved in the image are the ones it finds at resume.  If aura's heap ever
+ *    reaches that far, the boot says so and is an ordinary one, without the property below:
+ *    winresume then sees a different map and discards the image rather than restoring it;
  *  - HV_WINDOWS_HIBER_WRITE_PROPERTY tells Mu's NAND driver to let the Windows NTFS volume be
  *    written through the firmware Block I/O, which winresume needs to mark the image used.
  *    Without it every later boot resumes the same image again;
@@ -1966,11 +1968,16 @@ void hv_windows_set_s0ix(bool on)
  * Without winhib=1 none of this happens and the guest layout is unchanged.
  */
 #define HV_WINDOWS_HIBER_WRITE_PROPERTY "aura,windows-hiber-write-v1"
-#define HV_WINDOWS_HIB_GUEST_OFFSET     (512UL << 20)
 
 void hv_windows_set_hib(bool on)
 {
     hv_windows_hib_requested = on;
+}
+
+/* The fixed framebuffer address of a session that may hibernate, 0 on any other boot. */
+u64 hv_windows_hib_fb_slot(u64 size)
+{
+    return size <= HV_WINDOWS_HIB_FB_SLOT ? hv_windows_hib_fb : 0;
 }
 #define HV_J313_GPU_REGION_COUNT            7
 #define HV_J313_GPU_TEXT_SIZE               0x50000ULL
@@ -2252,18 +2259,23 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
+    size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     if (hv_windows_hib_requested) {
-        u64 hib_base = cur_boot_args.phys_base + HV_WINDOWS_HIB_GUEST_OFFSET;
-        if (guest_phys_base <= hib_base)
-            guest_phys_base = hib_base;
-        else
-            printf("HV: winhib: aura's heap reaches past RAM base + 0x%lx; guest RAM moves to "
-                   "0x%lx and a saved hibernation image will not resume\n",
-                   HV_WINDOWS_HIB_GUEST_OFFSET, guest_phys_base);
+        struct hv_hib_layout l = hv_hib_layout(ram_base);
+        /* guest_phys_base is past aura's heap and any reserved range below it. */
+        if (guest_phys_base <= l.fb_slot && l.fb_slot >= cur_boot_args.phys_base &&
+            l.guest_base < mem_top && adt_cap <= HV_WINDOWS_HIB_ADT_CAP) {
+            guest_phys_base = l.guest_base;
+            hv_windows_hib_fb = l.fb_slot;
+            adt_cap = HV_WINDOWS_HIB_ADT_CAP;
+        } else {
+            printf("HV: winhib: no hibernation on this boot (guest RAM could start at 0x%lx, "
+                   "framebuffer slot 0x%lx, device tree 0x%lx)\n",
+                   guest_phys_base, l.fb_slot, adt_cap);
+        }
         printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
                mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
     }
-    size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     size_t guest_adt_size = cur_boot_args.devtree_size;
     u64 cursor = guest_phys_base + (16UL << 20);
     void *guest_adt = (void *)cursor;
@@ -2331,7 +2343,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             else
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_S0IX_PROPERTY);
         }
-        if (hv_windows_hib_requested) {
+        if (hv_windows_hib_fb) {
             if (hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                              HV_WINDOWS_HIBER_WRITE_PROPERTY, &one, sizeof(one)))
                 printf("HV: Windows hibernation writes allowed (winhib=1)\n");
