@@ -37,7 +37,11 @@ codegen-units = 1
 opt-level = "z"
 
 # So is aura's own Rust: setup code (ADT lookups, GPU init data, the ESP and chainload paths),
-# none of it in an exception or I/O path. sha2 keeps the default: it hashes every kernel that
-# aura measures.
+# none of it in an exception or I/O path.
 [profile.release.package.rust]
+opt-level = "z"
+
+# Hardware ARMv8 SHA-256 (src/sha256_ce.S) handles Apple Silicon; the Rust sha2 crate is only a
+# software fallback, so optimize it for size.
+[profile.release.package.sha2]
 opt-level = "z"

@@ -8,12 +8,28 @@
 .type memcpy128, @function
 memcpy128:
     ands    x2, x2, #~15
-    beq     2f
-1:  ldp     x3, x4, [x1], #16
+    b.eq    3f
+    subs    x2, x2, #64
+    b.lo    2f
+1:  ldp     x3, x4, [x1, #0]
+    ldp     x5, x6, [x1, #16]
+    ldp     x7, x8, [x1, #32]
+    ldp     x9, x10, [x1, #48]
+    add     x1, x1, #64
+    stp     x3, x4, [x0, #0]
+    stp     x5, x6, [x0, #16]
+    stp     x7, x8, [x0, #32]
+    stp     x9, x10, [x0, #48]
+    add     x0, x0, #64
+    subs    x2, x2, #64
+    b.hs    1b
+2:  adds    x2, x2, #64
+    b.eq    3f
+4:  ldp     x3, x4, [x1], #16
     stp     x3, x4, [x0], #16
     subs    x2, x2, #16
-    bne     1b
-2:
+    b.ne    4b
+3:
     ret
 
 .globl memcpy64
@@ -32,11 +48,22 @@ memcpy64:
 .type memset64, @function
 memset64:
     ands    x2, x2, #~7
-    beq     2f
-1:  str     x1, [x0], #8
+    b.eq    3f
+    subs    x2, x2, #32
+    b.lo    2f
+1:  str     x1, [x0, #0]
+    str     x1, [x0, #8]
+    str     x1, [x0, #16]
+    str     x1, [x0, #24]
+    add     x0, x0, #32
+    subs    x2, x2, #32
+    b.hs    1b
+2:  adds    x2, x2, #32
+    b.eq    3f
+4:  str     x1, [x0], #8
     subs    x2, x2, #8
-    bne     1b
-2:
+    b.ne    4b
+3:
     ret
 
 .globl memcpy32
@@ -55,11 +82,22 @@ memcpy32:
 .type memset32, @function
 memset32:
     ands    x2, x2, #~3
-    beq     2f
-1:  str     w1, [x0], #4
+    b.eq    3f
+    subs    x2, x2, #16
+    b.lo    2f
+1:  str     w1, [x0, #0]
+    str     w1, [x0, #4]
+    str     w1, [x0, #8]
+    str     w1, [x0, #12]
+    add     x0, x0, #16
+    subs    x2, x2, #16
+    b.hs    1b
+2:  adds    x2, x2, #16
+    b.eq    3f
+4:  str     w1, [x0], #4
     subs    x2, x2, #4
-    bne     1b
-2:
+    b.ne    4b
+3:
     ret
 
 .globl memcpy16

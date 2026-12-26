@@ -15696,6 +15696,20 @@ static int dt_reserve_late_post_m4_ans(void)
 }
 #endif
 
+/*
+ * LEGACY-ASAHI(2027-02-28): released kernels and U-Boot read the "asahi," names. Fail-soft:
+ * without room the "aurora," names still go to the kernel. Called while dt is still open
+ * before fdt_pack() to avoid a redundant pack/reopen round-trip.
+ */
+static void dt_add_legacy_aliases(void)
+{
+    int n = aurora_legacy_chosen_aliases(dt);
+    if (n < 0)
+        printf("FDT: legacy aliases incomplete: device tree full\n");
+    else
+        printf("FDT: %d legacy aliases\n", n);
+}
+
 static int dt_prepare_t8152(void)
 {
     if (dt_set_speaker_safety())
@@ -15790,6 +15804,7 @@ static int dt_prepare_t8152(void)
     if (dt_set_memory())
         return -1;
     dt_reserve_rtbuddyseg_logs();
+    dt_add_legacy_aliases();
     if (fdt_pack(dt))
         bail("FDT: fdt_pack() failed\n");
 
@@ -15837,25 +15852,6 @@ static int kboot_move_to_exec_window(void **kernel)
     return 0;
 }
 
-/*
- * LEGACY-ASAHI(2027-02-28): released kernels and U-Boot read the "asahi," names. Fail-soft:
- * without room the "aurora," names still go to the kernel.
- */
-static void dt_add_legacy_aliases(void)
-{
-    if (fdt_open_into(dt, dt, dt_bufsize)) {
-        printf("FDT: legacy aliases skipped: could not reopen the tree\n");
-        return;
-    }
-    int n = aurora_legacy_chosen_aliases(dt);
-    if (n < 0)
-        printf("FDT: legacy aliases incomplete: device tree full\n");
-    else
-        printf("FDT: %d legacy aliases\n", n);
-    if (fdt_pack(dt))
-        printf("FDT: fdt_pack() after the legacy aliases failed\n");
-}
-
 /* T8152 has no clock, USB, PCIe or DAPF setup here: t8152_run_proxy() did
  * what the device tree expects, and Linux owns the rest. */
 static int kboot_boot_t8152(void *kernel)
@@ -15866,7 +15862,6 @@ static int kboot_boot_t8152(void *kernel)
         next_stage.entry = NULL;
         bail("kboot: refusing handoff while secondary callbacks are pending\n");
     }
-    dt_add_legacy_aliases();
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL) && smp_park_for_kernel()) {
@@ -16370,11 +16365,13 @@ int kboot_prepare_dt(void *fdt)
     /* Fail-soft: one malformed or unmatched ADT table must not stop boot. */
     dt_copy_dart_tunables(NULL);
 
-    /* T8140 PCIe status is known only after pcie_init() in kboot_boot(). */
-    if (chip_id != T8140 && fdt_pack(dt))
+    dt_add_legacy_aliases();
+
+    /* T8140 and T6050 PCIe status is known only after pcie_init() in kboot_boot(). */
+    if (chip_id != T8140 && chip_id != T6050 && fdt_pack(dt))
         bail("FDT: fdt_pack() failed\n");
 
-    if (chip_id != T8140) {
+    if (chip_id != T8140 && chip_id != T6050) {
         u32 dt_remain = dt_bufsize - fdt_totalsize(dt);
         if (dt_remain < SZ_16K)
             printf("FDT: free dt buffer space low, %u bytes left\n", dt_remain);
@@ -16570,11 +16567,15 @@ int kboot_boot(void *kernel)
         printf("kboot: refusing T6050 handoff after the apcie0 bring-up stopped\n");
         return -1;
     }
-    /* prepare_dt packed the tree: reopen it into its spare capacity for the status edits */
-    if (chip_id == T6050 &&
-        (fdt_open_into(dt, dt, dt_bufsize) || pcie_t6050_handoff_fdt(dt) || fdt_pack(dt))) {
-        printf("kboot: refusing T6050 handoff: could not mark the down PCIe ports\n");
-        return -1;
+    /* prepare_dt kept T6050 open for the PCIe status edits; pack once finished. */
+    if (chip_id == T6050) {
+        if (pcie_t6050_handoff_fdt(dt) || fdt_pack(dt)) {
+            printf("kboot: refusing T6050 handoff: could not mark the down PCIe ports\n");
+            return -1;
+        }
+        u32 dt_remain = dt_bufsize - fdt_totalsize(dt);
+        if (dt_remain < SZ_16K)
+            printf("FDT: free dt buffer space low, %u bytes left\n", dt_remain);
     }
     /* Linux's deep sleep needs them to bring ANS's APCIe block back. */
     int apcie_tables = ret ? 0 : pcie_apcie_tables_fdt(dt, dt_bufsize);
@@ -16618,19 +16619,23 @@ int kboot_boot(void *kernel)
 
     if (chip_id == T6040 && board_id == 4 && adt_is_compatible(adt, 0, "J614sAP") &&
         !fdt_node_check_compatible(dt, 0, "apple,j614s")) {
-        if (fdt_open_into(dt, dt, dt_bufsize))
-            return -1;
         void *aop_tree = malloc(dt_bufsize);
         if (!aop_tree)
             return -1;
         int aop_ret = fdt_open_into(dt, aop_tree, dt_bufsize);
         if (!aop_ret)
             aop_ret = dt_finish_j614s_aop(aop_tree, dapf_j614s_aop_ready());
+        if (!aop_ret)
+            aop_ret = fdt_pack(aop_tree);
         if (!aop_ret) {
-            memcpy(dt, aop_tree, dt_bufsize);
+            memcpy(dt, aop_tree, fdt_totalsize(aop_tree));
         } else {
+            if (fdt_open_into(dt, dt, dt_bufsize)) {
+                free(aop_tree);
+                return -1;
+            }
             int aop = fdt_node_offset_by_compatible(dt, -1, "apple,t6041-aop");
-            if (aop >= 0 && fdt_setprop_string(dt, aop, "status", "disabled")) {
+            if ((aop >= 0 && fdt_setprop_string(dt, aop, "status", "disabled")) || fdt_pack(dt)) {
                 free(aop_tree);
                 return -1;
             }
@@ -16643,21 +16648,24 @@ int kboot_boot(void *kernel)
             isp_ret = dt_finish_j614s_isp(dapf_j614s_isp_ready());
             dt = original;
         }
+        if (!isp_ret)
+            isp_ret = fdt_pack(aop_tree);
         if (!isp_ret) {
-            memcpy(dt, aop_tree, dt_bufsize);
+            memcpy(dt, aop_tree, fdt_totalsize(aop_tree));
         } else {
+            if (fdt_open_into(dt, dt, dt_bufsize)) {
+                free(aop_tree);
+                return -1;
+            }
             int isp = fdt_node_offset_by_compatible(dt, -1, "apple,t6041-isp");
-            if (isp >= 0 && fdt_setprop_string(dt, isp, "status", "disabled")) {
+            if ((isp >= 0 && fdt_setprop_string(dt, isp, "status", "disabled")) || fdt_pack(dt)) {
                 free(aop_tree);
                 return -1;
             }
             printf("FDT: J614s ISP handoff failed, keeping ISP disabled\n");
         }
         free(aop_tree);
-        if (fdt_pack(dt))
-            return -1;
     }
-    dt_add_legacy_aliases();
     printf("Setting SMP mode to WFE...\n");
     smp_set_wfe_mode(true);
     if (chip_id == T8140 && dt_t8140_recheck_display())
