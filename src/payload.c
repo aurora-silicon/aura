@@ -499,6 +499,13 @@ static bool check_var(u8 **p, size_t size)
 static void *load_sized_payload(u8 *p, size_t size);
 #endif
 
+static bool payload_at_end(const u8 *p)
+{
+    return !memcmp(p, empty, sizeof empty) ||
+           !memcmp(p + 0x05, img4_magic, sizeof img4_magic) || // SEPFW after aura
+           !memcmp(p, prelink_info_magic, sizeof prelink_info_magic);
+}
+
 static void *load_one_payload(void *start, size_t size)
 {
     u8 *p = start;
@@ -578,9 +585,7 @@ static void *load_one_payload(void *start, size_t size)
         printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
                hdr + CUSTOM_LOGO_SIZE);
         return p + hdr + CUSTOM_LOGO_SIZE;
-    } else if (!memcmp(p, empty, sizeof empty) ||
-               !memcmp(p + 0x05, img4_magic, sizeof img4_magic) || // SEPFW after aura
-               !memcmp(p, prelink_info_magic, sizeof prelink_info_magic)) {
+    } else if (payload_at_end(p)) {
         /* Before check_var(): an end whose bytes also read as a line is still the end */
         printf("No more payloads at %p\n", p);
         return NULL;
@@ -765,8 +770,17 @@ int payload_run(void)
 
     if (!payload_scanned) {
         u8 *p = payload_start();
+#ifdef STAGE1
+        /*
+         * A filled Stage 1 can end at STACKBOT. There is no appended payload to verify or
+         * parse in that case. Refusing it as unsigned would reboot before Stage 1
+         * can spend aura-try and verify the Stage 2 it reads from the ESP.
+         */
+        if (stage1_config_target() && payload_at_end(p))
+            p = NULL;
+#endif
         /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
-        if (secboot_check_payloads(p, &p)) {
+        if (p && secboot_check_payloads(p, &p)) {
             next_stage.entry = NULL;
             return -1;
         }

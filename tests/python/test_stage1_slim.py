@@ -300,10 +300,18 @@ static char seen_spec[128];
 static size_t seen_vars;
 static char seen_chosen[8][128];
 
-int secboot_check_payloads(u8 *start, u8 **out) { *out = start; return 0; }
+static const char *embedded;
+static unsigned checks;
+int secboot_check_payloads(u8 *start, u8 **out)
+{
+    checks++;
+    *out = start;
+    /* In the enforcing cases there is no valid payload signature. */
+    return embedded ? -1 : 0;
+}
 u8 *secboot_payload_next(u8 *p) { return p; }
 void secboot_note_chosen(const char *line) { (void)line; }
-const char *stage1_config_target(void) { return NULL; }
+const char *stage1_config_target(void) { return embedded; }
 const char *stage1_config_esp_uuid(void) { return ""; }
 bool display_set_afk_live(const char *val) { (void)val; return true; }
 int display_configure(const char *config) { (void)config; return 0; }
@@ -321,8 +329,20 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1) {
+        embedded = "12345678-1234-1234-1234-123456789abc;aurora/stage2.bin";
+        memcpy(_payload_start, argv[1], strlen(argv[1]));
+        if (argc > 2) {
+            /* Real appended bytes must still pass the signature check before any ESP load. */
+            assert(payload_run() == -1 && checks == 1 && !seen_spec[0]);
+        } else {
+            assert(payload_run() == 0 && !checks && !strcmp(seen_spec, embedded));
+            assert(seen_vars == 2);
+        }
+        return 0;
+    }
     /* Include Stage 2-only vars (boot=, hib=, mitigations=) alongside chosen. and chainload=
      * to prove Stage 1 scans past them without failing or losing chainload=. */
     const char *blob =
@@ -358,3 +378,8 @@ int main(void)
         check=True,
     )
     subprocess.run([str(binary)], check=True)
+    # No appended payload after STACKBOT, including the two firmware end markers.
+    for end in ("", "<?xml ", "12345\x16\x04IMG4"):
+        subprocess.run([str(binary), end], check=True)
+    for refused in ("chosen.test=unsigned\n", "aura_sig"):
+        subprocess.run([str(binary), refused, "refuse"], check=True)
