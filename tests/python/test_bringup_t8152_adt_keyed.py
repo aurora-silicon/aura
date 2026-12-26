@@ -42,8 +42,10 @@ u32 mask32(u64 addr, u32 clear, u32 set);
 static inline u32 set32(u64 a, u32 s) { return mask32(a, 0, s); }
 static inline u32 clear32(u64 a, u32 c) { return mask32(a, c, 0); }
 int poll32(u64 addr, u32 mask, u32 target, u32 timeout);
-static inline void mdelay(int ms) { (void)ms; }
+extern u64 now_us;
+static inline void mdelay(int ms) { now_us += ms * 1000; }
 static inline void udelay(int us) { (void)us; }
+#define max(a, b) (((a) > (b)) ? (a) : (b))
 u64 timeout_calculate(u32 usec);
 bool timeout_expired(u64 timeout);
 ''',
@@ -210,8 +212,9 @@ const void *fdt_getprop(const void *fdt, int node, const char *name, int *lenp)
 int fdt_parent_offset(const void *fdt, int node) { (void)fdt; return 100 + node; }
 /* A wait for a controller whose command never ends is the only one that runs out. */
 static bool stuck;
-u64 timeout_calculate(u32 usec) { (void)usec; return 0; }
-bool timeout_expired(u64 timeout) { (void)timeout; return stuck; }
+u64 now_us;
+u64 timeout_calculate(u32 usec) { return now_us + usec; }
+bool timeout_expired(u64 timeout) { return stuck || now_us > timeout; }
 int adt_path_offset(const void *a, const char *path)
 {
     (void)a;
@@ -563,6 +566,83 @@ int main(void)
     assert(!t8152_sdreader_power() && smc_writes == 0);
     assert(!t8152_pcie_prep() && tunables == 3 && peek(0x38c000000 + 4) == 0x101);
     assert(!strcmp(tunable_paths[2], "/arm-io/dart-apcie2"));
+
+    /*
+     * The J873g again, its resets sent ahead of the handoff: hpm1 with a keyboard and the empty
+     * hpm3 are resetting while something else goes on, hpm0 may have the boot display and is
+     * left. usb-drd0, which can be a proxy's console, waits for the handoff.
+     */
+    world();
+    for (unsigned i = 0; i < 4; i++)
+        drd(i, "usb-drd,t8152");
+    add("/arm-io/nub-spmi-a0", NULL, SPMI_A0, 0, 0, 0);
+    hpm("/arm-io/nub-spmi-a0/hpm0", 0xc);
+    hpm("/arm-io/nub-spmi-a0/hpm1", 0xa);
+    hpm("/arm-io/nub-spmi-a0/hpm3", 0x8);
+    fdt_hpm(0x8, SPMI_A0, NULL);
+    fdt_hpm(0xa, SPMI_A0, NULL);
+    fdt_hpm(0xc, SPMI_A0, NULL);
+    assert(!t8152_usb_prep());
+    accesses = 0;
+    const struct hpm keyboard = {.state = 0, .status = KBD_STATUS, .data_status = KBD_DATA};
+    const struct hpm display = {.state = 0, .status = PLUG | SOURCE,
+                                .data_status = CONN | DP | HPD};
+    hpms[0xa] = keyboard;
+    hpms[0xc] = display;
+    hpms[0x8] = (struct hpm){.state = 0, .status = 0x10000000};
+    t8152_usb_reset_early((void *)1);
+    assert(hpm_resets == 2 && hpms[0xa].resetting && hpms[0x8].resetting && hpm_sleeps == 1);
+    assert(!accesses && !host(0) && !hpm_wakes);
+    /* The handoff only waits for those two. It does not even look at hpm0 again. */
+    hpms[0xc].read_faults = 100;
+    assert(!t8152_usb_handoff((void *)1) && host(0));
+    assert(hpm_resets == 2 && !hpms[0xa].resetting && !hpms[0x8].resetting && hpm_sleeps == 1);
+    assert(hpms[0xa].state == 7 && hpms[0x8].state == 7 && hpms[0xc].read_faults == 100);
+    /* That counts once: the next handoff looks at every controller. */
+    hpms[0xa] = keyboard;
+    hpms[0xc] = display;
+    hpms[0x8] = (struct hpm){.state = 7};
+    assert(!t8152_usb_handoff((void *)1) && hpm_resets == 3 && hpms[0xa].state == 7);
+    assert(hpm_sleeps == 3);
+    /*
+     * The boot fails in between, and the proxy takes over: it can wait for the resets before it
+     * wakes the controllers, and a handoff after that starts from the beginning.
+     */
+    hpms[0xa] = keyboard;
+    t8152_usb_reset_early((void *)1);
+    assert(hpm_resets == 4 && hpms[0xa].resetting);
+    t8152_usb_reset_early_wait();
+    assert(!hpms[0xa].resetting && hpms[0xa].state == 7);
+    hpms[0xa] = keyboard;
+    hpms[0x8] = (struct hpm){.state = 0, .status = 0x10000000};
+    assert(!t8152_usb_handoff((void *)1) && hpm_resets == 6);
+    assert(hpms[0xa].state == 7 && hpms[0x8].state == 7);
+    /* What could not be read early is read again. */
+    hpms[0xa] = keyboard;
+    hpms[0xa].read_faults = 6;
+    hpms[0x8] = (struct hpm){.state = 7};
+    t8152_usb_reset_early((void *)1);
+    assert(hpm_resets == 6 && !hpms[0xa].read_faults);
+    assert(!t8152_usb_handoff((void *)1) && hpm_resets == 7 && hpms[0xa].state == 7);
+    /* A controller that does not come back fails the handoff, as without the head start. */
+    hpms[0xa] = keyboard;
+    t8152_usb_reset_early((void *)1);
+    hpms[0xa].resetting = 1000;
+    stuck = true;
+    assert(t8152_usb_handoff((void *)1) == -1 && hpm_resets == 8);
+    stuck = false;
+    /* Slow steps between use up the time for the reset: a failed read is still not the last. */
+    hpms[0xa] = keyboard;
+    t8152_usb_reset_early((void *)1);
+    now_us += 10000000;
+    hpms[0xa].read_faults = 3;
+    assert(!t8152_usb_handoff((void *)1) && hpm_resets == 9 && hpms[0xa].state == 7);
+    /* A tree without a driver gets the controllers awake at the handoff, and no reset. */
+    nfdt_hpms = 0;
+    hpms[0xa] = keyboard;
+    t8152_usb_reset_early((void *)1);
+    assert(hpm_resets == 9 && !hpm_wakes);
+    assert(!t8152_usb_handoff((void *)1) && hpm_wakes == 3 && hpm_resets == 9);
 
     /* A sibling T8152 board: no usb-drd1, no hub, hpm3 on nub-spmi-a1, SD reader SMC gate. */
     world();

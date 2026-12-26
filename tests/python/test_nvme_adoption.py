@@ -189,7 +189,7 @@ struct asc_message { u64 msg0; u32 msg1; };
 static void asc_i2a_enable(asc_dev_t *a, bool on) {}
 static bool asc_recv(asc_dev_t *a, struct asc_message *m) { return false; }
 static u32 asc_cpu_status(asc_dev_t *a) { return 0x6a; }
-static bool rtkit_quiesce(rtkit_dev_t *r) { assert(r); quiesces++; return true; }
+static bool rtkit_quiesce_timed(rtkit_dev_t *r, u32 us) { assert(r && us); quiesces++; return true; }
 static void rtkit_free(rtkit_dev_t *r) {}
 static void pmgr_reset(u8 die, const char *name) { resets++; event('R'); }
 static int pmgr_power_is_on(int die, const char *name) { return 1; }

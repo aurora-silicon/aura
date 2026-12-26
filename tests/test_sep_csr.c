@@ -1238,6 +1238,38 @@ static void test_shmem_and_mock_attach(void)
     test_fdt(h, &log, false);
     test_fdt(h, &log, true);
 
+    /* Attached first, measured after: nothing is sealed until the lock, then all of the log. */
+    struct mock_sep *split_mock = calloc(1, sizeof(*split_mock));
+    assert(split_mock != NULL);
+    sep_sha384_init(&split_mock->ratchet_ctx);
+    struct sep_csr_transport split_tp = tp;
+    split_tp.ctx = split_mock;
+    struct sep_csr_handoff split;
+    sep_csr_layout_region(&split, 0x880000000ULL, SEP_HANDOFF_DEFAULT_IOVA_BASE, 0);
+    check(!sep_csr_attach(&split_tp, &split) && !split_mock->sks_calls && !split_mock->locked &&
+              split.flags == (SEP_HANDOFF_FLAG_SHMEM_LIVE | SEP_HANDOFF_FLAG_XARM_OOL_LIVE |
+                              SEP_HANDOFF_FLAG_SKS_OOL_LIVE),
+          "attach alone opens the key store and seals nothing");
+    struct sep_csr_log late;
+    sep_csr_log_init(&late);
+    for (u32 i = 0; i < log.count; i++)
+        assert(!sep_csr_record_digest_to(&late, log.entries[i].event_type, log.entries[i].verdict,
+                                         log.entries[i].component, log.entries[i].data_len,
+                                         log.entries[i].component_sha384));
+    assert(
+        !sep_csr_finalize_log(&late, SEP_CSR_FLAG_RACHET_LOCK, mbl_bin, sizeof(mbl_bin), &mbl_len));
+    check(!sep_csr_ratchet_and_lock(&split_tp, &split, &late, split_mock->sks_in,
+                                    split_mock->sks_out, late.slot_flags) &&
+              split.flags == SEP_HANDOFF_LIVE_FLAGS && split_mock->locked &&
+              !memcmp(split_mock->latched_digest, mock->latched_digest, 48),
+          "events recorded after the attach are sealed like any other");
+    check(split_mock->sent_cnt == mock->sent_cnt &&
+              !memcmp(split_mock->sent_msgs, mock->sent_msgs, sizeof(mock->sent_msgs)) &&
+              split.discovered_message_count == h.discovered_message_count &&
+              split.sks_seq == h.sks_seq,
+          "attach, then lock sends the SEP the same words as both at once");
+    free(split_mock);
+
     /* Post-lock write must be rejected by SEP */
     check(sep_csr_send_sealed_hash(&tp, &h, mock->sks_in, mock->sks_out, sep_csr_slot_uuid, 0x02,
                                    log.final_digest, 48) != 0,

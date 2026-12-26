@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise payload CPU setup failures: every chip refuses the handoff."""
+"""Exercise payload CPU setup failures: every chip refuses the handoff. And the order of the last
+steps, where T8152 resets its port controllers beside the wait for the SEP."""
+
+import pytest
 
 from test_smp_timeouts import REPO, compile_and_run
 
@@ -99,6 +102,75 @@ int main(void)
 }
 '''
     compile_and_run(tmp_path, "payload-cpu-policy", harness)
+
+
+@pytest.mark.parametrize("flags", ["#define ESP_STAGE2\n", "#define ESP_STAGE2\n#define NO_DISPLAY\n",
+                                   ""], ids=["esp-stage2", "no-display", "plain"])
+def test_t8152_port_resets_run_beside_kboot_prepare_dt(tmp_path, flags):
+    payload = (REPO / "src/payload.c").read_text()
+    last = payload[payload.index("        /* T8152: hand the display controllers this stage"):
+                   payload.index("    } else if (kernel && !fdt) {")]
+    harness = flags + r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#define T8152 0x8152
+enum { DCP_HANDOFF };
+static struct { void *entry; } next_stage;
+static int chip_id, tree;
+static const char *boot_spec;
+static bool nvme_keep_running_for_linux, no_tree, no_boot;
+static char trace[128];
+static void note(const char *what) { strcat(strcat(trace, " "), what); }
+static int display_shutdown(int mode) { assert(mode == DCP_HANDOFF); note("display"); return 0; }
+static __attribute__((unused)) void t8152_usb_reset_early(const void *fdt)
+{ assert(fdt == &tree); note("reset"); }
+static __attribute__((unused)) void t8152_usb_reset_early_wait(void) { note("reset-end"); }
+static int kboot_prepare_dt(void *fdt) { assert(fdt == &tree); note("tree"); return no_tree ? -1 : 0; }
+static int kboot_boot(void *kernel) { (void)kernel; note("boot"); return no_boot ? -1 : 0; }
+static void kboot_set_initrd(void *start, size_t size) { (void)start; (void)size; }
+static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
+static void boot_storage_clear_esp_log(void) {}
+static bool nvme_shutdown(void) { return true; }
+static int last_steps(void *kernel, void *fdt)
+{
+#if 1
+''' + last + r'''
+}
+static void expect(int chip, const char *spec, int ret, const char *want)
+{
+    chip_id = chip;
+    boot_spec = spec;
+    trace[0] = 0;
+    int got = last_steps(NULL, &tree);
+    if (got != ret || strcmp(trace, want))
+        printf("want %d%s\n got %d%s\n", ret, want, got, trace);
+    assert(got == ret && !strcmp(trace, want));
+}
+int main(void)
+{
+#if defined(ESP_STAGE2) && !defined(NO_DISPLAY)
+    /* Only for a payload after a display search, where the SEP still has to be waited for. */
+    expect(T8152, NULL, 0, " display reset tree boot");
+    no_tree = true;
+    expect(T8152, NULL, -1, " display reset tree reset-end");
+    no_tree = false, no_boot = true;
+    expect(T8152, NULL, -1, " display reset tree boot reset-end");
+    no_boot = false;
+#else
+    expect(T8152, NULL, 0, " display tree boot");
+    no_tree = true;
+    expect(T8152, NULL, -1, " display tree");
+    no_tree = false;
+#endif
+    expect(T8152, "esp;image;dtb;-", 0, " display tree boot");
+    expect(0x8142, NULL, 0, " tree boot");
+    return 0;
+}
+'''
+    compile_and_run(tmp_path, "last-steps", harness)
 
 
 def test_chosen_deletion_preserves_other_properties(tmp_path):

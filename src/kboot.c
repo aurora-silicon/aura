@@ -9404,6 +9404,7 @@ struct j713_display_maps {
     u32 count;
     u64 bytes[32];
     u64 fb_base, fb_size; /* the retained framebuffer a stream may also map; none when 0 */
+    u64 retained_base, retained_size; /* reserved Stage 1 RTKit heap span (dart-dcp SID 23 only) */
 };
 
 static int j713_display_page(u64 iova, u64 physical, void *opaque)
@@ -9577,6 +9578,8 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
 #define T8152_DCP_DVA_SHIFT  36
 #define T8152_DCP_DVA_WINDOW 0x10
 
+static u64 dt_t8152_retained_lo, dt_t8152_retained_hi;
+
 static int t8152_dcp_page(u64 iova, u64 physical, void *opaque)
 {
     struct j713_display_maps *maps = opaque;
@@ -9592,6 +9595,11 @@ static int t8152_dcp_page(u64 iova, u64 physical, void *opaque)
         maps->bytes[i] += SZ_16K;
         return 0;
     }
+    if (physical >= maps->fb_base && physical - maps->fb_base < maps->fb_size)
+        return 0;
+    if (maps->retained_size && physical >= maps->retained_base &&
+        physical - maps->retained_base < maps->retained_size)
+        return 0;
     return -1;
 }
 
@@ -9670,20 +9678,71 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
     if (!running)
         bail("FDT: T8152 DCP: coprocessor is not running\n");
 
-    /* Every page the running firmware maps must belong to a segment. */
-    struct j713_display_maps dcpmap = {.segments = segments, .count = count};
-    if (dart_walk_locked_t8110(dart_dcp, dart_dcp_size, T8152_DCP_SID, dram_start, dram_size,
-                               t8152_dcp_page, &dcpmap))
-        bail("FDT: T8152 DCP: dart-dcp SID %u maps outside the firmware segments\n", T8152_DCP_SID);
-
     const char *piodma_alias = kboot_t8142_disp0_piodma_alias(dt);
     if (!piodma_alias)
         bail("FDT: T8152 DCP: no disp0-piodma alias\n");
 
     const char *aliases[] = {"disp0", piodma_alias};
     const u8 streams[] = {0, 16};
+
+    /*
+     * Desktop T8152 boards (ADT /arm-io/disp0 "external", e.g. J873g HDMI)
+     * map the retained boot framebuffer into both dart-dcp SID 23 and
+     * dart-disp0 SID 0. Accept those pages and publish the framebuffer
+     * memory-region on disp0, matching dt_set_j713_display_maps(..., true).
+     */
+    int disp0 = adt_path_offset(adt, "/arm-io/disp0");
+    bool external = disp0 >= 0 && adt_getprop(adt, disp0, "external", NULL) != NULL;
+    u64 fb_base = 0, fb_size = 0;
+    if (external) {
+        for (u32 n = 0; n < ARRAY_SIZE(aliases); n++) {
+            int frontend = fdt_path_offset(dt, aliases[n]);
+            if (frontend >= 0 && (fdt_getprop(dt, frontend, "memory-region", NULL) ||
+                                  fdt_getprop(dt, frontend, "memory-region-names", NULL)))
+                bail("FDT: T8152 DCP: %s already has memory-region\n", aliases[n]);
+        }
+        int vram_path[8];
+        if (adt_path_offset_trace(adt, "/vram", vram_path) < 0 ||
+            adt_get_reg(adt, vram_path, "reg", 0, &fb_base, &fb_size) < 0 || !fb_size ||
+            ((fb_base | fb_size) & (SZ_16K - 1)) || fb_base < dram_start || fb_size > dram_size ||
+            fb_base - dram_start > dram_size - fb_size)
+            bail("FDT: T8152 DCP: invalid /vram framebuffer region\n");
+        /* If Stage 1 grew the boot framebuffer outside /vram, follow it. */
+        u64 vbase = cur_boot_args.video.base, vstride = cur_boot_args.video.stride;
+        u64 vheight = cur_boot_args.video.height;
+        if (vbase && vstride && vheight &&
+            !(cur_boot_args.video.width == 640 && cur_boot_args.video.height == 1136) &&
+            vheight <= UINT64_MAX / vstride && (vbase < fb_base || vbase - fb_base >= fb_size)) {
+            u64 lo = ALIGN_DOWN(vbase, SZ_16K);
+            u64 span = vstride * vheight;
+            if (vbase <= UINT64_MAX - span && span <= UINT64_MAX - (SZ_16K - 1)) {
+                u64 hi = ALIGN_UP(vbase + span, SZ_16K);
+                if (hi > lo && lo >= dram_start && hi - lo <= dram_size &&
+                    lo - dram_start <= dram_size - (hi - lo)) {
+                    fb_base = lo;
+                    fb_size = hi - lo;
+                }
+            }
+        }
+    }
+
+    /* Every page the running firmware maps must belong to a segment (or retained fb/RTKit heap). */
+    struct j713_display_maps dcpmap = {
+        .segments = segments,
+        .count = count,
+        .fb_base = fb_base,
+        .fb_size = fb_size,
+        .retained_base = external ? dt_t8152_retained_lo : 0,
+        .retained_size = (external && dt_t8152_retained_hi > dt_t8152_retained_lo)
+                             ? dt_t8152_retained_hi - dt_t8152_retained_lo
+                             : 0,
+    };
+    if (dart_walk_locked_t8110(dart_dcp, dart_dcp_size, T8152_DCP_SID, dram_start, dram_size,
+                               t8152_dcp_page, &dcpmap))
+        bail("FDT: T8152 DCP: dart-dcp SID %u maps outside the firmware segments\n", T8152_DCP_SID);
+
     struct j713_display_maps maps[2] = {
-        {.segments = segments, .count = count},
+        {.segments = segments, .count = count, .fb_base = fb_base, .fb_size = fb_size},
         {.segments = segments, .count = count},
     };
     for (u32 n = 0; n < 2; n++) {
@@ -9725,6 +9784,13 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
         if (!phandles[n] && (fdt_generate_phandle(dt, &phandles[n]) ||
                              fdt_setprop_u32(dt, node, "phandle", phandles[n])))
             bail("FDT: T8152 DCP: no phandle for %s\n", aliases[n]);
+    }
+    if (external) {
+        char name[64];
+        snprintf(name, sizeof(name), "framebuffer@%lx", fb_base);
+        int node = dt_get_or_add_reserved_mem(name, "framebuffer", true, fb_base, fb_size);
+        if (node < 0 || dt_device_add_mem_region("disp0", fdt_get_phandle(dt, node), "framebuffer"))
+            bail("FDT: T8152 DCP: cannot publish disp0 framebuffer region\n");
     }
     for (u32 i = 0; i < count; i++) {
         if (!maps[0].bytes[i] && !maps[1].bytes[i])
@@ -15987,7 +16053,11 @@ int kboot_prepare_dt(void *fdt)
             bail("FDT: couldn't reserve the memory below this stage\n");
         printf("FDT: reserved [0x%lx, 0x%lx) below this stage\n", cur_boot_args.phys_base,
                (u64)_base);
+        dt_t8152_retained_lo = cur_boot_args.phys_base;
+    } else {
+        dt_t8152_retained_lo = live_rtkit_lo;
     }
+    dt_t8152_retained_hi = live_rtkit_hi;
 
     /*
      * A post-M4 ANS keeps every buffer an earlier stage gave it (on a normal boot Stage 1 read
