@@ -33,24 +33,72 @@
 
 #define SMC_ENDPOINT 0x20
 
+/* Minimum usable SMC shared-memory window inside the SMC SRAM aperture (matches Linux macsmc.c). */
+#define SMC_SHMEM_SIZE 0x1000UL
+
 struct smc_dev {
     asc_dev_t *asc;
     rtkit_dev_t *rtkit;
 
     void *shmem;
+    u64 sram_base;
+    u64 sram_size;
     u32 msgid;
 
     bool outstanding[SMC_NUM_IDS];
     u64 ret[SMC_NUM_IDS];
     u32 timeout_usec;
+    bool adopted;
 };
+
+/*
+ * Every Apple Silicon SoC describes the SMC's own SRAM carveout via region-base and
+ * region-size on /arm-io/smc/iop-smc-nub (the first child of /arm-io/smc).
+ */
+static bool smc_get_sram_range(asc_dev_t *asc, u64 *base_out, u64 *size_out)
+{
+    int nub = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub");
+    if (nub < 0)
+        nub = asc_get_iop_node(asc);
+    if (nub < 0)
+        return false;
+
+    u64 base = 0, size = 0;
+    if (ADT_GETPROP(adt, nub, "region-base", &base) < 0 ||
+        ADT_GETPROP(adt, nub, "region-size", &size) < 0)
+        return false;
+    if (!base || size < SMC_SHMEM_SIZE || base > UINT64_MAX - size)
+        return false;
+
+    *base_out = base;
+    *size_out = size;
+    return true;
+}
+
+static bool smc_shmem_valid(const smc_dev_t *smc, u64 addr)
+{
+    if (!addr || (addr & 3ULL) || smc->sram_size < SMC_SHMEM_SIZE)
+        return false;
+    return addr >= smc->sram_base && addr - smc->sram_base <= smc->sram_size - SMC_SHMEM_SIZE;
+}
 
 static void smc_handle_msg(smc_dev_t *smc, u64 msg)
 {
-    if (!smc->shmem)
+    u8 result = FIELD_GET(SMC_RESULT_RESULT, msg);
+    if (!smc->shmem) {
+        /*
+         * Ignore async notifications (low byte 0x18) while waiting for SMC_INITIALIZE's
+         * shared-memory base address. When adopting a live guest SMC session, a late reply
+         * to an older guest command (result 0 in bits 7:0, value in bits 63:32) can arrive
+         * first, so only accept an aligned address inside the SMC's ADT SRAM range with
+         * room for the shared-memory region.
+         */
+        if (result == SMC_NOTIFICATION || (smc->adopted && !smc_shmem_valid(smc, msg))) {
+            printf("SMC: ignoring pre-init msg 0x%016lx\n", msg);
+            return;
+        }
         smc->shmem = (void *)msg;
-    else {
-        u8 result = FIELD_GET(SMC_RESULT_RESULT, msg);
+    } else {
         u8 id = FIELD_GET(SMC_RESULT_ID, msg);
         if (result == SMC_NOTIFICATION) {
             printf("SMC: Notification: 0x%08lx\n", FIELD_GET(SMC_RESULT_VALUE, msg));
@@ -160,30 +208,35 @@ smc_dev_t *smc_init(void)
  * (HELLO and the endpoint map are bounded at 1 s each already; the IOP and AP power states by
  * `timeout_usec`) and the SMC_INITIALIZE answer (the shared memory) by `timeout_usec`.
  */
-static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt);
+static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt, bool direct_adopt);
 
 smc_dev_t *smc_init_timed(u32 timeout_usec)
 {
-    return smc_init_common(timeout_usec, chip_id == T8152);
+    return smc_init_common(timeout_usec, chip_id == T8152, false);
 }
 
 /*
- * As smc_init_timed(), for a caller that knows the SMC firmware is already running with a guest's
- * session (e.g., Windows power-off/restart after the guest's SMC drivers used it): a running IOP
- * that sends no HELLO is adopted instead of failing. `timeout_usec` must not be 0, and also bounds
- * every subsequent command on the adopted handle.
+ * As smc_init_timed(), for a caller that may find a guest's session on the SMC (e.g., Windows
+ * power-off/restart after the guest's SMC drivers used it): a running SMC is taken over directly,
+ * without resetting its endpoint map. When it doesn't answer (no guest driver started it since
+ * aura's last smc_shutdown() put it to sleep), it is woken with the usual handshake instead.
+ * `timeout_usec` must not be 0, and also bounds every subsequent command on the handle.
  */
 smc_dev_t *smc_init_adopt_timed(u32 timeout_usec)
 {
     if (!timeout_usec)
         return NULL;
-    smc_dev_t *smc = smc_init_common(timeout_usec, true);
+    smc_dev_t *smc = smc_init_common(timeout_usec, true, true);
+    if (!smc) {
+        printf("SMC: no live session to take over, trying the handshake\n");
+        smc = smc_init_common(timeout_usec, true, false);
+    }
     if (smc)
         smc_set_timeout(smc, timeout_usec);
     return smc;
 }
 
-static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)
+static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt, bool direct_adopt)
 {
     smc_dev_t *smc = calloc(1, sizeof(smc_dev_t));
     if (!smc)
@@ -202,11 +255,13 @@ static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)
     }
 
     /* On T8152 (J873g) a previous stage leaves the SMC running with its RTKit
-     * session established; every other machine boots it as before, unless the
-     * caller asked for adoption (smc_init_adopt_timed). */
+     * session established (handshake-first fallback); only the explicit guest-adoption
+     * caller (smc_init_adopt_timed) uses direct adoption. */
     bool adopted = false;
     bool booted;
-    if (allow_adopt)
+    if (direct_adopt)
+        booted = adopted = rtkit_adopt_running_timed(smc->rtkit, timeout_usec);
+    else if (allow_adopt)
         booted = rtkit_boot_or_adopt_timed(smc->rtkit, timeout_usec, &adopted);
     else
         booted = timeout_usec ? rtkit_boot_timed(smc->rtkit, timeout_usec)
@@ -215,8 +270,13 @@ static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt)
         printf("SMC: failed to boot RTKit\n");
         goto out_rtkit;
     }
+    smc->adopted = adopted;
+    if (smc->adopted && !smc_get_sram_range(smc->asc, &smc->sram_base, &smc->sram_size)) {
+        printf("SMC: missing or invalid SRAM range in ADT, refusing adoption\n");
+        goto out_rtkit;
+    }
 
-    if (!rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
+    if (!direct_adopt && !rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
         printf("SMC: failed start SMC endpoint\n");
         goto out_rtkit;
     }
@@ -261,7 +321,8 @@ out_free:
 int smc_rw_u32(smc_dev_t *smc, u32 key, u32 wvalue, u32 *value)
 {
     u64 reply;
-    memcpy(smc->shmem, &wvalue, sizeof(wvalue));
+    write32((u64)smc->shmem, wvalue);
+    sysop("dsb sy");
     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_RW_KEY);
     msg |= FIELD_PREP(SMC_WRITE_KEY_WSIZE, sizeof(wvalue));
     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(*value));
@@ -308,7 +369,8 @@ int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
 
 int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 {
-    memcpy(smc->shmem, &value, sizeof(value));
+    write32((u64)smc->shmem, value);
+    sysop("dsb sy");
     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
@@ -318,7 +380,9 @@ int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 
 int smc_write_u64(smc_dev_t *smc, u32 key, u64 value)
 {
-    memcpy(smc->shmem, &value, sizeof(value));
+    write32((u64)smc->shmem, (u32)value);
+    write32((u64)smc->shmem + 4, (u32)(value >> 32));
+    sysop("dsb sy");
     u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
     msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
     msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
