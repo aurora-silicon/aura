@@ -72,9 +72,17 @@ typedef uint64_t u64;
 #include "hv_hib_layout.h"
 int main(int argc, char **argv)
 {
-    struct hv_hib_layout l = hv_hib_layout(strtoull(argv[1], 0, 0));
-    printf("%lu %lu\n", l.fb_slot, l.guest_base);
-    return argc != 2;
+    if (argc == 2) {
+        struct hv_hib_layout l = hv_hib_layout(strtoull(argv[1], 0, 0));
+        printf("%llu %llu\n", (unsigned long long)l.fb_slot, (unsigned long long)l.guest_base);
+        return 0;
+    }
+    if (argc == 4 && argv[1][0] == 'f') {
+        u64 sz = hv_hib_fb_size(strtoull(argv[2], 0, 0), strtoull(argv[3], 0, 0));
+        printf("%llu %d\n", (unsigned long long)sz, sz <= HV_WINDOWS_HIB_FB_SLOT);
+        return 0;
+    }
+    return 1;
 }
 """
 
@@ -94,19 +102,39 @@ def test_h1_layout_depends_on_the_start_of_dram_only(tmp_path):
     assert 2880 * 1864 * 4 <= 32 * MIB
     assert max(J815_HEAP_BASES) + (91 + 64) * MIB <= fb
 
+    def fb_check(stride, height):
+        r = subprocess.run([tmp_path / "l", "fb", str(stride), str(height)],
+                           check=True, capture_output=True, text=True)
+        sz, fits = map(int, r.stdout.split())
+        return sz, bool(fits)
+
+    # Notebook panels fit inside the 32 MiB slot; a 24-inch iMac (4480x2520) does not.
+    assert fb_check(2880 * 4, 1864)[1] is True
+    assert fb_check(3456 * 4, 2234)[1] is True
+    assert fb_check(16384, 2048) == (32 * MIB, True)
+    assert fb_check(16384, 2049) == (32 * MIB + 16384, False)
+    assert fb_check(4480 * 4, 2520) == (45170688, False)
+    # Overflow in stride * height or page alignment must never wrap into <= 32 MiB.
+    assert fb_check(1 << 40, 1 << 30)[1] is False
+    assert fb_check((1 << 64) - 1, 1)[1] is False
+    assert fb_check(0, 2520) == (0, True)
+
 
 def test_h1_fixed_addresses_or_an_ordinary_boot():
     fn = standalone()
     block = section(fn, "if (hv_windows_hib_requested) {", "size_t guest_adt_size")
     assert "hv_hib_layout(ram_base)" in block
+    assert "hv_hib_fb_size(" in block
     fits, falls_back = block.split("} else {")
     # Above aura's heap, and on T8152 above a reserved range that moved the guest's RAM up.
     assert "guest_phys_base <= l.fb_slot" in fits
     assert "l.fb_slot >= cur_boot_args.phys_base" in fits
+    assert "fb_size <= HV_WINDOWS_HIB_FB_SLOT" in fits
     assert "guest_phys_base = l.guest_base;" in fits
     assert "hv_windows_hib_fb = l.fb_slot;" in fits
     assert "no hibernation on this boot" in falls_back
     assert "guest_phys_base =" not in falls_back
+    assert "hv_windows_hib_fb =" not in falls_back
     # After the heap-based placement, before anything is laid out in the window.
     assert fn.index("heapblock_high_water() + (64UL << 20)") < fn.index(block)
     assert fn.index(block) < fn.index("u64 cursor = guest_phys_base")
