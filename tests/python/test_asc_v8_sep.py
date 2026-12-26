@@ -118,6 +118,7 @@ static inline bool timeout_expired(u64 deadline) { (void)deadline; return true; 
 static inline void dma_rmb(void) {}
 static inline void dma_wmb(void) {}
 static inline void udelay(u32 us) { (void)us; }
+static inline void dc_cvac_range(void *addr, size_t len) { (void)addr; (void)len; }
 
 #include "asc.c"
 
