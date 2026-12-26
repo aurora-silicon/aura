@@ -57,14 +57,18 @@ def test_t6050_board_rows_precede_the_chip_default():
 
 
 def test_every_t6050_mtp_board_gets_the_handoff():
-    rows = {field(r, "board_id"): r for r in caps_rows(PLATFORM.read_text())
-            if field(r, "chip_id") == "T6050"}
-    table = MTP.read_text()
-    table = table[table.index("static const struct mtp_board_profile mtp_boards[]"):]
-    boards = [field(r, "board_id") for r in caps_rows(table) if field(r, "chip_id") == "T6050"]
-    assert "0x08" in boards
-    for board in boards:
-        assert field(rows.get(board, rows["0"]), "supports_mtp_handoff") == "true", board
+    for chip in ("T6050", "T6051"):
+        rows = {field(r, "board_id"): r for r in caps_rows(PLATFORM.read_text())
+                if field(r, "chip_id") == chip}
+        assert "0" in rows, chip
+        for board, row in rows.items():
+            assert field(row, "supports_mtp_handoff") == "true", (chip, board)
+            assert field(row, "supports_cpufreq_hvc") == "true", (chip, board)
+    mtp_src = MTP.read_text()
+    assert "mtp_boards[]" not in mtp_src
+    assert '"iop,ascwrap-v4"' in mtp_src and '"iop,ascwrap-v6"' in mtp_src
+    assert "case T6050:" in mtp_src and "case T6051:" in mtp_src
+    assert "0x10100000000ULL" in mtp_src
 
 
 def test_t6050_aic_aliases_cover_ans():
@@ -74,7 +78,7 @@ def test_t6050_aic_aliases_cover_ans():
     assert m, "missing hv_aic_aliases_t6050[]"
     pairs = {(int(a), int(b)) for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", m.group(1))}
     assert (996, 2338) in pairs, pairs
-    assert "if (chip_id == T6050)" in text
+    assert "if (chip_id == T6050 || chip_id == T6051)" in text
 
 
 def test_j714s_profile_resolves_board_policies(tmp_path):
@@ -106,12 +110,9 @@ def test_j714s_profile_resolves_board_policies(tmp_path):
     assert any(r["name"] == "aura-mtp-handoff" and r["base"] == 0x10100000000
                for r in plan.reserved_memory)
 
-    table = MTP.read_text()
-    table = table[table.index("static const struct mtp_board_profile mtp_boards[]"):]
-    j714s_rows = [r for r in caps_rows(table) if field(r, "name") == '"J714s"']
-    assert len(j714s_rows) == 1
-    assert int(field(j714s_rows[0], "stage_pa").rstrip("ULL"), 16) == \
-        windows.MTP_PROFILES["j714s-v1"]["reserved_base"] == 0x10100000000
+    mtp_src = MTP.read_text()
+    assert "case T6050:" in mtp_src and "0x10100000000ULL" in mtp_src
+    assert windows.MTP_PROFILES["j714s-v1"]["reserved_base"] == 0x10100000000
 
     class _Video:
         base = 0x105d310c000
@@ -138,9 +139,10 @@ def test_j714s_profile_resolves_board_policies(tmp_path):
 
 def test_hv_init_allows_t6050_software_gic_and_gpu_fw():
     assert 0x6050 in windows.NV2_CHIPS
+    assert 0x6051 in windows.NV2_CHIPS
     hv_init = (REPO / "proxyclient/aura/hv/__init__.py").read_text()
     assert 'self.adt["/chosen"].chip_id not in NV2_CHIPS' in hv_init
-    assert "if chosen.chip_id not in (0x8142, 0x6050):" in hv_init
+    assert "if chosen.chip_id not in (0x8142, 0x6050, 0x6051):" in hv_init
 
 
 def test_nvme_wake_handoff_powers_ans_before_probing_asc():

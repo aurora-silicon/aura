@@ -303,8 +303,9 @@ static u64 hv_guest_timer_counter(bool physical)
     if (physical)
         return hv_host_counter();
     /* CNTVOFF and stolen_time use architectural ticks. Avoid the frozen
-     * T8142 CNTVCT view while retaining the guest's virtual timer epoch. */
-    if (chip_id == T8142)
+     * CNTVCT view on chips that trap EL1 CNTPCT (T8142/T6050/T6051) while
+     * retaining the guest's virtual timer epoch. */
+    if (hv_soc_caps_get()->trap_el1_cntpct)
         return hv_host_counter() - mrs(CNTVOFF_EL2);
     return mrs(CNTVCT_EL0);
 }
@@ -3278,7 +3279,10 @@ void hv_exc_irq(struct exc_info *ctx)
     //      fallback replacing the old AIC-IRQ-to-vGIC-injection tail, below.
     //
     u32 reason = aic_ack();
-    u32 irq = FIELD_GET(AIC_EVENT_NUM, reason);
+    u32 die = FIELD_GET(AIC_EVENT_DIE, reason);
+    u32 raw_irq = FIELD_GET(AIC_EVENT_NUM, reason);
+    u32 flat_irq = (aic && aic->max_irq) ? (die * aic->max_irq + raw_irq) : raw_irq;
+    u32 irq = flat_irq;
     int type = FIELD_GET(AIC_EVENT_TYPE, reason);
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH

@@ -118,6 +118,7 @@ typedef int64_t s64;
 #define T8140 0x8140
 #define T8142 0x8142
 #define T6050 0x6050
+#define T6051 0x6051
 #define T8152 0x8152
 
 typedef struct { int locked; int lock_ops; int unlock_ops; } spinlock_t;
@@ -395,7 +396,7 @@ int main(void)
     static const u32 all_chips[] = {
         T8103, T6000, T6001, T8112, T6020, T6021,
         T8122, T6030, T6031, T6034, T8132, T6040, T6041,
-        T8140, T8142, T6050, T8152,
+        T8140, T8142, T6050, T6051, T8152,
     };
     for (size_t i = 0; i < ARRAY_SIZE(all_chips); i++) {
         const struct hv_sleep_soc_desc *d = hv_sleep_soc_desc_lookup(all_chips[i]);
@@ -421,6 +422,7 @@ int main(void)
     assert(hv_sleep_soc_desc_lookup(T6041)->sleep_arch == HV_SLEEP_ARCH_DEEP_EL2);
     assert(hv_sleep_soc_desc_lookup(T8142)->sleep_arch == HV_SLEEP_ARCH_M5_C1_6_EL2);
     assert(hv_sleep_soc_desc_lookup(T6050)->sleep_arch == HV_SLEEP_ARCH_M5_C1_6_EL2);
+    assert(hv_sleep_soc_desc_lookup(T6051)->sleep_arch == HV_SLEEP_ARCH_M5_C1_6_EL2);
     assert(hv_sleep_soc_desc_lookup(T8152)->sleep_arch == HV_SLEEP_ARCH_M5_C1_6_EL2);
 
     /* Cluster pwrgate exact addresses */
@@ -1013,9 +1015,9 @@ def test_platform_caps_unified_m1_through_m5():
         board = row_field(r, "board_id")
         by_chip.setdefault(chip, []).append((board, r))
 
-    m1_m3 = ("T8103", "T6000", "T6001", "T8112", "T6020", "T6021",
+    m1_m3 = ("T8103", "T6000", "T6001", "T6002", "T8112", "T6020", "T6021", "T6022",
              "T8122", "T6030", "T6031", "T6032", "T6034")
-    m4_m5 = ("T8132", "T6040", "T6041", "T8140", "T8142", "T6050")
+    m4_m5 = ("T8132", "T6040", "T6041", "T8140", "T8142", "T6050", "T6051")
 
     for chip in m1_m3:
         assert chip in by_chip, f"missing M1-M3 chip {chip}"
@@ -1111,8 +1113,8 @@ def test_universal_chosen_and_nvstore_invariance():
     # Unconditional 512 KiB nvstore_pa reservation when winhib=1
     assert "if (has_nvstore || hv_windows_hib_requested)" in fn
     assert "AURA_AUTHVARS_STORE_SIZE" in fn
-    # Sleep / hib /chosen properties are published outside the T8142/T6050-only block
-    t8142_blk = fn[fn.index("if (chip_id == T8142 || chip_id == T6050) {"):fn.index("} else if (chip_id == T8152) {")]
+    # Sleep / hib /chosen properties are published outside the T8142/T6050/T6051-only block
+    t8142_blk = fn[fn.index("if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051) {"):fn.index("} else if (chip_id == T8152) {")]
     assert "HV_WINDOWS_PSCI_SUSPEND_PROPERTY" not in t8142_blk
     assert "HV_WINDOWS_S0IX_PROPERTY" not in t8142_blk
     assert "HV_WINDOWS_HIBER_WRITE_PROPERTY" not in t8142_blk

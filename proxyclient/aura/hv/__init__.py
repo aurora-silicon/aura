@@ -1780,7 +1780,7 @@ class HV(Reloadable):
                    self.adt["/chosen"].chip_id not in NV2_CHIPS) or
                   self.windows_wfi != "poll" or
                   self.windows_ahci is not None or
-                  self.windows_usb not in ("disabled", *USB_ADT_PROFILES) or
+                  self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES) or
                   self.windows_input != "off" or self.windows_scanout):
                 raise ValueError("guest RAM window, IPI mode, GIC cpuif, the AHCI disk, USB "
                                  "passthrough and the input device are T8152 options")
@@ -1802,7 +1802,7 @@ class HV(Reloadable):
                                      "CPU interface")
                 if self.windows_framebuffer != "bgra-shadow":
                     raise ValueError("T8152 scanout: flips need the BGRA shadow framebuffer")
-            if self.windows_usb not in ("disabled", *USB_ADT_PROFILES):
+            if self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES):
                 from ..windows import parse_windows_usb
                 if not parse_windows_usb(self.windows_usb):
                     raise ValueError("windows_usb must be disabled or name drd1/drd3")
@@ -1845,8 +1845,9 @@ class HV(Reloadable):
                         "failed start a second start does nothing, so reload the carrier")
             if self.windows_mtp != "disabled":
                 guard = self.windows_memory_guard
-                mtp_base = mtp_reserved_base(self.windows_mtp)
-                mtp_size = mtp_reserved_size(self.windows_mtp)
+                chosen_chip = self.adt["/chosen"].chip_id
+                mtp_base = mtp_reserved_base(self.windows_mtp, chosen_chip)
+                mtp_size = mtp_reserved_size(self.windows_mtp, chosen_chip)
                 if not guard or not any(r["base"] == mtp_base and
                                         r["size"] == mtp_size
                                         for r in guard["reservations"]):
@@ -1877,9 +1878,10 @@ class HV(Reloadable):
                     flags |= CONFIG_SERIAL_CAPTURE
                 elif self.windows_serial == "cdc":
                     flags |= CONFIG_SERIAL_CDC
-                if self.windows_mtp in MTP_PROFILES:
+                if self.windows_mtp in MTP_PROFILES or self.windows_mtp == "rtkit-handoff":
                     flags |= CONFIG_MTP
-                if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
+                if self.windows_cpufreq in ("boot-dvfs", "j813-manual-v1", "j815-manual-v1",
+                                            "j704-manual-v1", "j804-manual-v1",
                                             *CPUFREQ_BOOT_PROFILES):
                     flags |= CONFIG_CPUFREQ
                 if self.windows_tso:
@@ -1905,7 +1907,7 @@ class HV(Reloadable):
                 if self.windows_ahci is not None:
                     from ..windows import CONFIG_T8152_AHCI
                     flags |= CONFIG_T8152_AHCI
-                if self.windows_usb not in ("disabled", *USB_ADT_PROFILES):
+                if self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES):
                     from ..windows import CONFIG_T8152_USB
                     flags |= CONFIG_T8152_USB
                 if self.windows_input != "off":
@@ -1942,7 +1944,8 @@ class HV(Reloadable):
         # a nonzero value here would be an unexpected reply.
         if self.windows and result != 0:
             raise RuntimeError(f"Windows hypervisor initialization returned {result}")
-        if self.windows and self.windows_mtp in MTP_PROFILES:
+        if self.windows and (self.windows_mtp in MTP_PROFILES or
+                             self.windows_mtp == "rtkit-handoff"):
             # The producer returns success only after preparation and initial
             # stage-2 mapping. Its final remap is also required before entry.
             self.windows_mtp_ready = True
@@ -2204,14 +2207,16 @@ class HV(Reloadable):
         from ..windows import (USB_ADT_PROFILES, USB_DISABLED_PROPERTY,
                                USB_HANDSHAKE_PROPERTY, USB_PROPERTY,
                                parse_windows_usb, usb_port_mask)
-        if self.windows_usb in USB_ADT_PROFILES:
+        if self.windows_usb in USB_ADT_PROFILES or self.windows_usb == "passthrough-adt":
             # These keep all non-proxy usb-drd*/dart-usb*/atc-phy*/acio*/apciec* nodes
             # (the proxy port itself is stripped below in setup_adt() via self.iodev - IODEV.USB0).
             chosen = self.adt["/chosen"]
             for marker in (USB_DISABLED_PROPERTY, USB_PROPERTY, USB_HANDSHAKE_PROPERTY):
                 chosen._properties.pop(marker, None)
                 chosen._types.pop(marker, None)
-            prop_name = f"aura,windows-usb-{self.windows_usb}"
+            prop_name = ("aura,windows-usb-passthrough-adt"
+                         if self.windows_usb == "passthrough-adt"
+                         else f"aura,windows-usb-{self.windows_usb}")
             chosen._properties[prop_name] = 1
             chosen._types[prop_name] = (Int32ul, False)
             self.windows_usb_removed = []
@@ -2406,12 +2411,12 @@ class HV(Reloadable):
         chosen._types[AHCI_PROPERTY] = (Bytes(len(value)), False)
 
     def _publish_windows_gpu_fw(self, chosen):
-        """Measure T8142 gfx-asc + gfx1-asc __TEXT and publish /chosen/aura,windows-gpu-fw-v1."""
+        """Measure M5 gfx-asc + gfx1-asc __TEXT and publish /chosen/aura,windows-gpu-fw-v1."""
         from ..windows import GPU_FW_BYTES, GPU_FW_PROPERTY, measure_t8142_gpu_fw
         chosen._properties.pop(GPU_FW_PROPERTY, None)
         chosen._types.pop(GPU_FW_PROPERTY, None)
         self.windows_gpu_fw = None
-        if chosen.chip_id not in (0x8142, 0x6050):
+        if chosen.chip_id not in (0x8142, 0x6050, 0x6051):
             return
         readmem = getattr(self.iface, "readmem", None)
         if not callable(readmem):
@@ -2450,7 +2455,8 @@ class HV(Reloadable):
                                    UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
             chosen = self.adt["/chosen"]
             opp_tables = None
-            if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1", "j804-manual-v1"):
+            if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1",
+                                        "j704-manual-v1", "j804-manual-v1"):
                 pmgr_path = "/arm-io/pmgr" if "/arm-io/pmgr" in self.adt else "/arm-io/pmgr-child"
                 if pmgr_path not in self.adt:
                     raise ValueError("CPU frequency handoff requires the PMGR ADT node")
@@ -2476,11 +2482,15 @@ class HV(Reloadable):
                 chosen._properties[UNIFIED_DISPLAY_PROPERTY] = unified
                 chosen._types[UNIFIED_DISPLAY_PROPERTY] = (Bytes(4), False)
             if self.windows_mtp != "disabled":
-                expected_mtp = MTP_PROFILES.get(self.windows_mtp)
-                if not expected_mtp or (
-                        chosen.chip_id != expected_mtp["chip_id"] or
-                        self.adt.model != expected_mtp["model"]):
-                    raise ValueError(f"MTP handoff profile {self.windows_mtp!r} does not match target")
+                if self.windows_mtp == "rtkit-handoff":
+                    if "/arm-io/mtp" not in self.adt:
+                        raise ValueError("MTP handoff rtkit-handoff requires /arm-io/mtp in ADT")
+                else:
+                    expected_mtp = MTP_PROFILES.get(self.windows_mtp)
+                    if not expected_mtp or (
+                            chosen.chip_id != expected_mtp["chip_id"] or
+                            self.adt.model != expected_mtp["model"]):
+                        raise ValueError(f"MTP handoff profile {self.windows_mtp!r} does not match target")
             chosen._properties[MTP_DISABLED_PROPERTY] = 1
             chosen._types[MTP_DISABLED_PROPERTY] = (Int32ul, False)
             # Unified sleep & hibernation contract (matches hv_boot_windows_mu_standalone).
@@ -2531,15 +2541,16 @@ class HV(Reloadable):
 
         if self.iodev >= IODEV.USB0:
             idx = self.iodev - IODEV.USB0
-            shared_proxy_usb4 = getattr(self, "windows_usb", None) in (
-                "j813-v1", "j815-v1", "j704-v1",
-                "j516c-v1", "j514c-v1", "j514m-v1", "j516m-v1",
-                "j514s-v1", "j516s-v1",
-                "j713-v1", "j715-v1", "j604-v1",
-                "j614s-v1", "j616s-v1", "j614c-v1", "j616c-v1",
-                "j714s-v1", "j716s-v1", "j714c-v1", "j716c-v1",
-                "k114s-v1", "k116s-v1", "k114c-v1", "k116c-v1",
-            )
+            shared_proxy_usb4 = False
+            if self.windows:
+                from ..windows import USB_ADT_PROFILES
+                usb_mode = getattr(self, "windows_usb", None)
+                usb_adt_enabled = (usb_mode == "passthrough-adt" or usb_mode in USB_ADT_PROFILES)
+                shared_proxy_usb4 = (
+                    usb_adt_enabled
+                    and f"/arm-io/acio{idx}" in self.adt
+                    and f"/arm-io/atc-phy{idx}" in self.adt
+                )
             if shared_proxy_usb4:
                 # Same-port Aura USB2 proxy + guest USB4/Thunderbolt split:
                 # Keep usb-drd%d and dart-usb%d hidden/owned by Aura for the live USB2 CDC proxy,

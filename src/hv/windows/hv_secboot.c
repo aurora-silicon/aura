@@ -368,7 +368,7 @@ static void win_preload_esp_authvars_while_up(void *arg)
 static int win_load_xarm_nvme(struct sep_xarm_store *store)
 {
     if (chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8142 ||
-        chip_id == T6050) {
+        chip_id == T6050 || chip_id == T6051) {
         bool keep = false;
         const struct sep_xarm_nvme_ops ops = {
             .init = nvme_init,
@@ -486,7 +486,7 @@ int hv_windows_secboot_attach_sep(void)
                 if (hv_sep_j804_snapshot_xart_nvme() < 0)
                     printf("HV secboot: Touch ID xART snapshot unavailable (non-fatal)\n");
                 if (started_here) {
-                    if (chip_id == T8142 || chip_id == T6050)
+                    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051)
                         (void)win_t8142_nvme_quiesce_shutdown();
                     else
                         (void)nvme_shutdown();

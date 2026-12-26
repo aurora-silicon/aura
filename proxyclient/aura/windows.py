@@ -166,14 +166,32 @@ USB_ADT_PROFILES = {
 }
 
 
-def mtp_reserved_base(profile):
-    require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
-    return MTP_PROFILES[profile]["reserved_base"]
+def mtp_reserved_base_for_chip(chip_id):
+    if chip_id in (0x8142, 0x8152, 0x6020, 0x6021):
+        return MTP_RESERVED_BASE
+    return MTP_RESERVED_BASE_J516C
 
 
-def mtp_reserved_size(profile):
-    require(profile in MTP_PROFILES, "unsupported MTP handoff profile")
-    return MTP_PROFILES[profile].get("reserved_size", MTP_RESERVED_SIZE)
+def mtp_reserved_size_for_chip(chip_id):
+    if chip_id == 0x8152:
+        return MTP_RESERVED_SIZE_J804
+    return MTP_RESERVED_SIZE
+
+
+def mtp_reserved_base(profile, chip_id=None):
+    if profile in MTP_PROFILES:
+        return MTP_PROFILES[profile]["reserved_base"]
+    if profile == "rtkit-handoff" and chip_id is not None:
+        return mtp_reserved_base_for_chip(chip_id)
+    require(False, "unsupported MTP handoff profile")
+
+
+def mtp_reserved_size(profile, chip_id=None):
+    if profile in MTP_PROFILES:
+        return MTP_PROFILES[profile].get("reserved_size", MTP_RESERVED_SIZE)
+    if profile == "rtkit-handoff" and chip_id is not None:
+        return mtp_reserved_size_for_chip(chip_id)
+    require(False, "unsupported MTP handoff profile")
 MAX_IMAGE = 1024 * 1024 * 1024
 N1_PROPERTY = "aura,windows-n1-v1"
 N1_BYTES = 128
@@ -284,6 +302,7 @@ UNIFIED_DISPLAY_PROFILES = {
     "j616c-v1": {"chip_id": 0x6041, "board_id": 0x06, "model": "Mac16,5"},
 }
 CPUFREQ_BOOT_PROFILES = {
+    "j313-boot-v1": {"chip_id": 0x8103, "board_id": 0x26, "model": "MacBookAir10,1", "name": "J313"},
     "j293-boot-v1": {"chip_id": 0x8103, "board_id": None, "model": "MacBookPro17,1", "name": "J293"},
     "j314s-boot-v1": {"chip_id": 0x6000, "board_id": None, "model": "MacBookPro18,3", "name": "J314s"},
     "j316s-boot-v1": {"chip_id": 0x6000, "board_id": 0x0a, "model": "MacBookPro18,1", "name": "J316s"},
@@ -399,7 +418,7 @@ def validate_capabilities(value, framebuffer="native", guest_compatibility="none
     if (framebuffer != "native" or guest_compatibility != "none" or serial in ("capture", "cdc")
             or mtp != "disabled" or tso):
         require(value & CONFIGURATION, "resident lacks explicit Windows configuration")
-    if n1 != "disabled":
+    if n1 not in ("disabled", "auto"):
         require(value & N1_HANDOFF, "resident lacks the N1 handoff producer")
     if n1 in ("j813-acquire-v1", "j815-acquire-v1"):
         require(value & N1_ACQUIRE, "resident lacks explicit whole-N1 acquisition")
@@ -653,18 +672,20 @@ def plan_profile(filename):
     require(framebuffer in ("native", "bgra-shadow"), "unsupported framebuffer policy")
     compatibility = profile.get("guest_compatibility", "none")
     if compatibility == "absent-pmuv3-undef":
-        compatibility = "t8142-experimental" if chip in (0x8142, 0x6050) else (
+        compatibility = "t8142-experimental" if chip in (0x8142, 0x6050, 0x6051) else (
             T8152_PMU_UNDEF if chip == T8152_CHIP else compatibility)
     require(compatibility in GUEST_COMPATIBILITY, "unsupported guest compatibility policy")
-    require(compatibility != "t8142-experimental" or chip in (0x8142, 0x6050),
-            "t8142-experimental compatibility requires chip 0x8142 or 0x6050")
+    require(compatibility != "t8142-experimental" or chip in (0x8142, 0x6050, 0x6051),
+            "t8142-experimental compatibility requires chip 0x8142, 0x6050, or 0x6051")
     require(compatibility != T8152_PMU_UNDEF or chip == T8152_CHIP,
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
     if usb == "passthrough-adt":
         usb = next((name for name, target in USB_ADT_PROFILES.items()
-                    if target == (chip, model)), usb)
-    if isinstance(usb, str) and usb in USB_ADT_PROFILES:
+                    if target == (chip, model)), "passthrough-adt")
+    if usb == "passthrough-adt":
+        pass
+    elif isinstance(usb, str) and usb in USB_ADT_PROFILES:
         want_chip, want_model = USB_ADT_PROFILES[usb]
         require(chip == want_chip and model == want_model,
                 f"{usb} USB-C/USB4 handoff requires chip {want_chip:#x} and model {want_model}")
@@ -676,7 +697,8 @@ def plan_profile(filename):
     serial = profile.get("serial", "disabled")
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
-    require(n1 in ("disabled", "j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1", "j804-v1"),
+    require(n1 in ("disabled", "auto", "j813-v1", "j813-acquire-v1",
+                   "j815-v1", "j815-acquire-v1", "j804-v1"),
             "unsupported N1 handoff profile")
     if n1 in ("j813-v1", "j813-acquire-v1"):
         require(chip == 0x8142 and model == "Mac17,3",
@@ -690,23 +712,26 @@ def plan_profile(filename):
     mtp = profile.get("mtp", "disabled")
     if mtp == "rtkit-handoff":
         mtp = next((k for k, v in MTP_PROFILES.items()
-                    if v["chip_id"] == chip and v["model"] == model), mtp)
-    require(mtp == "disabled" or mtp in MTP_PROFILES, "unsupported MTP handoff profile")
-    if mtp != "disabled":
+                    if v["chip_id"] == chip and v["model"] == model), "rtkit-handoff")
+    require(mtp in ("disabled", "rtkit-handoff") or mtp in MTP_PROFILES,
+            "unsupported MTP handoff profile")
+    if mtp in MTP_PROFILES:
         expected = MTP_PROFILES[mtp]
         require(chip == expected["chip_id"] and model == expected["model"],
                 f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
         cpufreq = next((name for name, cfg in CPUFREQ_BOOT_PROFILES.items()
-                        if (cfg["chip_id"], cfg["model"]) == (chip, model)), cpufreq)
-    require(cpufreq in ("disabled", "j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
-                        *CPUFREQ_BOOT_PROFILES),
+                        if (cfg["chip_id"], cfg["model"]) == (chip, model)), "boot-dvfs")
+    require(cpufreq in ("disabled", "boot-dvfs", "j813-manual-v1", "j815-manual-v1",
+                        "j704-manual-v1", "j804-manual-v1", *CPUFREQ_BOOT_PROFILES),
             "unsupported CPU frequency policy")
     require(cpufreq != "j813-manual-v1" or (chip == 0x8142 and model == "Mac17,3"),
             "j813-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,3")
     require(cpufreq != "j815-manual-v1" or (chip == 0x8142 and model == "Mac17,4"),
             "j815-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,4")
+    require(cpufreq != "j704-manual-v1" or (chip == 0x8142 and model == "Mac17,2"),
+            "j704-manual-v1 CPU frequency handoff requires chip 0x8142 and model Mac17,2")
     require(cpufreq != "j804-manual-v1" or (chip == 0x8152 and model == "Mac18,1"),
             "j804-manual-v1 CPU frequency handoff requires chip 0x8152 and model Mac18,1")
     if cpufreq in CPUFREQ_BOOT_PROFILES:
@@ -731,12 +756,13 @@ def plan_profile(filename):
         sel = profile["unified_display"]
         if sel == "direct-dcp-gpu":
             sel = next((k for k, v in UNIFIED_DISPLAY_PROFILES.items()
-                        if v["chip_id"] == chip and v["model"] == model), sel)
-        require(type(sel) is str and sel in UNIFIED_DISPLAY_PROFILES,
+                        if v["chip_id"] == chip and v["model"] == model), "direct-dcp-gpu")
+        require(type(sel) is str and (sel == "direct-dcp-gpu" or sel in UNIFIED_DISPLAY_PROFILES),
                 "unsupported unified display selection")
-        expected = UNIFIED_DISPLAY_PROFILES[sel]
-        require(chip == expected["chip_id"] and model == expected["model"],
-                f"{sel} unified display requires chip {expected['chip_id']:#x} and model {expected['model']}")
+        if sel in UNIFIED_DISPLAY_PROFILES:
+            expected = UNIFIED_DISPLAY_PROFILES[sel]
+            require(chip == expected["chip_id"] and model == expected["model"],
+                    f"{sel} unified display requires chip {expected['chip_id']:#x} and model {expected['model']}")
         unified_display = sel
     declarations = profile.get("reserved_memory", [])
     require(isinstance(declarations, list) and len(declarations) <= 16,
@@ -759,17 +785,17 @@ def plan_profile(filename):
     if mtp != "disabled":
         # This reservation is owned by the device ABI, not an optional hint.
         require("aura-mtp-handoff" not in names, "aura-mtp-handoff is an automatic reservation")
-        reserved.append({"name": "aura-mtp-handoff", "base": mtp_reserved_base(mtp),
-                         "size": mtp_reserved_size(mtp)})
+        reserved.append({"name": "aura-mtp-handoff", "base": mtp_reserved_base(mtp, chip),
+                         "size": mtp_reserved_size(mtp, chip)})
     tso = profile.get("tso", False)
     require(isinstance(tso, bool), "tso must be a boolean")
     pcie = profile.get("pcie", "disabled")
     if pcie == "passthrough-handoff":
         pcie = next((name for name, target in PCIE_PASSTHROUGH_PROFILES.items()
-                     if target == (chip, model)), pcie)
-    require(pcie == "disabled" or pcie in PCIE_PASSTHROUGH_PROFILES,
+                     if target == (chip, model)), "passthrough-handoff")
+    require(pcie in ("disabled", "passthrough-handoff") or pcie in PCIE_PASSTHROUGH_PROFILES,
             "unsupported PCIe handoff profile")
-    if pcie != "disabled":
+    if pcie in PCIE_PASSTHROUGH_PROFILES:
         want_chip, want_model = PCIE_PASSTHROUGH_PROFILES[pcie]
         require(chip == want_chip and model == want_model,
                 f"{pcie} PCIe handoff requires chip {want_chip:#x} and model {want_model}")
@@ -781,8 +807,7 @@ def plan_profile(filename):
     nested_el2 = profile.get("nested_el2", False)
     require(isinstance(nested_el2, bool), "nested_el2 must be a boolean")
     require(not nested_el2 or chip in NV2_CHIPS,
-            "nested_el2 requires a supported FEAT_NV2 chip "
-            "(0x8103, 0x8132, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034, 0x6040, 0x6041, 0x6050)")
+            "nested_el2 requires a supported Apple Silicon FEAT_NV2 chip")
     if nested_el2:
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
@@ -806,7 +831,58 @@ def plan_profile(filename):
 
 
 T8152_CHIP = 0x8152
-NV2_CHIPS = (0x8103, 0x8132, 0x8142, 0x8152, 0x6030, 0x6031, 0x6034, 0x6040, 0x6041, 0x6050)
+NV2_CHIPS = (
+    0x8103, 0x8112, 0x8122, 0x8132, 0x8140, 0x8142, 0x8152,
+    0x6000, 0x6001, 0x6002,
+    0x6020, 0x6021, 0x6022,
+    0x6030, 0x6031, 0x6032, 0x6034,
+    0x6040, 0x6041,
+    0x6050, 0x6051,
+)
+N1_AUTO_PROFILES = {
+    (0x8142, "Mac17,3"): "j813-v1",
+    (0x8142, "Mac17,4"): "j815-v1",
+    (0x8152, "Mac18,1"): "j804-v1",
+}
+
+
+def _adt_has_centauri(adt):
+    """True when the ADT exposes a Centauri N1 radio (centauri-alpha or centauri-control)."""
+    if "/arm-io" not in adt:
+        return False
+
+    def walk(node):
+        for child in node:
+            if child.name in ("centauri-alpha", "centauri-control"):
+                return True
+            if walk(child):
+                return True
+        return False
+
+    return walk(adt["/arm-io"])
+
+
+def resolve_generic_plan(plan, adt):
+    """Resolve generic profile tokens dynamically from the live target ADT."""
+    updates = {}
+    if getattr(plan, "mtp", "disabled") == "rtkit-handoff" and "/arm-io/mtp" not in adt:
+        updates["mtp"] = "disabled"
+        updates["reserved_memory"] = tuple(
+            r for r in plan.reserved_memory if r.get("name") != "aura-mtp-handoff"
+        )
+    if getattr(plan, "n1", "disabled") == "auto":
+        n1_profile = N1_AUTO_PROFILES.get((plan.chip_id, plan.model))
+        updates["n1"] = n1_profile if (n1_profile and _adt_has_centauri(adt)) else "disabled"
+    if getattr(plan, "pcie", "disabled") == "passthrough-handoff":
+        updates["pcie"] = "disabled"
+    if not updates:
+        return plan
+    if isinstance(plan, LaunchPlan):
+        return replace(plan, **updates)
+    merged = SimpleNamespace(**vars(plan))
+    for key, value in updates.items():
+        setattr(merged, key, value)
+    return merged
 T8152_GUEST_ALIGN = 0x10000
 T8152_MIN_GUEST = 256 << 20
 T8152_ENTRY_OFFSET = 16 << 20  # ADT and TrustCache copies sit below the image (HV.load_raw)
@@ -844,7 +920,7 @@ def t8152_profile_fields(profile, chip, framebuffer, compatibility, n1, mtp, res
     require(framebuffer == "bgra-shadow", "T8152 requires framebuffer bgra-shadow")
     require(compatibility in ("none", T8152_PMU_UNDEF),
             "T8152 takes guest_compatibility none or t8152-pmu-undef")
-    require(n1 in ("disabled", "j804-v1") and mtp in ("disabled", "j804-v1"),
+    require(n1 in ("disabled", "auto", "j804-v1") and mtp in ("disabled", "rtkit-handoff", "j804-v1"),
             "T8152 only supports disabled or j804-v1 for N1 and MTP handoff")
     require(not reserved, "T8152 profiles take no reserved_memory; guest_ram is the whole guest")
     return (base, top), ipi, on_reset, gic_cpuif
@@ -1012,8 +1088,9 @@ def memory_reservation_preflight(plan, args, adt, high_water, resident_base,
     mtp_gap = None
     mtp = getattr(plan, "mtp", "disabled")
     if mtp != "disabled":
-        mtp_base = mtp_reserved_base(mtp)
-        mtp_end = mtp_base + mtp_reserved_size(mtp)
+        plan_chip = getattr(plan, "chip_id", None)
+        mtp_base = mtp_reserved_base(mtp, plan_chip)
+        mtp_end = mtp_base + mtp_reserved_size(mtp, plan_chip)
         if aura_limit <= mtp_base < proxy_base + PROXY_HEAP_SIZE:
             mtp_gap = (mtp_base, mtp_end)
             proxy_base = _aligned(mtp_end, 0x10000)
@@ -1061,10 +1138,10 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     This is not processor power policy or a frequency measurement. The Windows
     owner must bound changes to its validated boot-state/thermal limits.
     """
-    require(policy in ("disabled", "j813-manual-v1", "j815-manual-v1", "j804-manual-v1",
-                       *CPUFREQ_BOOT_PROFILES),
+    require(policy in ("disabled", "boot-dvfs", "j813-manual-v1", "j815-manual-v1",
+                       "j704-manual-v1", "j804-manual-v1", *CPUFREQ_BOOT_PROFILES),
             "unsupported CPU frequency policy")
-    if policy == "disabled":
+    if policy in ("disabled", "boot-dvfs"):
         return None
     if policy in CPUFREQ_BOOT_PROFILES:
         expected = CPUFREQ_BOOT_PROFILES[policy]
@@ -1076,6 +1153,9 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     if policy == "j815-manual-v1":
         require((chip, board, model) == (0x8142, 0x26, "Mac17,4"),
                 "CPU frequency ownership requires the exact J815 target")
+    elif policy == "j704-manual-v1":
+        require((chip, board, model) == (0x8142, 0x22, "Mac17,2"),
+                "CPU frequency ownership requires the exact J704 target")
     elif policy == "j804-manual-v1":
         require((chip, board, model) == (0x8152, 0x22, "Mac18,1"),
                 "CPU frequency ownership requires the exact J804 target")
@@ -1092,10 +1172,12 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
 
 def unified_display_marker(selection, chip, board, model):
     """The /chosen marker that makes Mu publish the unified GPU+panel device, or None."""
-    require(selection == "disabled" or selection in UNIFIED_DISPLAY_PROFILES,
+    require(selection in ("disabled", "direct-dcp-gpu") or selection in UNIFIED_DISPLAY_PROFILES,
             "unsupported unified display selection")
     if selection == "disabled":
         return None
+    if selection == "direct-dcp-gpu":
+        return struct.pack("<I", 1)
     expected = UNIFIED_DISPLAY_PROFILES[selection]
     board_ok = expected["board_id"] is None or board == expected["board_id"]
     require(chip == expected["chip_id"] and board_ok and model == expected["model"],
@@ -1370,6 +1452,17 @@ class HardwareSession:
                 "framebuffer_depth": args.video.depth & 255}
 
     def prepare(self, plan):
+        from .adt import load_adt
+        from .hv import HV
+        from .proxyutils import ProxyUtils, bootstrap_port
+        # Run the actual host-only ADT transformations before ProxyUtils can
+        # reserve memory or bootstrap_port can change the resident baud rate.
+        preflight = HV(self.iface, self.proxy, SimpleNamespace(ba=self._identity_bootargs), windows=True)
+        preflight.adt = load_adt(self._identity_adt_blob)
+        require(preflight.adt["/chosen"].chip_id == plan.chip_id and preflight.adt.model == plan.model,
+                "target identity does not match the Windows profile")
+        plan = resolve_generic_plan(plan, preflight.adt)
+        self._resolved_plan = plan
         tso = getattr(plan, "tso", False)
         nested_el2 = getattr(plan, "nested_el2", False)
         gic_cpuif = getattr(plan, "gic_cpuif", "carrier")
@@ -1386,15 +1479,6 @@ class HardwareSession:
         if plan.serial == "capture":
             from .windows_serial import WindowsSerialRecorder
             self.serial_capture = WindowsSerialRecorder(Path(self.iface.tty_log.name).parent)
-        from .adt import load_adt
-        from .hv import HV
-        from .proxyutils import ProxyUtils, bootstrap_port
-        # Run the actual host-only ADT transformations before ProxyUtils can
-        # reserve memory or bootstrap_port can change the resident baud rate.
-        preflight = HV(self.iface, self.proxy, SimpleNamespace(ba=self._identity_bootargs), windows=True)
-        preflight.adt = load_adt(self._identity_adt_blob)
-        require(preflight.adt["/chosen"].chip_id == plan.chip_id and preflight.adt.model == plan.model,
-                "target identity does not match the Windows profile")
         preflight.iodev = self.proxy.iodev_whoami()
         preflight.emulate_sprr = False
         preflight.windows_usb = plan.usb
@@ -1420,8 +1504,8 @@ class HardwareSession:
             if args.video.base and args.video.stride and args.video.height:
                 occupied.append(("scanout", args.video.base, args.video.stride * args.video.height))
             if plan.mtp != "disabled":
-                occupied.append(("aura-mtp-handoff", mtp_reserved_base(plan.mtp),
-                                 mtp_reserved_size(plan.mtp)))
+                occupied.append(("aura-mtp-handoff", mtp_reserved_base(plan.mtp, plan.chip_id),
+                                 mtp_reserved_size(plan.mtp, plan.chip_id)))
             t8152_check_window(preflight.adt, args, *guest_ram, occupied)
         preflight._windows_adt_blob()
         if plan.ecpu_boot_state:
@@ -1493,6 +1577,7 @@ class HardwareSession:
         return summary
 
     def load(self, plan):
+        plan = getattr(self, "_resolved_plan", plan)
         if plan.boot_args:
             self.hv.set_bootargs(plan.boot_args)
         self.hv.load_raw(plan.image, plan.entry_offset)
