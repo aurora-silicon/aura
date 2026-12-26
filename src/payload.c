@@ -765,14 +765,17 @@ int payload_run(void)
 
     if (!payload_scanned) {
         u8 *p = payload_start();
-        /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
-        if (secboot_check_payloads(p, &p)) {
-            next_stage.entry = NULL;
-            return -1;
-        }
 #ifndef STAGE1
         cpufreq_payload_boost(true);
 #endif
+        /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
+        if (secboot_check_payloads(p, &p)) {
+#ifndef STAGE1
+            cpufreq_payload_boost(false);
+#endif
+            next_stage.entry = NULL;
+            return -1;
+        }
         while (p && (p = secboot_payload_next(p)))
             p = load_one_payload(p, 0);
 #ifndef STAGE1
