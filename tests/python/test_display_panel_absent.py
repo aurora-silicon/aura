@@ -38,7 +38,7 @@ typedef unsigned long u64;
 enum fw_version { V15_0B1 = 1, V_UNKNOWN = 2 };
 #define FW_MAX V_UNKNOWN
 
-static u32 chip_id, board_id;
+static u32 chip_id;
 static bool is_mac = true;
 static bool display_is_external, display_needs_power_cycle;
 static struct { struct { u64 base, width, height, depth; } video; } cur_boot_args;
