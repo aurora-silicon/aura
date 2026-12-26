@@ -118,12 +118,13 @@ static struct {
 static u64 mtp_stage_pa_for_soc(u32 soc_chip_id)
 {
     switch (soc_chip_id) {
+        case T8112:
+            return 0x900000000ULL;
         case T8142:
         case T8152:
         case T6020:
         case T6021:
             return 0x10020000000ULL;
-        case T8112:
         case T8122:
         case T6030:
         case T6031:

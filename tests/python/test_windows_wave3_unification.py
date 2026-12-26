@@ -185,9 +185,16 @@ def test_hv_removes_duplicate_t8103_smc_trap_and_adds_t6051():
 
     undef = no_comments((WIN / "hv_exc_undef.c").read_text())
     chip_fn = func_body(undef, "const char *hv_absent_pmu_chip(void)")
-    assert 'chip_id == T6051 ? "T6051"' in chip_fn
-    bug_fn = func_body(undef, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
-    assert "chip_id != T6051" in bug_fn
+    assert "hv_soc_caps_get()->name" in chip_fn
+    assert '"T8142"' in chip_fn
+    for bug_sig in (
+        "static void hv_report_t8142_bugcheck(struct exc_info *ctx)",
+        "void hv_check_t8142_bugcheck(void)",
+        "void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)",
+    ):
+        bug_fn = func_body(undef, bug_sig)
+        assert "chip_id == T8152" in bug_fn, bug_sig
+        assert "chip_id != T6051" not in bug_fn, bug_sig
 
     secboot = no_comments((WIN / "hv_secboot.c").read_text())
     assert secboot.count("T6051") >= 2
@@ -282,7 +289,7 @@ def test_nv2_chips_and_new_legacy_cpufreq_tokens(tmp_path):
 
 @pytest.mark.parametrize("chip_hex,model,expected_mtp_base", [
     ("0x6020", "Mac14,9", 0x10020000000),   # M2 Pro 14" (unlisted in legacy dicts)
-    ("0x8112", "Mac14,3", 0x10100000000),   # M2 Mac mini desktop (unlisted)
+    ("0x8112", "Mac14,3", 0x900000000),     # M2 Mac mini / 8 GiB RAM [0x800000000, 0xA00000000)
     ("0x6032", "Mac15,14", 0x10100000000),  # M3 Ultra Mac Studio desktop (unlisted)
     ("0x8140", "Mac17,5", 0x10100000000),   # A18 Pro MacBook Neo (unlisted)
     ("0x6051", "Mac17,6", 0x10100000000),   # M5 Max Sotra C (unlisted)
@@ -311,6 +318,11 @@ def test_generic_tokens_plan_offline_for_unlisted_macs(tmp_path, chip_hex, model
     assert plan.nested_el2 is True
     assert {"name": "aura-mtp-handoff", "base": expected_mtp_base,
             "size": windows.MTP_RESERVED_SIZE} in plan.reserved_memory
+    if chip_hex == "0x8112":
+        # T8112 8 GiB RAM spans [0x800000000, 0xA00000000); MTP sits below Mu's 0x920000000 ADT.
+        assert 0x800000000 <= expected_mtp_base
+        assert expected_mtp_base + windows.MTP_RESERVED_SIZE <= 0x920000000
+        assert expected_mtp_base + windows.MTP_RESERVED_SIZE <= 0xA00000000
     if chip_hex == "0x6051":
         assert plan.guest_compatibility == "t8142-experimental"
 

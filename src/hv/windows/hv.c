@@ -503,60 +503,108 @@ bool hv_windows_nested_el2_enabled(void)
     return (hv_windows_flags & HV_WINDOWS_NESTED_EL2) != 0;
 }
 
+static bool hv_apcie_msi_params(int node, u32 *shared_out, u32 *msiaddr_off_out)
+{
+    if (adt_is_compatible(adt, node, "apcie,t8103") ||
+        adt_is_compatible(adt, node, "apcie,t6000") ||
+        adt_is_compatible(adt, node, "apcie,t8112")) {
+        *shared_out = 6;
+        *msiaddr_off_out = 0x168;
+        return true;
+    }
+    if (adt_is_compatible(adt, node, "apcie,t6020") ||
+        adt_is_compatible(adt, node, "apcie,t6031")) {
+        *shared_out = 8;
+        *msiaddr_off_out = 0x16c;
+        return true;
+    }
+    if (adt_is_compatible(adt, node, "apcie,t8122") ||
+        adt_is_compatible(adt, node, "apcie,t6030") ||
+        adt_is_compatible(adt, node, "apcie,t8132") ||
+        adt_is_compatible(adt, node, "apcie,t6040") ||
+        adt_is_compatible(adt, node, "apcie,t6041") ||
+        adt_is_compatible(adt, node, "apcie,t8140")) {
+        *shared_out = 7;
+        *msiaddr_off_out = 0x16c;
+        return true;
+    }
+    if (adt_is_compatible(adt, node, "apcie,t6050") ||
+        adt_is_compatible(adt, node, "apcie,t6051")) {
+        *shared_out = 16;
+        *msiaddr_off_out = 0x16c;
+        return true;
+    }
+    /* Cleanly skip apcie,t8142, apcie,t8152, and any unrecognized controller. */
+    return false;
+}
+
 void hv_windows_disable_nested_el2(void)
 {
     hv_windows_flags &= ~(HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL);
     hv_windows_soft_gic_auto = false;
 
     /*
-     * On T603x and M4 (T8132/T6040/T6041), FEAT_NV2 GICv2m arms apcie/apcie0
-     * PORT_T602X_MSIADDR (+0x16c) to 0xfffff040 (GICv2m MSI_SETSPI_NS). When
-     * AuroraBios disarms Virtualization back to bare-metal EL1, restore
-     * 0xfffff000 so HalExtAppleInterruptController's native AIC3 V2m bank
-     * receives PCIe MSIs (MSIMAP[0..31] is already populated).
+     * When FEAT_NV2 GICv2m arms apcie/apcie0 PORT_MSIADDR (+0x168 on M1/M2
+     * base, +0x16c on M2 Pro/Max and M3+) to 0xfffff040 (GICv2m MSI_SETSPI_NS)
+     * and AuroraBios disarms Virtualization back to bare-metal EL1, restore
+     * 0xfffff000 so HalExtAppleInterruptController's native AIC V2m bank
+     * receives PCIe MSIs.
      *
-     * Per-chip ADT reg geometry:
-     *   T6030:       /arm-io/apcie,  7 shared + 4/port -> ports 0,1 at reg[7], reg[11]
-     *   T6031/T6034: /arm-io/apcie0, 8 shared + 5/port -> ports 0,1 at reg[8], reg[13]
-     *   T8132:       /arm-io/apcie,  7 shared + 8/port -> ports 0,1,2 at reg[7], reg[15], reg[23]
-     *   T6040/T6041: /arm-io/apcie0, 7 shared + 7/port -> ports 0,1 at reg[7], reg[14]
+     * Derive controller path, shared register count, per-port reg stride
+     * ((reg_count - shared) / #ports), and MSIADDR offset from the live ADT,
+     * requiring active PMGR power and an existing pci-bridge<n> child before
+     * any exception-guarded MMIO access.
      */
-    if ((chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
-         chip_id == T6040 || chip_id == T6041) &&
-        adt) {
-        const char *apcie_path =
-            (chip_id == T6030 || chip_id == T8132) ? "/arm-io/apcie" : "/arm-io/apcie0";
-        const int port_reg_idx[3] = {
-            (chip_id == T6031 || chip_id == T6034) ? 8 : 7,
-            (chip_id == T6030) ? 11
-            : (chip_id == T6031 || chip_id == T6034) ? 13
-            : (chip_id == T8132) ? 15
-                                 : 14,
-            (chip_id == T8132) ? 23 : -1,
-        };
+    if (adt) {
+        const char *apcie_path = "/arm-io/apcie";
         int path[8];
-        if (adt_path_offset_trace(adt, apcie_path, path) >= 0) {
-            for (int i = 0; i < 3; i++) {
-                u64 pbase = 0, psize = 0;
-                if (port_reg_idx[i] < 0)
-                    continue;
-                if (adt_get_reg(adt, path, "reg", port_reg_idx[i], &pbase, &psize) == 0 &&
-                    psize >= 0x200 && (read32(pbase + 0x124) & 1u) != 0 &&
-                    read32(pbase + 0x16c) == 0xfffff040u) {
-                    write32(pbase + 0x16c, 0xfffff000u);
-                    printf("HV: restored %s port%d MSIADDR to 0xfffff000 for EL1 AIC3\n",
-                           apcie_path, i);
+        int node = adt_path_offset_trace(adt, apcie_path, path);
+        if (node < 0) {
+            apcie_path = "/arm-io/apcie0";
+            node = adt_path_offset_trace(adt, apcie_path, path);
+        }
+
+        u32 shared = 0, msiaddr_off = 0, nports = 0, reg_len = 0;
+        if (node >= 0 && hv_apcie_msi_params(node, &shared, &msiaddr_off) &&
+            ADT_GETPROP(adt, node, "#ports", &nports) >= 0 && nports && nports <= 8 &&
+            adt_getprop(adt, node, "reg", &reg_len) && reg_len % 16 == 0) {
+            u32 reg_count = reg_len / 16;
+            if (reg_count >= shared + 3 * nports && (reg_count - shared) % nports == 0 &&
+                pmgr_adt_is_powered(apcie_path) == 1) {
+                u32 per_port = (reg_count - shared) / nports;
+                u32 max_ports = (reg_count - shared) / per_port;
+                u32 port_count = nports < max_ports ? nports : max_ports;
+                for (u32 i = 0; i < port_count; i++) {
+                    char bridge[64];
+                    snprintf(bridge, sizeof(bridge), "%s/pci-bridge%u", apcie_path, i);
+                    if (adt_path_offset(adt, bridge) < 0)
+                        continue;
+                    u64 pbase = 0, psize = 0;
+                    if (adt_get_reg(adt, path, "reg", (int)(shared + i * per_port), &pbase,
+                                    &psize) != 0 ||
+                        !pbase || psize < 0x200)
+                        continue;
+                    int before = exc_count;
+                    exc_guard = GUARD_MARK | GUARD_SILENT;
+                    u32 msicfg = read32(pbase + 0x124);
+                    u32 msiaddr = (msicfg & 1u) ? read32(pbase + msiaddr_off) : 0;
+                    bool restored = false;
+                    if (exc_count == before && (msicfg & 1u) != 0 && msiaddr == 0xfffff040u) {
+                        write32(pbase + msiaddr_off, 0xfffff000u);
+                        sysop("dsb sy");
+                        restored = (exc_count == before);
+                    }
+                    exc_guard = GUARD_OFF;
+                    if (restored)
+                        printf("HV: restored %s port%u MSIADDR (+0x%x) to 0xfffff000 for EL1 AIC\n",
+                               apcie_path, i, msiaddr_off);
                 }
             }
         }
-    } else if (chip_id == T8103) {
-        u64 port0 = 0x681000000ULL;
-        if ((read32(port0 + 0x124) & 1u) != 0 && read32(port0 + 0x168) == 0xfffff040u) {
-            write32(port0 + 0x168, 0xfffff000u);
-            printf("HV: restored T8103 apcie0 port0 MSIADDR to 0xfffff000 for EL1 AIC1\n");
-        }
-        hv_vgic3_set_it_lines(20u);
     }
+
+    if (chip_id == T8103)
+        hv_vgic3_set_it_lines(20u);
 }
 
 void hv_refresh_pmccntr_fastpath(void)
