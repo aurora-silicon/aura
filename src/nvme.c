@@ -502,9 +502,17 @@ static bool nvme_own_rtkit(void)
 }
 
 /*
- * T6040/T6041 (M4 Pro/Max): a cold start of ANS after the generic power-off gets no RTKit HELLO
- * (ASC CPU running, pmgr domains on), and an RTKit quiesce times out. Keep ANS live between
- * stages and adopt it in the next stage, as T6050 does.
+ * Post-M4 SoCs where a stage hands its live ANS session on to the next aura stage instead of
+ * powering ANS off and passing nvme.sart=, and the next stage adopts it in nvme_init():
+ *
+ * - Storage-gated ANS (nvme_ans_storage_gated(): T6050, T8142): ANS drives its own AUS5 storage
+ *   PHYs independently of the APCIe GP ports, so Stage 2's PCIe init never resets the storage
+ *   block under a live ANS (pcie_t6050_init() requires storage to be running and unchanged;
+ *   apcie,t8142 skips generic pcie_init()). Handing the session on live avoids a Stage 1
+ *   power-off and Stage 2 warm-start cycle; if an adopted controller ever fails to come ready,
+ *   nvme_init() still falls back once to power-cycling it through its storage gates.
+ * - T6040/T6041 (M4 Pro/Max): a cold start of ANS after the generic power-off gets no RTKit HELLO
+ *   (ASC CPU running, pmgr domains on), and an RTKit quiesce times out.
  *
  * Not every post-M4 ANS (nvme_post_m4()) is listed. T8132 (M4) powers ANS off and passes its SART
  * entries: a next aura stage's PCIe init faults on a live ANS (synchronous external abort in
@@ -514,14 +522,9 @@ static bool nvme_own_rtkit(void)
  * stopped one. T8140 keeps the power-off path, which works there; live adoption by the next stage
  * is untested.
  */
-static bool nvme_post_m4_keeps_live(void)
-{
-    return chip_id == T6040 || chip_id == T6041;
-}
-
 static bool nvme_post_m4_hands_on_live(void)
 {
-    return nvme_ans_storage_gated() || nvme_post_m4_keeps_live();
+    return nvme_ans_storage_gated() || chip_id == T6040 || chip_id == T6041;
 }
 
 /*
@@ -531,8 +534,8 @@ static bool nvme_post_m4_hands_on_live(void)
  */
 static bool nvme_will_hand_on_live(void)
 {
-    return nvme_type == NVME_T8132 && nvme_post_m4_keeps_live() && !nvme_quiesce_for_next &&
-           !nvme_session_from_off && !nvme_keep_running_for_linux;
+    return nvme_type == NVME_T8132 && !nvme_secure_regs && nvme_post_m4_hands_on_live() &&
+           !nvme_quiesce_for_next && !nvme_session_from_off && !nvme_keep_running_for_linux;
 }
 
 /*
@@ -770,9 +773,9 @@ static bool nvme_ans_silent(void)
  * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO, or HELLO and no
  * power report at all, is made again.
  */
-static bool nvme_ans_power_on(void)
+static bool nvme_ans_start_from_off(bool power_on)
 {
-    bool ok = !pcie_ans_power_on();
+    bool ok = !power_on || !pcie_ans_power_on();
 
     if (!ok)
         printf("nvme: couldn't power ANS on\n");
@@ -816,6 +819,11 @@ static bool nvme_ans_power_on(void)
     nvme_boot_ticks = get_ticks();
     printf("nvme: ANS started from off\n");
     return true;
+}
+
+static bool nvme_ans_power_on(void)
+{
+    return nvme_ans_start_from_off(true);
 }
 
 /* A write or flush, timed: the Stage 1 log then shows how close a marker spend came. */
@@ -978,7 +986,7 @@ bool nvme_init(void)
     nvme_session_from_off = false;
     nvme_handed_on_live = false;
 
-    bool from_off = false, earlier = false, adopted = false, restarted = false;
+    bool from_off = false, earlier = false, adopted = false, restarted = false, powered_on = false;
     int adt_path[8];
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
     if (node < 0) {
@@ -1085,6 +1093,7 @@ bool nvme_init(void)
             printf("nvme: couldn't power ANS back on\n");
             goto out_asc;
         }
+        powered_on = nvme_sart_saved_cnt != 0;
         bool running = asc_cpu_running(nvme_asc);
         nvme_log_entry_state(running);
         /*
@@ -1123,8 +1132,12 @@ bool nvme_init(void)
 
     if (from_off) {
         /* An older stage's running session is shut down first, as that stage should have. */
-        if ((earlier && !nvme_ans_power_off()) || !nvme_ans_power_on())
+        if (earlier) {
+            if (!nvme_ans_power_off() || !nvme_ans_power_on())
+                goto out_preserve;
+        } else if (!nvme_ans_start_from_off(!powered_on)) {
             goto out_preserve;
+        }
     } else if (nvme_type == NVME_T8132 && !nvme_secure_regs) {
         bool reset_taken;
         if (!nvme_ans_boot_running(&reset_taken)) {
@@ -1438,11 +1451,10 @@ bool nvme_shutdown(void)
     }
 
     /*
-     * T6040/T6041: the firmware acknowledges neither an RTKit power transition (quiesce times out)
-     * nor a start after power-off (no HELLO), but a session left fully running is adopted by the
-     * next nvme_init() and reads correctly (J614c, 3/3 cycles). T8132 is handed on the same way
-     * (J713). Hand it on with the controller enabled and RTKit untouched; only the I/O queue
-     * registers are cleared. A next stage that asks for a quiesced ANS still gets one.
+     * Storage-gated post-M4 SoCs (T6050, T8142) and T6040/T6041: hand a running session on with
+     * the controller enabled and RTKit untouched; only the I/O queue registers are cleared. The
+     * next aura stage adopts it in nvme_init() (or leaves it running for U-Boot without calling
+     * nvme_init()). A next stage that asks for a quiesced ANS still gets one.
      *
      * Only a session that came to this stage running, iBoot's or one an earlier stage handed on
      * live, goes on live. One this stage started from off goes on as it came, powered off with
