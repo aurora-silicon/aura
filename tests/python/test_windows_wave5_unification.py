@@ -171,9 +171,16 @@ static void adt_set_str(int id, const char *name, const char *s)
 static void adt_set_u64(int id, const char *name, u64 v) { adt_set_prop(id, name, &v, 8); }
 static void adt_set_u32(int id, const char *name, u32 v) { adt_set_prop(id, name, &v, 4); }
 
+static bool adt_locked_for_secondary = false;
+static unsigned adt_calls_after_lock = 0;
+
 int adt_path_offset(const void *a, const char *path)
 {
     assert(a == adt);
+    if (adt_locked_for_secondary) {
+        adt_calls_after_lock++;
+        return -15;
+    }
     for (unsigned i = 0; i < nnodes; i++)
         if (!strcmp(nodes[i].path, path))
             return (int)i;
@@ -323,6 +330,10 @@ static void build_synthetic_adt(void)
 int main(void)
 {
     build_synthetic_adt();
+    hv_dart_gen3_tlbi_init();
+    /* Simulate secondary CPU after adt_proxy_guest_begin() reserves ADT for boot CPU */
+    adt_locked_for_secondary = true;
+    adt_calls_after_lock = 0;
 
     /* 1. DSPTLB: stream 0 (dcp sid 23), stream 1 (disp0 sid 16), stream 2 (disp0 sid 0) */
     u64 r[4] = {HV_WINDOWS_J804_DISP_TLBI_CALL, 0, 23, 0};
@@ -404,6 +415,9 @@ int main(void)
     r[0] = 0x12345678ULL;
     assert(!hv_dart_gen3_tlbi_hvc(r) && r[0] == 0x12345678ULL);
 
+    /* 8. Runtime HVC path must never touch the ADT (works from any secondary CPU) */
+    assert(adt_calls_after_lock == 0);
+
     puts("PASS gen3_tlbi");
     return 0;
 }
@@ -439,6 +453,22 @@ def test_phase1_gen3_dart_tlbi_compiled_e2e_and_no_hardcoded_pas(tmp_path):
     )
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert "PASS gen3_tlbi" in out
+
+    hv_c = no_comments((WIN / "hv.c").read_text())
+    assert "hv_dart_gen3_tlbi_init();" in hv_c
+    assert "hv_windows_mtp_init();" in hv_c
+    mtp_c = no_comments((WIN / "mtp_handoff.c").read_text())
+    poll_body = func_body(mtp_c, "void hv_windows_mtp_poll(void)")
+    assert "adt_path_offset" not in poll_body
+    assert "adt_is_compatible" not in poll_body
+    is_v8_body = func_body(mtp_c, "static inline bool mtp_is_ascwrap_v8(void)")
+    assert "adt_path_offset" not in is_v8_body
+    assert "mtp_ascwrap_v8_cached" in is_v8_body
+    assert "hv_input_idle_poll" not in (WIN / "hv.c").read_text()
+    assert "--windows-tick-cpu" not in (WIN / "hv_exc.c").read_text()
+    standalone_body = func_body(hv_c, "int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)")
+    assert "allows_no_fast_ipi" in standalone_body
+    assert "!hv_fast_ipi()" in standalone_body
 
 
 def test_phase1_shared_abis_preserved():

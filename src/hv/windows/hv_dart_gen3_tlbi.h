@@ -27,6 +27,7 @@
 #define HV_WINDOWS_AVE_TLBI_CALL 0x415645544C420001ULL /* "AVETLB\0\1" */
 #define HV_WINDOWS_AVE_TLBI_ACK  0x415645544C424F4BULL /* "AVETLBOK" */
 
+void hv_dart_gen3_tlbi_init(void);
 bool hv_dart_gen3_tlbi_hvc(u64 regs[4]);
 
 #endif

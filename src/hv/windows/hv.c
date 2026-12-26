@@ -19,6 +19,7 @@
 #include "hv_aic_alias.h"
 #include "hv_audio_j813.h"
 #include "hv_ctxr.h"
+#include "hv_dart_gen3_tlbi.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
 #include "hv_secboot.h"
@@ -71,8 +72,8 @@
  * The same bound while the guest is in a Modern Standby epoch (HV_STANDBY_CTL_ENTER).  Only
  * advertised where a guest timer or device interrupt is a physical FIQ/IRQ that ends the EL2 wait
  * by itself (hv_standby_wake_supported()), so this wake paces only the idle-path polling: the MTP
- * mailbox and keyboard (hv_windows_mtp_poll(), hv_input_idle_poll()) and the shadow FB band.  At
- * 25 Hz a key or touchpad event still reaches the guest within 40 ms.
+ * mailbox (hv_windows_mtp_poll()) and the shadow FB band.  At 25 Hz a key or touchpad event still
+ * reaches the guest within 40 ms.
  */
 #define HV_STANDBY_WFI_WAKE_RATE           25
 #define HV_STANDBY_SECONDARY_WFI_WAKE_RATE 1
@@ -1270,6 +1271,8 @@ int hv_init(void)
     }
 
     hv_configure_guest_wfi_mode();
+    hv_dart_gen3_tlbi_init();
+    hv_windows_mtp_init();
 
     sysop("dsb ishst");
     sysop("tlbi alle1is");
@@ -2391,7 +2394,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 
     /* Native 32bpp BGRA needs no 250 Hz shadow conversion tick: use 100 Hz for housekeeping. */
     hv_tick_interval = mrs(CNTFRQ_EL0) / ((flags & HV_WINDOWS_FB_SHADOW) ? 250 : 100);
-    hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
+    if (!(hv_soc_caps_get()->allows_no_fast_ipi && !hv_fast_ipi()))
+        hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
 
     standalone_uart_total = 0;
     standalone_uart_base = 0;

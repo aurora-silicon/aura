@@ -306,10 +306,22 @@ static bool power(const char *path)
 }
 
 #ifdef AURA_WINDOWS
-static bool mtp_is_ascwrap_v8(void)
+static bool mtp_ascwrap_v8_cached;
+
+void hv_windows_mtp_init(void)
 {
     int node = adt_path_offset(adt, MTP_PATH);
-    return node >= 0 && adt_is_compatible(adt, node, "iop,ascwrap-v8");
+    bool is_v8 = node >= 0 && adt_is_compatible(adt, node, "iop,ascwrap-v8");
+    __atomic_store_n(&mtp_ascwrap_v8_cached, is_v8, __ATOMIC_RELEASE);
+}
+
+static inline bool mtp_is_ascwrap_v8(void)
+{
+    return __atomic_load_n(&mtp_ascwrap_v8_cached, __ATOMIC_ACQUIRE);
+}
+#else
+void hv_windows_mtp_init(void)
+{
 }
 #endif
 
@@ -365,6 +377,7 @@ bool hv_windows_mtp_stop(void)
 
 bool hv_windows_mtp_prepare(void)
 {
+    hv_windows_mtp_init();
     if (!hv_windows_mtp_enabled())
         return true;
 #ifdef AURA_WINDOWS

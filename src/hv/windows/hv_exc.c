@@ -3558,7 +3558,8 @@ void hv_exc_fiq(struct exc_info *ctx)
 
     int interruptible_cpu = hv_pinned_cpu;
     if (interruptible_cpu == -1)
-        interruptible_cpu = hv_tick_owner(); /* the boot CPU unless --windows-tick-cpu moved it */
+        interruptible_cpu =
+            hv_tick_owner(); /* the boot CPU unless P_HV_WINDOWS_TICK_CPU moved it */
 
     /*
      * Recover a guest-origin Fast-IPI tag even when its physical IPI latch was

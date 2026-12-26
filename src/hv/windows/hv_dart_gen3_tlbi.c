@@ -33,7 +33,20 @@ struct gen3_dart_target {
     u64 aperture;
     u64 banks[DART_GEN3_MAX_BANKS];
     u32 nbanks;
+    bool valid;
 };
+
+enum gen3_dart_slot {
+    GEN3_SLOT_DCP = 0,
+    GEN3_SLOT_DISP0,
+    GEN3_SLOT_ISP,
+    GEN3_SLOT_ANE,
+    GEN3_SLOT_AVD,
+    GEN3_SLOT_AVE,
+    GEN3_SLOT_COUNT,
+};
+
+static struct gen3_dart_target gen3_targets[GEN3_SLOT_COUNT];
 
 static bool gen3_resolve_node(const char *path, struct gen3_dart_target *out)
 {
@@ -84,7 +97,27 @@ static bool gen3_resolve_node(const char *path, struct gen3_dart_target *out)
         }
         out->banks[out->nbanks++] = base;
     }
-    return out->nbanks > 0;
+    out->valid = out->nbanks > 0;
+    return out->valid;
+}
+
+/*
+ * Resolve all Gen3 DART targets once on the boot CPU before guest entry (and
+ * before adt_proxy_guest_begin() reserves the ADT for the boot CPU). Runtime
+ * HVC handlers only read this static table so calls from any secondary CPU
+ * succeed without touching the ADT.
+ */
+void hv_dart_gen3_tlbi_init(void)
+{
+    memset(gen3_targets, 0, sizeof(gen3_targets));
+    gen3_resolve_node("/arm-io/dart-dcp", &gen3_targets[GEN3_SLOT_DCP]);
+    gen3_resolve_node("/arm-io/dart-disp0", &gen3_targets[GEN3_SLOT_DISP0]);
+    if (!gen3_resolve_node("/arm-io/dart-isp", &gen3_targets[GEN3_SLOT_ISP]))
+        gen3_resolve_node("/arm-io/dart-isp0", &gen3_targets[GEN3_SLOT_ISP]);
+    if (!gen3_resolve_node("/arm-io/dart-ane", &gen3_targets[GEN3_SLOT_ANE]))
+        gen3_resolve_node("/arm-io/dart-ane0", &gen3_targets[GEN3_SLOT_ANE]);
+    gen3_resolve_node("/arm-io/dart-avd", &gen3_targets[GEN3_SLOT_AVD]);
+    gen3_resolve_node("/arm-io/dart-ave", &gen3_targets[GEN3_SLOT_AVE]);
 }
 
 static s64 gen3_flush_banks(const struct gen3_dart_target *t, bool range, u64 sid, u64 first_page,
@@ -138,71 +171,72 @@ static s64 gen3_flush_sid_range(const struct gen3_dart_target *t, u64 sid, u64 s
 
 bool hv_dart_gen3_tlbi_hvc(u64 regs[4])
 {
-    struct gen3_dart_target target;
     s64 status = -1;
     u64 ack = 0;
 
     switch (regs[0]) {
         case HV_WINDOWS_J804_DISP_TLBI_CALL: {
             ack = HV_WINDOWS_J804_DISP_TLBI_ACK;
-            const char *path = NULL;
+            const struct gen3_dart_target *target = NULL;
             u64 expected_sid = 0;
             if (regs[1] == 0) {
-                path = "/arm-io/dart-dcp";
+                target = &gen3_targets[GEN3_SLOT_DCP];
                 expected_sid = 23;
             } else if (regs[1] == 1) {
-                path = "/arm-io/dart-disp0";
+                target = &gen3_targets[GEN3_SLOT_DISP0];
                 expected_sid = 16;
             } else if (regs[1] == 2) {
-                path = "/arm-io/dart-disp0";
+                target = &gen3_targets[GEN3_SLOT_DISP0];
                 expected_sid = 0;
             }
-            if (!path || regs[2] != expected_sid) {
+            if (!target || regs[2] != expected_sid) {
                 status = -2;
-            } else if (gen3_resolve_node(path, &target)) {
-                status = gen3_flush_banks(&target, false, regs[2], 0, 0);
+            } else if (target->valid) {
+                status = gen3_flush_banks(target, false, regs[2], 0, 0);
             }
             break;
         }
         case HV_WINDOWS_ISP_TLBI_CALL: {
             ack = HV_WINDOWS_ISP_TLBI_ACK;
+            const struct gen3_dart_target *target = &gen3_targets[GEN3_SLOT_ISP];
             if (regs[1] > 1ULL) {
                 status = -2;
-            } else if (gen3_resolve_node("/arm-io/dart-isp", &target) ||
-                       gen3_resolve_node("/arm-io/dart-isp0", &target)) {
+            } else if (target->valid) {
                 if (regs[1] == 0ULL) {
-                    status = gen3_flush_banks(&target, false, 0, 0, 0);
+                    status = gen3_flush_banks(target, false, 0, 0, 0);
                 } else {
                     u64 first_page = (regs[2] & 0xFFFFFFFFFULL) >> 14;
                     u64 last_page = (regs[3] & 0xFFFFFFFFFULL) >> 14;
-                    status = gen3_flush_banks(&target, true, 0, first_page, last_page);
+                    status = gen3_flush_banks(target, true, 0, first_page, last_page);
                 }
             }
             break;
         }
         case HV_WINDOWS_ANE_TLBI_CALL: {
             ack = HV_WINDOWS_ANE_TLBI_ACK;
+            const struct gen3_dart_target *target = &gen3_targets[GEN3_SLOT_ANE];
             /* SID 0 ONLY across all ANE Gen3 DART banks (never touch Exclave SIDs 1..7). */
-            if (gen3_resolve_node("/arm-io/dart-ane", &target) ||
-                gen3_resolve_node("/arm-io/dart-ane0", &target))
-                status = gen3_flush_banks(&target, false, 0, 0, 0);
+            if (target->valid)
+                status = gen3_flush_banks(target, false, 0, 0, 0);
             break;
         }
         case HV_WINDOWS_AVD_TLBI_CALL: {
             ack = HV_WINDOWS_AVD_TLBI_ACK;
+            const struct gen3_dart_target *target = &gen3_targets[GEN3_SLOT_AVD];
             if (regs[1] >= 3ULL && regs[1] != 0xFFFFULL) {
                 status = -2;
-            } else if (gen3_resolve_node("/arm-io/dart-avd", &target)) {
-                status = gen3_flush_sid_range(&target, regs[1], 3ULL);
+            } else if (target->valid) {
+                status = gen3_flush_sid_range(target, regs[1], 3ULL);
             }
             break;
         }
         case HV_WINDOWS_AVE_TLBI_CALL: {
             ack = HV_WINDOWS_AVE_TLBI_ACK;
+            const struct gen3_dart_target *target = &gen3_targets[GEN3_SLOT_AVE];
             if (regs[1] >= 16ULL && regs[1] != 0xFFFFULL) {
                 status = -2;
-            } else if (gen3_resolve_node("/arm-io/dart-ave", &target)) {
-                status = gen3_flush_sid_range(&target, regs[1], 16ULL);
+            } else if (target->valid) {
+                status = gen3_flush_sid_range(target, regs[1], 16ULL);
             }
             break;
         }
