@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Host stand-ins for the aura headers src/rtkit.c includes (tests/rtkit_boot_host). */
+/* Host stand-ins for the aura headers src/rtkit.c and src/smc.c include (tests/rtkit_boot_host). */
 #ifndef RTKIT_BOOT_HOST_STUBS_H
 #define RTKIT_BOOT_HOST_STUBS_H
 
@@ -34,6 +34,7 @@ int debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define printf(...) debug_printf(__VA_ARGS__)
 
 void udelay(u32 usec);
+void mdelay(u32 msec);
 u64 timeout_calculate(u32 usec);
 bool timeout_expired(u64 timeout);
 
@@ -42,6 +43,8 @@ extern void *adt;
 int adt_path_offset(const void *adt, const char *path);
 bool adt_is_compatible(const void *adt, int node, const char *compat);
 #define ADT_GETPROP(adt, node, name, val) (-1)
+#define ADT_FOREACH_CHILD(adt, node)      for (; (node) > 0; (node) = 0)
+const void *adt_getprop(const void *adt, int node, const char *name, u32 *len);
 
 /* soc.h */
 extern u32 chip_id;
@@ -57,6 +60,8 @@ struct asc_message {
     u64 msg0;
     u32 msg1;
 };
+asc_dev_t *asc_init(const char *path);
+void asc_free(asc_dev_t *asc);
 int asc_get_iop_node(asc_dev_t *asc);
 bool asc_is_v8(asc_dev_t *asc);
 void asc_cpu_start(asc_dev_t *asc);
@@ -80,6 +85,10 @@ bool dart_unmap_checked(dart_dev_t *dart, uintptr_t iova, size_t len);
 void *dart_translate_range(dart_dev_t *dart, uintptr_t iova, size_t len);
 void *dart_translate_silent(dart_dev_t *dart, uintptr_t iova);
 u64 dart_iova_mask(dart_dev_t *dart);
+
+/* utils.h: the SMC's shared memory is host memory here */
+#define write32(addr, val) (*(volatile u32 *)(addr) = (val))
+#define sysop(op)          ((void)0)
 
 /* memory.h, utils.h: RAM and cache maintenance for rtkit_access_remote() */
 extern uint64_t ram_base;

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * A scripted RTKit firmware behind a host ASC mailbox, for src/rtkit.c compiled on the host
- * (tests/python/test_rtkit_boot_firmware.py). Time only moves when aura polls the mailbox, so a
- * wait that never ends is caught by a step budget instead of hanging the test.
+ * A scripted RTKit firmware behind a host ASC mailbox, for src/rtkit.c and src/smc.c compiled on
+ * the host (tests/python/test_rtkit_boot_firmware.py). Time only moves when aura polls the mailbox,
+ * so a wait that never ends is caught by a step budget instead of hanging the test.
  */
 #include <assert.h>
 #include <stdarg.h>
@@ -32,6 +32,10 @@ u32 chip_id = 0x6050;
 #define EP_CRASHLOG   1
 #define BUFFER_REQ    1
 #define OSLOG_TYPE(m) ((m) >> 56)
+#define EP_SMC        0x20
+#define SMC_WRITE     0x11
+#define SMC_INIT      0x17
+#define SMC_NOTIFY    0x18
 
 struct fw fw;
 
@@ -60,6 +64,33 @@ void fw_reset(void)
     steps = 0;
 }
 
+/* The SMC's shared memory: its address is the answer to SMC_INITIALIZE. */
+static u32 smc_shmem[SZ_16K / 4] __attribute__((aligned(SZ_16K)));
+
+/* The SMC as a guest OS leaves it (FW_SMC_*), before aura looks for a session on it. */
+void fw_smc_start(u32 mode)
+{
+    fw.mode = mode;
+    fw.cpu_running = mode & (FW_SMC_LIVE | FW_SMC_ASLEEP | FW_SMC_DEAD);
+    fw.smc_up = mode & FW_SMC_LIVE;
+    if (mode & FW_SMC_LIVE)
+        fw_post(EP_SMC, (0x1234UL << 32) | SMC_NOTIFY);
+}
+
+static void fw_smc_receive(u64 msg)
+{
+    if (!fw.smc_up)
+        return;
+    if ((msg & 0xff) == SMC_INIT) {
+        fw_post(EP_SMC, (uintptr_t)smc_shmem);
+    } else if ((msg & 0xff) == SMC_WRITE) {
+        fw.smc_key = msg >> 32;
+        fw.smc_value = smc_shmem[0];
+        fw.smc_writes++;
+        fw_post(EP_SMC, msg & 0xf000);
+    }
+}
+
 /* Every endpoint the firmware asked to start was started: it may report IOP power now. */
 static void fw_maybe_power_on(void)
 {
@@ -77,6 +108,10 @@ static void fw_receive(const struct asc_message *m)
     fw.sent[fw.n_sent].ep = m->msg1;
     fw.sent[fw.n_sent++].msg = m->msg0;
 
+    if (m->msg1 == EP_SMC) {
+        fw_smc_receive(m->msg0);
+        return;
+    }
     if (m->msg1 == EP_OSLOG) {
         if (OSLOG_TYPE(m->msg0) == 1) {
             fw.oslog_answered = true;
@@ -87,7 +122,7 @@ static void fw_receive(const struct asc_message *m)
         }
         return;
     }
-    if (m->msg1 != 0)
+    if (m->msg1 != 0 || (fw.mode & FW_SMC_DEAD))
         return;
 
     switch (MSG_TYPE(m->msg0)) {
@@ -100,7 +135,9 @@ static void fw_receive(const struct asc_message *m)
                     fw.idle_acked = true;
                     fw_post(0, TYPE(IOP_PWR_ACK) | PWR_IDLE);
                 }
-            } else if ((m->msg0 & 0xffff) == 0x220)
+            } else if ((m->msg0 & 0xffff) == 0x220 && (fw.mode & FW_SMC_LIVE))
+                break; /* the session is up already: no second HELLO */
+            else if ((m->msg0 & 0xffff) == 0x220)
                 fw_post(0, TYPE(HELLO) | (12UL << 16) | 11);
             else
                 fw_post(0, TYPE(IOP_PWR_ACK) | (m->msg0 & 0xffff));
@@ -127,6 +164,10 @@ static void fw_receive(const struct asc_message *m)
             break;
         case START_EP: {
             unsigned ep = (m->msg0 >> 32) & 0xff;
+            if (ep == EP_SMC) {
+                fw.smc_up = true;
+                break;
+            }
             fw.started_eps |= BIT(ep);
             if (ep == EP_OSLOG && (fw.mode & FW_OSLOG_REQUEST))
                 fw_post(EP_OSLOG, (1UL << 56) | (4UL << 36));
@@ -249,6 +290,15 @@ void asc_i2a_enable(asc_dev_t *asc, bool on)
     (void)asc;
     fw.recv_off = !on;
 }
+asc_dev_t *asc_init(const char *path)
+{
+    (void)path;
+    return (asc_dev_t *)0x1;
+}
+void asc_free(asc_dev_t *asc)
+{
+    (void)asc;
+}
 int asc_get_iop_node(asc_dev_t *asc)
 {
     (void)asc;
@@ -268,6 +318,10 @@ void udelay(u32 usec)
 {
     now_us += usec;
 }
+void mdelay(u32 msec)
+{
+    now_us += msec * 1000UL;
+}
 
 int debug_printf(const char *fmt, ...)
 {
@@ -285,6 +339,14 @@ int adt_path_offset(const void *a, const char *path)
     (void)a;
     (void)path;
     return -1;
+}
+const void *adt_getprop(const void *a, int node, const char *name, u32 *len)
+{
+    (void)a;
+    (void)node;
+    (void)name;
+    (void)len;
+    return NULL;
 }
 bool adt_is_compatible(const void *a, int node, const char *c)
 {

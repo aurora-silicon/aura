@@ -5,6 +5,7 @@
 
 #include "fw.h"
 #include "rtkit.h"
+#include "smc.h"
 #include "stubs.h"
 
 #undef printf
@@ -147,6 +148,28 @@ static bool idle(u32 mode)
     return first || late;
 }
 
+/*
+ * aura's SMC session for a Windows power-off, restart or N1 relink (aura#960): whatever state the
+ * guest left the SMC in, a key write must arrive. wakes counts the handshakes that were tried.
+ */
+static bool smc(u32 mode)
+{
+    fw_reset();
+    fw.epmap = BIT(0) | BIT(1) | BIT(2) | BIT(4);
+    fw_smc_start(mode);
+    smc_dev_t *smc = smc_init_adopt_timed(2000000);
+    unsigned wakes = 0;
+    for (unsigned i = 0; i < fw.n_sent; i++)
+        wakes += fw.sent[i].ep == 0 && fw.sent[i].msg == 0x0060000000000220UL;
+    u64 opened = fw_now_us();
+    bool ok = smc && !smc_write_u32(smc, 'MBSE', 'offw');
+    printf("smc=%d write=%d writes=%u key=%08x value=%08x wakes=%u open_ms=%lu\n", !!smc, ok,
+           fw.smc_writes, fw.smc_key, fw.smc_value, wakes, (unsigned long)(opened / 1000));
+    printf("log:\n%s\n", fw.log);
+    smc_detach(smc);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3)
@@ -158,5 +181,7 @@ int main(int argc, char **argv)
         return idle_stop(mode) ? 0 : 1;
     if (!strcmp(argv[1], "idle"))
         return idle(mode) ? 0 : 1;
+    if (!strcmp(argv[1], "smc"))
+        return smc(mode) ? 0 : 1;
     return start(argv[1], mode) ? 0 : 1;
 }
