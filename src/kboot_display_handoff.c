@@ -673,6 +673,12 @@ static struct {
 
 static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
 {
+    static const char *const ext_nubs[] = {
+        "/arm-io/dcpext0/iop-dcpext0-nub",
+        "/arm-io/dcpext1/iop-dcpext1-nub",
+        "/arm-io/dcpext2/iop-dcpext2-nub",
+        "/arm-io/dcpext3/iop-dcpext3-nub",
+    };
     u32 cur = firmware_os_components();
     if (cur == V_UNKNOWN)
         return NULL;
@@ -689,6 +695,25 @@ static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
                 fallback = fw;
             if (fw->uuid && uuid && len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
                 return fw;
+        }
+        if (nub < 0 && adt_path_offset(adt, "/arm-io/dcp") < 0 &&
+            adt_path_offset(adt, "/arm-io/disp0") < 0) {
+            for (size_t e = 0; e < ARRAY_SIZE(ext_nubs); e++) {
+                int enub = adt_path_offset(adt, ext_nubs[e]);
+                if (enub < 0)
+                    continue;
+                u32 elen = 0;
+                const char *euuid = adt_getprop(adt, enub, "uuid", &elen);
+                if (!euuid)
+                    continue;
+                for (int i = 0; i < soc->nfws; i++) {
+                    const struct dcp_fw *fw = &soc->fws[i];
+                    if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur || !fw->uuid)
+                        continue;
+                    if (elen == strlen(fw->uuid) + 1 && !memcmp(euuid, fw->uuid, elen))
+                        return fw;
+                }
+            }
         }
         return fallback;
     }
@@ -3517,7 +3542,7 @@ static bool t6041_headless(void *dt)
  */
 static bool t6041_headless_sleep_host(void *dt)
 {
-    if (!t6041_headless(dt))
+    if (t6041_dcpext_only() || !t6041_headless(dt))
         return false;
     int dcp = fdt_path_offset(dt, "dcp");
     return dcp >= 0 && fdt_getprop(dt, dcp, "apple,sleep-host-stop", NULL);
@@ -7289,7 +7314,7 @@ int dt_set_display_handoff(void *dt)
         return 0;
     }
 
-    if (dcp6.fw && dcp6.fw->disp0_clocks && !dcp6_disp0_profile_ok())
+    if (dcp6.fw && dcp6.fw->disp0_clocks && !t6041_dcpext_only() && !dcp6_disp0_profile_ok())
         return 0;
 
     bool armed = dcp6_armed(dt);
