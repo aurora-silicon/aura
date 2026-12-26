@@ -886,8 +886,12 @@ static void soc_pmp_restore_requests(struct s2r_soc *s)
     enum exc_guard_t saved = exc_guard;
     exc_guard = GUARD_MARK | GUARD_SILENT;
     soc_ans_exc = exc_count;
-    hv_s2r_pmp_restore_requests(&s->pmp, &soc_pmp_io, true);
+    bool back = hv_s2r_pmp_restore_requests(&s->pmp, &soc_pmp_io, true);
     exc_guard = saved;
+    if (!back)
+        printf("HV: s2r: soc: the PMP did not take its requests back (crashed %d, requests "
+               "0x%lx)\n",
+               s->pmp.restore_crashed, s->pmp.restored_request);
 }
 
 static void soc_pmp_stop(struct s2r_soc *s)
@@ -1639,15 +1643,15 @@ static u64 s2r_soc_down(void *arg)
         s->refused = HV_S2R_SOC_DISPEXT;
         return 0;
     }
-    /* 21: the last step that can call the sleep off */
-    bool sep_lost;
+    /* 18, 21: the last steps that can call the sleep off: the SMC's mailbox again, then the SEP */
+    bool sep_lost = false, smc_quiet = hv_s2r_smc_look(&s->smc, &soc_smc_io) == HV_S2R_SMC_OK;
 
-    if (!hv_sep_soc_stop(&sep_lost)) {
+    if (!smc_quiet || !hv_sep_soc_stop(&sep_lost)) {
         hv_s2r_t8142_dispext_back(&s->x, io); /* 24 */
         soc_pmp_restore_requests(s);
         hv_s2r_aic_restore(&s->aic, io);
         hv_s2r_t8142_finish(&s->c, io);
-        s->refused = HV_S2R_SOC_SEP;
+        s->refused = smc_quiet ? HV_S2R_SOC_SEP : HV_S2R_SOC_SMC_BUSY;
         if (sep_lost)
             s->failure = HV_S2R_SOC_FAIL_SEP;
         return 0;
@@ -1667,6 +1671,10 @@ static u64 s2r_soc_down(void *arg)
     /* 18: SMC late notice (slpw + pmVC 0x101) before lowering IO/USB/PCIe/PMP, matching
      * Linux sleep.c's T8142 sequence. */
     hv_s2r_smc_stop(&s->smc, &soc_smc_io);
+    if (hv_s2r_smc_called(&s->smc)) { /* too late to call it off: back as soon as may be */
+        hv_s2r_t8142_alarm_soon(&s->c);
+        s->seconds = s->c.seconds;
+    }
     s2r_soc_phase(HV_S2R_SOC_PHASE_SMC);
     /* They come back only with the SoC's reset (hv_s2r_cpu.h, 1): nothing below may return. */
     s->cpus_off = hv_s2r_cpu_off(s->others);
@@ -1753,7 +1761,8 @@ static void s2r_soc_up(void *arg)
     __atomic_store_n(&soc_wake_raw, s->smc.mbsw_valid ? s->smc.mbsw : 0, __ATOMIC_RELEASE);
     __atomic_store_n(
         &soc_wake_last,
-        hv_s2r_smc_wake_word(&soc_wake_bits, s->smc.mbsw_valid, s->smc.mbsw, (u32)soc_generation),
+        hv_s2r_smc_wake_word(&soc_wake_bits, s->smc.mbsw_valid, s->smc.mbsw, (u32)soc_generation) |
+            hv_s2r_smc_called_word(&s->smc),
         __ATOMIC_RELEASE);
     s2r_soc_phase(HV_S2R_SOC_PHASE_SSD_UP);
     /* 20: under the watchdog, as the Linux driver's devices come after the SoC's own steps */

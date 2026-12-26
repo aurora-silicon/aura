@@ -626,6 +626,34 @@ def test_sep_is_told_after_every_refusal():
              ["soc_fail(soc->failure)", "return soc_not(soc->refused"])
 
 
+def test_a_lid_or_button_on_the_way_down_is_not_lost():
+    """18: the SMC reports the lid and the button as plain events until it is told that the AP
+    goes, so one that comes after prepare()'s look is not a wake.  The mailbox is looked at again
+    with the last refusal, before the SEP is told; one that comes later still brings the alarm
+    forward, before it is armed for good, and is in the wake word op 12 gives the guest."""
+    soc = no_comments((WIN / "hv_s2r_soc.c").read_text())
+    down = body(soc, "static u64 s2r_soc_down(void *arg)")
+    in_order(down, ["hv_s2r_smc_prepare(", "hv_s2r_t8142_dispext_down(",
+                    "smc_quiet = hv_s2r_smc_look(&s->smc, &soc_smc_io) == HV_S2R_SMC_OK",
+                    "if (!smc_quiet || !hv_sep_soc_stop(&sep_lost))", "hv_s2r_smc_stop("])
+    # nothing is told or armed for good between the look and the SEP
+    look = down.index("hv_s2r_smc_look(")
+    assert "hv_s2r_" not in down[look + len("hv_s2r_smc_look("):down.index("hv_sep_soc_stop(")]
+    assert re.search(r"s->refused = smc_quiet \? HV_S2R_SOC_SEP : HV_S2R_SOC_SMC_BUSY;", down)
+    assert "bool sep_lost = false" in down
+    late = re.search(r"if \(hv_s2r_smc_called\(&s->smc\)\) \{\s*hv_s2r_t8142_alarm_soon\(&s->c\);"
+                     r"\s*s->seconds = s->c\.seconds;\s*\}", down)
+    assert late
+    assert down.index("hv_s2r_smc_stop(") < late.start() < down.index("hv_s2r_t8142_go(")
+    assert late.start() < down.index("hv_s2r_t8142_alarm(")
+    up = body(soc, "static void s2r_soc_up(void *arg)")
+    assert re.search(r"&soc_wake_last,\s*hv_s2r_smc_wake_word\([^;]*\|"
+                     r"\s*hv_s2r_smc_called_word\(&s->smc\),", up)
+    # and a PMP that did not take its requests back after a refusal is in the log
+    back = body(soc, "static void soc_pmp_restore_requests(struct s2r_soc *s)")
+    in_order(back, ["= hv_s2r_pmp_restore_requests(", "if (!back)", "printf("])
+
+
 def test_smc_steps_owed_hold_the_next_sleep():
     """19: a wake whose op 7 word names steps the guest must finish (a late answer, waka or
     pmVC 0x100 not sent) holds every later sleep until op 7 takes a buffer again.  The latch is

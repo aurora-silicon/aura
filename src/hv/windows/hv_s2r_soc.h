@@ -97,13 +97,15 @@
  *     and where it lies, since the public dumps zero it).  A window outside /arm-io's device
  *     ranges, or no mailbox, leaves winsleep=5 off; no buffer is a standing reason
  *     (HV_S2R_SOC_SMC_NO_BUFFER), a message in the mailbox one that backs off
- *     (HV_S2R_SOC_SMC_BUSY), both before anything is armed.  The warning goes out after every
- *     refusal and after the PMP, before the last watchdog, as the Linux driver's T8142 last stop
- *     does; the PMU's alarm counts from prepare()'s clock read, so its 0.6 s at most do not make
- *     the wake late.  The wake half runs under the watchdog, once the PCIe block and the pins are
- *     back: told that the AP is up, the SMC can wake the radio before its port is set up.  Op 7's
- *     answer then tells the guest what it left (a late answer, waka or pmVC not sent): that is
- *     the guest's to finish on its session, and not a failure of the sleep.
+ *     (HV_S2R_SOC_SMC_BUSY), both before anything is armed.  The mailbox is looked at again right
+ *     before the last step that can refuse (21), for a lid opened or a button pressed meanwhile;
+ *     one that comes after that brings the alarm forward, and op 12 names it to the guest.  The
+ *     warning goes out after every refusal and after the PMP, before the last watchdog, as the
+ *     Linux driver's T8142 last stop does; the PMU's alarm counts from prepare()'s clock read, so
+ *     its 0.6 s at most do not make the wake late.  The wake half runs under the watchdog, once the
+ *     PCIe block and the pins are back: told that the AP is up, the SMC can wake the radio before
+ *     its port is set up.  Op 7's answer then tells the guest what it left (a late answer, waka or
+ *     pmVC not sent): that is the guest's to finish on its session, and not a failure of the sleep.
  * 19. The SoC sleeps again before the guest finished the last wake's SMC steps.  aura keeps the
  *     allowance across a sleep, and the guest's SMC driver reads op 7 only at its next command,
  *     so a second sleep could send slpw and pmVC 0x101 to an SMC still waiting for waka or
