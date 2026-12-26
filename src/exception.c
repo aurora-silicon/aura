@@ -179,7 +179,7 @@ void exception_initialize(void)
      * from a system sleep returns to the OS that slept, which owns every interrupt source by
      * then: nothing may be taken here on the way back. A regular IRQ needs aic_ack(), so
      * aura_main() unmasks it once aic_init() succeeds. */
-    bool s2r = smp_s2r_published();
+    bool s2r = smp_s2r_published() || (is_boot_cpu() && smp_cycle_boot_armed());
     if (is_boot_cpu() && chip_id != T8152 && !sptm_virt_guest_live && !s2r)
         msr(DAIF, 2 << 6); // Enable SError and FIQ, IRQ waits for the AIC
     else if (s2r)

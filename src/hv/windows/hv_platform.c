@@ -13,6 +13,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         /* J813 (Mac17,3 / T8142 M5) */
         .chip_id = T8142,
         .board_id = 0x24,
+        .guest_owns_ans = true,
         .name = "T8142",
         .uses_cnthp_el2 = true,
         .ecv_broken = true,
@@ -40,6 +41,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         /* J815 (Mac17,4 / T8142 M5, 15-inch MacBook Air) */
         .chip_id = T8142,
         .board_id = 0x26,
+        .guest_owns_ans = true,
         .name = "T8142",
         .uses_cnthp_el2 = true,
         .ecv_broken = true,
@@ -76,6 +78,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
          */
         .chip_id = T8142,
         .board_id = 0,
+        .guest_owns_ans = true,
         .name = "T8142",
         .uses_cnthp_el2 = true,
         .ecv_broken = true,

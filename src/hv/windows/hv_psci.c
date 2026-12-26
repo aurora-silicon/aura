@@ -1406,6 +1406,8 @@ int hv_psci_features(unsigned int function_id)
         case PSCI_AFFINITY_INFO_ARM64_FUNCTION_ID:
         case PSCI_SYSTEM_POWEROFF_FUNCTION_ID:
         case PSCI_SYSTEM_RESET_FUNCTION_ID:
+        case PSCI_SYSTEM_RESET2_ARM32_FUNCTION_ID:
+        case PSCI_SYSTEM_RESET2_ARM64_FUNCTION_ID:
         case PSCI_FEATURES_FUNCTION_ID:
             return PSCI_STATUS_SUCCESS;
         default:
@@ -1488,6 +1490,12 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
         case PSCI_SYSTEM_POWEROFF_FUNCTION_ID:
         case PSCI_SYSTEM_RESET_FUNCTION_ID:
             hv_windows_system_exit(function_id == PSCI_SYSTEM_RESET_FUNCTION_ID);
+        case PSCI_SYSTEM_RESET2_ARM32_FUNCTION_ID:
+        case PSCI_SYSTEM_RESET2_ARM64_FUNCTION_ID:
+            if (a1 == 0)
+                hv_windows_system_exit(true);
+            result = PSCI_STATUS_INVALID_PARAMETERS;
+            break;
         default:
             break;
     }

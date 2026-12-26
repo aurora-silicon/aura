@@ -107,9 +107,11 @@ def test_redistributor_enable_and_priority_model_is_trapall_gic_gated():
     redist = function_body(vgic, "static bool handle_vgic_redist_access(")
     assert redist.index("hv_vgic_t8152_redist_sgi_access(cpu_num, relative_addr, val, write, "
                         "width)") < redist.index("case GIC_REDIST_CTLR:")
-    # The shared paths the other chips use are untouched.
-    assert "redistributors[cpu_num].sgi_region.gicr_isenabler0 = *val;" in redist
-    assert "TODO: should we also write to gicr_isenabler0?" in redist
+    # The shared path of the other chips keeps one enable word: ISENABLER0 sets, ICENABLER0 clears.
+    assert ("__atomic_fetch_or(&redistributors[cpu_num].sgi_region.gicr_isenabler0, (u32)*val,"
+            in redist)
+    assert ("__atomic_fetch_and(&redistributors[cpu_num].sgi_region.gicr_isenabler0, ~(u32)*val,"
+            in redist)
 
 
 def test_report_lines_are_trapall_gic_lock_free_and_on_the_tick():
