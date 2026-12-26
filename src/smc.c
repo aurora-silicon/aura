@@ -33,11 +33,16 @@
 
 #define SMC_ENDPOINT 0x20
 
+/* Minimum usable SMC shared-memory window inside the SMC SRAM aperture (matches Linux macsmc.c). */
+#define SMC_SHMEM_SIZE 0x1000UL
+
 struct smc_dev {
     asc_dev_t *asc;
     rtkit_dev_t *rtkit;
 
     void *shmem;
+    u64 sram_base;
+    u64 sram_size;
     u32 msgid;
 
     bool outstanding[SMC_NUM_IDS];
@@ -46,17 +51,49 @@ struct smc_dev {
     bool adopted;
 };
 
+/*
+ * Every Apple Silicon SoC describes the SMC's own SRAM carveout via region-base and
+ * region-size on /arm-io/smc/iop-smc-nub (the first child of /arm-io/smc).
+ */
+static bool smc_get_sram_range(asc_dev_t *asc, u64 *base_out, u64 *size_out)
+{
+    int nub = adt_path_offset(adt, "/arm-io/smc/iop-smc-nub");
+    if (nub < 0)
+        nub = asc_get_iop_node(asc);
+    if (nub < 0)
+        return false;
+
+    u64 base = 0, size = 0;
+    if (ADT_GETPROP(adt, nub, "region-base", &base) < 0 ||
+        ADT_GETPROP(adt, nub, "region-size", &size) < 0)
+        return false;
+    if (!base || size < SMC_SHMEM_SIZE || base > UINT64_MAX - size)
+        return false;
+
+    *base_out = base;
+    *size_out = size;
+    return true;
+}
+
+static bool smc_shmem_valid(const smc_dev_t *smc, u64 addr)
+{
+    if (!addr || (addr & 3ULL) || smc->sram_size < SMC_SHMEM_SIZE)
+        return false;
+    return addr >= smc->sram_base && addr - smc->sram_base <= smc->sram_size - SMC_SHMEM_SIZE;
+}
+
 static void smc_handle_msg(smc_dev_t *smc, u64 msg)
 {
     u8 result = FIELD_GET(SMC_RESULT_RESULT, msg);
     if (!smc->shmem) {
         /*
          * Ignore async notifications (low byte 0x18) while waiting for SMC_INITIALIZE's
-         * shared-memory base address. When adopting a live guest SMC session, also drop
-         * short/unaligned status replies from in-flight guest commands.
+         * shared-memory base address. When adopting a live guest SMC session, a late reply
+         * to an older guest command (result 0 in bits 7:0, value in bits 63:32) can arrive
+         * first, so only accept an aligned address inside the SMC's ADT SRAM range with
+         * room for the shared-memory region.
          */
-        if (result == SMC_NOTIFICATION ||
-            (smc->adopted && (msg < 0x100000000ULL || (msg & 3ULL)))) {
+        if (result == SMC_NOTIFICATION || (smc->adopted && !smc_shmem_valid(smc, msg))) {
             printf("SMC: ignoring pre-init msg 0x%016lx\n", msg);
             return;
         }
@@ -234,6 +271,10 @@ static smc_dev_t *smc_init_common(u32 timeout_usec, bool allow_adopt, bool direc
         goto out_rtkit;
     }
     smc->adopted = adopted;
+    if (smc->adopted && !smc_get_sram_range(smc->asc, &smc->sram_base, &smc->sram_size)) {
+        printf("SMC: missing or invalid SRAM range in ADT, refusing adoption\n");
+        goto out_rtkit;
+    }
 
     if (!direct_adopt && !rtkit_start_ep(smc->rtkit, SMC_ENDPOINT)) {
         printf("SMC: failed start SMC endpoint\n");

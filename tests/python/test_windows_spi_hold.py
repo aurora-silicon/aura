@@ -174,6 +174,38 @@ static void scenario(void)
  */
 #define LINES 24
 #define FIRST 600
+#ifdef __APPLE__
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    unsigned count, arrived, gen;
+} pthread_barrier_t;
+static int pthread_barrier_init(pthread_barrier_t *b, const void *attr, unsigned count)
+{
+    (void)attr;
+    pthread_mutex_init(&b->mu, NULL);
+    pthread_cond_init(&b->cv, NULL);
+    b->count = count;
+    b->arrived = 0;
+    b->gen = 0;
+    return 0;
+}
+static int pthread_barrier_wait(pthread_barrier_t *b)
+{
+    pthread_mutex_lock(&b->mu);
+    unsigned g = b->gen;
+    if (++b->arrived == b->count) {
+        b->arrived = 0;
+        b->gen++;
+        pthread_cond_broadcast(&b->cv);
+    } else {
+        while (b->gen == g)
+            pthread_cond_wait(&b->cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+    return 0;
+}
+#endif
 static pthread_barrier_t gate;
 static bool raised[LINES];
 
