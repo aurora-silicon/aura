@@ -692,47 +692,16 @@ pub struct CAuxPerfState {
     freq: u64,
 }
 
-fn is_studio() -> bool {
-    ADTNode::root().is_ok_and(|root| matches!(root.compatible(0), Some("J375cAP" | "J475cAP")))
-}
-
-fn gpu_base_pstate(sgx: &ADTNode) -> u32 {
-    let root = ADTNode::root().ok();
-    match root.as_ref().and_then(|node| node.compatible(0)) {
-        // The ADT omits the base state here. Match the downstream Linux DT.
-        Some("J274AP") => 3,
-        // Keep the existing override even when the ADT specifies another state.
-        Some("J474sAP") => 3,
-        _ => sgx
-            .named_prop("gpu-perf-base-pstate")
-            .and_then(|prop| prop.u32())
-            .unwrap_or(1),
-    }
-}
-
 fn chip_hwcfg() -> Option<&'static HwConfig> {
     let chp_id = unsafe { chip_id };
-    let is_studio = is_studio();
     Some(match chp_id {
         0x8103 => &hw::t8103::HWCONFIG,
         0x8112 => &hw::t8112::HWCONFIG,
         0x6000 => &hw::t600x::HWCONFIG_T6000,
-        0x6001 => {
-            if is_studio {
-                &hw::t600x::HWCONFIG_T6001_STUDIO
-            } else {
-                &hw::t600x::HWCONFIG_T6001
-            }
-        }
+        0x6001 => &hw::t600x::HWCONFIG_T6001,
         0x6002 => &hw::t600x::HWCONFIG_T6002,
         0x6020 => &hw::t602x::HWCONFIG_T6020,
-        0x6021 => {
-            if is_studio {
-                &hw::t602x::HWCONFIG_T6021_STUDIO
-            } else {
-                &hw::t602x::HWCONFIG_T6021
-            }
-        }
+        0x6021 => &hw::t602x::HWCONFIG_T6021,
         0x6022 => &hw::t602x::HWCONFIG_T6022,
         _ => {
             println!("Unknown chip id: 0x{:x}", chp_id);
@@ -859,7 +828,9 @@ pub unsafe extern "C" fn rust_fill_gpu_initdata(
     let id_version = unsafe { read32(gpu_base + 0xd04000) };
     let num_cores = unsafe { read32(gpu_base + 0xd04010) } & 0xff;
     let gpu_rev_raw = (id_version >> 8) & 0xff;
-    let base_pstate = gpu_base_pstate(&sgx);
+    let hwcfg = &hwcfg.for_machine(&sgx);
+    let disp0 = ADTNode::from_path("/arm-io/disp0").ok();
+    let base_pstate = hw::perf_base_pstate(&sgx, disp0.as_ref());
     let uat_ttb_base = match sgx
         .named_prop("gpu-region-base")
         .and_then(|prop| prop.u64())

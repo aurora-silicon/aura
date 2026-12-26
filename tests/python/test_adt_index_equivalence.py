@@ -10,8 +10,6 @@ import pytest
 def test_adt_index_equivalence_and_invalidation(tmp_path, opt):
     repo = Path(__file__).resolve().parents[2]
     adt_rs = str(repo / "rust/src/adt.rs")
-    initdata = (repo / "rust/src/gpu/initdata.rs").read_text()
-    gpu_policy = initdata[initdata.index("fn is_studio("):initdata.index("fn chip_hwcfg(")]
     harness = f'''
 #![allow(non_camel_case_types)]
 
@@ -38,7 +36,10 @@ type c_size_t = usize;
 #[path = "{adt_rs}"]
 mod parser;
 use parser::ADTNode;
-{gpu_policy}
+
+fn compatible(node: &ADTNode, index: usize) -> Option<&str> {{
+    node.named_prop("compatible").ok()?.str_iter().nth(index)
+}}
 
 #[no_mangle]
 static mut adt: *const c_void = std::ptr::null();
@@ -195,7 +196,7 @@ fn main() {{
         parser::adt_index_proxy_exit();
 
         // Force concurrent first lookups through the native API, counting only
-        // allocations made by compatible() itself on each calling thread.
+        // allocations made by the lookup itself on each calling thread.
         let rendezvous = std::sync::Barrier::new(12);
         std::thread::scope(|scope| {{
             for i in 0..12 {{
@@ -204,7 +205,7 @@ fn main() {{
                     let root = parser::ADTNode::root().unwrap();
                     barrier.wait();
                     let before = ALLOCATIONS.with(Cell::get);
-                    let model = root.compatible(1 + i % 2);
+                    let model = compatible(&root, 1 + i % 2);
                     let after = ALLOCATIONS.with(Cell::get);
                     assert_eq!(model, Some(if i % 2 == 0 {{ "test-board" }} else {{ "test-boats" }}));
                     assert_eq!(after, before, "native model lookup entered the allocator");
@@ -212,11 +213,9 @@ fn main() {{
             }}
         }});
         let root = ADTNode::root().unwrap();
-        let model = root.compatible(1).unwrap();
+        let model = compatible(&root, 1).unwrap();
         assert_eq!(parser::adt_proxy_write_begin(), -1);
         assert_eq!(model, "test-board");
-        let captured = gpu_base_pstate(&root);
-        assert_eq!(captured, 3);
         drop(root);
         assert_eq!(parser::adt_proxy_dispatch_begin(), 2);
         assert_eq!(parser::adt_proxy_dispatch_begin(), 3);
@@ -295,10 +294,8 @@ fn main() {{
         install_in(&mut backing_a, &bytes_b);
         parser::adt_proxy_memwrite_end();
 
-        assert_eq!(captured, 3);
-        assert_eq!(gpu_base_pstate(&ADTNode::root().unwrap()), 1);
-        assert_eq!(parser::ADTNode::root().unwrap().compatible(1), Some("next-board"));
-        assert_eq!(parser::ADTNode::root().unwrap().compatible(0), Some("J474AP"));
+        assert_eq!(compatible(&ADTNode::root().unwrap(), 1), Some("next-board"));
+        assert_eq!(compatible(&ADTNode::root().unwrap(), 0), Some("J474AP"));
         // Lookups during proxy control (index disabled) see tree_b.
         let b_chosen_proxy = parser::adt_path_offset(adt, c("/chosen").as_ptr());
         assert!(b_chosen_proxy > 0 && b_chosen_proxy != chosen_off);
@@ -355,30 +352,24 @@ fn main() {{
         assert_eq!(w_after, -4);
         assert_eq!(i_after, w_after);
 
-        // Replace the tree at the same address with more distinct models than
-        // the old 384-byte pool could retain. Only the first compatible counts.
-        for i in 0..128 {{
-            let other = format!("test-{{i:03}}");
-            for (model, studio, state) in [
-                (other.as_str(), false, 5), ("J274AP", false, 3), ("J474sAP", false, 3),
-                ("J375cAP", true, 5), ("J475cAP", true, 5),
-            ] {{
-                let compatible = format!("{{model}}\\0J375cAP\\0J274AP\\0").into_bytes();
-                let (bytes, _) = build_blob(&node("device-tree", vec![("compatible", compatible)],
-                    vec![node("sgx", vec![("gpu-perf-base-pstate", 5u32.to_le_bytes().to_vec())],
-                              vec![])]));
-                assert!(parser::adt_index_proxy_enter());
-                assert_eq!(parser::adt_proxy_write_begin(), 1);
-                install_in(&mut backing_a, &bytes);
-                parser::adt_proxy_memwrite_end();
-                parser::adt_index_proxy_exit();
-                let sgx = ADTNode::from_path("/sgx").unwrap();
-                let before = ALLOCATIONS.with(Cell::get);
-                assert_eq!(ADTNode::root().unwrap().compatible(0), Some(model));
-                assert_eq!(is_studio(), studio);
-                assert_eq!(gpu_base_pstate(&sgx), state);
-                assert_eq!(ALLOCATIONS.with(Cell::get), before);
-            }}
+        // Replace the tree at the same address and size many times. Every lookup sees the
+        // new values and allocates nothing.
+        for i in 0..128u32 {{
+            let model = format!("test-{{i:03}}");
+            let (bytes, _) = build_blob(&node("device-tree",
+                vec![("compatible", format!("{{model}}\\0next\\0").into_bytes())],
+                vec![node("sgx", vec![("gpu-perf-base-pstate", i.to_le_bytes().to_vec())],
+                          vec![])]));
+            assert!(parser::adt_index_proxy_enter());
+            assert_eq!(parser::adt_proxy_write_begin(), 1);
+            install_in(&mut backing_a, &bytes);
+            parser::adt_proxy_memwrite_end();
+            parser::adt_index_proxy_exit();
+            let before = ALLOCATIONS.with(Cell::get);
+            let sgx = ADTNode::from_path("/sgx").unwrap();
+            assert_eq!(compatible(&ADTNode::root().unwrap(), 0), Some(model.as_str()));
+            assert_eq!(sgx.named_prop("gpu-perf-base-pstate").unwrap().u32().unwrap(), i);
+            assert_eq!(ALLOCATIONS.with(Cell::get), before);
         }}
     }}
 }}
