@@ -15932,8 +15932,6 @@ static void dt_set_isp_adt_t8152(void)
         printf("FDT: T8152 ISP: CIL configuration copied from the ADT\n");
 }
 
-int kboot_t8152_gpu_session_check(void); /* kboot_gpu_t8152.c */
-
 #ifdef ESP_STAGE2
 static u64 dt_retained_heap_end;
 
@@ -15982,9 +15980,6 @@ static int dt_reserve_late_post_m4_ans(void)
 
 static int dt_prepare_t8152(void)
 {
-    /* After a Windows-carrier GPU session in this boot: no kernel until the M6 reboots. */
-    if (kboot_t8152_gpu_session_check())
-        return -1;
     if (dt_set_speaker_safety())
         return -1;
     kboot_audio_amp_config(dt, adt);

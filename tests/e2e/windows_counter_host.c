@@ -11,6 +11,8 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 typedef uint64_t u64;
 #define T8142                        0x8142
+#define T6050                        0x6050
+#define T6051                        0x6051
 #define CNTPCT_EL0                   0
 #define CNTFRQ_EL0                   1
 #define SYS_IMP_APL_CNTVCT_ALIAS_EL0 2
@@ -19,6 +21,15 @@ typedef uint64_t u64;
 #define sys_reg(...)                 1
 #define SYSREG_ISS(x)                (x)
 static u32 chip_id = T8142;
+struct hv_soc_caps {
+    bool trap_el1_cntpct;
+};
+static struct hv_soc_caps model_caps;
+static const struct hv_soc_caps *hv_soc_caps_get(void)
+{
+    model_caps.trap_el1_cntpct = (chip_id == T8142 || chip_id == T6050 || chip_id == T6051);
+    return &model_caps;
+}
 static u64 wall, hz = 1000000000, alias_hz = 24000000, raw_epoch, alias_epoch;
 static unsigned reads, raw_reads, alias_reads, read_limit = 200000;
 static const char *injected;
