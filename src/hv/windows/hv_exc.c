@@ -2676,8 +2676,15 @@ static bool hv_windows_media_caps_hvc(u64 regs[4])
 #endif
     if (hv_sdxc_t6050_ready())
         caps |= BIT(3);
-    if (hv_tbt_t6050_ready())
-        caps |= BIT(7);
+    {
+        u32 tbt_mask = hv_tbt_t6050_ready_mask();
+        if (tbt_mask & BIT(1))
+            caps |= BIT(7); /* J714TBT1: apciec1 (\_SB.PCI1, _SEG=1) */
+        if (tbt_mask & BIT(2))
+            caps |= BIT(8); /* J714TBT2: apciec2 (\_SB.PCI2, _SEG=2) */
+        if (tbt_mask & BIT(0))
+            caps |= BIT(9); /* J714TBT0: apciec0 (\_SB.PCI3, _SEG=3) */
+    }
 
     regs[0] = HV_WINDOWS_J804_MEDIA_CAPS_ACK;
     regs[1] = caps;

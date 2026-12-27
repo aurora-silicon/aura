@@ -1764,6 +1764,63 @@ bool hv_emulate_store_pa(struct exc_info *ctx, u32 insn, u64 far, u64 pa, u64 *b
 }
 #endif
 
+#ifdef AURA_WINDOWS
+/*
+ * Recover the effective guest VA of a common AArch64 MMIO load/store when a
+ * Synchronous External Abort arrives with ESR.FnV=1 (FAR_EL2 not valid).
+ */
+static bool hv_tbt_decode_ea_vaddr(const struct exc_info *ctx, u32 insn, u64 *vaddr_out)
+{
+    u64 rn = (insn >> 5) & 0x1fu;
+    u64 base = (rn == 31u) ? ctx->sp[0] : ctx->regs[rn];
+    u64 size = insn >> 30;
+
+    if ((insn & 0x3f000000u) == 0x39000000u) {
+        /* LDR/STR/LDRS (unsigned immediate offset) */
+        u64 uimm12 = (insn >> 10) & 0xfffu;
+        *vaddr_out = base + (uimm12 << size);
+        return true;
+    }
+    if ((insn & 0x3f200400u) == 0x38000400u) {
+        /* LDR/STR/LDRS (pre/post-index imm9) */
+        s64 imm9 = (s64)EXT((insn >> 12) & 0x1ffu, 9);
+        bool pre = (insn & (1u << 11)) != 0u;
+        *vaddr_out = pre ? (base + (u64)imm9) : base;
+        return true;
+    }
+    if ((insn & 0x3f200c00u) == 0x38000000u) {
+        /* LDUR/STUR/LDURS (unscaled imm9) */
+        s64 imm9 = (s64)EXT((insn >> 12) & 0x1ffu, 9);
+        *vaddr_out = base + (u64)imm9;
+        return true;
+    }
+    if ((insn & 0x3f204c00u) == 0x38204800u) {
+        /* LDR/STR/LDRS (register offset) */
+        u64 rm = (insn >> 16) & 0x1fu;
+        u64 opt = (insn >> 13) & 0x7u;
+        bool s = (insn & (1u << 12)) != 0u;
+        u64 idx = (rm == 31u) ? 0ULL : ctx->regs[rm];
+        if (opt == 2u)
+            idx = (u32)idx;
+        else if (opt == 6u)
+            idx = (u64)(s64)(s32)idx;
+        if (s)
+            idx <<= size;
+        *vaddr_out = base + idx;
+        return true;
+    }
+    if ((insn & 0x3e000000u) == 0x28000000u) {
+        /* LDP/STP/LDNP/STNP (signed imm7) */
+        s64 imm7 = (s64)EXT((insn >> 15) & 0x7fu, 7);
+        u64 shift = (insn & (1u << 31)) ? 3u : 2u;
+        bool post = ((insn >> 23) & 0x3u) == 1u;
+        *vaddr_out = post ? base : (base + ((u64)imm7 << shift));
+        return true;
+    }
+    return false;
+}
+#endif
+
 bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
 {
     hv_wdt_breadcrumb('0');
@@ -1777,32 +1834,40 @@ bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
 #ifdef AURA_WINDOWS
     /*
      * Synchronous External Abort (DFSC == 0x10, not on translation table walk):
-     * When a Thunderbolt/USB4 PCIe device is hot-unplugged, Apple Silicon's
-     * apciec bridge returns a Synchronous External Abort (often with FnV=1 and
-     * the faulting BAR IPA in FAR_EL2). Emulate PCIe Unsupported Request (UR)
-     * semantics (all-ones on reads, drop writes) so Windows pci.sys / USBXHCI /
-     * stornvme performs clean surprise removal instead of halting the guest.
+     * When a Thunderbolt/USB4 PCIe device is hot-unplugged or powered off,
+     * Apple Silicon's apciec bridge returns a Synchronous External Abort (often
+     * with FnV=1, where FAR_EL2 is invalid). Recover the target IPA either from
+     * FAR/PAR or by decoding the faulting instruction at ELR, fence apciec1
+     * BAR64/BAR32 to the UR guard hook, and emulate PCIe Unsupported Request
+     * semantics (all-ones on reads, drop writes) so Windows performs clean
+     * surprise removal instead of halting the guest.
      */
-    if (FIELD_GET(ESR_ISS_DABORT_DFSC, esr) == 0x10u) {
+    if (FIELD_GET(ESR_ISS_DABORT_DFSC, esr) == 0x10u && hv_tbt_t6050_ready()) {
+        u64 elr = ctx->elr;
+        u64 elr_pa = hv_translate(elr, false, false, NULL);
+        if (!elr_pa && hv_nv2_cpu_in_vm())
+            elr_pa = hv_nv2_translate_l2_insn_sw(elr, (ctx->spsr & 0xc) == 0);
+        u32 insn = elr_pa ? read32(elr_pa) : 0u;
         u64 ea_ipa = ~0ULL;
+        u64 vaddr = far;
         if (ipa_override != ~0ULL) {
             ea_ipa = ipa_override;
         } else if (esr & ESR_ISS_DABORT_FnV) {
-            if (hv_tbt_t6050_is_bar_ipa(far))
+            if (hv_tbt_t6050_is_bar_ipa(far)) {
                 ea_ipa = far;
+            } else if (elr_pa && hv_tbt_decode_ea_vaddr(ctx, insn, &vaddr)) {
+                u64 dec_par = 0;
+                u64 dec_ipa = hv_translate(vaddr, true, is_write, &dec_par);
+                if (!(dec_par & PAR_F))
+                    ea_ipa = dec_ipa;
+            }
         } else if (!(par & PAR_F)) {
             ea_ipa = ipa;
         }
         if (ea_ipa != ~0ULL && hv_tbt_t6050_is_bar_ipa(ea_ipa)) {
-            hv_tbt_t6050_on_bar_fault();
-            u64 elr = ctx->elr;
-            u64 elr_pa = hv_translate(elr, false, false, NULL);
-            if (!elr_pa && hv_nv2_cpu_in_vm())
-                elr_pa = hv_nv2_translate_l2_insn_sw(elr, (ctx->spsr & 0xc) == 0);
+            hv_tbt_t6050_on_bar_fault(ea_ipa);
             if (elr_pa) {
-                u32 insn = read32(elr_pa);
                 u64 width = 0;
-                u64 vaddr = far;
                 u8 val[HV_MAX_RW_SIZE] ALIGNED(HV_MAX_RW_SIZE);
                 bool ok = false;
                 if (is_write) {
