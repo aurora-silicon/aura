@@ -894,6 +894,25 @@ int display_configure(const char *config)
     }
     display_choose_color_mode(cmodes, color_cnt, &cbest);
 
+    size_t size =
+        ALIGN_UP(tbest.width * tbest.height * ((cbest.bpp + 7) / 8) + 24 * SZ_16K, SZ_16K);
+
+    /* A USB-C mirror shares the live HDMI framebuffer. The chooser may have
+     * fallen back to another size. Check we can scan it out before SET_MODE. */
+    if (display_mirroring_vram) {
+        if (tbest.width != cur_boot_args.video.width ||
+            tbest.height != cur_boot_args.video.height) {
+            printf("display: USB-C mode %dx%d does not match active framebuffer %ldx%ld\n",
+                   tbest.width, tbest.height, cur_boot_args.video.width,
+                   cur_boot_args.video.height);
+            return -1;
+        }
+        if (fb_size < size) {
+            printf("display: mirrored framebuffer is too small for new mode\n");
+            return -1;
+        }
+    }
+
     // Set mode
     if ((ret = dcp_ib_set_mode(iboot, &tbest, &cbest)) < 0) {
         printf("display: failed to set mode. trying again...\n");
@@ -908,14 +927,7 @@ int display_configure(const char *config)
     u64 tmp_dva = 0;
     bool swapped = false;
 
-    size_t size =
-        ALIGN_UP(tbest.width * tbest.height * ((cbest.bpp + 7) / 8) + 24 * SZ_16K, SZ_16K);
-
     if (fb_size < size) {
-        if (display_mirroring_vram) {
-            printf("display: mirrored framebuffer is too small for new mode\n");
-            return -1;
-        }
         printf("display: current framebuffer is too small for new mode\n");
 
         /* rtkit uses 0x10000000 as DVA offset, FB starts in the first page */
@@ -999,12 +1011,6 @@ int display_configure(const char *config)
 
     // Swap!
     u32 stride = display_mirroring_vram ? cur_boot_args.video.stride : tbest.width * 4;
-    if (display_mirroring_vram &&
-        (tbest.width != cur_boot_args.video.width || tbest.height != cur_boot_args.video.height)) {
-        printf("display: USB-C mode %dx%d does not match active framebuffer %ldx%ld\n", tbest.width,
-               tbest.height, cur_boot_args.video.width, cur_boot_args.video.height);
-        return -1;
-    }
     /* A reused framebuffer still holds the previous console at another
      * stride (the stage before left 640x1136 text there). */
     if (chip_id == T8152 && !swapped)

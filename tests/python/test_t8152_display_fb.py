@@ -54,7 +54,7 @@ def unit():
     disp = (SOURCE / "src/display.c").read_text()
     types = ibh[ibh.index("enum DCPEOTF {"):ibh.index("dcp_iboot_if_t *dcp_ib_init")]
     config = dcph[dcph.index("typedef struct {"):dcph.index("} display_config_t;")] + "} display_config_t;\n"
-    state = disp[disp.index("static dcp_dev_t *dcp;"):disp.index("#define USE_DCPEXT 1")]
+    state = disp[disp.index("static dcp_dev_t *dcp;"):disp.index("static const display_config_t *t8103_config")]
     display = "".join((
         define(disp, "DISPLAY_STATUS_DELAY"), define(disp, "DISPLAY_STATUS_RETRIES"),
         define(disp, "COMPARE"), define(disp, "abs"),
@@ -703,6 +703,38 @@ static void changed_mode_count(int timings, int colors)
 static void timing_list_grew(void) { changed_mode_count(1, 1); }
 static void color_list_shrank(void) { changed_mode_count(2, 2); }
 
+/* T8103 has live HDMI. USB-C must use its framebuffer unchanged. */
+static void mirror_hdmi(bool match, bool fits)
+{
+    chip_id = T8103;
+    display_is_external = true;
+    vram_size = GROWN(1920, 1080) - (fits ? 0 : SZ_16K);
+    vram_pa = top_of_memory_alloc(vram_size);
+    allocations = 0;
+    cur_boot_args.video = (struct boot_video){
+        .base = vram_pa, .stride = 1920 * 4, .width = 1920, .height = 1080, .depth = 30};
+    struct boot_video before = cur_boot_args.video;
+    mode(0, 1280, 720);
+    mode(1, 1920, 1080);
+    nmodes = match ? 2 : 1;
+
+    /* As in display_init_t8103_dp(true), request the active HDMI resolution. */
+    t8152_config = &display_config_t8103_dcpext[0];
+    display_mirroring_vram = true;
+    int ret = display_configure("1920x1080");
+    assert(hpd_queries == 1 && !allocations && !fb_reinits);
+    assert(!memcmp(&before, &cur_boot_args.video, sizeof(before)));
+    if (match && fits) {
+        assert(ret == 1 && set_mode_calls == 1 && !shutdowns);
+        assert_scanout_owned(1);
+    } else {
+        assert(ret < 0 && !set_mode_calls && !scanout);
+    }
+}
+static void mirror_missing_size(void) { mirror_hdmi(false, true); }
+static void mirror_too_small(void) { mirror_hdmi(true, false); }
+static void mirror_matches(void) { mirror_hdmi(true, true); }
+
 static void t8152_hpd_pin_decides(void)
 {
     /* An unreadable pin keeps the asserted report and the status wait. */
@@ -822,6 +854,9 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-dcpext0-state", t8152_dcpext0_state},
     {"timing-list-grew", timing_list_grew},
     {"color-list-shrank", color_list_shrank},
+    {"mirror-missing-size", mirror_missing_size},
+    {"mirror-too-small", mirror_too_small},
+    {"mirror-matches", mirror_matches},
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
     {"usbc-sink-wait", usbc_sink_wait},
@@ -860,7 +895,8 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "other-chip-no-room", "other-chip-growth-remaps",
               "second-display-failure-restores-first", "second-display-identity",
               "t8152-failed-start-state", "t8152-dcpext0-state",
-              "timing-list-grew", "color-list-shrank", "t8152-hpd-pin-decides",
+              "timing-list-grew", "color-list-shrank",
+              "mirror-missing-size", "mirror-too-small", "mirror-matches", "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait", "usbc-sink-wait",
               "t8152-hdmi-alone-takes-the-largest-mode", "t8152-hdmi-alone-falls-back",
               "t8152-hdmi-alone-no-dcp", "size-without-rate", "missing-size-with-rate")
