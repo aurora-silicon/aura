@@ -294,9 +294,12 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0x68000,
     },
     {
+        /* Cluster power-gate slots match T6041 (src/kboot.c: T6040/T6041 0x50282c040). */
         .chip_id = T6040,
         .name = "T6040",
         .sleep_arch = HV_SLEEP_ARCH_DEEP_EL2,
+        .cluster_pwrgate_addrs = {0x50282c000ULL, 0x50282c040ULL},
+        .cluster_pwrgate_count = 2,
         .slc_mode = HV_SLC_NONE,
         .commit_pa = 0x508904000ULL,
         .wdt_pa = 0x50836c000ULL,
@@ -322,11 +325,14 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0x7d000,
     },
     {
+        /* CPM power gates from Linux t8140_sleep_soc (pwrgate 0x300724000 + 0x60/0x68). */
         .chip_id = T8140,
         .name = "T8140",
         .sleep_arch = HV_SLEEP_ARCH_DEEP_EL2,
         .cluster_pwrgate_addrs = {0x300724000ULL, 0x300724040ULL},
         .cluster_pwrgate_count = 2,
+        .cpm_pwrgate_addrs = {0x300724060ULL, 0x300724068ULL},
+        .cpm_pwrgate_count = 2,
         .slc_mode = HV_SLC_NONE,
         .commit_pa = 0x3082d4000ULL,
         .wdt_pa = 0x3082b0000ULL,
@@ -371,11 +377,14 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0,
     },
     {
+        /* 3-cluster CPM power gates from Linux sleep-t6050.h (0x28062c000 + 0x120/128/130). */
         .chip_id = T6050,
         .name = "T6050",
         .sleep_arch = HV_SLEEP_ARCH_M5_C1_6_EL2,
         .cluster_pwrgate_addrs = {0x28062c000ULL, 0x28062c0c0ULL},
         .cluster_pwrgate_count = 2,
+        .cpm_pwrgate_addrs = {0x28062c120ULL, 0x28062c128ULL, 0x28062c130ULL},
+        .cpm_pwrgate_count = 3,
         .slc_mode = HV_SLC_NONE,
         .commit_pa = 0x288f04000ULL,
         .wdt_pa = 0x28836c000ULL,
@@ -386,12 +395,14 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .sram_keep_size = 0x9b000,
     },
     {
-        /* Single-die M5 Max Sotra C: shares T6050's Sotra PMGR/sleep bases. */
+        /* Single-die M5 Max Sotra C: shares T6050's Sotra PMGR/pwrgate/sleep bases. */
         .chip_id = T6051,
         .name = "T6051",
         .sleep_arch = HV_SLEEP_ARCH_M5_C1_6_EL2,
         .cluster_pwrgate_addrs = {0x28062c000ULL, 0x28062c0c0ULL},
         .cluster_pwrgate_count = 2,
+        .cpm_pwrgate_addrs = {0x28062c120ULL, 0x28062c128ULL, 0x28062c130ULL},
+        .cpm_pwrgate_count = 3,
         .slc_mode = HV_SLC_NONE,
         .commit_pa = 0x288f04000ULL,
         .wdt_pa = 0x28836c000ULL,
@@ -571,6 +582,8 @@ static bool hv_sleep_mmio_mapped(u64 pa)
 {
 #ifndef HV_SLEEP_HOST_TEST
     return mmu_probe_attr(pa) >= 0;
+#elif defined(HV_SLEEP_HOST_MMIO_MAPPED)
+    return HV_SLEEP_HOST_MMIO_MAPPED(pa);
 #else
     UNUSED(pa);
     return true;
@@ -849,7 +862,7 @@ void hv_sleep_init(void)
     bool applied = false;
     for (u8 i = 0; i < desc->cluster_pwrgate_count && i < HV_SLEEP_MAX_CLUSTER_GATES; i++) {
         u64 pa = desc->cluster_pwrgate_addrs[i];
-        if (!pa)
+        if (!pa || !hv_sleep_mmio_mapped(pa))
             continue;
         u32 before = read32(pa);
         write32(pa, before | (u32)HV_SLEEP_PWRGATE_EN);
@@ -1304,7 +1317,7 @@ static u64 hv_sleep_prepare(void)
     bool cpm_any = false;
     for (u8 i = 0; i < desc->cpm_pwrgate_count && i < HV_SLEEP_MAX_CPM_GATES; i++) {
         u64 pa = desc->cpm_pwrgate_addrs[i];
-        if (!pa)
+        if (!pa || !hv_sleep_mmio_mapped(pa))
             continue;
         u32 val = read32(pa);
         if (!(val & (u32)HV_SLEEP_PWRGATE_EN)) {
@@ -1472,7 +1485,7 @@ static u64 hv_sleep_resume_from(bool keep_slc)
             if (i >= HV_SLEEP_MAX_CPM_GATES || !(hv_sleep_cpm_set_mask & BIT(i)))
                 continue;
             u64 pa = desc->cpm_pwrgate_addrs[i];
-            if (pa)
+            if (pa && hv_sleep_mmio_mapped(pa))
                 write32(pa, hv_sleep_cpm_saved[i]);
         }
         sysop("dsb sy");

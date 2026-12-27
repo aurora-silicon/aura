@@ -438,6 +438,8 @@ static const struct sep_hw *sep_hw_discover(void)
 
 static const struct sep_hw *sep_hw_get(void)
 {
+    if (!adt)
+        return NULL;
     if (!sep_hw_probed) {
         sep_hw_probed = true;
         (void)sep_hw_discover();

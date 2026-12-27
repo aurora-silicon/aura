@@ -149,14 +149,19 @@ else ifeq ($(WINDOWS),1)
 CARGO_FLAGS += --features chainload
 endif
 
-# Windows (J813): set up the AOP audio DMA arena, dart-aop streams and handoff page for
-# AppleAopAudio (src/hv/windows/hv_audio_j813.c). Needs a Mu built with NTASI_J813_AUDIO=TRUE.
+# Windows AOP audio (T8142 J813/J815/J704: src/hv/windows/hv_audio_j813.c) and universal
+# M1..M6 Touch ID (src/hv/windows/hv_sep_j804.c) default ON under WINDOWS=1 and are safely
+# runtime-gated by live ADT (clean no-ops on unsupported SoCs/boards/desktops). Explicit
+# WINDOWS_AUDIO=0 / WINDOWS_TOUCHID=0 overrides remain supported.
+ifeq ($(WINDOWS),1)
+WINDOWS_AUDIO ?= 1
+WINDOWS_TOUCHID ?= 1
+endif
+
 ifeq ($(WINDOWS_AUDIO),1)
 CFG += WINDOWS_AUDIO
 endif
 
-# Windows Touch ID (universal M1..M6 native NVMe): snapshot xART .gl store before NVMe handoff,
-# defer EL2 SEP secboot attach, and expose SEP mailbox/GPIO/DART/handoff for AppleMesaBio.
 ifeq ($(WINDOWS_TOUCHID),1)
 CFG += WINDOWS_TOUCHID
 endif
@@ -319,7 +324,13 @@ LDFLAGS := -EL -maarch64elf --no-undefined -X -Bsymbolic \
 	-z notext --no-apply-dynamic-relocs --orphan-handling=warn \
 	-z nocopyreloc -z pack-relative-relocs --build-id=sha1 --gc-sections -pie
 
-# Board builds: raise the stage 2 file-part limit (see _file_limit in aura-raw.ld).
+# Board/Windows builds: raise the stage 2 file-part limit (see _file_limit in aura-raw.ld).
+# WINDOWS=1 combines full Linux kboot + Windows HV + runtime-gated Touch ID/audio without
+# PACK_LOGS; Stage 1's chainload_meets_live_log() keeps M1-M3 staged above heap while M4-M6
+# panel DCP __OS_LOG buffers lie at >= 0x234000, so 0x200000 enforces J804's safe ceiling.
+ifeq ($(WINDOWS),1)
+FILE_LIMIT ?= 0x200000
+endif
 ifneq ($(FILE_LIMIT),)
 LDFLAGS += --defsym=_file_limit_override=$(FILE_LIMIT)
 endif
