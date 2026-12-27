@@ -41,7 +41,7 @@ typedef int64_t s64;
 CASES = ["reset_values", "group1_disabled", "pmr_mask", "ack_eoi", "active_and_pending",
          "preemption_nesting", "binary_point", "eoimode1", "special_and_group0",
          "ties_and_range", "power_on", "sgi1r_targets", "concurrent_pending", "windows_like",
-         "timer_gate", "timer_level_windows"]
+         "timer_gate", "timer_level_windows", "is_reg", "take_pending", "clear_irq_state"]
 
 
 def source(name):
@@ -117,13 +117,13 @@ def test_t8152_trap_all_configuration_matches_measurement_f():
     route = function_body(gic, "static void hv_t8152_gic_route_cpu(void)")
     assert "msr(ICH_HCR_EL2, HV_T8152_ICH_HCR_TRAPALL)" in route
     assert "HCR_IMO | HCR_FMO" in route
-    # Delivery is HCR_EL2.VI from the model; the trap-all software GIC code never touches a list register.
+    # Delivery is HCR_EL2.VI from the model; the software GIC code never touches a list register.
     t8152 = gic[gic.index("struct gicv3_cpuif t8152_cpuif"):
-                gic.index("static struct hv_gic_cpuif *hv_gic_cpuif_this(void)")]
+                gic.index("bool hv_handle_native_aic_carrier_cpuif(")]
     t8152_code = re.sub(r"/\*.*?\*/", "", t8152, flags=re.S)
     for forbidden in ("ICH_LR", "hv_vgic3_inject_irq", "hv_vgic3_write_lr", "ICH_MISR", "ICH_EISR"):
         assert forbidden not in t8152_code, forbidden
-    sync = function_body(gic, "static void hv_t8152_gic_sync_vi(void)")
+    sync = function_body(gic, "void hv_gic_cpuif_sync_vi(void)")
     assert "gicv3_cpuif_deliverable" in sync and "HCR_VI" in sync
     # The physical IRQ path marks the INTID pending and never touches ICH_MISR/EISR.
     irq = function_body(exc, "void hv_exc_irq(struct exc_info *ctx)")
@@ -187,10 +187,12 @@ def test_mu_phase_icc_trap_never_claims_the_gic():
     # An SGI-register write that traps through HCR_EL2.FMO in the Mu phase is ignored instead.
     assert "hv_t8152_gic_claim(" not in handler
     unowned = handler.index("if (!hv_t8152_gic_owned()) {")
-    model = handler.index("gicv3_cpuif_access(")
+    model = handler.index("hv_soft_gic_access_common(")
     assert unowned < model
     early = handler[unowned:model]
     assert "return true;" in early and "GIC_SPURIOUS_INTID" in early
+    common = function_body(exc, "static bool hv_soft_gic_access_common(")
+    assert "gicv3_cpuif_access(" in common
     assert exc.count("hv_t8152_gic_claim(\"") == 1  # only enter_cpu's ExitBootServices claim
 
 

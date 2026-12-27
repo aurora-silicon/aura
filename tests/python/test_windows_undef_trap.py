@@ -130,14 +130,21 @@ def test_every_emulated_register_has_a_name():
               re.findall(r'^    \{(\d+), (\d+), (\d+), (\d+), (\d+)\},', header, re.M)]
     assert len(groups) == 5
     regs, seen = defines(), 0
-    for file, signature in (('hv_exc_sysreg.c', 'bool hv_handle_software_pmu('),
-                            ('hv_exc_gic.c', 'bool hv_handle_t8142_gic_cpuif(')):
-        for name in re.findall(r'SYSREG_ISS\((\w+)\)', function((WIN / file).read_text(), signature)):
-            op0, op1, crn, crm, _ = regs[name]
-            assert op0 == 3 and any(op1 == g[0] and crn == g[1] and g[2] <= crm < g[2] + g[3]
-                                    for g in groups), name
-            seen += 1
-    assert seen >= 14
+    for name in re.findall(r'SYSREG_ISS\((\w+)\)',
+                           function((WIN / 'hv_exc_sysreg.c').read_text(),
+                                    'bool hv_handle_software_pmu(')):
+        op0, op1, crn, crm, _ = regs[name]
+        assert op0 == 3 and any(op1 == g[0] and crn == g[1] and g[2] <= crm < g[2] + g[3]
+                                for g in groups), name
+        seen += 1
+    cpuif_h = (WIN / 'hv_gic_cpuif.h').read_text()
+    for name, crn_s, crm_s in re.findall(r'#define (GICV3_ICC_\w+)(?:\(n\))?\s+GICV3_CPUIF_REG\((\d+), (\d+),',
+                                         cpuif_h):
+        crn, crm = int(crn_s), int(crm_s)
+        assert any(g[0] == 0 and crn == g[1] and g[2] <= crm < g[2] + g[3]
+                   for g in groups), name
+        seen += 1
+    assert seen >= 20
 
 
 def test_a_trap_nobody_can_serve_stops_the_guest():

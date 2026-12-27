@@ -44,16 +44,17 @@ typedef uint64_t u64;
 static u64 CNTP_CVAL_EL02, CNTV_CVAL_EL02;
 #define mrs(r) (r)
 
-struct hv_gic_cpuif { u64 stale_cval_p, stale_cval_v; bool stale_p, stale_v, valid; };
-static struct hv_gic_cpuif gic_cpuif[MAX_CPUS];
-static struct { u64 stale_cval_p, stale_cval_v; bool stale_p, stale_v; } t8152_cpuif_aux[MAX_CPUS];
+struct gicv3_cpuif { bool valid; };
+struct hv_t8152_cpuif_aux { u64 stale_cval_p, stale_cval_v; bool stale_p, stale_v; };
+static struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
+static struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
 static u32 redist, pended;
 static int self;
 
 static u64 smp_id(void) { return self; }
+static bool hv_soft_gic_cpuif(void) { return true; }
 static bool hv_t8152_gic(void) { return false; }
 static void hv_t8152_gic_timer_pend(bool p, u32 i) { (void)p; (void)i; assert(0); }
-static struct hv_gic_cpuif *hv_gic_cpuif_this(void) { return &gic_cpuif[self]; }
 static u32 hv_vgic3_redist_enabled0(int cpu) { (void)cpu; return redist; }
 static void hv_gic_cpuif_set_pending(u32 intid) { pended |= BIT(intid); }
 
@@ -86,7 +87,8 @@ static void sleeps(u64 s)
 static void inherit(u64 cval)
 {
     CNTP_CVAL_EL02 = cval;
-    gic_cpuif[self] = (struct hv_gic_cpuif){.valid = true, .stale_p = true, .stale_cval_p = cval};
+    t8152_cpuif[self] = (struct gicv3_cpuif){.valid = true};
+    t8152_cpuif_aux[self] = (struct hv_t8152_cpuif_aux){.stale_p = true, .stale_cval_p = cval};
 }
 
 int main(void)
@@ -102,7 +104,7 @@ int main(void)
         assert(CNTP_CVAL_EL02 == 9 * HZ);
         assert(!timer_gets(true));
         sleeps(4);
-        assert(!timer_gets(true) && gic_cpuif[self].stale_p);
+        assert(!timer_gets(true) && t8152_cpuif_aux[self].stale_p);
         assert(timer_gets(false)); /* the guest's clock */
     }
 
@@ -110,7 +112,7 @@ int main(void)
     redist |= BIT(HV_VGIC_TIMER_P_INTID);
     CNTP_CVAL_EL02 = 1000 * HZ;
     sleeps(300);
-    assert(CNTP_CVAL_EL02 == 700 * HZ && !gic_cpuif[self].stale_p && timer_gets(true));
+    assert(CNTP_CVAL_EL02 == 700 * HZ && !t8152_cpuif_aux[self].stale_p && timer_gets(true));
 
     /* and one that ends up at firmware's value by the shift is still the guest's */
     inherit(0);
