@@ -67,7 +67,6 @@ extern spinlock_t bhl;
 #define HV_GUEST_IPI_CLOCK_SHIFT      18
 #define HV_GUEST_IPI_CLOCK_MASK       MASK(16)
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 //
 /*
  * windows-native-aic timer reflector state.
@@ -163,7 +162,6 @@ extern spinlock_t bhl;
 #define HV_WINDOWS_PANIC_STACK_SLOT_OFFSET     0x24d8
 #define HV_WINDOWS_INTERRUPT_STACK_SLOT_OFFSET 0x24e0
 #define HV_WINDOWS_PANIC_STACK_RESERVE         0x700
-#endif
 
 struct hv_pcpu_data {
     u32 ipi_queued;
@@ -173,7 +171,6 @@ struct hv_pcpu_data {
     u64 exc_entry_pmcr0_cnt;
     u64 mdscr;
     u64 guest_pmuserenr;
-#ifdef ENABLE_VGIC_MODULE
     /* ICC_PMR_EL1 has no hardware backing on Apple cores. */
     u64 vgic_pmr;
     virq_queue_t irq_queue;
@@ -182,8 +179,6 @@ struct hv_pcpu_data {
     /* One pending bit per architectural SGI INTID (0..15). */
     u32 sgi_queued_mask;
     u32 sgi_coalesced;
-#endif
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     //
     // windows-native-aic timer-FIQ reflector state, one instance per physical timer
     // source (P = CNTP, the non-secure EL1 physical timer; V = CNTV, the virtual
@@ -243,12 +238,9 @@ struct hv_pcpu_data {
     u32 guest_ipi_tag_take_count;
     u32 guest_ipi_event_emit_count;
     u32 guest_ipi_commit_count;
-#endif
 } ALIGNED(64);
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static_assert(sizeof(struct hv_pcpu_data) == 0x800, "native-AIC pcpu debug ABI changed");
-#endif
 
 
 extern struct hv_pcpu_data pcpu[MAX_CPUS];
@@ -266,7 +258,6 @@ extern u64 hv_rendezvous_pending;
 
 #define GIC_SPURIOUS_INTID 1023
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
  * Locked Apple system registers cannot service the timer reflection path.
  * Use the architectural timer mask unless this CPU exposes the legacy bank.
@@ -343,7 +334,6 @@ bool hv_guest_ipi_commit_delivery(void);
 void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 value,
                                   bool guest_cpu_ready);
 u64 hv_timer_reflect_guest_repost(bool physical);
-#endif
 
 enum hv_carrier_queue {
     HV_CARRIER_QUEUE_NONE,
@@ -426,8 +416,10 @@ struct hv_t8142_undef_vec {
 
 extern struct hv_t8142_undef_vec t8142_undef_vec[HV_T8142_MAX_UNDEF_VECTORS];
 extern u32 t8142_undef_vec_count;
+#ifndef RELEASE
 extern u64 el0_sync_pass_cpu[MAX_CPUS];
 extern u64 el1_sync_pass_cpu[MAX_CPUS];
+#endif
 extern u64 wfi_trap_count[MAX_CPUS];
 extern bool wfi_trap_logged;
 

@@ -24,6 +24,10 @@ Failure modes verified before implementation:
      releases HV_WINDOWS_SOFT_GIC_TRAPALL + t8152_gic_owned + t8152_gic_claimed, migrates any
      pending SGI to ipi_pending, unmasks any held owned enabled SPI, clears locked-sysreg
      timer_held IMASK, drops to ICH_HCR_EL2=0 & HCR_IMO=0, and prevents re-claiming.
+     No CPU may retain the software interface or stale deadlines, and APs must
+     retain both timer mask ownership bits until they clear their local IMASK.
+   - A secondary CPU's carrier IAR can precede global CONFIG while EOIR follows
+     it. Complete that IRQ, reject new deliveries and stop handling retired traps.
    - Scenario C (Mandatory trap-all refusal): T8152 (soft_gic_trapall) and FEAT_NV2 armed
      (HV_WINDOWS_NESTED_EL2) MUST continue to refuse hv_native_aic_windows_controller_ready().
 4. T8103 (AIC1) alias ownership under standalone soft-GIC:
@@ -173,6 +177,7 @@ def test_dual_mode_winpe_and_aichal_handoff_compiled_e2e(tmp_path):
     fn_claim = extract_c_fn(gic_c, "void hv_t8152_gic_claim(const char *why)")
     fn_release = extract_c_fn(gic_c, "void hv_t8152_gic_release(void)")
     fn_enter_cpu_gic = extract_c_fn(gic_c, "bool hv_t8152_gic_enter_cpu(bool os_phase)")
+    fn_carrier = extract_c_fn(gic_c, "bool hv_handle_native_aic_carrier_cpuif(")
 
     fn_apply_hcr = extract_c_fn(aic_c, "void hv_native_aic_apply_hcr_route(enum hv_native_aic_hcr_route route)")
     fn_enter_cpu_aic = extract_c_fn(aic_c, "void hv_native_aic_enter_cpu(void)")
@@ -332,9 +337,28 @@ struct hv_t8152_cpuif_aux {{
 
 struct hv_pcpu_mock {{
     u64 ipi_pending;
+    u64 vgic_pmr;
+    bool carrier_stack_ready, carrier_delivery_proven, carrier_irq_active;
+    u32 carrier_iar_count, carrier_eoi_count;
 }};
 static struct hv_pcpu_mock pcpu_mock[MAX_CPUS];
 #define PERCPU_N(cpu, field) (pcpu_mock[(cpu)].field)
+#define PERCPU(field) PERCPU_N(cur_cpu, field)
+#define SYSREG_ISS(reg) (reg)
+enum {{ ICC_PMR_EL1, ICC_IAR1_EL1, ICC_EOIR1_EL1, ICC_BPR1_EL1, ICC_IGRPEN1_EL1 }};
+#define ICH_LR_VIRTUAL_MASK 0xffffff
+#define hv_native_aic_trace_record(...) ((void)0)
+static u32 hv_carrier_do_iar1(void)
+{{
+    assert(!PERCPU(carrier_irq_active));
+    PERCPU(carrier_irq_active) = true;
+    return 18;
+}}
+static void hv_carrier_do_eoir1(u32 intid)
+{{
+    assert(PERCPU(carrier_irq_active) && intid == 18);
+    PERCPU(carrier_irq_active) = false;
+}}
 
 static struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
 static struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
@@ -387,6 +411,7 @@ static bool hv_native_aic_windows_ready(void) {{ return __atomic_load_n(&windows
 {fn_apply_hcr}
 {fn_enter_cpu_aic}
 {fn_ctrl_ready}
+{fn_carrier}
 
 static void reset_session(u32 chip, u32 board, u64 flags)
 {{
@@ -452,6 +477,29 @@ int main(void)
     assert(mock_ich_hcr[1] == HV_T8152_ICH_HCR_TRAPALL);
     assert((mock_hcr[1] & (HCR_IMO | HCR_FMO)) == (HCR_IMO | HCR_FMO));
 
+    /* A native-AIC AP can still be handling the startup carrier at CONFIG. */
+    reset_session(T6031, 0x46, HV_WINDOWS_TSO);
+    windows_aic_phase = true;
+    cur_cpu = 1;
+    hv_native_aic_enter_cpu();
+    assert(mock_ich_hcr[1] & BIT(12));
+    PERCPU(carrier_stack_ready) = true;
+    u64 regs[32] = {{0}};
+    assert(hv_handle_native_aic_carrier_cpuif(ICC_IAR1_EL1, true, 0, regs, false));
+    assert(regs[0] == 18 && PERCPU(carrier_irq_active));
+    cur_cpu = 0;
+    assert(hv_native_aic_windows_controller_ready("CONFIG"));
+    cur_cpu = 1;
+    assert(hv_handle_native_aic_carrier_cpuif(ICC_EOIR1_EL1, false, 0, regs, false));
+    assert(!PERCPU(carrier_irq_active) && PERCPU(carrier_eoi_count) == 1);
+    assert(hv_handle_native_aic_carrier_cpuif(ICC_IAR1_EL1, true, 0, regs, false));
+    assert(regs[0] == 0x3ff && PERCPU(carrier_iar_count) == 1);
+    assert(hv_handle_native_aic_carrier_cpuif(ICC_BPR1_EL1, true, 0, regs, false));
+    assert(regs[0] == 0);
+    assert(!hv_handle_native_aic_carrier_cpuif(ICC_PMR_EL1, true, 0, regs, false));
+    hv_native_aic_enter_cpu();
+    assert(!hv_handle_native_aic_carrier_cpuif(ICC_IAR1_EL1, true, 0, regs, false));
+
     /* --- Scenario B: Installed Windows WITH AicHal on T6040 (M4 Pro, locked sysregs) --- */
     f = standalone_flags_for(T6040, 0x06);
     assert((f & HV_WINDOWS_SOFT_GIC_TRAPALL) != 0);
@@ -463,6 +511,13 @@ int main(void)
     /* Simulate early-boot pending SGI, auto-masked owned SPI 996, and locked-sysreg timer_held. */
     gicv3_cpuif_set_pending(&t8152_cpuif[0], 3);
     gicv3_cpuif_set_pending(&t8152_cpuif[0], 996);
+    for (int i = 0; i < 2; i++) {{
+        t8152_cpuif_aux[i].brought_up = true;
+        t8152_cpuif_aux[i].stale_p = t8152_cpuif_aux[i].stale_v = true;
+        t8152_cpuif_aux[i].stale_cval_p = t8152_cpuif_aux[i].stale_cval_v = 123;
+    }}
+    t8152_cpuif_aux[1].timer_held[0] = true;
+    mock_cntp_ctl[1] = CNTx_CTL_IMASK;
     t8152_cpuif_aux[0].timer_held[1] = true;
     mock_cntv_ctl[0] = CNTx_CTL_IMASK;
     t8152_cpuif_aux[1].timer_held[1] = true;
@@ -476,6 +531,11 @@ int main(void)
     assert(mock_ich_hcr[0] == 0);
     assert((mock_hcr[0] & (HCR_IMO | HCR_VI)) == 0 && (mock_hcr[0] & HCR_FMO) != 0);
     assert(!t8152_cpuif_aux[0].timer_held[1] && (mock_cntv_ctl[0] & CNTx_CTL_IMASK) == 0);
+    for (int i = 0; i < MAX_CPUS; i++) {{
+        assert(!t8152_cpuif[i].valid && !t8152_cpuif_aux[i].brought_up);
+        assert(!t8152_cpuif_aux[i].stale_p && !t8152_cpuif_aux[i].stale_v);
+    }}
+    assert(t8152_cpuif_aux[1].timer_held[0] && t8152_cpuif_aux[1].timer_held[1]);
     assert((pcpu_mock[0].ipi_pending & (HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER)) ==
            (HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER));
     assert(mock_unmask_calls == 1 && mock_last_unmasked_phys == 2366u);
@@ -491,6 +551,7 @@ int main(void)
     mock_hcr[1] = HCR_IMO | HCR_FMO;
     hv_native_aic_enter_cpu();
     assert(!t8152_cpuif_aux[1].timer_held[1] && (mock_cntv_ctl[1] & CNTx_CTL_IMASK) == 0);
+    assert(!t8152_cpuif_aux[1].timer_held[0] && (mock_cntp_ctl[1] & CNTx_CTL_IMASK) == 0);
     assert(mock_ich_hcr[1] == 0 && (mock_hcr[1] & HCR_IMO) == 0);
 
     /* --- Scenario C1: T8152 (soft_gic_trapall) STILL refuses native AIC handoff --- */

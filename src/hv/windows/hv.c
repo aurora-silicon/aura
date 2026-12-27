@@ -528,9 +528,7 @@ void hv_refresh_pmccntr_fastpath(void)
 
     if (caps->supports_sysreg_fastpath && !hv_nv2_cpu_armed()) {
         flags |= BIT(HV_FASTPATH_CNTVCT_BIT) | BIT(HV_FASTPATH_CNTP_RO_BIT);
-#ifdef ENABLE_VGIC_MODULE
         flags |= BIT(HV_FASTPATH_ARCH_IDREGS_BIT);
-#endif
         if (cpu_features->apple_sysregs_unlocked)
             flags |= BIT(HV_FASTPATH_APPLE_PMC0_BIT);
         else
@@ -2974,27 +2972,11 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (gxf_enabled())
         gl2_call(hv_set_gxf_vbar, 0, 0, 0, 0);
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * Windows needs the GICD/GICR MMIO records advertised by Mu only while it
      * classifies the startup controller.  Initialize those register hooks after
      * the host's broad mappings are complete, but leave HCR.IMO clear and never
      * enable ICH/LRs: this is a topology carrier, not an interrupt-delivery path.
-     */
-#ifdef ENABLE_VGIC_MODULE
-    /*
-     * The carrier was deferred on T8142 because an earlier implementation reset
-     * the machine before Mu executed its first instruction, and the deferral was
-     * written to last only "after firmware and bootmgfw handoff are
-     * independently proven".  Both are now proven: firmware reaches
-     * ExitBootServices and the boot manager hands off to a kernel that runs.
-     *
-     * Keeping it deferred is no longer neutral.  Mu advertises GICD and GICR
-     * records in its MADT unconditionally, so with no carrier the kernel
-     * classifies its startup controller by reading GICD_PIDR2 at dist_base +
-     * 0xFFE8 and takes an unmapped-IPA fault on a region nothing backs.  This is
-     * still only a topology carrier: HCR.IMO stays clear and no list registers
-     * are enabled, so it answers the classification and delivers nothing.
      */
     printf("HV: windows-native-aic: initializing virtual IRQ queues\n");
     hv_vgicv3_init();
@@ -3012,26 +2994,8 @@ static int hv_start_session(void *entry, u64 regs[4])
         if (hv_map_hw(0xF00100000ULL, 0xF00000000ULL, 0x8000ULL) < 0)
             printf("HV: WARNING: failed to alias atc-phy2 axi2af at 0xF00100000\n");
     }
-#endif
 
-    /*
-     * Same reasoning as the hooks below: the host's broad mappings are done, so
-     * a mapping added here survives into the guest instead of being overwritten
-     * by a later pt_update.
-     */
-
-    /*
-     * Host MMIO mappings are complete before hv_start(), so these hooks persist.
-     *
-     * T8142 used to skip this and defer the hooks "during Mu/NVMe bring-up",
-     * because there was no CSRT and therefore no way for Windows to drive the
-     * AIC itself -- installing the hooks would have handed interrupts to an
-     * EL1 that could not service them.  T8142FamilyPkg now publishes a real
-     * AIC3 CSRT and the HAL extension binds to it, so the reason is gone and
-     * this SoC takes the same path as every other one.
-     */
     hv_native_aic_transition_init();
-#endif
 
     //
     // windows-native-aic: this is the "secondary CPU path" half of the HCR_EL2 update
@@ -4089,11 +4053,9 @@ static void hv_tick_host_io(struct exc_info *ctx)
         if (hv_pinned_cpu == -1 || hv_pinned_cpu == smp_id())
             hv_exc_proxy(ctx, START_HV, HV_USER_INTERRUPT, NULL);
     }
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /* Preserve the existing Mu/Windows readiness condition on every I/O service. */
     if (!hv_host_timer_uses_cnthp() || hv_native_aic_mu_timer_active() ||
         hv_native_aic_windows_active())
-#endif
         hv_vuart_poll();
 }
 

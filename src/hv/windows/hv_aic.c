@@ -15,7 +15,6 @@
 
 #define IRQTRACE_IRQ BIT(0)
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 #define AIC2_GLOBAL_CONFIG        0x14
 #define AIC2_GLOBAL_CONFIG_ENABLE BIT(0)
 
@@ -458,7 +457,6 @@ void hv_native_aic_transition_init(void)
            (unsigned long long)(aic->base + AIC2_GLOBAL_CONFIG),
            (unsigned long long)(aic->base + aic->regs.event));
 }
-#endif
 
 static u32 trace_hw_num[AIC_MAX_DIES][AIC_MAX_HW_NUM / 32];
 

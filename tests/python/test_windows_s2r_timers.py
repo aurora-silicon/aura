@@ -167,7 +167,7 @@ def test_the_guests_own_compare_value_goes_through_the_skew():
 def test_one_enable_word_at_the_redistributor():
     """A write of 1 to GICR_ISENABLER0 sets, to GICR_ICENABLER0 clears, and neither drops others."""
     vgic = (WIN / "hv_vgic.c").read_text()
-    write = vgic[vgic.index("case GIC_REDIST_ISENABLER0:\n                // u32"):]
+    write = vgic[vgic.index("case GIC_REDIST_ISENABLER0:"):]
     enable, rest = write.split("case GIC_REDIST_ICENABLER0:", 1)
     disable = rest[:rest.index("break;")]
     assert re.search(r"__atomic_fetch_or\(&\S*gicr_isenabler0, \(u32\)\*val", enable)

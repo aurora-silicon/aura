@@ -458,11 +458,8 @@ void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx);
 
 void hv_psci_init(void);
 void hv_psci_cpu_parked(int cpu);
-#ifdef ENABLE_VGIC_MODULE
 void hv_vgicv3_init(void);
 void init_vgic_irq_queues(void);
-#endif
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 //
 // windows-native-aic: initialize the Mu-only reserved AIC software-line cleanup
 // state used by the timer-FIQ reflector (hv_exc.c, hv_update_fiq()). Windows-ready
@@ -556,7 +553,6 @@ static inline void hv_native_aic_trace_dump(void)
 void hv_native_aic_trace_record(u16 code, u64 arg0, u64 arg1);
 void hv_native_aic_trace_context(u16 code, const struct exc_info *ctx);
 void hv_native_aic_trace_dump(void);
-#endif
 #endif
 bool hv_handle_psci_smc(struct exc_info *ctx);
 

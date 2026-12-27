@@ -85,9 +85,9 @@ bool hv_t8152_gic(void)
  */
 static void hv_t8152_gic_wait_owned(void)
 {
-    if (!__atomic_load_n(&t8152_gic_claimed, __ATOMIC_ACQUIRE))
-        return;
-    while (!__atomic_load_n(&t8152_gic_owned, __ATOMIC_ACQUIRE))
+    /* A cooperative AicHal release can also end the claim while an AP waits. */
+    while (__atomic_load_n(&t8152_gic_claimed, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&t8152_gic_owned, __ATOMIC_ACQUIRE))
         ;
 }
 
@@ -273,9 +273,7 @@ void hv_t8152_gic_release(void)
         if (cpu < 0 || cpu >= MAX_CPUS)
             continue;
         if (__atomic_load_n(&t8152_cpuif[cpu].pending[0], __ATOMIC_ACQUIRE) & 0xffffu) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
             PERCPU_N(cpu, ipi_pending) |= HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER;
-#endif
         }
         for (u32 word = 1; word < GICV3_CPUIF_WORDS; word++) {
             u32 bits = __atomic_load_n(&t8152_cpuif[cpu].pending[word], __ATOMIC_ACQUIRE) |
@@ -287,7 +285,16 @@ void hv_t8152_gic_release(void)
                     aic_set_mask(hv_aic_alias_to_physical(intid), false);
             }
         }
-        gicv3_cpuif_reset(&t8152_cpuif[cpu]);
+    }
+    /* Claim initialized every slot, including CPUs without a live frame.
+     * Reset would mark them valid again and allow the software interface
+     * to clear a native VI. Only the owning CPU can release timer_held. */
+    memset(t8152_cpuif, 0, sizeof(t8152_cpuif));
+    for (u32 cpu = 0; cpu < MAX_CPUS; cpu++) {
+        struct hv_t8152_cpuif_aux *aux = &t8152_cpuif_aux[cpu];
+        __atomic_store_n(&aux->brought_up, false, __ATOMIC_SEQ_CST);
+        aux->stale_p = aux->stale_v = false;
+        aux->stale_cval_p = aux->stale_cval_v = 0;
     }
     hv_t8152_gic_reset_for_el1();
 }
@@ -1052,11 +1059,9 @@ static bool hv_soft_gic_access_common(u64 cpu, u32 crn, u32 crm, u32 op2, u32 ke
     if (is_read)
         regs[rt] = value;
 
-#ifdef ENABLE_VGIC_MODULE
     /* Keep transition diagnostics and fallback gates coherent in non-trap-all mode. */
     if (!trapall && !is_read && key == GICV3_ICC_IGRPEN1)
         hv_vgic3_set_igrpen1(c->igrpen1 ? 1 : 0);
-#endif
 
     if (fx.acknowledged >= 0) {
         gic_cpuif_ack_count[cpu]++;
@@ -1105,7 +1110,8 @@ static bool hv_soft_gic_access_common(u64 cpu, u32 crn, u32 crm, u32 op2, u32 ke
             else if (intid == HV_VGIC_TIMER_V_INTID && !hv_timer_firing(mrs(CNTV_CTL_EL02)))
                 gicv3_cpuif_clear_pending(c, intid);
         }
-    } else if (!is_read && (key == GICV3_ICC_DIR || (key == GICV3_ICC_EOIR1 && !c->eoimode))) {
+    } else if (!is_read &&
+               ((key == GICV3_ICC_DIR && c->eoimode) || (key == GICV3_ICC_EOIR1 && !c->eoimode))) {
         /* Cross-PE SPI deactivation (acknowledged on another PE). */
         u32 intid = (u32)(value & 0xffffff);
         if (intid >= 32 && hv_t8152_gic_deactivate_spi_global(intid))
@@ -1278,8 +1284,19 @@ bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool
  */
 bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool probe)
 {
-    if (probe || !hv_native_aic_windows_active() || hv_native_aic_windows_ready())
+    if (probe || !hv_native_aic_windows_active())
         return false;
+
+    /* CONFIG is global, but each AP retires TALL1 locally. Drain an IAR
+     * already returned to that AP without acknowledging another interrupt. */
+    bool ready = hv_native_aic_windows_ready();
+    if (ready) {
+        if (reg != SYSREG_ISS(ICC_IAR1_EL1) && reg != SYSREG_ISS(ICC_BPR1_EL1) &&
+            reg != SYSREG_ISS(ICC_EOIR1_EL1))
+            return false;
+        if (!PERCPU(carrier_irq_active) && !(mrs(ICH_HCR_EL2) & BIT(12)))
+            return false;
+    }
 
     /*
      * Do not split one architectural CPU interface between two state machines.
@@ -1301,7 +1318,7 @@ bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[
 
         case SYSREG_ISS(ICC_IAR1_EL1):
             if (is_read) {
-                if (!PERCPU(carrier_stack_ready) && !PERCPU(carrier_delivery_proven)) {
+                if (ready || (!PERCPU(carrier_stack_ready) && !PERCPU(carrier_delivery_proven))) {
                     regs[rt] = 0x3ff;
                 } else {
                     regs[rt] = hv_carrier_do_iar1();

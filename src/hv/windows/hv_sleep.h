@@ -81,11 +81,19 @@ struct hv_sleep_soc_desc {
     /* Verified s2idle PMGR AON auto-enable offsets (no_ps excluded) */
     u32 s2idle_aon_auto[HV_SLEEP_MAX_S2IDLE_WORDS];
     u8 s2idle_aon_auto_count;
+    u8 ps_boot_auto_count;
+    u8 ps1_boot_auto_count;
+    u8 ps_aon_boot_auto_count;
 
     /* PMGR PS / AON auto-gating bases */
     u64 ps_pa;
     u64 ps1_pa;
     u64 ps_aon_pa;
+
+    /* Boot-time PMGR AUTO_ENABLE offset tables */
+    const u32 *ps_boot_auto;
+    const u32 *ps1_boot_auto;
+    const u32 *ps_aon_boot_auto;
 };
 
 const struct hv_sleep_soc_desc *hv_sleep_soc_desc_lookup(u32 soc_chip_id);

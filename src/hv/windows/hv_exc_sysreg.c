@@ -6,9 +6,7 @@
 #include "hv_sleep.h"
 #include "usb.h"
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 static bool t8142_sysreg_assist_logged;
-#endif
 
 #define SYSREG_MAP_IF(sr, to, available)                                                           \
     case SYSREG_ISS(sr):                                                                           \
@@ -334,11 +332,9 @@ static int hv_ipi_lookup_target(bool global, u64 reg_val)
 static bool hv_ipi_dispatch(int target, bool global, u64 reg_val)
 {
     hv_el2_cause(HV_EL2_IRQ);
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     __atomic_fetch_add(&pcpu[target].guest_ipi_send_count, 1, __ATOMIC_RELAXED);
     if (hv_guest_ipi_queue_pre_config_carrier(target))
         return true;
-#endif
     __atomic_store_n(&pcpu[target].ipi_queued, true, __ATOMIC_RELEASE);
     /*
      * The target can take and clear the physical Fast-IPI as soon as the
@@ -359,6 +355,146 @@ static bool hv_ipi_dispatch(int target, bool global, u64 reg_val)
         hv_kick_cpu(target);
     }
     return true;
+}
+
+static void hv_apple_pmc0_reset(u64 pmcr0_value)
+{
+    pmcr0_value &= ~(BIT(12) | BIT(0));
+    sysop("isb");
+    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
+    sysop("isb");
+    msr(SYS_IMP_APL_PMC0, 0);
+    sysop("isb");
+    pmcr0_value |= BIT(12) | BIT(0);
+    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
+    sysop("isb");
+}
+
+static void hv_apple_pmcr0_bit31_rw(u64 pmcr0_bit, bool set_on_write, bool is_read, u64 rt,
+                                    u64 regs[32])
+{
+    u64 pmcr0 = mrs(SYS_IMP_APL_PMCR0);
+
+    if (is_read) {
+        regs[rt] = (pmcr0 & pmcr0_bit) ? BIT(31) : 0;
+        return;
+    }
+    if (regs[rt] & GENMASK(31, 0)) {
+        if (regs[rt] & BIT(31)) {
+            if (set_on_write)
+                pmcr0 |= pmcr0_bit;
+            else
+                pmcr0 &= ~pmcr0_bit;
+        }
+        sysop("isb");
+        msr(SYS_IMP_APL_PMCR0, pmcr0);
+        sysop("isb");
+    }
+}
+
+/*
+ * Redirect architectural PMUv3 traps onto Apple's unlocked IMPDEF PMC bank
+ * (M1-M3 bare metal; locked/NV2 targets are handled earlier by
+ * hv_handle_software_pmu()).
+ */
+static bool hv_handle_apple_pmuv3(u64 reg, bool is_read, u64 rt, u64 regs[32])
+{
+    switch (reg) {
+        case SYSREG_ISS(SYS_PMCR_EL0):
+            if (is_read) {
+                u64 pmcr0 = mrs(SYS_IMP_APL_PMCR0);
+                u64 calculated = BIT(6) | BIT(7);
+                if ((pmcr0 & PMCR0_IMODE_MASK) == PMCR0_IMODE_FIQ)
+                    calculated |= PMCR_E;
+                if (pmcr0 & BIT(20))
+                    calculated |= PMCR_FZO;
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCR_EL0 = 0x%lx\n", rt, calculated);
+                regs[rt] = calculated;
+            } else {
+                u64 pmcr0 = mrs(SYS_IMP_APL_PMCR0);
+                if (regs[rt] & BIT(9))
+                    pmcr0 |= BIT(20);
+                else
+                    pmcr0 &= ~BIT(20);
+                pmcr0 &= ~PMCR0_IMODE_MASK;
+                pmcr0 |= (regs[rt] & PMCR_E) ? PMCR0_IMODE_FIQ : PMCR0_IMODE_OFF;
+                if (regs[rt] & PMCR_C) {
+                    hv_apple_pmc0_reset(pmcr0);
+                } else {
+                    sysop("isb");
+                    msr(SYS_IMP_APL_PMCR0, pmcr0);
+                    sysop("isb");
+                }
+                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCR_EL0, x%ld = 0x%lx\n", rt, regs[rt]);
+            }
+            return true;
+            SYSREG_APPLE_MAP(SYS_PMCCNTR_EL0, SYS_IMP_APL_PMC0)
+        case SYSREG_ISS(SYS_PMCCFILTR_EL0):
+            if (is_read) {
+                u64 pmcr1 = mrs(SYS_IMP_APL_PMCR1);
+                u64 calculated = BIT(27);
+                if (!(pmcr1 & BIT(8)))
+                    calculated |= BIT(30);
+                if (!(pmcr1 & BIT(16)))
+                    calculated |= BIT(31);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCCFILTR_EL0 = 0x%lx\n", rt,
+                              calculated);
+                regs[rt] = calculated;
+            } else {
+                u64 pmcr1 = mrs(SYS_IMP_APL_PMCR1);
+                if (!(regs[rt] & PMCCFILTR_P))
+                    pmcr1 |= BIT(16);
+                else
+                    pmcr1 &= ~BIT(16);
+                if (!(regs[rt] & PMCCFILTR_U))
+                    pmcr1 |= BIT(8);
+                else
+                    pmcr1 &= ~BIT(8);
+                sysop("isb");
+                msr(SYS_IMP_APL_PMCR1, pmcr1);
+                sysop("isb");
+                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCCFILTR_EL0, x%ld = 0x%lx\n", rt,
+                              regs[rt]);
+            }
+            return true;
+        case SYSREG_ISS(SYS_PMCEID0_EL0):
+        case SYSREG_ISS(SYS_PMCEID1_EL0):
+        case SYSREG_ISS(SYS_PMMIR_EL1):
+            if (is_read)
+                regs[rt] = 0;
+            return true;
+        case SYSREG_ISS(SYS_PMCNTENCLR_EL0):
+        case SYSREG_ISS(SYS_PMCNTENSET_EL0):
+            hv_apple_pmcr0_bit31_rw(BIT(0), reg == SYSREG_ISS(SYS_PMCNTENSET_EL0), is_read, rt,
+                                    regs);
+            return true;
+            SYSREG_APPLE_MAP(SYS_PMEVCNTR0_EL0, SYS_IMP_APL_PMC2)
+        case SYSREG_ISS(SYS_PMINTENCLR_EL1):
+        case SYSREG_ISS(SYS_PMINTENSET_EL1):
+            hv_apple_pmcr0_bit31_rw(BIT(12), reg == SYSREG_ISS(SYS_PMINTENSET_EL1), is_read, rt,
+                                    regs);
+            return true;
+        case SYSREG_ISS(SYS_PMOVSCLR_EL0):
+        case SYSREG_ISS(SYS_PMOVSSET_EL0):
+            if (is_read) {
+                regs[rt] = (mrs(SYS_IMP_APL_PMSR) & BIT(0)) ? BIT(31) : 0;
+            } else if (reg == SYSREG_ISS(SYS_PMOVSCLR_EL0) && (regs[rt] & BIT(31))) {
+                hv_apple_pmc0_reset(mrs(SYS_IMP_APL_PMCR0));
+            }
+            return true;
+        case SYSREG_ISS(SYS_PMSELR_EL0):
+            if (is_read)
+                regs[rt] = 31;
+            return true;
+        case SYSREG_ISS(SYS_PMUSERENR_EL0):
+            if (is_read)
+                regs[rt] = PERCPU(guest_pmuserenr);
+            else
+                PERCPU(guest_pmuserenr) = regs[rt] & ~PMUSERENR_RESERVED;
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
@@ -555,7 +691,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             SYSREG_PASS(sys_reg(2, 0, 0, 0, 7))
             SYSREG_PASS(sys_reg(2, 0, 1, 1, 4))
 
-#ifdef ENABLE_VGIC_MODULE
         /* Apple cores need these software GICv3 CPU-interface registers. */
         case SYSREG_ISS(ICC_SRE_EL1):
             if (is_read)
@@ -572,80 +707,15 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             if (is_read)
                 regs[rt] = 0;
             return true;
-#endif
-
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
-        /*
-         * The Apple cores implement the GIC virtualization registers at EL2 but
-         * not a directly usable ICC_* interface at EL1.  During Windows' short
-         * startup-carrier phase, ICH_HCR_EL2.TALL1 routes these accesses here so
-         * they do not become illegal instructions.  No LR receives an interrupt;
-         * this is register compatibility only, until Windows enables AIC2.
-         */
-        case SYSREG_ISS(ICC_IAR1_EL1):
-            if (is_read) {
-                if (hv_native_aic_windows_active() && !hv_native_aic_windows_ready() &&
-                    !PERCPU(carrier_stack_ready) && !PERCPU(carrier_delivery_proven)) {
-                    /*
-                     * Before the BSP's KPCR and exception stacks are proven,
-                     * fail closed. After that proof, x18 is not a valid gate:
-                     * Windows' hardened vector saves and clears it before the
-                     * trapped ICC_IAR1_EL1 read, then restores it on return.
-                     */
-                    regs[rt] = 0x3ff;
-                } else {
-                    regs[rt] = hv_carrier_do_iar1();
-                }
-                if (regs[rt] != 0x3ff) {
-                    u32 count = ++PERCPU(carrier_iar_count);
-                    if (count <= 8)
-                        hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_IAR,
-                                                   regs[rt] | ((u64)count << 32), regs[18]);
-                }
-            }
-            return true;
         case SYSREG_ISS(ICC_IGRPEN1_EL1):
-            if (is_read) {
+            if (is_read)
                 regs[rt] = hv_vgic3_get_igrpen1();
-            } else {
+            else
                 hv_vgic3_set_igrpen1(regs[rt]);
-            }
             hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_SYSREG, is_read ? 0 : BIT(32),
                                        regs[rt]);
             return true;
-        case SYSREG_ISS(ICC_BPR1_EL1):
-            if (is_read) {
-                regs[rt] = 0;
-            }
-            hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_SYSREG,
-                                       1 | (is_read ? 0 : BIT(32)), regs[rt]);
-            return true;
-        case SYSREG_ISS(ICC_EOIR1_EL1):
-            if (is_read) {
-                regs[rt] = 0;
-            } else {
-                hv_carrier_do_eoir1(regs[rt] & ICH_LR_VIRTUAL_MASK);
-                u32 count = ++PERCPU(carrier_eoi_count);
-                if (count <= 8)
-                    hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_EOI,
-                                               regs[rt] & ICH_LR_VIRTUAL_MASK, count);
-            }
-            return true;
-#endif
-
-#ifdef ENABLE_VGIC_MODULE
-        //
-        // windows-native-aic: this trap-and-emulate is kept exactly as-is (it's a
-        // synchronous sysreg trap, unrelated to HCR_EL2.IMO/FMO physical-interrupt
-        // routing, so nothing about this patch disables it), but it is now VESTIGIAL
-        // for a genuinely-native-AIC guest. Windows' AppleAic-equivalent HAL extension
-        // is expected to generate IPIs via AIC's own mechanism instead (see the Fast-IPI
-        // design decision comment in hv_exc_fiq(), item 4 / docs/windows-native-aic.md),
-        // never touching this GICv3 CPU-interface sysreg. Left in place because it is
-        // harmless (only fires if the guest actually executes this instruction) and
-        // removing it isn't necessary to satisfy this patch's scope.
-        //
-        /* m1n1_windows change - emulate SGIs */
+        /* Emulate SGIs */
         case SYSREG_ISS(ICC_SGI1R_EL1):
             if (is_read) {
                 regs[rt] = 0;
@@ -687,12 +757,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                             continue;
                         if (MPIDR_AFF1(mpidr) != aff1)
                             continue;
-                        //
-                        // ICC_SGI1R_EL1: TargetList bit n addresses the PE with
-                        // Aff0 = (RS * 16) + n. rs was decoded above but never
-                        // applied, so any SGI with RS != 0 matched the wrong
-                        // cores (BIT(aff0) against an un-shifted 16-bit list).
-                        //
                         if ((int)(MPIDR_AFF0(mpidr) >> 4) != rs)
                             continue;
                         if (!(aff0_targets & BIT(MPIDR_AFF0(mpidr) & 0xf)))
@@ -713,473 +777,12 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 }
             }
             return true;
-#endif
-        /* m1n1_windows change - Trap the ARM standard PMU regs */
-        case SYSREG_ISS(SYS_PMCR_EL0):
-            if (is_read) {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 calculated = 0;
-                u64 pmi_mask = PMCR0_IMODE_MASK;
-                //
-                // Are PMIs enabled? (affects bit 0 of PMCR equivalently)
-                //
-                if ((pmcr0_value & pmi_mask) == (PMCR0_IMODE_FIQ)) {
-                    calculated |= PMCR_E;
-                }
-                //
-                // Bits 5:1 are 0 for now,  bits 6 and 7 are on always (long events always on)
-                // and bit 9 is checked by PMCR0[20] (since it deals with freeze/overflow)
-                //
-                if ((pmcr0_value & BIT(20)) != 0) {
-                    calculated |= PMCR_FZO;
-                }
-                calculated |= ((BIT(6)) | (BIT(7)));
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCR_EL0 = 0x%lx\n", rt, calculated);
-                regs[rt] = calculated;
-            } else {
-                //
-                // Bits [63:10] will have writes discarded (mostly ARM spec, bit 32 due to lack of
-                // support)
-                //
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                int cycle_reset_requested = 0;
-                //
-                // Bit 9 (stop count on overflow) writes affect bit 20 of APL_PMCR0
-                //
-                if ((regs[rt] & BIT(9)) != 0) {
-                    pmcr0_value |= BIT(20);
-                } else {
-                    pmcr0_value &= ~(BIT(20));
-                }
-
-                //
-                // Writes to bits [6:3] unsupported since no way of expressing either with Apple
-                // PMUs.
-                //
-                // Writing bit 2 (cycle counter reset) implies setting PMC0 to 0, so check if that's
-                // the case.
-                //
-                if ((regs[rt] & PMCR_C) != 0) {
-                    cycle_reset_requested = 1;
-                }
-                //
-                // Bit 1 is the same as bit 2 but for event counters, unimplemented for now.
-                //
-                // Bit 0 controls whether event counters are enabled globally, if this is being set,
-                // the closest thing on Apple platforms is the IRQ mode so set that if bit 0 is
-                // requested.
-                //
-                if ((regs[rt] & PMCR_E) != 0) {
-                    pmcr0_value &= ~(PMCR0_IMODE_MASK);
-                    pmcr0_value |= PMCR0_IMODE_FIQ;
-                } else {
-                    pmcr0_value &= ~(PMCR0_IMODE_MASK);
-                    pmcr0_value |= PMCR0_IMODE_OFF;
-                }
-                sysop("isb");
-                if (cycle_reset_requested == 1) {
-                    pmcr0_value &= ~(BIT(12));
-                    pmcr0_value &= ~(BIT(0));
-                }
-                msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                sysop("isb");
-                if (cycle_reset_requested == 1) {
-                    sysop("isb");
-                    msr(SYS_IMP_APL_PMC0, 0);
-                    sysop("isb");
-                    pmcr0_value |= BIT(12);
-                    pmcr0_value |= BIT(0);
-                    sysop("isb");
-                    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                    sysop("isb");
-                }
-                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCR_EL0, x%ld = 0x%lx\n", rt, regs[rt]);
-            }
-            return true;
-            SYSREG_APPLE_MAP(SYS_PMCCNTR_EL0, SYS_IMP_APL_PMC0)
-        case SYSREG_ISS(SYS_PMCCFILTR_EL0):
-            if (is_read) {
-                u64 pmcr1_value = mrs(SYS_IMP_APL_PMCR1);
-                u64 calculated_value = 0;
-                //
-                // If EL0/EL1 counting is disabled, set bit 30 of PMCCFILTR to 1.
-                // (This is backwards from how I would've done it but okay I suppose...)
-                //
-                if ((pmcr1_value & BIT(8)) == 0) {
-                    calculated_value |= BIT(30);
-                }
-                if ((pmcr1_value & BIT(16)) == 0) {
-                    calculated_value |= BIT(31);
-                }
-                //
-                // EL2 counting always happens as far as is known, so bit 27 is always set to 1
-                // (bit set to 1 in this case means disable filtering...not sure why it's
-                // backwards.)
-                //
-                calculated_value |= BIT(27);
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCCFILTR_EL0 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                u64 pmcr1_value = mrs(SYS_IMP_APL_PMCR1);
-                //
-                // If we're being asked to disable counting cycles for a given EL, set the
-                // appropriate bit for PMCR1 respectively.
-                //
-                if ((regs[rt] & PMCCFILTR_P) == 0) {
-                    pmcr1_value |= BIT(16);
-                } else {
-                    pmcr1_value &= ~(BIT(16));
-                }
-                if ((regs[rt] & PMCCFILTR_U) == 0) {
-                    pmcr1_value |= BIT(8);
-                } else {
-                    pmcr1_value &= ~(BIT(8));
-                }
-                sysop("isb");
-                msr(SYS_IMP_APL_PMCR1, pmcr1_value);
-                sysop("isb");
-                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCCFILTR_EL0, x%ld = 0x%lx\n", rt,
-                              regs[rt]);
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMCEID0_EL0):
-            //
-            // Unimplemented for now, return 0 for a read, discard writes.
-            //
-            if (is_read) {
-                regs[rt] = 0;
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCEID0_EL0 = 0x%lx\n", rt, regs[rt]);
-            } else {
-                //
-                // Do nothing here.
-                //
-                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMCEID0_EL0, x%ld = 0x%lx\n",
-                              rt, regs[rt]);
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMCEID1_EL0):
-            //
-            // Unimplemented for now, return 0 for a read, discard writes.
-            //
-            if (is_read) {
-                regs[rt] = 0;
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCEID1_EL0 = 0x%lx\n", rt, regs[rt]);
-            } else {
-                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMCEID1_EL0, x%ld = 0x%lx\n",
-                              rt, regs[rt]);
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMCNTENCLR_EL0):
-            if (is_read) {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 calculated_value = 0;
-                //
-                // check what perf counters are enabled in PMCR0, and reflect that in the returned
-                // PMCNTENCLR/PMCNTENSET value
-                //
-                if ((pmcr0_value & BIT(0)) != 0) {
-                    calculated_value |= BIT(31);
-                }
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCNTENCLR_EL0 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 counters_disable_mask = GENMASK(31, 0);
-                //
-                // check if any counters are being requested to be disabled (cycle counter only for
-                // now) and deal with those here.
-                //
-                if ((regs[rt] & counters_disable_mask) != 0) {
-                    if ((regs[rt] & BIT(31)) != 0) {
-                        pmcr0_value &= ~(BIT(0));
-                    }
-                    sysop("isb");
-                    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                    sysop("isb");
-                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCNTENCLR_EL0, x%ld = 0x%lx\n", rt,
-                                  regs[rt]);
-                }
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMCNTENSET_EL0):
-            if (is_read) {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 calculated_value = 0;
-                //
-                // check what perf counters are enabled in PMCR0, and reflect that in the returned
-                // PMCNTENCLR/PMCNTENSET value
-                //
-                if ((pmcr0_value & BIT(0)) != 0) {
-                    calculated_value |= BIT(31);
-                }
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCNTENSET_EL0 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 counters_enable_mask = GENMASK(31, 0);
-                //
-                // check if any counters are being requested to be disabled (cycle counter only for
-                // now) and deal with those here.
-                //
-                if ((regs[rt] & counters_enable_mask) != 0) {
-                    if ((regs[rt] & BIT(31)) != 0) {
-                        pmcr0_value |= BIT(0);
-                    }
-                    sysop("isb");
-                    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                    sysop("isb");
-                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCNTENSET_EL0, x%ld = 0x%lx\n", rt,
-                                  regs[rt]);
-                }
-            }
-            return true;
-            SYSREG_APPLE_MAP(SYS_PMEVCNTR0_EL0, SYS_IMP_APL_PMC2)
-        // case SYSREG_ISS(SYS_PMEVTYPER0_EL0):
-        //     if(is_read) {
-        //         printf("mrs(PMEVTYPER0_EL0)\n");
-        //         regs[rt] = 0;
-        //         int value = mrs(SYS_IMP_APL_PMCR1);
-        //         if(value & GENMASK(23, 16)) {
-        //             regs[rt] |= BIT(31); //privileged bit
-        //         }
-        //         if(value & GENMASK(15, 8)) {
-        //             regs[rt] |= BIT(30); //user filter bit
-        //         }
-        //         regs[rt] |= (mrs(SYS_IMP_APL_PMESR0) & GENMASK(7, 0));
-        //     }
-        //     else {
-        //         int val = mrs(SYS_IMP_APL_PMCR1);
-        //         int event = mrs(SYS_IMP_APL_PMESR0) & GENMASK(7, 0);
-        //         if(regs[rt] & PMEVTYPER_P) {
-        //             printf("msr(PMEVTYPER0_EL0, 0x%08lx): enabling el1 counting of event\n",
-        //             regs[rt]); val |= BIT(16);
-        //         }
-        //         if(regs[rt] & GENMASK(7, 0)) {
-        //             printf("msr(PMEVTYPER0_EL0, 0x%08lx): setting event\n", regs[rt]);
-        //             event |= regs[rt] & GENMASK(7, 0);
-        //             msr(SYS_IMP_APL_PMESR0, event);
-        //         }
-        //         msr(SYS_IMP_APL_PMCR1, val);
-        //     }
-        //     return true;
-        case SYSREG_ISS(SYS_PMINTENCLR_EL1):
-            if (is_read) {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 calculated_value = 0;
-                //
-                // As before, cycle counter only for now. (bit 12 = PMI enabled for cycle counter)
-                //
-                if ((pmcr0_value & BIT(12)) != 0) {
-                    calculated_value |= BIT(31);
-                }
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMINTENCLR_EL1 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 counter_irqs_disabled_mask = GENMASK(31, 0);
-                //
-                // Cycle counter only for now (bits 19:12 control all PMIs for the PMUs)
-                //
-                if ((regs[rt] & counter_irqs_disabled_mask) != 0) {
-                    if ((regs[rt] & (BIT(31))) != 0) {
-                        pmcr0_value &= ~(BIT(12));
-                    }
-                    sysop("isb");
-                    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                    sysop("isb");
-                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMINTENCLR_EL1, x%ld = 0x%lx\n", rt,
-                                  regs[rt]);
-                }
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMINTENSET_EL1):
-            if (is_read) {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 calculated_value = 0;
-                //
-                // As before, cycle counter only for now. (bit 12 = PMI enabled for cycle counter)
-                //
-                if ((pmcr0_value & BIT(12)) != 0) {
-                    calculated_value |= BIT(31);
-                }
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMINTENSET_EL1 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 counter_irqs_enabled_mask = GENMASK(31, 0);
-                //
-                // Cycle counter only for now (bits 19:12 control all PMIs for the PMUs)
-                //
-                if ((regs[rt] & counter_irqs_enabled_mask) != 0) {
-                    if ((regs[rt] & BIT(31)) != 0) {
-                        pmcr0_value |= BIT(12);
-                    }
-                    sysop("isb");
-                    msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                    sysop("isb");
-                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMINTENSET_EL1, x%ld = 0x%lx\n", rt,
-                                  regs[rt]);
-                }
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMMIR_EL1):
-            //
-            // return 0 for now, discard writes.
-            //
-            if (is_read) {
-                regs[rt] = 0;
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMMIR_EL1 = 0x%lx\n", rt, regs[rt]);
-            } else {
-                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMMIR_EL1, x%ld = 0x%lx\n",
-                              rt, regs[rt]);
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMOVSCLR_EL0):
-            if (is_read) {
-                //
-                // Read the state of the PMSR register to see if a PMU has overflowed.
-                // Cycle counter only for now.
-                //
-                u64 pmsr_value = mrs(SYS_IMP_APL_PMSR);
-                u64 calculated_value = 0;
-                u64 pmu_overflowed_mask = GENMASK(9, 0);
-                if ((pmsr_value & pmu_overflowed_mask) != 0) {
-                    //
-                    // bit 0 is for PMC 0
-                    //
-                    if ((pmsr_value & BIT(0)) != 0) {
-                        calculated_value |= BIT(31);
-                    }
-                }
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMOVSCLR_EL0 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                //
-                // To clear the overflow bit requires a reset of the PMC (to clear PMSR)
-                // so we need to disable the counter and re-enable it with the bit set to 0.
-                //
-                u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
-                u64 counter_overflow_mask = GENMASK(31, 0);
-                if ((regs[rt] & counter_overflow_mask) != 0) {
-                    if ((regs[rt] & BIT(31)) != 0) {
-                        pmcr0_value &= ~(BIT(12));
-                        pmcr0_value &= ~(BIT(0));
-                        sysop("isb");
-                        msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                        sysop("isb");
-                        sysop("isb");
-                        msr(SYS_IMP_APL_PMC0, 0);
-                        sysop("isb");
-                        pmcr0_value |= BIT(12);
-                        pmcr0_value |= BIT(0);
-                        sysop("isb");
-                        msr(SYS_IMP_APL_PMCR0, pmcr0_value);
-                        sysop("isb");
-                    }
-                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMOVSCLR_EL0, x%ld = 0x%lx\n", rt,
-                                  regs[rt]);
-                }
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMOVSSET_EL0):
-            if (is_read) {
-                //
-                // Read the state of the PMSR register to see if a PMU has overflowed.
-                // Cycle counter only for now.
-                //
-                u64 pmsr_value = mrs(SYS_IMP_APL_PMSR);
-                u64 calculated_value = 0;
-                u64 pmu_overflowed_mask = GENMASK(9, 0);
-                if ((pmsr_value & pmu_overflowed_mask) != 0) {
-                    //
-                    // bit 0 is for PMC 0
-                    //
-                    if ((pmsr_value & BIT(0)) != 0) {
-                        calculated_value |= BIT(31);
-                    }
-                }
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMOVSSET_EL0 = 0x%lx\n", rt,
-                              calculated_value);
-                regs[rt] = calculated_value;
-            } else {
-                //
-                // For now, don't set the overflow bit. If this needs to change, reuse the code from
-                // before.
-                //
-            }
-            return true;
-        case SYSREG_ISS(SYS_PMSELR_EL0):
-            // for now hardcode to set the cycle counter, this will very likely need to change
-            if (is_read) {
-                regs[rt] = 31;
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMSELR_EL0 = 0x%lx\n", rt, regs[rt]);
-            } else {
-                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMSELR_EL0, x%ld = 0x%lx\n",
-                              rt, regs[rt]);
-            }
-            return true;
-        // SYSREG_APPLE_MAP(SYS_PMSWINC_EL0, SYS_IMP_APL_PMC3)
-        case SYSREG_ISS(SYS_PMUSERENR_EL0):
-            if (is_read) {
-                regs[rt] = PERCPU(guest_pmuserenr);
-                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMUSERENR_EL0 = 0x%lx\n", rt, regs[rt]);
-            } else {
-                PERCPU(guest_pmuserenr) = regs[rt] & ~PMUSERENR_RESERVED;
-                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMUSERENR_EL0, x%ld = 0x%lx\n", rt,
-                              PERCPU(guest_pmuserenr));
-            }
-            return true;
-#ifdef ENABLE_VGIC_MODULE
-            //
-            // m1n1_windows change: since we're now going to be setting HCR_EL2.TID3 (to avoid
-            // maintaining a fork of ArmGicDxe in the Mu UEFI port) we need to pass through all the
-            // other registers except ID_AA64PFR0_EL1 (because that register needs to have the bit
-            // OR'ed in that tells UEFI that we support the GICv3 sysreg interface) Note that this
-            // only applies if the vGIC is being used, these registers should not be trapped
-            // otherwise.
-            //
-            // windows-native-aic: HCR_EL2.TID3 stays set unconditionally in this mode too
-            // (hv.c) and this pass-through/OR-in behavior is left unchanged. The GICv3 CPU
-            // interface (ICH_*/ICC_*) is still enabled per-core even though the Windows-ready
-            // timer no longer uses it for delivery (see hv_update_fiq(), which now reflects via
-            // the synthetic EVENT(2/3) bridge) -- whatever UEFI/HAL logic probes
-            // ID_AA64PFR0_EL1.GIC before the native AIC HAL extension takes over may still
-            // rely on seeing this bit set. Whether Windows' own timer/HAL bring-up path
-            // actually reads this field at all under a fully AIC-native design (as opposed
-            // to the originally-planned GIC-PPI-for-the-timer hybrid this bit was added
-            // for) is unconfirmed; left as-is rather than guessed at, see
-            // docs/windows-native-aic.md.
-            //
+            /*
+             * HCR_EL2.TID3 traps all AArch64 ID registers: pass through every
+             * register except ID_AA64DFR0_EL1 (mask PMUVer=0) and
+             * ID_AA64PFR0_EL1 (advertise GICv3 sysreg interface bit 24).
+             */
             SYSREG_PASS(ID_AA64PFR1_EL1)
-            //
-            // T8142 reports ID_AA64DFR0_EL1.PMUVer == 0b1111, the architectural
-            // encoding for "IMPLEMENTATION DEFINED performance monitors supported,
-            // PMUv3 NOT supported" (measured on J813: 0x000000f010305f0a).  The
-            // hardware is telling the truth; the danger is that 0b1111 is non-zero.
-            // A guest that tests PMUVer for non-zero rather than for the PMUv3
-            // range concludes PMUv3 exists and issues e.g. MRS Xt, PMCCNTR_EL0 --
-            // a register this core does not implement, so the core raises an EL1
-            // undefined instruction (ESR 0x02000000).  Linux special-cases 0b1111
-            // for exactly this reason; the Windows boot manager does not, and dies.
-            //
-            // EL2 cannot rescue that access.  The register is absent, so UNDEF is
-            // taken to EL1 before MDCR_EL2 can classify it -- there is no EL2 trap
-            // to extend.  The firmware assist in Mu's ArmExceptionLib only works
-            // while UEFI owns VBAR_EL1; once bootmgfw.efi installs its own vectors
-            // the same instruction lands in a handler that cannot emulate it and
-            // the boot hangs silently with no serial output and a blank panel.
-            //
-            // So do not advertise a PMU the guest must not touch: report PMUVer 0,
-            // "not implemented".  This is a truthful description of the PMUv3
-            // interface available to a guest here, and it keeps every Microsoft
-            // image untouched.  The IMP-DEF bank stays private to EL2 either way.
-            //
             SYSREG_PASS_CLR(ID_AA64DFR0_EL1, ID_AA64DFR0_PMUVER_MASK)
             SYSREG_PASS(ID_AA64DFR1_EL1)
             SYSREG_PASS(ID_AA64ISAR0_EL1)
@@ -1188,16 +791,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             SYSREG_PASS(SYS_ID_AA64MMFR1_EL1)
             SYSREG_PASS(ID_AA64AFR0_EL1)
             SYSREG_PASS(ID_AA64AFR1_EL1)
-            //
-            // The remainder of the AArch64 ID group 3 space.  TID3 traps all of it,
-            // and anything not answered here falls through to hv_exc_proxy(), which
-            // costs several serial round trips per instruction: the exception is
-            // shipped to the proxy client, which issues its own remote mrs to read
-            // the register and then logs the access.  Windows reads these constantly
-            // during per-CPU bring-up and driver init, so leaving them unhandled
-            // dominates boot time.  ID_AA64MMFR2_EL1 and ID_AA64ISAR2_EL1 were both
-            // observed taking that path on ten-CPU boots.
-            //
             SYSREG_PASS(ID_AA64PFR2_EL1)
             SYSREG_PASS(ID_AA64ZFR0_EL1)
             SYSREG_PASS(ID_AA64SMFR0_EL1)
@@ -1208,65 +801,9 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             SYSREG_PASS(SYS_ID_AA64MMFR4_EL1)
         case SYSREG_ISS(ID_AA64PFR0_EL1):
             if (is_read) {
-                //
-                // need to OR in bit 24 to the register.
-                // the (1 << 24) here makes the guest see that the MSR is reporting the GICv3 sysreg
-                // interface
-                //
-                // T8152: this is reported from the first read, also during the Mu phase, when
-                // the guest runs ICH_HCR_EL2 0 with HCR_EL2.IMO clear and ICC_IAR1_EL1 /
-                // ICC_IGRPEN1_EL1 UNDEF at EL1 (measurement (f)) without EL2 seeing it.  The value
-                // is not switched at the OS-phase claim because an ID register must not change
-                // under a running guest.  Assumed, not verified: no pre-ExitBootServices client
-                // (Mu's AIC FD, bootmgfw.efi, winload.efi) executes a Group 1 ICC_* instruction.
-                //
                 regs[rt] = _mrs(sr_tkn(ID_AA64PFR0_EL1)) | (1 << 24);
-            } else {
-                //
-                // this register is architecturally RO, nothing should *ever* be attempting to write
-                // this.
-                //
             }
-            //
-            // Return here rather than falling through to hv_exc_proxy().  The
-            // proxy services a trapped read by issuing its own remote mrs over
-            // the serial link and overwriting regs[rt], which both discarded
-            // the GIC bit this case exists to set and cost several serial round
-            // trips per instruction.  ID_AA64PFR0_EL1 is roughly four fifths of
-            // all ID-register traffic during Windows' per-CPU bring-up, so this
-            // is where the boot time went.
-            //
             return true;
-#endif
-        // SYSREG_APPLE_MAP(SYS_PMXEVCNTR_EL0, SYS_IMP_APL_PMC2)
-        // case SYSREG_ISS(SYS_PMXEVTYPER_EL0):
-        //     if(is_read) {
-        //         printf("mrs(PMXEVTYPER_EL0)\n");
-        //         regs[rt] = 0;
-        //         int value = mrs(SYS_IMP_APL_PMCR1);
-        //         if(value & GENMASK(23, 16)) {
-        //             regs[rt] |= BIT(31); //privileged bit
-        //         }
-        //         if(value & GENMASK(15, 8)) {
-        //             regs[rt] |= BIT(30); //user filter bit
-        //         }
-        //         regs[rt] |= (mrs(SYS_IMP_APL_PMESR0) & GENMASK(7, 0));
-        //     }
-        //     else {
-        //         int val = mrs(SYS_IMP_APL_PMCR1);
-        //         int event = mrs(SYS_IMP_APL_PMESR0) & GENMASK(7, 0);
-        //         if(regs[rt] & PMEVTYPER_P) {
-        //             printf("msr(PMEVTYPER0_EL0, 0x%08lx): enabling el1 counting of event\n",
-        //             regs[rt]); val |= BIT(16);
-        //         }
-        //         if(regs[rt] & GENMASK(7, 0)) {
-        //             printf("msr(PMEVTYPER0_EL0, 0x%08lx): setting event\n", regs[rt]);
-        //             event |= regs[rt] & GENMASK(7, 0);
-        //             msr(SYS_IMP_APL_PMESR0, event);
-        //         }
-        //         msr(SYS_IMP_APL_PMCR1, val);
-        //     }
-        //     return true;
 
         /*
          * Outer-shareable TLBI operations trap on Apple M2 even though the
@@ -1300,7 +837,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             if (is_read) {
                 regs[rt] = (PERCPU(ipi_pending) & HV_GUEST_IPI_OUTSTANDING) ? IPI_SR_PENDING : 0;
             } else if (regs[rt] & IPI_SR_PENDING) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
                 if (hv_native_aic_windows_active()) {
                     /*
                      * The native HAL writes IPI_SR from its controller EOI.
@@ -1313,9 +849,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                      */
                     hv_guest_ipi_commit_delivery();
                     hv_native_aic_doorbell_sync();
-                } else
-#endif
-                {
+                } else {
                     /* Preserve the original physical-register semantics. */
                     PERCPU(ipi_pending) = 0;
                 }
@@ -1396,7 +930,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
         case SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1): {
             if (is_read || !(hv_fast_ipi() || hv_soc_caps_get()->allows_no_fast_ipi))
                 return false;
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
             /*
              * During the brief pre-CONFIG startup-carrier window, serialize
              * with the locked AIC CONFIG handoff (which runs under bhl and
@@ -1407,7 +940,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
              */
             if (hv_native_aic_windows_active() && !hv_native_aic_windows_ready())
                 return false;
-#endif
             bool global = (reg == SYSREG_ISS(SYS_IMP_APL_IPI_RR_GLOBAL_EL1));
             int target = hv_ipi_lookup_target(global, regs[rt]);
             if (target < 0)
@@ -1420,6 +952,9 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 regs[rt] = 0;
             return true;
     }
+
+    if (hv_handle_apple_pmuv3(reg, is_read, rt, regs))
+        return true;
 
     /*
      * The rest of the ID group 3 space.  HCR_EL2.TID3 traps reads of
@@ -1551,7 +1086,6 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         ctx->regs[1] = output;
         return true;
     }
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (ctx->regs[0] == HV_TIMER_REFLECT_CALL_MAGIC &&
         (ctx->regs[1] == 17 || ctx->regs[1] == 18)) {
         hv_timer_reflect_guest_rearm(ctx->regs[1] == 17, false, 0, true);
@@ -1616,7 +1150,6 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         ctx->regs[0] = (u64)-1;
         return true;
     }
-#endif
     return false;
 }
 
