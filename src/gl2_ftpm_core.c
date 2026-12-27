@@ -1795,7 +1795,9 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		OP_F_VHE    = 1U << 4,
 		OP_F_ACTIVE = 1U << 5,
 		OP_F_VALID  = 1U << 6,
+		OP_F_MUT    = 1U << 7,
 		OP_FULL_ACT = OP_F_VALID | OP_F_FULL | OP_F_VHE | OP_F_ACTIVE,
+		OP_FULL_MUT = OP_FULL_ACT | OP_F_MUT,
 		OP_VHE_ACT  = OP_F_VALID | OP_F_VHE | OP_F_ACTIVE,
 	};
 	static const uint8_t op_meta[0x59] = {
@@ -1803,13 +1805,13 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		[0x01] = OP_F_VALID | 5U,	/* GET_CAPS */
 		[0x02] = OP_F_VALID | 1U,	/* SET_LAYOUT */
 		[0x03] = OP_F_VALID | 5U,	/* ADOPT (records diag on INVAL) */
-		[0x04] = OP_FULL_ACT | 5U,	/* RETYPE */
-		[0x05] = OP_FULL_ACT | 5U,	/* WRITE_ENTRY */
-		[0x06] = OP_FULL_ACT | 5U,	/* WRITE_BATCH */
-		[0x07] = OP_FULL_ACT | 5U,	/* XCHG_ENTRY */
-		[0x08] = OP_FULL_ACT | 5U,	/* CMPXCHG_ENTRY */
+		[0x04] = OP_FULL_MUT | 5U,	/* RETYPE */
+		[0x05] = OP_FULL_MUT | 5U,	/* WRITE_ENTRY */
+		[0x06] = OP_FULL_MUT | 5U,	/* WRITE_BATCH */
+		[0x07] = OP_FULL_MUT | 5U,	/* XCHG_ENTRY */
+		[0x08] = OP_FULL_MUT | 5U,	/* CMPXCHG_ENTRY */
 		[0x09] = OP_VHE_ACT | 4U,	/* SWITCH_USER_ROOT */
-		[0x0A] = OP_FULL_ACT | 5U,	/* APPROVE_EXEC */
+		[0x0A] = OP_FULL_MUT | 5U,	/* APPROVE_EXEC */
 		[0x0B] = OP_F_VALID | 0U,	/* PARK */
 		[0x0C] = OP_VHE_ACT | 1U,	/* ARM_CPU */
 		[0x0D] = OP_VHE_ACT | 1U,	/* SET_TCR */
@@ -1823,30 +1825,30 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		[0x15] = OP_VHE_ACT | 3U,	/* SET_CPU_START */
 		[0x16] = OP_VHE_ACT | 1U,	/* PREPARE_SLEEP */
 		[0x19] = OP_VHE_ACT | 1U,	/* SET_USER_PERM */
-		[0x1A] = OP_FULL_ACT | 5U,	/* WRITE_RANGE */
+		[0x1A] = OP_FULL_MUT | 5U,	/* WRITE_RANGE */
 		[0x1B] = OP_VHE_ACT | 2U,	/* AT_EXEC */
 		[0x1C] = OP_F_VALID | 3U,	/* GET_STATS */
 		[0x1D] = OP_F_VALID | 3U,	/* GET_LAST_ERR */
 		[0x1E] = OP_F_VALID | OP_F_VHE | 2U,	/* SET_PANIC_ENTRY */
 		[0x1F] = OP_F_VALID | OP_F_FULL | OP_F_VHE | 5U, /* PATCH_EXEC */
-		[0x20] = OP_FULL_ACT | 3U,	/* DART_REGISTER_MMIO */
-		[0x21] = OP_FULL_ACT | 3U,	/* DART_WRITE_MMIO32 */
-		[0x22] = OP_FULL_ACT | 4U,	/* DART_WRITE_ENTRY */
-		[0x23] = OP_FULL_ACT | 5U,	/* DART_CMPXCHG_ENTRY */
-		[0x24] = OP_FULL_ACT | 5U,	/* DART_WRITE_RANGE */
-		[0x30] = OP_FULL_ACT | 4U,	/* GPU_UAT_REGISTER */
-		[0x31] = OP_FULL_ACT | 5U,	/* GPU_UAT_SET_TTB */
-		[0x32] = OP_FULL_ACT | 4U,	/* GPU_UAT_WRITE_ENTRY */
-		[0x33] = OP_FULL_ACT | 4U,	/* GPU_UAT_WRITE_RANGE */
-		[0x34] = OP_FULL_ACT | 3U,	/* GPU_UAT_TLBI */
-		[0x40] = OP_FULL_ACT | 3U,	/* SART_REGISTER_MMIO */
-		[0x41] = OP_FULL_ACT | 3U,	/* SART_WRITE_MMIO32 */
+		[0x20] = OP_FULL_MUT | 3U,	/* DART_REGISTER_MMIO */
+		[0x21] = OP_FULL_MUT | 3U,	/* DART_WRITE_MMIO32 */
+		[0x22] = OP_FULL_MUT | 4U,	/* DART_WRITE_ENTRY */
+		[0x23] = OP_FULL_MUT | 5U,	/* DART_CMPXCHG_ENTRY */
+		[0x24] = OP_FULL_MUT | 5U,	/* DART_WRITE_RANGE */
+		[0x30] = OP_FULL_MUT | 4U,	/* GPU_UAT_REGISTER */
+		[0x31] = OP_FULL_MUT | 5U,	/* GPU_UAT_SET_TTB */
+		[0x32] = OP_FULL_MUT | 4U,	/* GPU_UAT_WRITE_ENTRY */
+		[0x33] = OP_FULL_MUT | 4U,	/* GPU_UAT_WRITE_RANGE */
+		[0x34] = OP_FULL_MUT | 3U,	/* GPU_UAT_TLBI */
+		[0x40] = OP_FULL_MUT | 3U,	/* SART_REGISTER_MMIO */
+		[0x41] = OP_FULL_MUT | 3U,	/* SART_WRITE_MMIO32 */
 		[0x42] = OP_FULL_ACT | 3U,	/* DMA_CHECK_PA */
-		[0x43] = OP_FULL_ACT | 4U,	/* NVMMU_REGISTER_MMIO */
-		[0x44] = OP_FULL_ACT | 4U,	/* NVMMU_CONFIG_QUEUE */
-		[0x45] = OP_FULL_ACT | 4U,	/* NVMMU_SET_TCB */
-		[0x46] = OP_FULL_ACT | 2U,	/* NVMMU_INVAL_TCB */
-		[0x47] = OP_FULL_ACT | 2U,	/* NVMMU_RESET_CTRL */
+		[0x43] = OP_FULL_MUT | 4U,	/* NVMMU_REGISTER_MMIO */
+		[0x44] = OP_FULL_MUT | 4U,	/* NVMMU_CONFIG_QUEUE */
+		[0x45] = OP_FULL_MUT | 4U,	/* NVMMU_SET_TCB */
+		[0x46] = OP_FULL_MUT | 2U,	/* NVMMU_INVAL_TCB */
+		[0x47] = OP_FULL_MUT | 2U,	/* NVMMU_RESET_CTRL */
 		[0x50] = OP_F_VALID | OP_F_VHE | 3U,	/* SET_GUEST_VBAR */
 		[0x51] = OP_F_VALID | 3U,	/* PRE_ADOPT_WRITE */
 		[0x52] = OP_FULL_ACT | 2U,	/* HIBERNATE_BEGIN */
@@ -1854,8 +1856,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		[0x54] = OP_FULL_ACT | 2U,	/* HIBERNATE_FINALIZE */
 		[0x55] = OP_FULL_ACT | 2U,	/* HIBERNATE_RESTORE */
 		[0x56] = OP_FULL_ACT | 1U,	/* HIBERNATE_PARK */
-		[0x57] = OP_FULL_ACT | 3U,	/* SEP_MBOX_SEND */
-		[0x58] = OP_FULL_ACT | 2U,	/* SEP_MBOX_RECV */
+		[0x57] = OP_FULL_MUT | 3U,	/* SEP_MBOX_SEND */
+		[0x58] = OP_FULL_MUT | 2U,	/* SEP_MBOX_RECV */
 	};
 	struct gl2_dispatch_ret res = { GL2_PT_ERR_NOSYS, 0ULL };
 	uint64_t idx = op - GL2_PT_OP_BASE;
@@ -1874,6 +1876,19 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 	if ((meta & OP_F_ACTIVE) && !__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE)) {
 		res.rc = GL2_PT_ERR_NOSYS;
 		goto out_record;
+	}
+	if ((meta & (OP_F_VHE | OP_F_ACTIVE)) == (OP_F_VHE | OP_F_ACTIVE) &&
+	    cpu_id >= GL2_PT_MAX_CPUS) {
+		res.rc = GL2_PT_ERR_INVAL;
+		goto out_record;
+	}
+	if (meta & OP_F_MUT) {
+		if (gl2_pt_cpu_is_parked_sleep(&pt->cpus[cpu_id])) {
+			res.rc = GL2_PT_ERR_PERM;
+			goto out_record;
+		}
+		if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
+			gl2_pt_hib_on_mutation(pt);
 	}
 	{
 		uint64_t nz[6];
@@ -2239,14 +2254,25 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 
 	case GL2_PT_OP_SEP_MBOX_SEND:
 		ftpm_spin_lock(&st->lock, ftpm_cpu_token());
+#ifdef GL2_PTMON_UNITY
+		res.rc = gl2_sep_mbox_xfer(pt, cpu_id, arg0, true, arg1, arg2,
+					   st->attest_binding_digest,
+					   &st->attest_digest_valid, NULL);
+#else
 		res.rc = gl2_pt_dma_sep_mbox_send(pt, cpu_id, arg0, arg1, arg2,
 						  st->attest_binding_digest,
 						  &st->attest_digest_valid);
+#endif
 		ftpm_spin_unlock(&st->lock);
 		break;
 
 	case GL2_PT_OP_SEP_MBOX_RECV:
+#ifdef GL2_PTMON_UNITY
+		res.rc = gl2_sep_mbox_xfer(pt, cpu_id, arg0, false, arg1, 0ULL,
+					   NULL, NULL, &res.val);
+#else
 		res.rc = gl2_pt_dma_sep_mbox_recv(pt, cpu_id, arg0, arg1, &res.val);
+#endif
 		break;
 	}
 

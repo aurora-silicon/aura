@@ -205,21 +205,18 @@ static __attribute__((noinline)) bool hib_fr_is_boot_fixed(uint64_t fr)
 	return gl2_fr_type(fr) == GL2_PT_FRAME_MONITOR || hib_fr_is_hw_frozen(fr);
 }
 
-static __attribute__((noinline)) bool hib_pa_non_monitor(const struct gl2_pt_state *pt, uint64_t pa)
-{
-	if (!hib_pa_in_ram(pt, pa))
-		return false;
-	return gl2_fr_type(hib_frames(pt)[(pa - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT]) !=
-	       GL2_PT_FRAME_MONITOR;
-}
-
 static __attribute__((noinline)) bool
-hib_pa_non_mon_or_hw_frozen(const struct gl2_pt_state *pt, uint64_t pa)
+hib_pa_allowed(const struct gl2_pt_state *pt, uint64_t pa, bool reject_hw_frozen)
 {
 	if (!hib_pa_in_ram(pt, pa))
 		return false;
-	return !hib_fr_is_boot_fixed(hib_frames(pt)[(pa - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT]);
+	uint64_t fr = hib_frames(pt)[(pa - pt->boot.ram_base) >> GL2_PT_PAGE_SHIFT];
+
+	return reject_hw_frozen ? !hib_fr_is_boot_fixed(fr) :
+				  (gl2_fr_type(fr) != GL2_PT_FRAME_MONITOR);
 }
+#define hib_pa_non_monitor(pt, pa)           hib_pa_allowed((pt), (pa), false)
+#define hib_pa_non_mon_or_hw_frozen(pt, pa)  hib_pa_allowed((pt), (pa), true)
 
 static __attribute__((noinline)) bool hib_range_in_ram(const struct gl2_pt_state *pt, uint64_t pa, size_t len)
 {
