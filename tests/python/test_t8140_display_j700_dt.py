@@ -12,10 +12,10 @@ test_t8140_display_handoff.py.
 
 from pathlib import Path
 import os
-import shutil
 import subprocess
 
 import pytest
+from host_compiler import require_dtc
 
 
 def _run(tmp_path, dtb):
@@ -1090,8 +1090,7 @@ int main(int argc, char **argv)
 
 
 def test_t8140_display_j700_fixture(tmp_path):
-    if not shutil.which("dtc"):
-        pytest.skip("dtc is required to compile the J700 device-tree fixture")
+    require_dtc()
     repo = Path(__file__).resolve().parents[2]
     dtb = tmp_path / "t8140-j700-display.dtb"
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb),

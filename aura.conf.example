@@ -32,8 +32,8 @@
 
 # M4 (T8132), e.g. the MacBook Air (J713): the external display coprocessors the device
 # tree describes are handed over to the kernel for external displays by default; 0 keeps
-# them away from it
-#chosen.aurora,j713-dcpext=0
+# them away from it (firmware older than 27 only; firmware 27 does not use this option)
+#chosen.aurora,t8132-dcpext=0
 
 # Add an arbitrary property to /chosen in the device tree
 #chosen.foo=bar

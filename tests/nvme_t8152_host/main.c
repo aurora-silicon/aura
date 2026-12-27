@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Runs boot stages against the model in ans.c, one word of the command line at a time. Each stage
+ * is its own build of src/nvme.c and src/rtkit.c with its own state, and starts with that state
+ * empty: only the coprocessor and RAM carry anything from one stage to the next.
+ */
+#include <stdio.h>
+
+#include "ans.h"
+#undef printf
+
+struct stage {
+    const char *name;
+    bool (*init)(void), (*shutdown)(void), (*passed_off)(void);
+    bool (*read)(u32, u64, void *, u32), (*write)(u32, u64, const void *), (*flush)(u32);
+    bool *keep;
+};
+#define STAGE(p)                                                                                   \
+    bool p##_nvme_init(void), p##_nvme_shutdown(void), p##_nvme_post_m4_passed_off(void);          \
+    bool p##_nvme_read_blocks(u32, u64, void *, u32), p##_nvme_write(u32, u64, const void *);      \
+    bool p##_nvme_flush(u32);                                                                      \
+    extern bool p##_nvme_keep_running_for_linux;
+#define STAGE_ENTRY(p)                                                                             \
+    {#p,                                                                                           \
+     p##_nvme_init,                                                                                \
+     p##_nvme_shutdown,                                                                            \
+     p##_nvme_post_m4_passed_off,                                                                  \
+     p##_nvme_read_blocks,                                                                         \
+     p##_nvme_write,                                                                               \
+     p##_nvme_flush,                                                                               \
+     &p##_nvme_keep_running_for_linux}
+STAGE(stage1)
+STAGE(stage2)
+static const struct stage stages[] = {STAGE_ENTRY(stage1), STAGE_ENTRY(stage2)};
+
+/* 64 blocks with one command, as aura loads files */
+static bool read_back(const struct stage *s)
+{
+    u32 *buf = host_memalign(SZ_16K, 64 * SZ_4K);
+
+    if (!s->read(1, 8, buf, 64))
+        return false;
+    for (unsigned i = 0; i < 64; i++)
+        for (unsigned w = 0; w < SZ_4K / 4; w++)
+            if (buf[i * SZ_4K / 4 + w] != ((0x5a5a0000 + 8 + i) ^ w))
+                return false;
+    return true;
+}
+
+/* payload_run() with U-Boot in the image */
+static bool run_payload(const struct stage *s)
+{
+    *s->keep = s->passed_off();
+    return *s->keep ? s->init() : s->shutdown();
+}
+
+/* sep_xarm_load_nvme_with_ops(): the SEP's key store is on the SSD */
+static bool sep_step(const struct stage *s)
+{
+    if (*s->keep)
+        return read_back(s);
+    bool ok = s->init() && read_back(s);
+    *s->keep = true;
+    return s->shutdown() && ok;
+}
+
+#define MARKER     200 /* the block an aura-try marker is spent in */
+#define MARKER_NEW 0xa11c0de
+
+int main(int argc, char **argv)
+{
+    const struct stage *s = NULL;
+
+    ans_reset();
+    for (int i = 1; i < argc; i++) {
+        const char *word = argv[i], *arg = strchr(word, '=');
+        u64 n = arg ? strtoul(arg + 1, NULL, 0) : 0, start = get_ticks();
+        int result = -1;
+
+#define IS(name) (!strncmp(word, name, strlen(name)) && strchr("=", word[strlen(name)]))
+        if (IS("stage1") || IS("stage2")) {
+            for (s = stages; strcmp(s->name, word);)
+                s++;
+            next_stage.entry = NULL;
+        } else if (IS("open")) {
+            result = s->init();
+        } else if (IS("read")) {
+            result = read_back(s);
+        } else if (IS("write")) {
+            u32 *block = host_memalign(SZ_16K, SZ_4K);
+            block[0] = MARKER_NEW;
+            result = s->write(1, MARKER, block);
+        } else if (IS("flush")) {
+            result = s->flush(1);
+        } else if (IS("payload")) {
+            result = run_payload(s);
+        } else if (IS("sep")) {
+            result = sep_step(s);
+        } else if (IS("keep")) { /* =1: on the way to a kernel, =0: that failed */
+            *s->keep = n;
+        } else if (IS("jump")) { /* the next stage is known */
+            next_stage.entry = &next_stage;
+        } else if (IS("close")) {
+            result = s->shutdown();
+        } else if (IS("ms")) {
+            ans_wait(n * 1000);
+        } else if (IS("leave")) {
+            ans_leave_running();
+        } else if (IS("fw-log")) {
+            ans_log(n);
+        } else if (IS("fw-crash")) {
+            ans_crash();
+        } else if (IS("fw-slow-start")) {
+            ans.start = n * 1000;
+        } else if (IS("fw-work")) {
+            ans.work = n * 1000;
+        } else if (IS("fw-slow-disable")) {
+            ans.disable = n * 1000;
+        } else if (IS("fw-no-quiesce")) {
+            ans.no_quiesce = true;
+        } else if (IS("fw-crash-in-quiesce")) {
+            ans.crash_in_quiesce = true;
+        } else if (IS("fw-never-ready")) {
+            ans.never_ready = true;
+        } else if (IS("fw-flush-fails")) {
+            ans.flush_fails = true;
+        } else {
+            fprintf(stderr, "unknown word %s\n", word);
+            return 2;
+        }
+        printf("%s", word);
+        if (result >= 0)
+            printf(" ok=%d", result);
+        printf(" ms=%lu\n", (get_ticks() - start) / 1000);
+    }
+    printf("end hello=%d sart=%u unanswered=%u marker=%d broken=%u\n", ans_answers_hello(),
+           ans_sart_used(), ans_unanswered(), ans_on_flash(MARKER) == MARKER_NEW,
+           ans_broken_rules());
+    return 0;
+}

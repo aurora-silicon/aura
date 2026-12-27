@@ -15,6 +15,8 @@
 #include "ctxr_exec.h"
 #include "exception.h"
 #include "heapblock.h"
+#include "memory.h"
+#include "smp.h"
 #include "string.h"
 #include "utils.h"
 #include "vsprintf.h"
@@ -31,12 +33,57 @@
 #define SYS_IMP_APL_TAG_OFFSET_EL2 sys_reg(3, 0, 11, 9, 0)
 #define TAG_OFFSET_BASE            GENMASK(41, 20)
 #define TAG_OFFSET_LOCK            BIT(63)
+#define TAG_OFFSET_TIMEOUT_MS      1000
 #define MTE_PFR1_FIELD             GENMASK(11, 8)
 #define MTE_PFR1_MTE2              2
 
 static bool mte_range_overlaps(u64 start, u64 end, u64 base, u64 top)
 {
     return start < top && end > base;
+}
+
+static u64 mte_read_tag_offset(void)
+{
+    u64 val = mrs(SYS_IMP_APL_TAG_OFFSET_EL2);
+    sysop("isb");
+    return val;
+}
+
+/* Each CPU has its own TagOffset_EL2: all of them, on every die, must have the same value. */
+static const char *mte_check_cpus(u64 expected)
+{
+    const char *why = NULL;
+    int cpus = 1;
+
+    for (int cpu = 0; cpu < MAX_CPUS && !why; cpu++) {
+        if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
+            continue;
+
+        u64 val = 0;
+
+        /* The CPU may run with its MMU off: it has to find the guard in memory. */
+        exc_guard = GUARD_MARK | GUARD_SILENT;
+        dc_cvac_range((void *)&exc_guard, sizeof(exc_guard));
+        sysop("dsb sy");
+        int err = smp_call0(cpu, mte_read_tag_offset);
+        if (!err)
+            err = smp_wait_timed(cpu, &val, TAG_OFFSET_TIMEOUT_MS);
+        exc_guard = GUARD_OFF;
+        dc_cvac_range((void *)&exc_guard, sizeof(exc_guard));
+        sysop("dsb sy");
+
+        if (err)
+            why = "a CPU did not report its TagOffset_EL2";
+        else if (val != expected) /* a read that faulted gives the guard's marker */
+            why = "the CPUs do not share one tag storage";
+
+        if (why)
+            printf("kboot: MTE: CPU %d: TagOffset_EL2 = 0x%lx, error %d\n", cpu, val, err);
+        cpus++;
+    }
+    if (!why)
+        printf("kboot: MTE: all %d CPUs use the same tag storage\n", cpus);
+    return why;
 }
 
 static const char *mte_check_tag_storage(void *dt, u64 os_end, u64 dram_base, u64 dram_size,
@@ -48,8 +95,7 @@ static const char *mte_check_tag_storage(void *dt, u64 os_end, u64 dram_base, u6
     if (!in_el2())
         return "not at EL2";
     exc_guard = GUARD_MARK | GUARD_SILENT;
-    val = mrs(SYS_IMP_APL_TAG_OFFSET_EL2);
-    sysop("isb");
+    val = mte_read_tag_offset();
     exc_guard = GUARD_OFF;
     if (exc_count != exc_before)
         return "TagOffset_EL2 read faulted";
@@ -69,14 +115,13 @@ static const char *mte_check_tag_storage(void *dt, u64 os_end, u64 dram_base, u6
     if (ram_end < base + (base - dram_base) / 32)
         return "pages above the RAM window overlap live tags";
 
-    u32 dies = 0;
-    int node = adt_path_offset(adt, "/arm-io");
-    if (node < 0 || ADT_GETPROP(adt, node, "die-count", &dies) < 0 || dies != 1)
-        return "not a single-die SoC";
+    const char *why = mte_check_cpus(val);
+    if (why)
+        return why;
 
     /* iBoot's carve-outs: one is the storage, one is the RAM it hands over, ending with it. */
     bool storage = false, handed = false;
-    node = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    int node = adt_path_offset(adt, "/chosen/carveout-memory-map");
     if (node < 0)
         return "no carve-out map";
     ADT_FOREACH_PROPERTY(adt, node, prop)

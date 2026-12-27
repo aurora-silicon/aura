@@ -83,6 +83,7 @@ static sart_dev_t *nvme_sart;
 static bool tree_ans_off, ans_left_live, ans_powered_off;
 static bool nvme_will_hand_on_live(void) { return false; }
 static bool nvme_post_m4(void) { return nvme_type == NVME_T8132; }
+static bool nvme_ans_is_powered(void) { return true; }
 static sart_dev_t *sart_init(const char *path) { return NULL; }
 static void sart_release(sart_dev_t *sart) {}
 static int sart_get_entries(sart_dev_t *sart, struct sart_entry *entries, int max) { return 1; }

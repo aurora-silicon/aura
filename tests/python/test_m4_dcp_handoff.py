@@ -306,10 +306,6 @@ static void world(const struct board *board, enum fw_version fw)
     assert(!fdt_setprop_string(dt, dcp, "status", "disabled"));
     if (b.hdmi)
         assert(!fdt_setprop_string(dt, dcp, "apple,connector-type", "HDMI-A"));
-    if (b.native) {
-        assert(!fdt_setprop_empty(dt, dcp, "apple,j713-native-piodma"));
-        assert(!fdt_setprop_empty(dt, dcp, "apple,j713-native-scanout"));
-    }
     int piodma = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc/dcp@30ae00000"), "piodma");
     iommus[0] = cpu_to_fdt32(2); iommus[1] = cpu_to_fdt32(16);
     assert(!fdt_setprop(dt, piodma, "iommus", iommus, sizeof(iommus)));
@@ -572,13 +568,15 @@ int main(int argc, char **argv)
     imac.name = "j624";
     imac.native = false;
     handed_over(&imac, V26_6_2, false);
-    /* PIODMA follows the tree's PIODMA device, not a board-named request property. */
+    /* Scanout follows the tree's display device: one the loader does not know is left alone. */
     world(&j604, V26_6_2);
-    assert(!fdt_delprop(dt, fdt_path_offset(dt, "dcp"), "apple,j713-native-piodma"));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "disp0"), "compatible", "apple,other"));
     assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_COMPLETE);
     assert(walks == 2 && status_is("/soc/dcp@30ae00000/piodma", "okay") &&
            fdt_getprop(dt, fdt_path_offset(dt, "disp0_piodma"), "apple,j713-inherited-mappings",
                        NULL));
+    assert(status_is("disp0", "disabled") &&
+           !fdt_getprop(dt, fdt_path_offset(dt, "disp0"), "apple,j713-inherited-mappings", NULL));
     world(&j604, V26_6_2);
     assert(!fdt_delprop(dt, fdt_path_offset(dt, "/aliases"), "disp0_piodma"));
     assert(!dt_set_m4_dcp_handoff(&internal) && internal == DCP_INTERNAL_NONE);

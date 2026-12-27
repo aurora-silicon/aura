@@ -29,6 +29,18 @@ def test_smp_shared_init_values():
                      start)
 
 
+def test_secondary_stacks_are_not_cleared():
+    # _start_c clears [_bss_start, _bss_end) with the caches off; the stacks need no clearing.
+    # The first pattern that matches takes a section, so theirs must come before .bss.*.
+    src = (ROOT / "src/smp.c").read_text()
+    assert src.count("[SECONDARY_STACK_SIZE] STACK_BSS ALIGNED(0x4000);") == 2
+    for name in ("aura-raw.ld", "aura.ld"):
+        ld = (ROOT / name).read_text()
+        bss = ld.split(".bss : ALIGN(", 1)[1]
+        assert (bss.index("*(.bss.secondary_stacks)") < bss.index("_bss_start = .;")
+                < bss.index("*(.bss.*)")), name
+
+
 def test_linker_scripts_place_smp_shared_in_bss():
     for name in ("aura-raw.ld", "aura.ld"):
         ld = (ROOT / name).read_text()

@@ -75,8 +75,8 @@ jobs:
           pip install -r requirements.txt
           pip install pytest==9.1.1
 
-      - name: Install LLVM, LLD and GNU make
-        run: brew install llvm lld make
+      - name: Install LLVM, LLD, GNU make and dtc
+        run: brew install llvm lld make dtc
 
       - name: Test PMP boot data fixups
         run: sh tests/run-pmp-boot-data.sh

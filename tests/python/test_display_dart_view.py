@@ -22,7 +22,7 @@ Only these are host models:
 - Physical addresses are fixed low host mappings (MAP_FIXED_NOREPLACE), so the
   unit runs without AddressSanitizer (its shadow occupies that range); it is
   built with UndefinedBehaviorSanitizer and -Wall -Wextra -Werror.
-- dart_gen3_tlb_invalidate() is aarch64 inline asm. The unit replaces only that
+- dart_gen3_tlbi() is aarch64 inline asm. The unit replaces only that
   body with a stub that aborts, so any Gen3 invalidation fails the test, except
   in the T8152 cases, which allow and count it.
 
@@ -80,11 +80,11 @@ def production_unit():
     assert "#define T8103 0x8103" in soc
     utils = define_lines(read("utils.h"), ("ALIGN_UP", "min", "ARRAY_SIZE"))
     dart = without_includes(read("dart.c"))
-    marker = re.search(r"^static void dart_gen3_tlb_invalidate\(dart_dev_t \*dart\)\s*\{", dart, re.M)
-    assert marker and dart.count("dart_gen3_tlb_invalidate(dart_dev_t *dart)") == 1
-    stub = ("static void dart_gen3_tlb_invalidate(dart_dev_t *dart)\n{\n"
+    marker = re.search(r"^static void dart_gen3_tlbi\(dart_dev_t \*dart, u64 op, u64 hi\)\s*\{", dart, re.M)
+    assert marker and dart.count("dart_gen3_tlbi(dart_dev_t *dart, u64 op, u64 hi)") == 1
+    stub = ("static void dart_gen3_tlbi(dart_dev_t *dart, u64 op, u64 hi)\n{\n"
             "    /* Host limit: the production body is aarch64 inline asm. */\n"
-            "    (void)dart;\n    assert(gen3_tlbi_allowed && \"Gen3 TLBI reached\");\n"
+            "    (void)dart, (void)op, (void)hi;\n    assert(gen3_tlbi_allowed && \"Gen3 TLBI reached\");\n"
             "    gen3_tlbis++;\n}")
     dart = dart[:marker.start()] + stub + dart[block(dart, marker.start()):]
     assert "dart_dev_t *dart_init_adt_display(" in dart, "source has no display view"

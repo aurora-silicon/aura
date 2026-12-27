@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 import pytest
-from host_compiler import display_handoff_sources, host_cc
+from host_compiler import display_handoff_sources, host_cc, require_dtc
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBFDT = ["fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_wip.c", "fdt_sw.c", "fdt_empty_tree.c",
@@ -199,8 +199,9 @@ def test_other_socs_keep_their_optin():
 
 def test_t8122_handoff_unchanged():
     """The T8122 host suite, including its unarmed (no opt-in) scenario."""
-    if not shutil.which(host_cc()[0]) or not shutil.which("dtc"):
-        pytest.skip("needs a host C compiler and dtc")
+    if not shutil.which(host_cc()[0]):
+        pytest.skip("needs a host C compiler")
+    require_dtc()
     result = subprocess.run(["sh", str(ROOT / "tests/run-t8122-display-handoff.sh")],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]

@@ -23,8 +23,24 @@ fabric sources are left to their owner. The VENC default lane is populated
 only when the ADT names the legacy `VENC-SOC-VMAX` source. All other lanes and
 levels come directly from the selected records. Missing, malformed, duplicate
 or out-of-range ADT records leave the existing device-tree properties
-unchanged. Entries without `apple,adt-dvfs` are never touched, so a device
-tree written for a kernel that does not parse these properties keeps working.
+unchanged. Device trees that opt into neither handoff retain their power domains
+and report properties.
+
+An encoder with `apple,pmp-perf-domain` names a separate, initially disabled
+report entry. Stage 2 derives a main-field SOC vote from the matching PMGR
+`VENC-SOC-VMAX` or `VENC1-SOC-VMAX` source and checks it against the live SOC
+state count. It uses only unacknowledged requests where the record index and
+device ID agree on the request bit. After validation it enables the report and
+substitutes it for the encoder's `perf` domain. The report must retain the
+original `perf` domain as a parent. If the data or graph does not match, neither
+is changed. This handoff does not request a fabric level.
+
+Two encoders may name the same report entry. The first enables it; each takes it
+in place of its own `perf` domain, so the request is held while either encoder
+is active. T6021's second encoder shares the first's entry: it is limited by the
+same SOC level, and its own request, device ID 34 in record 31 of 33, is not one
+this handoff accepts. Enabling that entry by its ID (request bit 33, past the
+last record) crashed the PMP firmware on J414c.
 
 Run
 

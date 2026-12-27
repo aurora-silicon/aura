@@ -428,9 +428,9 @@ OBJECTS += \
 	gl2_ftpm_loader.o \
 	gxf.o gxf_asm.o \
 	isp.o \
-	j873.o \
+	bringup_t8152.o \
 	mitigations.o \
-	j813_n1.o pcie_fdt.o pcie_t6050.o \
+	pcie_t8142.o pcie_fdt.o pcie_t6050.o \
 	sep.o \
 	sio.o \
 	$(KBOOT_OBJECTS) \

@@ -147,8 +147,10 @@ _start:
      * allocations there with boot_args and the firmware RO range, about
      * 10 MiB above that base on a J700. An image too large to fit below it
      * is staged after stage 1's heap instead, with run_base in the header
-     * above set to stage 1's base. Copy this image from _base to _end there,
-     * before any stack or .bss is touched, and continue in the copy. The
+     * above set to stage 1's base. Copy the file part of this image there,
+     * before any stack or .bss is touched, and continue in the copy: past
+     * _file_end there are only zeros, which _start_c writes where they are
+     * needed. The
      * payload, SEPFW and boot_args stay where stage 1 staged them
      * (relocated_from records that base) and top_of_kernel_data already
      * lies above them, so the copy runs, resets and reserves memory exactly
@@ -171,6 +173,9 @@ _start:
     b.cs .Lrun_base_refused
     cmp x23, x20
     b.hi .Lrun_base_refused
+    adrp x22, _file_end
+    sub x22, x22, x20
+    add x23, x21, x22
     mov x1, x20
     mov x2, x21
     mov x3, x22
