@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
 """T6000/T6001 (J314s/J316s/J314c/J316c) apcie port bring-up and NWH2 v2 wireless DART handoff."""
 import os
-import struct
 import time
-import zlib
 
 from .windows import require
-
-_T6000_PCIE_PROFILES = ("j314s-v1", "j316s-v1", "j314c-v1", "j316c-v1")
+from .windows_pcie_t6031 import (
+    _T6000_PCIE_PROFILES,
+    gpio_set_output,
+    install_nwh2_carveout,
+    reserve_nwh2_window,
+    smc_power_pcie_rails,
+)
 
 J316S_DART0 = 0x581008000
 J316S_ECAM = 0x590000000
@@ -24,19 +27,7 @@ def prepare_j316s_pcie_power(hv):
     """Power the BCM4387 (gP0d) and GL9755 (gP1a) rails through SMC before hv.init()."""
     if getattr(hv, "windows_pcie", "disabled") not in _T6000_PCIE_PROFILES:
         return None
-    from .fw.smc import SMCClient
-    p, u = hv.p, hv.u
-    p.get_exc_count()
-    smc = SMCClient(u, u.adt["/arm-io/smc"].get_reg(0)[0])
-    smc.start()
-    try:
-        smc.start_ep(0x20)
-        for key in ("gP0d", "gP1a"):
-            smc.smcep.write(key, struct.pack("<I", 0x01000001))
-    finally:
-        smc.stop()
-    time.sleep(0.15)
-    return True
+    return smc_power_pcie_rails(hv, (("gP0d", 0x01000001), ("gP1a", 0x01000001)), 0.15)
 
 
 def prepare_j316s_pcie_handoff(hv):
@@ -50,10 +41,6 @@ def prepare_j316s_pcie_handoff(hv):
     gpio0 = adt["/arm-io/gpio0"].get_reg(0)[0]
     require(adt["/arm-io/dart-apcie0"].get_reg(0)[0] == J316S_DART0, "unexpected dart-apcie0 base")
     require(p.pcie_init() == 0, f"p.pcie_init() failed for {pcie_profile} apcie")
-
-    def gpio_out(pin, level):
-        addr = gpio0 + 4 * pin
-        p.write32(addr, (p.read32(addr) & ~0xF) | (1 << 1) | (1 if level else 0))
 
     def poll(addr, mask, want, tries=200, delay=0.001):
         for _ in range(tries):
@@ -69,7 +56,7 @@ def prepare_j316s_pcie_handoff(hv):
         lane_cfg = J316S_RC + 0x84000 + 0x4000 * idx
         lane_ctl = lane_cfg + 4
         p.set32(pbase + 0x800, 1)
-        gpio_out(pin, False)
+        gpio_set_output(p, gpio0, pin, False)
         p.set32(lane_ctl, 1 << 15)
         p.set32(lane_cfg, 1 << 0)
         require(poll(lane_cfg, 1 << 2, 1 << 2), f"port {idx} REFCLK0 ack")
@@ -80,7 +67,7 @@ def prepare_j316s_pcie_handoff(hv):
         p.set32(pbase + 0x810, 1)
         time.sleep(0.001)
         p.set32(pbase + 0x814, 1)
-        gpio_out(pin, True)
+        gpio_set_output(p, gpio0, pin, True)
         time.sleep(0.11)
         require(poll(pbase + 0x804, 1, 1, 100, 0.005), f"port {idx} not ready")
         p.clear32(pbase + 0x810, 1 << 8)
@@ -116,39 +103,8 @@ def prepare_j316s_pcie_handoff(hv):
     p.write32(0x581000000 + 0x82c, 0x80010101)
     require(p.read32(0x581000000 + 0x828) == 0x80010100, "port 0 RID2SID readback")
 
-    phys_top = (ba.phys_base & ~0xffffffff) + ba.mem_size_actual
-    guest_top = ba.phys_base + ba.mem_size
-    rsv_size = 0x10000
-    rsv_base = (phys_top - rsv_size) & ~0x3fff
-    require(rsv_base >= guest_top + 0x4000, "wireless reservation overlaps the guest window")
-    pmap = getattr(adt["/defaults"], "pmap_io_ranges", None)
-    require(pmap is not None, "/defaults pmap-io-ranges missing")
-    for entry in pmap:
-        require(not (rsv_base < entry.addr + entry.size and entry.addr < rsv_base + rsv_size),
-                f"wireless reservation overlaps pmap-io-range {entry.addr:#x}+{entry.size:#x}")
-
-    def pte(pa):
-        return (0xfff << 40) | (((pa >> 14) & 0x3fffffff) << 10) | 1
-
-    l1_phys, msi_l2_phys, desc_phys = rsv_base, rsv_base + 0x4000, rsv_base + 0xc000
-    l1 = bytearray(0x4000)
-    msi_l2 = bytearray(0x4000)
-    struct.pack_into("<Q", l1, 127 * 8, pte(msi_l2_phys))
-    struct.pack_into("<Q", msi_l2, 2047 * 8, pte(0xffffc000))
-    l1_crc = zlib.crc32(l1) & 0xffffffff
-    l2_crc = zlib.crc32(msi_l2) & 0xffffffff
-
-    def desc(crc):
-        return struct.pack("<IHHIHHQQQQQQQQIIII", 0x3248574e, 2, 96, 1, 1, 14,
-                           rsv_base, rsv_size, guest_top, phys_top, J316S_DART0,
-                           l1_phys, msi_l2_phys, desc_phys, l1_crc, l2_crc, crc, 0)
-    dcrc = zlib.crc32(desc(0)) & 0xffffffff
-    d = desc(dcrc)
-    page = bytearray(0x4000)
-    page[:96] = d
-    hv.iface.writemem(rsv_base, bytes(l1 + msi_l2 + bytearray(0x4000) + page))
-    p.dc_civac(rsv_base, rsv_size)
-    require(hv.iface.readmem(desc_phys, 96) == d, "NWH2 descriptor readback mismatch")
+    rsv_base, rsv_size, guest_top, phys_top = reserve_nwh2_window(adt, ba)
+    l1_phys, dcrc = install_nwh2_carveout(hv, J316S_DART0, rsv_base, rsv_size, guest_top, phys_top)
 
     # dart,t6000 (T8020 register layout): SID 1 TTBR0 at 0x210, TCR at 0x104.
     dart = J316S_DART0

@@ -33,7 +33,6 @@ typedef uint32_t u32;
 #define UPMSR_IACT 8
 #define IPI_SR_PENDING 1
 #define FIELD_GET(field, value) (value)
-#define HV_NATIVE_AIC_HOT_TRACE(...) ((void)0)
 #define PERCPU(field) (pcpu[cpu].field)
 enum { SYS_CNTHP_TVAL_EL2, SYS_CNTHP_CTL_EL2, CNTP_TVAL_EL0, CNTP_CTL_EL0,
        CNTV_CTL_EL0, ISR_EL1, HCR_EL2, SYS_IMP_APL_PMCR0, SYS_IMP_APL_UPMCR0,

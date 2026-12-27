@@ -158,24 +158,6 @@ static void hv_el2_lock_released(void)
 #endif
 }
 
-void hv_bhl_release_for_slow_op(void)
-{
-    hv_el2_lock_released();
-    spin_unlock(&bhl);
-}
-
-void hv_bhl_reacquire_for_slow_op(void)
-{
-#ifndef RELEASE
-    u64 lock_started = hv_host_counter();
-#else
-    u64 lock_started = 0;
-#endif
-    hv_windows_trial_lock_wait();
-    spin_lock(&bhl);
-    hv_el2_lock_acquired(lock_started);
-}
-
 #ifndef RELEASE
 static u64 hv_el2_us(u64 ticks, u64 freq)
 {
@@ -819,7 +801,6 @@ static bool hv_guest_ipi_begin_delivery(u32 *event_token)
     PERCPU(ipi_pending) = hv_guest_ipi_stamp(state);
     PERCPU(guest_ipi_event_emit_count)++;
     *event_token = FIELD_GET(HV_GUEST_IPI_EVENT_TOKEN, state);
-    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_BEGIN, state, *event_token);
     return true;
 }
 
@@ -835,7 +816,6 @@ bool hv_guest_ipi_commit_delivery(void)
                HV_GUEST_IPI_RETRY_COUNT | HV_GUEST_IPI_START_TIME);
     PERCPU(ipi_pending) = state;
     PERCPU(guest_ipi_commit_count)++;
-    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_COMMIT, state, 0);
     return true;
 }
 
@@ -952,7 +932,6 @@ static void hv_native_aic_progress_deferred_irq(void)
 
         if (raw_event == 0) {
             native_irq_rearm_empty_capture_count[cpu]++;
-            HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IRQ_REARM, elapsed, 0);
             return;
         }
 
@@ -963,21 +942,17 @@ static void hv_native_aic_progress_deferred_irq(void)
         if (type == AIC_EVENT_TYPE_HW && hv_timer_swirq_is_reserved(flat_irq)) {
             aic_set_sw(flat_irq, false);
             aic_set_mask(flat_irq, true);
-            HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, flat_irq, raw_event);
             return;
         }
 
         native_irq_rearm_replay_event[cpu] = raw_event;
         native_irq_rearm_replay_valid[cpu] = true;
-        HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IRQ_REARM, elapsed, raw_event);
         return;
     }
 
     native_irq_rearm_deferred[cpu] = false;
     native_irq_rearm_start_time[cpu] = 0;
     native_irq_rearm_release_count[cpu]++;
-    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IRQ_REARM, native_irq_rearm_entry_epoch[cpu],
-                            native_irq_entry_epoch[cpu]);
 }
 
 /*
@@ -1533,8 +1508,6 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_p_reflection_pending) = true;
                 PERCPU(timer_p_event_unread) = true;
                 hv_timer_posted_cval[smp_id()][0] = mrs(CNTP_CVAL_EL02);
-                HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 0,
-                                        PERCPU(timer_p_fiq_count));
             }
         } else if (!PERCPU(timer_p_reflection_pending)) {
             tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
@@ -1553,8 +1526,6 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_v_reflection_pending) = true;
                 PERCPU(timer_v_event_unread) = true;
                 hv_timer_posted_cval[smp_id()][1] = mrs(CNTV_CVAL_EL02);
-                HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 1,
-                                        PERCPU(timer_v_fiq_count));
             }
         } else if (!PERCPU(timer_v_reflection_pending)) {
             tmr_changed |= vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
@@ -1759,8 +1730,6 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_p_reflection_pending) = true;
                 hv_timer_swirq_set(true, smp_id(), true);
                 HV_GUEST_DIAG_INC(timer_reflect);
-                HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 0,
-                                        PERCPU(timer_p_fiq_count));
             }
         } else if (!PERCPU(timer_p_reflection_pending)) {
             vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
@@ -1774,8 +1743,6 @@ void hv_update_fiq(struct exc_info *ctx)
                 PERCPU(timer_v_reflection_pending) = true;
                 hv_timer_swirq_set(false, smp_id(), true);
                 HV_GUEST_DIAG_INC(timer_reflect);
-                HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_FIQ, 1,
-                                        PERCPU(timer_v_fiq_count));
             }
         } else if (!PERCPU(timer_v_reflection_pending)) {
             vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
@@ -1864,7 +1831,6 @@ bool hv_native_aic_event_replay(u64 *event)
     native_irq_rearm_replay_valid[cpu] = false;
     native_irq_rearm_replay_count[cpu]++;
     PERCPU(native_doorbell_posted) = false;
-    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_REAL, *event, 1);
     hv_native_aic_doorbell_sync();
     return true;
 }
@@ -1886,8 +1852,6 @@ bool hv_native_aic_event_read(u64 raw_event, u64 *event)
 #endif
 
     if (raw_event != 0 && !reserved) {
-        HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_REAL, raw_event,
-                                native_irq_rearm_deferred[smp_id()]);
         /*
          * A real native AIC source won arbitration ahead of the synthetic
          * wakeup.  Reading EVENT has now auto-masked that level source, so it
@@ -1945,9 +1909,6 @@ bool hv_native_aic_event_read(u64 raw_event, u64 *event)
         *event = 0;
     }
 
-    if (*event != 0)
-        HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT, raw_event, *event);
-
     hv_native_aic_doorbell_sync();
     return true;
 }
@@ -1987,14 +1948,10 @@ void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 value,
         }
         if (hv_native_aic_mu_timer_active()) {
             if (physical) {
-                if (PERCPU(timer_p_reflection_pending))
-                    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 0, value);
                 PERCPU(timer_p_reflection_pending) = false;
                 hv_timer_swirq_set(true, smp_id(), false);
                 vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
             } else {
-                if (PERCPU(timer_v_reflection_pending))
-                    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 1, value);
                 PERCPU(timer_v_reflection_pending) = false;
                 hv_timer_swirq_set(false, smp_id(), false);
                 vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
@@ -2045,14 +2002,10 @@ void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 value,
     }
 
     if (physical) {
-        if (PERCPU(timer_p_reflection_pending))
-            HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 0, value);
         PERCPU(timer_p_reflection_pending) = false;
         PERCPU(timer_p_event_unread) = false;
         vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
     } else {
-        if (PERCPU(timer_v_reflection_pending))
-            HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_TIMER_REARM, 1, value);
         PERCPU(timer_v_reflection_pending) = false;
         PERCPU(timer_v_event_unread) = false;
         vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
@@ -3491,8 +3444,6 @@ void hv_exc_fiq(struct exc_info *ctx)
      */
     bool guest_ipi_taken = hv_guest_ipi_take_tag();
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-    if (guest_ipi_taken)
-        HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_FIQ, PERCPU(ipi_pending), 1);
     /*
      * The target FIQ is the only guaranteed EL2 entry for this Fast-IPI.
      * Post the native virtual-IRQ doorbell immediately after consuming a
@@ -3540,7 +3491,6 @@ void hv_exc_fiq(struct exc_info *ctx)
             sysop("isb");
             if (hv_guest_ipi_take_tag()) {
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-                HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_FIQ, PERCPU(ipi_pending), 2);
                 if (hv_native_aic_windows_ready())
                     hv_native_aic_doorbell_sync();
 #endif
@@ -3639,9 +3589,6 @@ void hv_exc_fiq(struct exc_info *ctx)
      */
     if ((ipi_status & IPI_SR_PENDING) ||
         (hv_soc_caps_get()->allows_no_fast_ipi && !hv_fast_ipi())) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-        HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_FIQ, ipi_status, PERCPU(ipi_queued));
-#endif
         /*
          * Acknowledge the physical edge before consuming the guest tag.  If a
          * sender publishes a new tag while this FIQ is in flight, it either

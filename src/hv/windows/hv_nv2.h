@@ -112,7 +112,6 @@ u64 hv_nv2_translate_l2_va(u64 va, bool write);
 u64 hv_nv2_translate_l2_insn_sw(u64 va, bool is_el0);
 
 /* External hooks implemented in hv_exc.c for trap-all GICv3 CPU interface. */
-void hv_t8152_gic_route_cpu_pub(void);
 void hv_t8152_gic_restore_ich_only(void);
 void hv_t8152_gic_reset_for_el1(void);
 bool hv_t8152_gic_deactivate_hw(u32 intid);

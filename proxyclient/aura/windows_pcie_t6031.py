@@ -1,73 +1,55 @@
 # SPDX-License-Identifier: MIT
 """T6031 (J516c) / T6030 (J514s) apcie PCIe rail power-on and NWH2 v2 DART handoff."""
 import struct
+import time
 import zlib
 
 from .windows import require
 
 _T6000_PCIE_PROFILES = ("j314s-v1", "j316s-v1", "j314c-v1", "j316c-v1")
 
+_SMC_DUAL_RAIL = (("gP13", 0x01000001), ("gP19", 0x01000001))
+_T6031_TEMPLATE = {
+    "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+    "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 136,
+}
+_T6030_TEMPLATE = {
+    "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
+    "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 144,
+}
+_T8132_1PORT_TEMPLATE = {
+    "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
+    "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
+}
+_T604X_TEMPLATE = {
+    "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
+    "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 144,
+}
+
+
+def _profile(name, template, **overrides):
+    return {"name": name, **template, **overrides}
+
+
 _PCIE_PROFILES = {
-    "j516c-v1": {
-        "name": "J516c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 136,
-    },
-    "j514c-v1": {
-        "name": "J514c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 136,
-    },
-    "j514m-v1": {
-        "name": "J514m", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 136,
-    },
-    "j516m-v1": {
-        "name": "J516m", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 136,
-    },
-    "j514s-v1": {
-        "name": "J514s", "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
-    },
-    "j516s-v1": {
-        "name": "J516s", "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
-    },
-    "j713-v1": {
-        "name": "J713", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
-        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
-    },
-    "j715-v1": {
-        "name": "J715", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
-        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
-    },
+    "j516c-v1": _profile("J516c", _T6031_TEMPLATE),
+    "j514c-v1": _profile("J514c", _T6031_TEMPLATE),
+    "j514m-v1": _profile("J514m", _T6031_TEMPLATE),
+    "j516m-v1": _profile("J516m", _T6031_TEMPLATE),
+    "j514s-v1": _profile("J514s", _T6030_TEMPLATE),
+    "j516s-v1": _profile("J516s", _T6030_TEMPLATE),
+    "j713-v1": _profile("J713", _T8132_1PORT_TEMPLATE),
+    "j715-v1": _profile("J715", _T8132_1PORT_TEMPLATE),
     # J604 (T8132 14" MBP): BCM4388 Wi-Fi/BT on port 0 (gP13 native pKW4 template 0x00800001)
     # and GL9755 SDXC on port 2 (pci-bridge2 / dart-apcie2, bus 2 / RID 02:00.0, SMC gP19
     # CMD_OUTPUT 0x01000001); port 1 is unwired (see Linux t8132-j604.dts & t8132-apcie-port2.dtsi).
-    "j604-v1": {
-        "name": "J604", "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
-        "port_indices": (0, 2),
-        "smc_writes": (("gP13", 0x00800001), ("gP19", 0x01000001)), "v2m_spi_base": 160,
-    },
-    "j773g-v1": {
-        "name": "J773g", "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
-        "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
-    },
-    "j614s-v1": {
-        "name": "J614s", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
-    },
-    "j616s-v1": {
-        "name": "J616s", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
-    },
-    "j614c-v1": {
-        "name": "J614c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
-    },
-    "j616c-v1": {
-        "name": "J616c", "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
-        "smc_writes": (("gP13", 0x01000001), ("gP19", 0x01000001)), "v2m_spi_base": 144,
-    },
+    "j604-v1": _profile("J604", _T8132_1PORT_TEMPLATE, handoff_ports=2, port_indices=(0, 2),
+                        smc_writes=(("gP13", 0x00800001), ("gP19", 0x01000001))),
+    "j773g-v1": _profile("J773g", _T8132_1PORT_TEMPLATE),
+    "j614s-v1": _profile("J614s", _T604X_TEMPLATE),
+    "j616s-v1": _profile("J616s", _T604X_TEMPLATE),
+    "j614c-v1": _profile("J614c", _T604X_TEMPLATE),
+    "j616c-v1": _profile("J616c", _T604X_TEMPLATE),
 }
 
 # Register entries the controller lists ahead of its per-port ones, by compatible: the
@@ -80,6 +62,95 @@ _APCIE_SHARED_REGS = {
 }
 # Ports the Wi-Fi/BT + SDXC handoff drives: 0 (BCM4388) and 1 (GL9755).
 _HANDOFF_PORTS = 2
+
+
+def smc_power_pcie_rails(hv, smc_writes, settle_seconds):
+    """Write PCIe rail power SMC keys before hv.init() and wait for rail settling."""
+    from .fw.smc import SMCClient
+
+    p, u = hv.p, hv.u
+    p.get_exc_count()  # clear any benign pre-existing exception count before SMCClient MMIO
+    smc = SMCClient(u, u.adt["/arm-io/smc"].get_reg(0)[0])
+    smc.start()
+    try:
+        smc.start_ep(0x20)
+        for key, val in smc_writes:
+            smc.smcep.write(key, struct.pack("<I", val))
+    finally:
+        smc.stop()
+    time.sleep(settle_seconds)
+    return True
+
+
+def gpio_set_output(p, gpio0, pin, level):
+    addr = gpio0 + 4 * pin
+    v = (p.read32(addr) & ~0xF) | (1 << 1) | (1 if level else 0)
+    p.write32(addr, v)
+
+
+def reserve_nwh2_window(adt, ba):
+    """Derive canonical 64-KiB top-of-DRAM NWH2 reservation and verify no pmap-io-ranges overlap."""
+    phys_top = (ba.phys_base & ~0xffffffff) + ba.mem_size_actual
+    guest_top = ba.phys_base + ba.mem_size
+    rsv_size = 0x10000
+    rsv_base = (phys_top - rsv_size) & ~0x3fff
+    require(rsv_base >= guest_top + 0x4000 and rsv_base + rsv_size <= phys_top,
+            f"wireless reservation {rsv_base:#x}+{rsv_size:#x} out of bounds "
+            f"(guest_top={guest_top:#x} phys_top={phys_top:#x})")
+
+    pmap = getattr(adt["/defaults"], "pmap_io_ranges", None)
+    require(pmap is not None, "/defaults pmap-io-ranges missing; cannot prove reservation free")
+    if isinstance(pmap, bytes):
+        ranges = (struct.unpack_from("<QQ", pmap, off) for off in range(0, len(pmap), 24))
+    else:
+        ranges = ((entry.addr, entry.size) for entry in pmap)
+    for rb, rs in ranges:
+        require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
+                f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps "
+                f"pmap-io-range {rb:#x}+{rs:#x}")
+    return rsv_base, rsv_size, guest_top, phys_top
+
+
+def install_nwh2_carveout(hv, dart0_base, rsv_base, rsv_size, guest_top, phys_top):
+    """Build, write, flush, and verify the 64-KiB NWH2 v2 page tables + descriptor carveout."""
+    def _encode_pte(pa):
+        return (0xfff << 40) | (((pa >> 14) & 0x3fffffff) << 10) | 1
+
+    l1_phys = rsv_base + 0x0000
+    msi_l2_phys = rsv_base + 0x4000
+    desc_phys = rsv_base + 0xc000
+
+    l1_page = bytearray(0x4000)
+    msi_l2_page = bytearray(0x4000)
+    client_l2_page = bytearray(0x4000)
+    desc_page = bytearray(0x4000)
+
+    struct.pack_into("<Q", l1_page, 127 * 8, _encode_pte(msi_l2_phys))
+    struct.pack_into("<Q", msi_l2_page, 2047 * 8, _encode_pte(0xffffc000))
+
+    l1_crc = zlib.crc32(l1_page) & 0xffffffff
+    msi_l2_crc = zlib.crc32(msi_l2_page) & 0xffffffff
+
+    def _pack_desc(crc):
+        return struct.pack(
+            "<IHHIHHQQQQQQQQIIII",
+            0x3248574e, 2, 96, 1, 1, 14,
+            rsv_base, rsv_size, guest_top, phys_top, dart0_base,
+            l1_phys, msi_l2_phys, desc_phys,
+            l1_crc, msi_l2_crc, crc, 0,
+        )
+
+    desc_crc = zlib.crc32(_pack_desc(0)) & 0xffffffff
+    desc_bytes = _pack_desc(desc_crc)
+    desc_page[:96] = desc_bytes
+
+    carveout = bytes(l1_page + msi_l2_page + client_l2_page + desc_page)
+    hv.iface.writemem(rsv_base, carveout)
+    hv.p.dc_civac(rsv_base, rsv_size)
+
+    rb_desc = hv.iface.readmem(desc_phys, 96)
+    require(rb_desc == desc_bytes, "NWH2 v2 descriptor DRAM readback mismatch")
+    return l1_phys, desc_crc
 
 
 def apcie_port_regs(apcie, handoff_ports=_HANDOFF_PORTS, port_indices=None):
@@ -123,23 +194,7 @@ def prepare_j516c_pcie_power(hv):
         return None
     require(pcie_profile in _PCIE_PROFILES,
             f"unsupported PCIe handoff profile: {pcie_profile!r}")
-    import time
-    from .fw.smc import SMCClient
-
-    p = hv.p
-    u = hv.u
-    adt = u.adt
-    p.get_exc_count()  # clear any benign pre-existing exception count before SMCClient MMIO
-    smc = SMCClient(u, adt["/arm-io/smc"].get_reg(0)[0])
-    smc.start()
-    try:
-        smc.start_ep(0x20)
-        for key, val in _PCIE_PROFILES[pcie_profile]["smc_writes"]:
-            smc.smcep.write(key, struct.pack("<I", val))
-    finally:
-        smc.stop()
-    time.sleep(0.10)  # Tpvperl >= 100 ms
-    return True
+    return smc_power_pcie_rails(hv, _PCIE_PROFILES[pcie_profile]["smc_writes"], 0.10)  # Tpvperl >= 100 ms
 
 
 def prepare_j516c_pcie_handoff(hv):
@@ -155,8 +210,6 @@ def prepare_j516c_pcie_handoff(hv):
             f"unsupported PCIe handoff profile: {pcie_profile!r}")
     cfg = _PCIE_PROFILES[pcie_profile]
     board_name = cfg["name"]
-    import time
-    import zlib
 
     p = hv.p
     u = hv.u
@@ -197,11 +250,6 @@ def prepare_j516c_pcie_handoff(hv):
     # 1. Initialize apcie root complex and PHYs (after hv.init()'s pcie_shutdown()).
     require(p.pcie_init() == 0, f"p.pcie_init() failed for {board_name} {cfg['apcie_path']}")
 
-    def _gpio_set_out(pin, level):
-        addr = gpio0 + 4 * pin
-        v = (p.read32(addr) & ~0xF) | (1 << 1) | (1 if level else 0)
-        p.write32(addr, v)
-
     use_gicv2m = bool(getattr(hv, "windows_nested_el2", False))
     msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
     v2m_spi_base = cfg["v2m_spi_base"]
@@ -236,10 +284,10 @@ def prepare_j516c_pcie_handoff(hv):
     if handoff_ports >= 2:
         ports_to_train.append((port1_idx, 2, port1_base, port1_phy, port1_perst))
     for idx, sec, pbase, pphy, pin in ports_to_train:
-        _gpio_set_out(pin, False)
+        gpio_set_output(p, gpio0, pin, False)
         time.sleep(0.001)
         p.set32(pbase + 0x82c, 1)  # APCIE_T602X_PORT_RESET_DIS
-        _gpio_set_out(pin, True)
+        gpio_set_output(p, gpio0, pin, True)
         time.sleep(0.11)  # perst-to-config >= 100 ms
         p.set32(pphy + 0x0, 1 << 30)  # REFCLKCGEN
         p.write32(pbase + 0x80, 1)  # LTSSMCTL_START
@@ -293,26 +341,7 @@ def prepare_j516c_pcie_handoff(hv):
     # 5. Port 0 (BCM4388): derive canonical 64-KiB reservation at top of DRAM, verify free,
     #    install NWH2 ABI v2 page tables + descriptor, flush to DRAM, arm dart-apcie0 SID 1,
     #    program RID2SID[0..1], and arm port 0 MSI decoder.
-    phys_top = (ba.phys_base & ~0xffffffff) + ba.mem_size_actual
-    guest_top = ba.phys_base + ba.mem_size
-    rsv_size = 0x10000
-    rsv_base = (phys_top - rsv_size) & ~0x3fff
-    require(rsv_base >= guest_top + 0x4000 and rsv_base + rsv_size <= phys_top,
-            f"wireless reservation {rsv_base:#x}+{rsv_size:#x} out of bounds (guest_top={guest_top:#x} phys_top={phys_top:#x})")
-
-    # Verify no overlap with /defaults pmap-io-ranges.
-    pmap = getattr(adt["/defaults"], "pmap_io_ranges", None)
-    require(pmap is not None, "/defaults pmap-io-ranges missing; cannot prove reservation free")
-    if isinstance(pmap, bytes):
-        for off in range(0, len(pmap), 24):
-            rb, rs, _, _ = struct.unpack_from("<QQII", pmap, off)
-            require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
-                    f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps pmap-io-range {rb:#x}+{rs:#x}")
-    else:
-        for entry in pmap:
-            rb, rs = entry.addr, entry.size
-            require(not (rsv_base < rb + rs and rb < rsv_base + rsv_size),
-                    f"wireless reservation {rsv_base:#x}+{rsv_size:#x} overlaps pmap-io-range {rb:#x}+{rs:#x}")
+    rsv_base, rsv_size, guest_top, phys_top = reserve_nwh2_window(adt, ba)
 
     # Verify dart-apcie0 parameters and quiescence (on T6031 reset TCR1=0x701 with EN=0 and TTBR1.VALID=0).
     p1 = p.read32(dart0_base + 0x000)
@@ -327,53 +356,10 @@ def prepare_j516c_pcie_handoff(hv):
     require((p.read32(dart0_base + 0x100) & 0x80000000) == 0 and p.read32(dart0_base + 0x1c0) == 0,
             "dart-apcie0 has pre-existing fault")
 
-    def _encode_pte(pa):
-        return (0xfff << 40) | (((pa >> 14) & 0x3fffffff) << 10) | 1
-
-    def _encode_ttbr(pa):
-        return 1 | (((pa >> 14) & 0xfffffff) << 2)
-
-    l1_phys = rsv_base + 0x0000
-    msi_l2_phys = rsv_base + 0x4000
-    desc_phys = rsv_base + 0xc000
-
-    l1_page = bytearray(0x4000)
-    msi_l2_page = bytearray(0x4000)
-    client_l2_page = bytearray(0x4000)
-    desc_page = bytearray(0x4000)
-
-    struct.pack_into("<Q", l1_page, 127 * 8, _encode_pte(msi_l2_phys))
-    struct.pack_into("<Q", msi_l2_page, 2047 * 8, _encode_pte(0xffffc000))
-
-    l1_crc = zlib.crc32(l1_page) & 0xffffffff
-    msi_l2_crc = zlib.crc32(msi_l2_page) & 0xffffffff
-    desc_zero = struct.pack(
-        "<IHHIHHQQQQQQQQIIII",
-        0x3248574e, 2, 96, 1, 1, 14,
-        rsv_base, rsv_size, guest_top, phys_top, dart0_base,
-        l1_phys, msi_l2_phys, desc_phys,
-        l1_crc, msi_l2_crc, 0, 0,
-    )
-    desc_crc = zlib.crc32(desc_zero) & 0xffffffff
-    desc_bytes = struct.pack(
-        "<IHHIHHQQQQQQQQIIII",
-        0x3248574e, 2, 96, 1, 1, 14,
-        rsv_base, rsv_size, guest_top, phys_top, dart0_base,
-        l1_phys, msi_l2_phys, desc_phys,
-        l1_crc, msi_l2_crc, desc_crc, 0,
-    )
-    desc_page[:96] = desc_bytes
-
-    carveout = bytes(l1_page + msi_l2_page + client_l2_page + desc_page)
-    hv.iface.writemem(rsv_base, carveout)
-    p.dc_civac(rsv_base, rsv_size)
-
-    # Read back descriptor from DRAM and confirm byte-for-byte match.
-    rb_desc = hv.iface.readmem(desc_phys, 96)
-    require(rb_desc == desc_bytes, "NWH2 v2 descriptor DRAM readback mismatch")
+    l1_phys, desc_crc = install_nwh2_carveout(hv, dart0_base, rsv_base, rsv_size, guest_top, phys_top)
 
     # Arm dart-apcie0 SID 1 translate mode with deny-all + MSI doorbell tables.
-    ttbr_val = _encode_ttbr(l1_phys)
+    ttbr_val = 1 | (((l1_phys >> 14) & 0xfffffff) << 2)
     p.write32(dart0_base + 0x1004, 0)
     p.write32(dart0_base + 0x1404, 0)
     p.write32(dart0_base + 0xc00, 1 << 1)
@@ -416,5 +402,3 @@ def prepare_j516c_pcie_handoff(hv):
     print(f"{board_name} PCIe handoff: NWH2 v2 installed @ {rsv_base:#x}+{rsv_size:#x}, "
           f"port{port0_idx}={port_results[f'port{port0_idx}']['endpoints']}{port1_str}", flush=True)
     return receipt
-
-

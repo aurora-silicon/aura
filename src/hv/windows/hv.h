@@ -52,8 +52,6 @@ void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
 void hv_windows_disable_soft_gic_trapall(void);
 bool hv_windows_can_prepare_device(void);
-/* The guest session has started (hv_start passed its readiness check); stays set after. */
-bool hv_windows_guest_entered(void);
 /*
  * flush_and_reboot(), after nvme_shutdown(): on a board whose guest drives ANS itself
  * (hv_soc_caps guest_owns_ans, or a T8142 winhib=1 boot), the controller shutdown that guest's
@@ -169,9 +167,6 @@ int hv_map_hw_ro(u64 from, u64 to, u64 size);
 int hv_map_sw(u64 from, u64 to, u64 size);
 int hv_map_hook(u64 from, hv_hook_t *hook, u64 size);
 bool hv_pt_is_ram(u64 ipa);
-bool hv_pt_is_hw_writable(u64 ipa);
-bool hv_pt_l2_is_hw_block(u64 ipa, bool *writable_out);
-u32 hv_pt_hw_memattr(u64 ipa);
 struct hv_pt_hw_info {
     u64 pa;
     u64 span_size;
@@ -181,10 +176,6 @@ struct hv_pt_hw_info {
     bool is_mapped;
 };
 bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *out);
-bool hv_pt_range_is_contig_hw(u64 ipa_base, u64 size, u64 *pa_out, bool *writable_out,
-                              u32 *memattr_out);
-typedef bool(hv_pt_leaf_fn)(void *ctx, u64 ipa, u64 size, u64 pte, int level);
-void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx);
 int hv_pt_set_writable(u64 ipa, bool writable);
 void hv_pt_set_ram_xn(bool xn);
 u64 hv_pt_build_nonvm_vttbr(void);
@@ -443,7 +434,6 @@ u64 hv_fb_shadow_ctl(u64 action);
 bool hv_fb_shadow_running(void);
 bool hv_fb_shadow_contains(u64 pa);
 bool hv_mask_pending_tick(void);
-void hv_rearm(void);
 void hv_maybe_exit(void);
 void hv_tick(struct exc_info *ctx);
 bool hv_handle_t8142_sysreg_assist(u32 instruction, u64 input, u64 *output);
@@ -459,8 +449,6 @@ void hv_el2_exit(void);
 void hv_report_t8142_el2_acct(void);
 /* Guest TLBI trap totals, printed once at guest exit; docs/windows-tlbi-trap-count.md. */
 void hv_report_tlbi_traps(void);
-void hv_bhl_release_for_slow_op(void);
-void hv_bhl_reacquire_for_slow_op(void);
 void hv_check_t8142_bugcheck(void);
 void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx);
 
@@ -534,18 +522,8 @@ void hv_native_aic_apply_hcr_route(enum hv_native_aic_hcr_route route);
  * watchdog/panic path, where the extra output is useful and bounded.
  */
 enum hv_native_aic_trace_code {
-    HV_NATIVE_AIC_TRACE_HCR = 1,
-    HV_NATIVE_AIC_TRACE_CONFIG,
-    HV_NATIVE_AIC_TRACE_EVENT,
-    HV_NATIVE_AIC_TRACE_EVENT_REAL,
+    HV_NATIVE_AIC_TRACE_CONFIG = 1,
     HV_NATIVE_AIC_TRACE_EVENT_RESERVED,
-    HV_NATIVE_AIC_TRACE_IPI_SEND,
-    HV_NATIVE_AIC_TRACE_IPI_FIQ,
-    HV_NATIVE_AIC_TRACE_IPI_BEGIN,
-    HV_NATIVE_AIC_TRACE_IPI_COMMIT,
-    HV_NATIVE_AIC_TRACE_TIMER_FIQ,
-    HV_NATIVE_AIC_TRACE_TIMER_REARM,
-    HV_NATIVE_AIC_TRACE_X18,
     HV_NATIVE_AIC_TRACE_BRK,
     HV_NATIVE_AIC_TRACE_STACK,
     HV_NATIVE_AIC_TRACE_CARRIER_VI,
@@ -556,7 +534,6 @@ enum hv_native_aic_trace_code {
     HV_NATIVE_AIC_TRACE_CARRIER_MIGRATE,
     HV_NATIVE_AIC_TRACE_CARRIER_RETIRE,
     HV_NATIVE_AIC_TRACE_WFI_POLICY,
-    HV_NATIVE_AIC_TRACE_IRQ_REARM,
     HV_NATIVE_AIC_TRACE_TIMER_REPOST,
 };
 
@@ -580,14 +557,6 @@ void hv_native_aic_trace_record(u16 code, u64 arg0, u64 arg1);
 void hv_native_aic_trace_context(u16 code, const struct exc_info *ctx);
 void hv_native_aic_trace_dump(void);
 #endif
-
-/*
- * Routine timer/IPI/EVENT and deferred-IRQ release traces compile out in the
- * production bridge; plain per-CPU counters and rare/failure records stay live.
- */
-#define HV_NATIVE_AIC_HOT_TRACE(code, arg0, arg1)                                                  \
-    do {                                                                                           \
-    } while (0)
 #endif
 bool hv_handle_psci_smc(struct exc_info *ctx);
 

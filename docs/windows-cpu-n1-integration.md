@@ -40,13 +40,13 @@ only production merge conflict was the capability word; it is resolved to
 `0x4157494e00011fff`, which advertises both CPU `0x0800` and N1 `0x1000`. CPU ownership,
 MTP, framebuffer and N1 implementations retain their source behavior.
 
-`windows_cpu_n1_e2e.py` covers the complete combined launcher profile and each
-required capability rejection before mutation, using modeled endpoint and CDC
-I/O boundaries. `windows_hv_e2e.py` additionally checks the serialized guest ADT
-contains the CPU ownership marker, MTP preservation and NW1H descriptor while
-BGRA/CDC/CPU/MTP configuration flags equal 59. A native N1 rejection prevents
-payload upload and cannot be bypassed by changing its mode to disabled. Wrong
-CPU OPP input stops after the read-only capability request.
+`windows_launcher_e2e.py` covers launcher profile and required capability
+admission/rejection before mutation. `windows_hv_e2e.py` additionally checks
+the serialized guest ADT contains the CPU ownership marker, MTP preservation
+and NW1H descriptor while BGRA/CDC/CPU/MTP configuration flags equal 59. A
+native N1 rejection prevents payload upload and cannot be bypassed by changing
+its mode to disabled. Wrong CPU OPP input stops after the read-only capability
+request.
 
 The offline profile artifact is derived from the existing CPU efficiency
 profile by changing only `n1` to `j813-acquire-v1`. Mu remains source `35d5d4ac`
@@ -57,7 +57,6 @@ No firmware source or bytes are copied into this public repository.
 Replay commands (each output must be a new directory):
 
 ```
-python3 proxyclient/tools/windows_cpu_n1_e2e.py --output NEW_COMBINED_DIRECTORY
 python3 proxyclient/tools/windows_launcher_e2e.py --out NEW_LAUNCHER_DIRECTORY
 python3 proxyclient/tools/windows_hv_e2e.py --out NEW_HV_DIRECTORY
 python3 tools/windows_n1_e2e.py --output NEW_N1_DIRECTORY

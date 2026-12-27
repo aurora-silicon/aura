@@ -65,78 +65,6 @@ MTP_RESERVED_BASE_J516C = 0x10100000000
 MTP_RESERVED_BASE_T8112 = 0x900000000
 MTP_RESERVED_SIZE = 0x200000
 MTP_RESERVED_SIZE_J804 = 0x800000
-MTP_PROFILES = {
-    "j813-v1": {"chip_id": 0x8142, "model": "Mac17,3", "reserved_base": MTP_RESERVED_BASE},
-    "j815-v1": {"chip_id": 0x8142, "model": "Mac17,4", "reserved_base": MTP_RESERVED_BASE},
-    "j704-v1": {"chip_id": 0x8142, "model": "Mac17,2", "reserved_base": MTP_RESERVED_BASE},
-    "j804-v1": {"chip_id": 0x8152, "model": "Mac18,1", "reserved_base": MTP_RESERVED_BASE,
-                "reserved_size": MTP_RESERVED_SIZE_J804},
-    "j714s-v1": {"chip_id": 0x6050, "model": "Mac17,9", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j716s-v1": {"chip_id": 0x6050, "model": "Mac17,8", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j714c-v1": {"chip_id": 0x6050, "model": "Mac17,7", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j716c-v1": {"chip_id": 0x6050, "model": "Mac17,6", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "k114s-v1": {"chip_id": 0x6050, "model": "Mac17,13", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "k116s-v1": {"chip_id": 0x6050, "model": "Mac17,12", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "k114c-v1": {"chip_id": 0x6050, "model": "Mac17,11", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "k116c-v1": {"chip_id": 0x6050, "model": "Mac17,10", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j516c-v1": {"chip_id": 0x6031, "model": "Mac15,9", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j514c-v1": {"chip_id": 0x6031, "model": "Mac15,8", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j514m-v1": {"chip_id": 0x6034, "model": "Mac15,10", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j516m-v1": {"chip_id": 0x6034, "model": "Mac15,11", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j514s-v1": {"chip_id": 0x6030, "model": "Mac15,6", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j516s-v1": {"chip_id": 0x6030, "model": "Mac15,7", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j613-v1": {"chip_id": 0x8122, "model": "Mac15,12", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j615-v1": {"chip_id": 0x8122, "model": "Mac15,13", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j504-v1": {"chip_id": 0x8122, "model": "Mac15,3", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j713-v1": {"chip_id": 0x8132, "model": "Mac16,12", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j715-v1": {"chip_id": 0x8132, "model": "Mac16,13", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j604-v1": {"chip_id": 0x8132, "model": "Mac16,1", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j614s-v1": {"chip_id": 0x6040, "model": "Mac16,8", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j616s-v1": {"chip_id": 0x6040, "model": "Mac16,7", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j614c-v1": {"chip_id": 0x6041, "model": "Mac16,6", "reserved_base": MTP_RESERVED_BASE_J516C},
-    "j616c-v1": {"chip_id": 0x6041, "model": "Mac16,5", "reserved_base": MTP_RESERVED_BASE_J516C},
-}
-
-# `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
-USB_ADT_PROFILES = {
-    "j313-v1": (0x8103, "MacBookAir10,1"),
-    "j293-v1": (0x8103, "MacBookPro17,1"),
-    "j813-v1": (0x8142, "Mac17,3"),
-    "j815-v1": (0x8142, "Mac17,4"),
-    "j704-v1": (0x8142, "Mac17,2"),
-    "j804-v1": (0x8152, "Mac18,1"),
-    "j714s-v1": (0x6050, "Mac17,9"),
-    "j716s-v1": (0x6050, "Mac17,8"),
-    "j714c-v1": (0x6050, "Mac17,7"),
-    "j716c-v1": (0x6050, "Mac17,6"),
-    "k114s-v1": (0x6050, "Mac17,13"),
-    "k116s-v1": (0x6050, "Mac17,12"),
-    "k114c-v1": (0x6050, "Mac17,11"),
-    "k116c-v1": (0x6050, "Mac17,10"),
-    "j516c-v1": (0x6031, "Mac15,9"),
-    "j514c-v1": (0x6031, "Mac15,8"),
-    "j514m-v1": (0x6034, "Mac15,10"),
-    "j516m-v1": (0x6034, "Mac15,11"),
-    "j514s-v1": (0x6030, "Mac15,6"),
-    "j516s-v1": (0x6030, "Mac15,7"),
-    "j613-v1": (0x8122, "Mac15,12"),
-    "j615-v1": (0x8122, "Mac15,13"),
-    "j504-v1": (0x8122, "Mac15,3"),
-    "j314s-v1": (0x6000, "MacBookPro18,3"),
-    "j316s-v1": (0x6000, "MacBookPro18,1"),
-    "j314c-v1": (0x6001, "MacBookPro18,4"),
-    "j316c-v1": (0x6001, "MacBookPro18,2"),
-    "j713-v1": (0x8132, "Mac16,12"),
-    "j715-v1": (0x8132, "Mac16,13"),
-    "j604-v1": (0x8132, "Mac16,1"),
-    "j773g-v1": (0x8132, "Mac16,10"),
-    "j614s-v1": (0x6040, "Mac16,8"),
-    "j616s-v1": (0x6040, "Mac16,7"),
-    "j614c-v1": (0x6041, "Mac16,6"),
-    "j616c-v1": (0x6041, "Mac16,5"),
-}
-
-
 def mtp_reserved_base_for_chip(chip_id):
     if chip_id == 0x8112:
         return MTP_RESERVED_BASE_T8112
@@ -149,6 +77,83 @@ def mtp_reserved_size_for_chip(chip_id):
     if chip_id == 0x8152:
         return MTP_RESERVED_SIZE_J804
     return MTP_RESERVED_SIZE
+
+
+# Declarative board registry: (slug, chip_id, board_id, model, has_mtp, has_cpufreq_boot, has_pcie).
+_MAC_BOARDS = (
+    ("j313",  0x8103, 0x26, "MacBookAir10,1", False, True,  False),
+    ("j293",  0x8103, None, "MacBookPro17,1", False, True,  False),
+    ("j314s", 0x6000, None, "MacBookPro18,3", False, True,  True),
+    ("j316s", 0x6000, 0x0a, "MacBookPro18,1", False, True,  True),
+    ("j314c", 0x6001, None, "MacBookPro18,4", False, True,  True),
+    ("j316c", 0x6001, None, "MacBookPro18,2", False, True,  True),
+    ("j813",  0x8142, 0x24, "Mac17,3",        True,  False, False),
+    ("j815",  0x8142, 0x26, "Mac17,4",        True,  False, False),
+    ("j704",  0x8142, 0x22, "Mac17,2",        True,  True,  False),
+    ("j804",  0x8152, 0x22, "Mac18,1",        True,  False, False),
+    ("j714s", 0x6050, 0x08, "Mac17,9",        True,  True,  False),
+    ("j716s", 0x6050, 0x0c, "Mac17,8",        True,  True,  False),
+    ("j714c", 0x6050, 0x0a, "Mac17,7",        True,  True,  False),
+    ("j716c", 0x6050, 0x0e, "Mac17,6",        True,  True,  False),
+    ("k114s", 0x6050, 0x14, "Mac17,13",       True,  True,  False),
+    ("k116s", 0x6050, 0x16, "Mac17,12",       True,  True,  False),
+    ("k114c", 0x6050, 0x04, "Mac17,11",       True,  True,  False),
+    ("k116c", 0x6050, None, "Mac17,10",       True,  True,  False),
+    ("j516c", 0x6031, 0x46, "Mac15,9",        True,  True,  True),
+    ("j514c", 0x6031, None, "Mac15,8",        True,  True,  True),
+    ("j514m", 0x6034, None, "Mac15,10",       True,  True,  True),
+    ("j516m", 0x6034, None, "Mac15,11",       True,  True,  True),
+    ("j514s", 0x6030, 0x04, "Mac15,6",        True,  True,  True),
+    ("j516s", 0x6030, 0x06, "Mac15,7",        True,  True,  True),
+    ("j613",  0x8122, 0x30, "Mac15,12",       True,  True,  False),
+    ("j615",  0x8122, 0x32, "Mac15,13",       True,  True,  False),
+    ("j504",  0x8122, None, "Mac15,3",        True,  True,  False),
+    ("j713",  0x8132, 0x2c, "Mac16,12",       True,  True,  True),
+    ("j715",  0x8132, 0x2e, "Mac16,13",       True,  True,  True),
+    ("j604",  0x8132, 0x22, "Mac16,1",        True,  True,  True),
+    ("j773g", 0x8132, 0x2a, "Mac16,10",       False, True,  True),
+    ("j614s", 0x6040, 0x04, "Mac16,8",        True,  True,  True),
+    ("j616s", 0x6040, 0x06, "Mac16,7",        True,  True,  True),
+    ("j614c", 0x6041, 0x04, "Mac16,6",        True,  True,  True),
+    ("j616c", 0x6041, 0x06, "Mac16,5",        True,  True,  True),
+)
+
+MTP_PROFILES = {
+    f"{slug}-v1": {
+        "chip_id": chip,
+        "model": model,
+        "reserved_base": mtp_reserved_base_for_chip(chip),
+        **({"reserved_size": mtp_reserved_size_for_chip(chip)}
+           if mtp_reserved_size_for_chip(chip) != MTP_RESERVED_SIZE else {}),
+    }
+    for slug, chip, _bid, model, has_mtp, _cpu, _pcie in _MAC_BOARDS if has_mtp
+}
+
+# `usb` profiles that leave the non-proxy USB-C/USB4 ADT nodes to the guest: chip id, model.
+USB_ADT_PROFILES = {
+    f"{slug}-v1": (chip, model)
+    for slug, chip, _bid, model, _mtp, _cpu, _pcie in _MAC_BOARDS
+}
+
+UNIFIED_DISPLAY_PROFILES = {
+    f"{slug}-v1": {"chip_id": chip, "board_id": bid, "model": model}
+    for slug, chip, bid, model, _mtp, _cpu, _pcie in _MAC_BOARDS
+}
+
+CPUFREQ_BOOT_PROFILES = {
+    f"{slug}-boot-v1": {
+        "chip_id": chip,
+        "board_id": bid,
+        "model": model,
+        "name": slug[0].upper() + slug[1:],
+    }
+    for slug, chip, bid, model, _mtp, has_cpu, _pcie in _MAC_BOARDS if has_cpu
+}
+
+PCIE_PASSTHROUGH_PROFILES = {
+    f"{slug}-v1": (chip, model)
+    for slug, chip, _bid, model, _mtp, _cpu, has_pcie in _MAC_BOARDS if has_pcie
+}
 
 
 def mtp_reserved_base(profile, chip_id=None):
@@ -241,97 +246,6 @@ T8142_GPU_FW_BUILDS = (
         ),
     },
 )
-UNIFIED_DISPLAY_PROFILES = {
-    "j313-v1": {"chip_id": 0x8103, "board_id": 0x26, "model": "MacBookAir10,1"},
-    "j293-v1": {"chip_id": 0x8103, "board_id": None, "model": "MacBookPro17,1"},
-    "j314s-v1": {"chip_id": 0x6000, "board_id": None, "model": "MacBookPro18,3"},
-    "j316s-v1": {"chip_id": 0x6000, "board_id": 0x0a, "model": "MacBookPro18,1"},
-    "j314c-v1": {"chip_id": 0x6001, "board_id": None, "model": "MacBookPro18,4"},
-    "j316c-v1": {"chip_id": 0x6001, "board_id": None, "model": "MacBookPro18,2"},
-    "j813-v1": {"chip_id": 0x8142, "board_id": 0x24, "model": "Mac17,3"},
-    "j815-v1": {"chip_id": 0x8142, "board_id": 0x26, "model": "Mac17,4"},
-    "j704-v1": {"chip_id": 0x8142, "board_id": 0x22, "model": "Mac17,2"},
-    "j516c-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9"},
-    "j514c-v1": {"chip_id": 0x6031, "board_id": None, "model": "Mac15,8"},
-    "j514m-v1": {"chip_id": 0x6034, "board_id": None, "model": "Mac15,10"},
-    "j516m-v1": {"chip_id": 0x6034, "board_id": None, "model": "Mac15,11"},
-    "j804-v1": {"chip_id": 0x8152, "board_id": 0x22, "model": "Mac18,1"},
-    "j714s-v1": {"chip_id": 0x6050, "board_id": 0x08, "model": "Mac17,9"},
-    "j716s-v1": {"chip_id": 0x6050, "board_id": 0x0c, "model": "Mac17,8"},
-    "j714c-v1": {"chip_id": 0x6050, "board_id": 0x0a, "model": "Mac17,7"},
-    "j716c-v1": {"chip_id": 0x6050, "board_id": 0x0e, "model": "Mac17,6"},
-    "k114s-v1": {"chip_id": 0x6050, "board_id": 0x14, "model": "Mac17,13"},
-    "k116s-v1": {"chip_id": 0x6050, "board_id": 0x16, "model": "Mac17,12"},
-    "k114c-v1": {"chip_id": 0x6050, "board_id": 0x04, "model": "Mac17,11"},
-    "k116c-v1": {"chip_id": 0x6050, "board_id": None, "model": "Mac17,10"},
-    "j514s-v1": {"chip_id": 0x6030, "board_id": 0x04, "model": "Mac15,6"},
-    "j516s-v1": {"chip_id": 0x6030, "board_id": 0x06, "model": "Mac15,7"},
-    "j613-v1": {"chip_id": 0x8122, "board_id": 0x30, "model": "Mac15,12"},
-    "j615-v1": {"chip_id": 0x8122, "board_id": 0x32, "model": "Mac15,13"},
-    "j504-v1": {"chip_id": 0x8122, "board_id": None, "model": "Mac15,3"},
-    "j713-v1": {"chip_id": 0x8132, "board_id": 0x2c, "model": "Mac16,12"},
-    "j715-v1": {"chip_id": 0x8132, "board_id": 0x2e, "model": "Mac16,13"},
-    "j604-v1": {"chip_id": 0x8132, "board_id": 0x22, "model": "Mac16,1"},
-    "j773g-v1": {"chip_id": 0x8132, "board_id": 0x2a, "model": "Mac16,10"},
-    "j614s-v1": {"chip_id": 0x6040, "board_id": 0x04, "model": "Mac16,8"},
-    "j616s-v1": {"chip_id": 0x6040, "board_id": 0x06, "model": "Mac16,7"},
-    "j614c-v1": {"chip_id": 0x6041, "board_id": 0x04, "model": "Mac16,6"},
-    "j616c-v1": {"chip_id": 0x6041, "board_id": 0x06, "model": "Mac16,5"},
-}
-CPUFREQ_BOOT_PROFILES = {
-    "j313-boot-v1": {"chip_id": 0x8103, "board_id": 0x26, "model": "MacBookAir10,1", "name": "J313"},
-    "j293-boot-v1": {"chip_id": 0x8103, "board_id": None, "model": "MacBookPro17,1", "name": "J293"},
-    "j314s-boot-v1": {"chip_id": 0x6000, "board_id": None, "model": "MacBookPro18,3", "name": "J314s"},
-    "j316s-boot-v1": {"chip_id": 0x6000, "board_id": 0x0a, "model": "MacBookPro18,1", "name": "J316s"},
-    "j314c-boot-v1": {"chip_id": 0x6001, "board_id": None, "model": "MacBookPro18,4", "name": "J314c"},
-    "j316c-boot-v1": {"chip_id": 0x6001, "board_id": None, "model": "MacBookPro18,2", "name": "J316c"},
-    "j516c-boot-v1": {"chip_id": 0x6031, "board_id": 0x46, "model": "Mac15,9", "name": "J516c"},
-    "j514c-boot-v1": {"chip_id": 0x6031, "board_id": None, "model": "Mac15,8", "name": "J514c"},
-    "j514m-boot-v1": {"chip_id": 0x6034, "board_id": None, "model": "Mac15,10", "name": "J514m"},
-    "j516m-boot-v1": {"chip_id": 0x6034, "board_id": None, "model": "Mac15,11", "name": "J516m"},
-    "j514s-boot-v1": {"chip_id": 0x6030, "board_id": 0x04, "model": "Mac15,6", "name": "J514s"},
-    "j516s-boot-v1": {"chip_id": 0x6030, "board_id": 0x06, "model": "Mac15,7", "name": "J516s"},
-    "j613-boot-v1": {"chip_id": 0x8122, "board_id": 0x30, "model": "Mac15,12", "name": "J613"},
-    "j615-boot-v1": {"chip_id": 0x8122, "board_id": 0x32, "model": "Mac15,13", "name": "J615"},
-    "j504-boot-v1": {"chip_id": 0x8122, "board_id": None, "model": "Mac15,3", "name": "J504"},
-    "j704-boot-v1": {"chip_id": 0x8142, "board_id": 0x22, "model": "Mac17,2", "name": "J704"},
-    "j714s-boot-v1": {"chip_id": 0x6050, "board_id": 0x08, "model": "Mac17,9", "name": "J714s"},
-    "j716s-boot-v1": {"chip_id": 0x6050, "board_id": 0x0c, "model": "Mac17,8", "name": "J716s"},
-    "j714c-boot-v1": {"chip_id": 0x6050, "board_id": 0x0a, "model": "Mac17,7", "name": "J714c"},
-    "j716c-boot-v1": {"chip_id": 0x6050, "board_id": 0x0e, "model": "Mac17,6", "name": "J716c"},
-    "k114s-boot-v1": {"chip_id": 0x6050, "board_id": 0x14, "model": "Mac17,13", "name": "K114s"},
-    "k116s-boot-v1": {"chip_id": 0x6050, "board_id": 0x16, "model": "Mac17,12", "name": "K116s"},
-    "k114c-boot-v1": {"chip_id": 0x6050, "board_id": 0x04, "model": "Mac17,11", "name": "K114c"},
-    "k116c-boot-v1": {"chip_id": 0x6050, "board_id": None, "model": "Mac17,10", "name": "K116c"},
-    "j713-boot-v1": {"chip_id": 0x8132, "board_id": 0x2c, "model": "Mac16,12", "name": "J713"},
-    "j715-boot-v1": {"chip_id": 0x8132, "board_id": 0x2e, "model": "Mac16,13", "name": "J715"},
-    "j604-boot-v1": {"chip_id": 0x8132, "board_id": 0x22, "model": "Mac16,1", "name": "J604"},
-    "j773g-boot-v1": {"chip_id": 0x8132, "board_id": 0x2a, "model": "Mac16,10", "name": "J773g"},
-    "j614s-boot-v1": {"chip_id": 0x6040, "board_id": 0x04, "model": "Mac16,8", "name": "J614s"},
-    "j616s-boot-v1": {"chip_id": 0x6040, "board_id": 0x06, "model": "Mac16,7", "name": "J616s"},
-    "j614c-boot-v1": {"chip_id": 0x6041, "board_id": 0x04, "model": "Mac16,6", "name": "J614c"},
-    "j616c-boot-v1": {"chip_id": 0x6041, "board_id": 0x06, "model": "Mac16,5", "name": "J616c"},
-}
-PCIE_PASSTHROUGH_PROFILES = {
-    "j516c-v1": (0x6031, "Mac15,9"),
-    "j514c-v1": (0x6031, "Mac15,8"),
-    "j514m-v1": (0x6034, "Mac15,10"),
-    "j516m-v1": (0x6034, "Mac15,11"),
-    "j514s-v1": (0x6030, "Mac15,6"),
-    "j516s-v1": (0x6030, "Mac15,7"),
-    "j314s-v1": (0x6000, "MacBookPro18,3"),
-    "j316s-v1": (0x6000, "MacBookPro18,1"),
-    "j314c-v1": (0x6001, "MacBookPro18,4"),
-    "j316c-v1": (0x6001, "MacBookPro18,2"),
-    "j713-v1": (0x8132, "Mac16,12"),
-    "j715-v1": (0x8132, "Mac16,13"),
-    "j604-v1": (0x8132, "Mac16,1"),
-    "j773g-v1": (0x8132, "Mac16,10"),
-    "j614s-v1": (0x6040, "Mac16,8"),
-    "j616s-v1": (0x6040, "Mac16,7"),
-    "j614c-v1": (0x6041, "Mac16,6"),
-    "j616c-v1": (0x6041, "Mac16,5"),
-}
 T8142_AIR_TARGETS = ((0x8142, 0x24, "Mac17,3"), (0x8142, 0x26, "Mac17,4"))
 AURA_HEAP_RESERVE = 128 * 1024 * 1024
 PROXY_HEAP_SIZE = 128 * 1024 * 1024

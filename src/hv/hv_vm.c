@@ -456,62 +456,6 @@ int hv_map_hook(u64 from, hv_hook_t *hook, u64 size)
     return hv_map(from, ((u64)hook) | FIELD_PREP(SPTE_TYPE, SPTE_HOOK), size, 0);
 }
 
-#ifdef AURA_WINDOWS
-/*
- * Visit every non-empty leaf of the stage-2 table: L2 blocks (32 MiB), L3
- * pages (16 KiB) and L4 software sub-page entries (4 bytes).  pte is the raw
- * entry, attributes included.  Stops early if fn returns false.
- */
-void hv_pt_for_each_leaf(hv_pt_leaf_fn *fn, void *ctx)
-{
-    u64 n1 = vaddr_bits > 36 ? BIT(vaddr_bits - VADDR_L1_OFFSET_BITS) : 1;
-
-    for (u64 i1 = 0; i1 < n1; i1++) {
-        u64 *l2 = hv_Ltop;
-        if (vaddr_bits > 36) {
-            u64 l1d = hv_Ltop[i1];
-            if (!l1d)
-                continue;
-            if (!L1_IS_TABLE(l1d)) {
-                if (!fn(ctx, i1 << VADDR_L1_OFFSET_BITS, BIT(VADDR_L1_OFFSET_BITS), l1d, 1))
-                    return;
-                continue;
-            }
-            l2 = (u64 *)(l1d & PTE_TARGET_MASK);
-        }
-        for (u64 i2 = 0; i2 < ENTRIES_PER_L2_TABLE; i2++) {
-            u64 l2d = l2[i2];
-            u64 ipa2 = (i1 << VADDR_L1_OFFSET_BITS) | (i2 << VADDR_L2_OFFSET_BITS);
-            if (!l2d)
-                continue;
-            if (!L2_IS_TABLE(l2d)) {
-                if (!fn(ctx, ipa2, BIT(VADDR_L2_OFFSET_BITS), l2d, 2))
-                    return;
-                continue;
-            }
-            u64 *l3 = (u64 *)(l2d & PTE_TARGET_MASK);
-            for (u64 i3 = 0; i3 < ENTRIES_PER_L3_TABLE; i3++) {
-                u64 l3d = l3[i3];
-                u64 ipa3 = ipa2 | (i3 << VADDR_L3_OFFSET_BITS);
-                if (!l3d)
-                    continue;
-                if (!L3_IS_TABLE(l3d)) {
-                    if (!fn(ctx, ipa3, BIT(VADDR_L3_OFFSET_BITS), l3d, 3))
-                        return;
-                    continue;
-                }
-                u64 *l4 = (u64 *)(l3d & PTE_TARGET_MASK);
-                for (u64 i4 = 0; i4 < ENTRIES_PER_L4_TABLE; i4++) {
-                    if (l4[i4] && !fn(ctx, ipa3 | (i4 << VADDR_L4_OFFSET_BITS),
-                                      BIT(VADDR_L4_OFFSET_BITS), l4[i4], 4))
-                        return;
-                }
-            }
-        }
-    }
-}
-#endif
-
 bool hv_pt_is_ram(u64 ipa)
 {
     if (ipa >= BIT(vaddr_bits))
@@ -592,71 +536,6 @@ bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *out)
         ((u64 *)(l3d & PTE_TARGET_MASK))[(ipa >> VADDR_L4_OFFSET_BITS) & MASK(VADDR_L4_INDEX_BITS)];
     out->is_mapped = (l4d != 0);
     return false;
-}
-
-bool hv_pt_is_hw_writable(u64 ipa)
-{
-    if (ipa >= BIT(vaddr_bits))
-        return false;
-    u64 idx = ipa >> VADDR_L1_OFFSET_BITS;
-    u64 *l2;
-    if (vaddr_bits > 36) {
-        u64 l1d = hv_Ltop[idx];
-        if (!L1_IS_TABLE(l1d))
-            return false;
-        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
-    } else {
-        l2 = hv_Ltop;
-    }
-    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
-    if (!L2_IS_TABLE(l2d))
-        return IS_HW(l2d) && ((l2d & PTE_S2AP_RW) == PTE_S2AP_RW);
-    u64 l3d = ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
-    return IS_HW(l3d) && ((l3d & PTE_S2AP_RW) == PTE_S2AP_RW);
-}
-
-bool hv_pt_l2_is_hw_block(u64 ipa, bool *writable_out)
-{
-    if (ipa >= BIT(vaddr_bits))
-        return false;
-    u64 idx = ipa >> VADDR_L1_OFFSET_BITS;
-    u64 *l2;
-    if (vaddr_bits > 36) {
-        u64 l1d = hv_Ltop[idx];
-        if (!L1_IS_TABLE(l1d))
-            return false;
-        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
-    } else {
-        l2 = hv_Ltop;
-    }
-    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
-    if (!L2_IS_HW_BLOCK(l2d))
-        return false;
-    if (writable_out)
-        *writable_out = (l2d & PTE_S2AP_RW) == PTE_S2AP_RW;
-    return true;
-}
-
-u32 hv_pt_hw_memattr(u64 ipa)
-{
-    if (ipa >= BIT(vaddr_bits))
-        return 0xfU;
-    u64 idx = ipa >> VADDR_L1_OFFSET_BITS;
-    u64 *l2;
-    if (vaddr_bits > 36) {
-        u64 l1d = hv_Ltop[idx];
-        if (!L1_IS_TABLE(l1d))
-            return 0xfU;
-        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
-    } else {
-        l2 = hv_Ltop;
-    }
-    u64 l2d = l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)];
-    if (!L2_IS_TABLE(l2d))
-        return IS_HW(l2d) ? (u32)((l2d >> 2) & 0xfU) : 0xfU;
-    u64 l3d =
-        ((u64 *)(l2d & PTE_TARGET_MASK))[(ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS)];
-    return IS_HW(l3d) ? (u32)((l3d >> 2) & 0xfU) : 0xfU;
 }
 
 int hv_pt_set_writable(u64 ipa, bool writable)

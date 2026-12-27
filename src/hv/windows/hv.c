@@ -554,11 +554,6 @@ void hv_windows_disable_soft_gic_trapall(void)
     __atomic_fetch_and(&hv_windows_flags, ~(u64)HV_WINDOWS_SOFT_GIC_TRAPALL, __ATOMIC_RELEASE);
 }
 
-bool hv_windows_guest_entered(void)
-{
-    return hv_windows_entered;
-}
-
 static bool hv_windows_hib_requested;
 /* The framebuffer's fixed slot; 0 if this boot has no hibernation (hv_hib_layout.h). */
 static u64 hv_windows_hib_fb;
