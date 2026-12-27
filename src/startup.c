@@ -203,7 +203,14 @@ void dump_boot_args(struct boot_args *ba)
             else
                 mem_size_actual = 0x40000000;
         } else {
-            mem_size_actual = ALIGN_UP(ba->phys_base + ba->mem_size - 0x800000000, BIT(30));
+            u64 dram_base = ba->phys_base >= 0x10000000000ULL ? 0x10000000000ULL : 0x800000000ULL;
+            int chosen = adt_path_offset(adt, "/chosen");
+            if (chosen >= 0)
+                ADT_GETPROP(adt, chosen, "dram-base", &dram_base);
+            if (ba->phys_base >= dram_base)
+                mem_size_actual = ALIGN_UP(ba->phys_base + ba->mem_size - dram_base, BIT(30));
+            else
+                mem_size_actual = ALIGN_UP(ba->mem_size, BIT(30));
         }
         printf("Correcting mem_size_actual to 0x%lx\n", mem_size_actual);
     }
