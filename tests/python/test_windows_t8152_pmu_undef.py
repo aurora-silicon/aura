@@ -84,7 +84,7 @@ def test_ntsrg_is_served_on_both_chips_without_the_opt_in():
     smc = function_body(sysreg, "bool hv_handle_smc(struct exc_info *ctx)")
     assert "if (hv_handle_aura_call(ctx))" in smc
     aura = function_body(sysreg, "bool hv_handle_aura_call(struct exc_info *ctx)")
-    first = aura[:aura.index("#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH")]
+    first = aura[:aura.index("if (ctx->regs[0] == HV_TIMER_REFLECT_CALL_MAGIC")]
     assert "ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()" in first
     assert "hv_windows_guest_compat_enabled" not in first
     assert "ctx->regs[0] = handled;" in first

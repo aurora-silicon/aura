@@ -99,19 +99,15 @@ def test_trapped_cntp_in_os_phase_skips_mu_handshake():
 
 def test_redistributor_enable_and_priority_model_is_trapall_gic_gated():
     vgic = source("hv_vgic.c")
-    helper = function_body(vgic, "static bool hv_vgic_t8152_redist_sgi_access(")
-    assert "if (!hv_t8152_gic() && chip_id != T8103)\n        return false;" in helper
-    assert "enabled |= (u32)*val;" in helper and "enabled &= ~(u32)*val;" in helper
-    assert "isactiver" not in helper and "icactiver" not in helper
-    assert "u32 nbytes = 1u << width;" in helper
+    prio = function_body(vgic, "static void vgic_rw_priority(")
+    assert "u32 nbytes = 1u << width;" in prio
     redist = function_body(vgic, "static bool handle_vgic_redist_access(")
-    assert redist.index("hv_vgic_t8152_redist_sgi_access(cpu_num, relative_addr, val, write, "
-                        "width)") < redist.index("case GIC_REDIST_CTLR:")
-    # The shared path of the other chips keeps one enable word: ISENABLER0 sets, ICENABLER0 clears.
-    assert ("__atomic_fetch_or(&redistributors[cpu_num].sgi_region.gicr_isenabler0, (u32)*val,"
-            in redist)
-    assert ("__atomic_fetch_and(&redistributors[cpu_num].sgi_region.gicr_isenabler0, ~(u32)*val,"
-            in redist)
+    en_blk = redist[redist.index("case GIC_REDIST_ISENABLER0:"):
+                    redist.index("case GIC_REDIST_ISPENDR0:")]
+    assert "__atomic_fetch_or(&sgi->gicr_isenabler0, (u32)*val," in en_blk
+    assert "__atomic_fetch_and(&sgi->gicr_isenabler0, ~(u32)*val," in en_blk
+    assert "isactiver" not in en_blk and "icactiver" not in en_blk
+    assert "vgic_rw_priority((u8 *)sgi->gicr_sgi_ipriority_reg, 32," in redist
 
 
 def test_report_lines_are_trapall_gic_lock_free_and_on_the_tick():

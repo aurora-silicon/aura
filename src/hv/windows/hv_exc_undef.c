@@ -1289,9 +1289,11 @@ bool hv_handle_t8142_pmu_site(struct exc_info *ctx, u32 imm)
  * is affordable, so keep them apart: `emul` is work only EL2 can do, `pass` is
  * pure overhead paid to see it.
  */
+#ifndef RELEASE
 u64 el0_sync_pass_cpu[MAX_CPUS];
-static u64 el0_sync_emul;
 u64 el1_sync_pass_cpu[MAX_CPUS];
+#endif
+static u64 el0_sync_emul;
 static u64 el1_sync_emul;
 
 /*
@@ -1407,10 +1409,12 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
 
     if (orig && hv_replay_vector_insn(ctx, vec_va, orig, true)) {
         hv_el2_cause(HV_EL2_VEC);
+#ifndef RELEASE
         if (from_el0)
             el0_sync_pass_cpu[smp_id()]++;
         else
             el1_sync_pass_cpu[smp_id()]++;
+#endif
         return true;
     }
 
@@ -2119,7 +2123,6 @@ void hv_check_t8142_bugcheck(void)
     snprintf(b3, sizeof(b3), "K=%lx PSL=+0x%lx KBC=+0x%lx SITES=%u VBAR=%lx", t8142_kernel_base,
              hv_nt_psloadedmodulelist_rva(), kbc_rva, t8142_pmu_site_count, mrs(VBAR_EL12));
     hv_fb_draw_bugcheck_banner(b1, b2, b3);
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     if (hv_native_aic_windows_active()) {
         u32 cpu = smp_id();
         u64 hcr = mrs(HCR_EL2);
@@ -2139,7 +2142,6 @@ void hv_check_t8142_bugcheck(void)
                PERCPU(timer_v_reflection_pending), !!(hcr & HCR_VI));
         hv_native_aic_trace_dump();
     }
-#endif
     hv_report_t8142_dead_process(code, read64(pa + 8));
     hv_report_t8142_wfi_traps();
     hv_report_t8142_el0_vector();

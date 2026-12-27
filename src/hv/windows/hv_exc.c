@@ -13,7 +13,6 @@
 #include "hv_soc_sleep.h"
 #include "hv_sw_vel2.h"
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
  * T8142 can return a Mu SP_EL0 value with its upper 32 bits cleared even
  * though SP_EL1 remains in the firmware's high VA window.  The first SP0
@@ -24,7 +23,6 @@
  * low userspace stack after ExitBootServices must never be canonicalized.
  */
 static bool t8142_sp_el0_repair_logged[MAX_CPUS];
-#endif
 
 
 struct hv_pcpu_data pcpu[MAX_CPUS];
@@ -228,7 +226,6 @@ void hv_report_t8142_el2_acct(void)
 #endif
 }
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
  * A native level IRQ can reach EL2 during the short interval in which a
  * synthetic timer/IPI wake has HCR.IMO asserted.  Keep this outside
@@ -412,7 +409,6 @@ static void hv_native_aic_exception_entry(void)
 {
     native_irq_entry_epoch[smp_id()]++;
 }
-#endif
 
 void hv_exit_guest(void) __attribute__((noreturn));
 
@@ -435,7 +431,6 @@ static bool time_stealing = true;
 
 void init_vgic_irq_queues(void)
 {
-#ifdef ENABLE_VGIC_MODULE
     for (int i = 0; i < MAX_CPUS; i++) {
         virq_queue_init(&PERCPU_N(i, irq_queue));
         virq_queue_init(&PERCPU_N(i, sgi_queue));
@@ -444,10 +439,8 @@ void init_vgic_irq_queues(void)
         __atomic_store_n(&PERCPU_N(i, sgi_coalesced), 0, __ATOMIC_RELAXED);
         PERCPU_N(i, guest_pmuserenr) = 0;
     }
-#endif
 }
 
-#ifdef ENABLE_VGIC_MODULE
 /*
  * A GIC SGI is a pending state, not an edge counter.  Windows can write the
  * same ICC_SGI1R target repeatedly while that SGI is already queued.  Keeping
@@ -474,7 +467,6 @@ bool hv_sgi_queue_push(int cpu, const virq_t *pending)
     return false;
 }
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
  * Windows starts issuing Apple Fast-IPIs while some processors are still in
  * the short GIC startup-carrier phase.  Do not consume those sends into the
@@ -507,7 +499,6 @@ bool hv_guest_ipi_queue_pre_config_carrier(int cpu)
         hv_kick_cpu(cpu);
     return true;
 }
-#endif
 
 static bool hv_sgi_queue_pop(virq_t *pending)
 {
@@ -533,7 +524,6 @@ static bool hv_sgi_queue_pop_best(u32 max_prio_exclusive, virq_t *pending)
     return true;
 }
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 #define HV_CARRIER_MAX_ACTIVE 16
 
 struct hv_carrier_active_stack {
@@ -577,10 +567,7 @@ static void hv_carrier_sync_active_summary(int cpu)
         __atomic_store_n(&pcpu[cpu].carrier_irq_active, false, __ATOMIC_RELEASE);
     }
 }
-#endif
-#endif
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 /*
  * The reserved block has HV_TIMER_REFLECT_SLOTS lines per bank, fewer than
  * MAX_CPUS: a CPU index past the block owns no line (none exists on a SoC this
@@ -627,9 +614,7 @@ void hv_timer_reflect_init(void)
 #endif
     memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
     memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
-#ifdef ENABLE_VGIC_MODULE
     memset(carrier_active, 0, sizeof(carrier_active));
-#endif
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         PERCPU_N(cpu, ipi_queued) = 0;
         PERCPU_N(cpu, ipi_pending) = 0;
@@ -722,7 +707,6 @@ void hv_timer_reflect_hold(void)
 
 void hv_carrier_retire_active_sgis(void)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         u32 intid = __atomic_load_n(&pcpu[cpu].carrier_active_intid, __ATOMIC_ACQUIRE);
 
@@ -743,7 +727,6 @@ void hv_carrier_retire_active_sgis(void)
             hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_RETIRE, cpu, intid);
         }
     }
-#endif
 }
 
 static bool hv_guest_ipi_doorbell_pending(void)
@@ -1035,7 +1018,6 @@ void hv_native_aic_doorbell_sync(void)
         hv_native_aic_apply_hcr_route(HV_NATIVE_AIC_HCR_PASSTHROUGH);
     }
 }
-#endif
 
 static void _hv_exc_proxy(struct exc_info *ctx, uartproxy_boot_reason_t reason, u32 type,
                           void *extra)
@@ -1340,9 +1322,7 @@ static bool hv_guest_ipi_take_tag(void)
 
     /* Do not overwrite an older INFLIGHT transaction. */
     PERCPU(ipi_pending) |= HV_GUEST_IPI_DELIVERABLE;
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     PERCPU(guest_ipi_tag_take_count)++;
-#endif
     return true;
 }
 
@@ -1360,7 +1340,6 @@ static bool hv_guest_ipi_take_tag(void)
  */
 static void hv_carrier_migrate_sgis_to_native(void)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     if (!hv_native_aic_windows_ready())
         return;
 
@@ -1374,12 +1353,10 @@ static void hv_carrier_migrate_sgis_to_native(void)
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_MIGRATE, migrated,
                                    PERCPU(ipi_pending));
     }
-#endif
 }
 
 static bool hv_carrier_irq_pending(void)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     if (!hv_native_aic_windows_active() || hv_native_aic_windows_ready() ||
         (!hv_vgic3_get_igrpen1() && !hv_native_aic_carrier_local_ready()) ||
         (!PERCPU(carrier_stack_ready) && !PERCPU(carrier_delivery_proven)))
@@ -1410,7 +1387,6 @@ static bool hv_carrier_irq_pending(void)
     if (hv_carrier_select_pending(&selected) != HV_CARRIER_QUEUE_NONE &&
         (u32)selected.priority < limit)
         return true;
-#endif
     return false;
 }
 
@@ -1423,7 +1399,6 @@ void hv_update_fiq(struct exc_info *ctx)
     if (hv_nv2_cpu_in_vm())
         return;
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * Fast path for T8142 emulated GICv3 CPU interface: avoid redundant
      * HCR_EL2 reads, carrier checks, and unconditional ISB when neither timer
@@ -1451,17 +1426,13 @@ void hv_update_fiq(struct exc_info *ctx)
         hv_gic_cpuif_sync_vi();
         return;
     }
-#endif
     u64 hcr = mrs(HCR_EL2);
     bool fiq_pending = false;
     bool tmr_changed = false;
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (!hv_native_aic_windows_ready())
-#endif
         hv_windows_update_carrier_readiness(ctx);
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (hv_native_aic_windows_active() && hv_native_aic_windows_ready()) {
         hv_carrier_migrate_sgis_to_native();
         /* CONFIG is global, but HCR is per-CPU. Retire the startup carrier on
@@ -1771,7 +1742,6 @@ void hv_update_fiq(struct exc_info *ctx)
             HV_GUEST_DIAG_INC(timer_unrouted_mask);
         }
     }
-#endif
 
     fiq_pending |= (PERCPU(ipi_pending) & HV_GUEST_IPI_OUTSTANDING) || PERCPU(pmc_pending);
     (void)fiq_pending;
@@ -1813,7 +1783,6 @@ void hv_update_fiq(struct exc_info *ctx)
         HV_GUEST_DIAG_INC(virq_exit);
 }
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 bool hv_native_aic_event_replay(u64 *event)
 {
     u32 cpu = smp_id();
@@ -2056,7 +2025,6 @@ u64 hv_timer_reflect_guest_repost(bool physical)
     hv_native_aic_doorbell_sync();
     return HV_TIMER_REFLECT_REPOSTED;
 }
-#endif
 
 #ifndef RELEASE
 /*
@@ -2527,7 +2495,6 @@ static void hv_exc_exit(struct exc_info *ctx)
     hv_maybe_exit();
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (hv_windows_guest_compat_enabled() && chip_id == T8142 && hv_native_aic_mu_timer_active() &&
         !(ctx->sp[0] & 0xffffffff00000000ULL) && (ctx->sp[1] & 0xffffffff00000000ULL)) {
         u64 truncated_sp = ctx->sp[0];
@@ -2539,7 +2506,6 @@ static void hv_exc_exit(struct exc_info *ctx)
                    ctx->sp[0], smp_id());
         }
     }
-#endif
 
     hv_set_spsr(ctx->spsr);
     hv_set_elr(ctx->elr);
@@ -2697,9 +2663,7 @@ static bool hv_windows_media_caps_hvc(u64 regs[4])
 
 void hv_exc_sync(struct exc_info *ctx)
 {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     hv_native_aic_exception_entry();
-#endif
     hv_wdt_breadcrumb('S');
 
     /*
@@ -2728,10 +2692,12 @@ void hv_exc_sync(struct exc_info *ctx)
                     msr(SP_EL1, mrs(SP_EL1) - ((hv_undef_trap_vector_insn(imm) >> 10) & 0xfff));
                     hv_windows_trial_note_trap(esr, vec_va, 0, hv_get_spsr());
                     hv_el2_cause(HV_EL2_VEC);
+#ifndef RELEASE
                     if ((vec_va & 0x7ff) == 0x400)
                         el0_sync_pass_cpu[smp_id()]++;
                     else
                         el1_sync_pass_cpu[smp_id()]++;
+#endif
                     hv_wdt_breadcrumb('s');
                     return;
                 }
@@ -3108,10 +3074,8 @@ void hv_exc_sync(struct exc_info *ctx)
             ctx->elr += 4;
     } else {
         hv_wdt_breadcrumb('-');
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
         if (ec == ESR_EC_BRK)
             hv_native_aic_trace_context(HV_NATIVE_AIC_TRACE_BRK, ctx);
-#endif
         // VM code can forward a nested SError exception here
         if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR)
             hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SERROR, NULL);
@@ -3125,9 +3089,7 @@ void hv_exc_sync(struct exc_info *ctx)
 
 void hv_exc_irq(struct exc_info *ctx)
 {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     hv_native_aic_exception_entry();
-#endif
     /*
      * Breadcrumb every entry.  Under ENABLE_VGIC_MODULE this vector used to
      * emit nothing at all on any path, which made a CPU spinning in here
@@ -3158,8 +3120,6 @@ void hv_exc_irq(struct exc_info *ctx)
         hv_rendezvous_quiesce();
 
     hv_windows_update_carrier_readiness(ctx);
-#ifdef ENABLE_VGIC_MODULE
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * AIC2 CONFIG is enabled on the last processor to finish the deferred HAL
      * handoff.  Other processors may still have their per-CPU HCR.IMO set.
@@ -3213,7 +3173,6 @@ void hv_exc_irq(struct exc_info *ctx)
         }
         return;
     }
-#endif
     //
     // windows-native-aic: under ENABLE_NATIVE_AIC_PASSTHROUGH, hv.c clears
     // HCR_EL2.IMO specifically so ordinary AIC-routed physical IRQs go straight to the
@@ -3238,7 +3197,6 @@ void hv_exc_irq(struct exc_info *ctx)
     u32 irq = flat_irq;
     int type = FIELD_GET(AIC_EVENT_TYPE, reason);
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * AIC EVENT state can outlive a RAM chainload.  A timer-reflector SW IRQ
      * that was posted by the previous guest may therefore already be latched
@@ -3253,7 +3211,6 @@ void hv_exc_irq(struct exc_info *ctx)
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);
         return;
     }
-#endif
 
     /*
      * L2 VM active under FEAT_NV2: hardware GICv3 maintenance IRQs (type == 0)
@@ -3368,14 +3325,11 @@ void hv_exc_irq(struct exc_info *ctx)
             PERCPU(carrier_stack_defer_logged) = true;
         }
     }
-#endif
 }
 
 void hv_exc_fiq(struct exc_info *ctx)
 {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     hv_native_aic_exception_entry();
-#endif
     bool tick = false;
 
     hv_guest_diag_note_fiq();
@@ -3443,7 +3397,6 @@ void hv_exc_fiq(struct exc_info *ctx)
      * around the physical acknowledge.
      */
     bool guest_ipi_taken = hv_guest_ipi_take_tag();
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * The target FIQ is the only guaranteed EL2 entry for this Fast-IPI.
      * Post the native virtual-IRQ doorbell immediately after consuming a
@@ -3457,7 +3410,6 @@ void hv_exc_fiq(struct exc_info *ctx)
         hv_native_aic_doorbell_sync();
     if (tick)
         hv_guest_ipi_retry_tick();
-#endif
 
     /*
      * The fast path below is the second half of the same hole 575ca6c9 closed in
@@ -3490,10 +3442,8 @@ void hv_exc_fiq(struct exc_info *ctx)
             msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
             sysop("isb");
             if (hv_guest_ipi_take_tag()) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
                 if (hv_native_aic_windows_ready())
                     hv_native_aic_doorbell_sync();
-#endif
             }
             hv_el2_cause(HV_EL2_IRQ);
             pure_fast_ipi = true;
@@ -3612,9 +3562,7 @@ void hv_exc_fiq(struct exc_info *ctx)
 
 void hv_exc_serr(struct exc_info *ctx)
 {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     hv_native_aic_exception_entry();
-#endif
     if (hv_nv2_cpu_in_vm()) {
         hv_nv2_child_exit_async(NULL, 3);
         hv_update_fiq(NULL);

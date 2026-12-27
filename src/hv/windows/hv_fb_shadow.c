@@ -641,10 +641,8 @@ void hv_fb_report(void)
         last_copy = copy;
         last_lines = done;
         last_paced = paced;
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
         /* Same 1 Hz budget; silent until Windows owns the AIC. */
         hv_native_aic_delivery_report();
-#endif
     }
     /* One line per guest CPU that ran since the last report (guest_diag.h). */
     hv_guest_diag_report();

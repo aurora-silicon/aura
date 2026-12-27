@@ -1069,14 +1069,18 @@ def test_psci_cpu_suspend_m1_m3_deep_wfi_lockless_and_nv2_elr():
         tail = handled_blk[m.end():m.end() + 80]
         assert "hv_set_elr(ctx->elr);" in tail
 
-    # hv_deep_wfi_guest must save/restore q0-q31, FPCR, FPSR, CYC_OVRD WFI_MODE=3, sync NV2 tick, and arm wake timer
+    # hv_deep_wfi_guest / hv_wfi_fp_safe_impl must save/restore q0-q31, FPCR, FPSR, CYC_OVRD WFI_MODE=3, sync NV2 tick, and arm wake timer
     sleep_c = no_comments((WIN / "hv_sleep.c").read_text())
     dwfi = body(sleep_c, "void hv_deep_wfi_guest(void)")
-    assert "CYC_OVRD_WFI_MODE(3)" in dwfi
-    assert "hv_arm_wfi_wake();" in dwfi
-    assert "hv_nv2_child_sync_tick();" in dwfi
-    assert "FPCR" in dwfi and "FPSR" in dwfi and "q30, q31" in dwfi
-    assert "_deep_wfi_helper();" in dwfi
+    assert "hv_wfi_fp_safe_impl(true);" in dwfi
+    el2_wfi = body(sleep_c, "void hv_el2_wfi_fp_safe(void)")
+    assert "hv_wfi_fp_safe_impl(false);" in el2_wfi
+    wfi_impl = body(sleep_c, "static void hv_wfi_fp_safe_impl(bool set_cyc_ovrd)")
+    assert "CYC_OVRD_WFI_MODE(3)" in wfi_impl
+    assert "hv_arm_wfi_wake();" in wfi_impl
+    assert "hv_nv2_child_sync_tick();" in wfi_impl
+    assert "FPCR" in wfi_impl and "FPSR" in wfi_impl and "q30, q31" in wfi_impl
+    assert "_deep_wfi_helper();" in wfi_impl
 
     # Secondary-core EL2 standby pacing drops to 1 Hz while primary tick owner stays at 25 Hz
     hv = no_comments((WIN / "hv.c").read_text())

@@ -273,9 +273,7 @@ void hv_t8152_gic_release(void)
         if (cpu < 0 || cpu >= MAX_CPUS)
             continue;
         if (__atomic_load_n(&t8152_cpuif[cpu].pending[0], __ATOMIC_ACQUIRE) & 0xffffu) {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
             PERCPU_N(cpu, ipi_pending) |= HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER;
-#endif
         }
         for (u32 word = 1; word < GICV3_CPUIF_WORDS; word++) {
             u32 bits = __atomic_load_n(&t8152_cpuif[cpu].pending[word], __ATOMIC_ACQUIRE) |
@@ -1052,11 +1050,9 @@ static bool hv_soft_gic_access_common(u64 cpu, u32 crn, u32 crm, u32 op2, u32 ke
     if (is_read)
         regs[rt] = value;
 
-#ifdef ENABLE_VGIC_MODULE
     /* Keep transition diagnostics and fallback gates coherent in non-trap-all mode. */
     if (!trapall && !is_read && key == GICV3_ICC_IGRPEN1)
         hv_vgic3_set_igrpen1(c->igrpen1 ? 1 : 0);
-#endif
 
     if (fx.acknowledged >= 0) {
         gic_cpuif_ack_count[cpu]++;

@@ -67,6 +67,47 @@ extern void _deep_wfi_helper(void);
 
 #define HV_SLEEP_SLC_MAX_PLANES 32
 
+/*
+ * T8142 (M5) PMGR boot AUTO_ENABLE tables (derived from XNU J813 boot trace g01 /
+ * Linux sleep.c, filtered strictly to passive low-speed peripheral & bus domains safe
+ * to auto-gate continuously during Windows S0/S0ix).
+ */
+static const u32 t8142_ps_boot_auto[] = {
+    0x118, 0x120, 0x348, 0x350, 0x358, 0x360, 0x368, 0x390, 0x398, 0x3a0, 0x430,
+    0x438, 0x440, 0x448, 0x450, 0x458, 0x460, 0x468, 0x470, 0x478, 0x480, 0x488,
+};
+static const u32 t8142_ps_aon_boot_auto[] = {
+    0x58, 0x60, 0x68, 0x70, 0x78, 0xa8,
+};
+
+/*
+ * T6030 (M3 Pro) PMGR boot AUTO_ENABLE tables (Linux sleep-t6030.h & sleep-t6030-ps.h,
+ * filtered to the same passive peripheral & bus domains as T6031 safe in live S0/S0ix).
+ */
+static const u32 t6030_ps_boot_auto[] = {
+    0x110, 0x118, 0x120, 0x238, 0x240, 0x248, 0x250, 0x298,
+    0x2a0, 0x2a8, 0x2b0, 0x2b8, 0x2c0, 0x2c8, 0x2d0,
+};
+static const u32 t6030_ps_aon_boot_auto[] = {
+    0x058, 0x060, 0x068, 0x070, 0x078, 0x098,
+};
+
+/*
+ * T6031 (M3 Max) PMGR boot AUTO_ENABLE tables (Linux sleep-t6031-tables.h:718-759,
+ * filtered to passive peripheral & bus domains safe in live S0/S0ix).
+ */
+static const u32 t6031_ps0_boot_auto[] = {
+    0x278, 0x280, 0x288, 0x290, 0x2e0, 0x2e8, 0x2f0, 0x2f8, 0x300, 0x308, 0x310, 0x318,
+};
+static const u32 t6031_ps1_boot_auto[] = {
+    0x100,
+    0x108,
+    0x160,
+};
+static const u32 t6031_ps_aon_boot_auto[] = {
+    0x058, 0x060, 0x068, 0x070, 0x078, 0x080, 0x098, 0x0c8, 0x0f0, 0x0f8, 0x100, 0x108,
+};
+
 static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
     {
         .chip_id = T8103,
@@ -157,6 +198,10 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .s2idle_aon_auto_count = 6,
         .ps_pa = 0x350700000ULL,
         .ps_aon_pa = 0x364280000ULL,
+        .ps_boot_auto = t6030_ps_boot_auto,
+        .ps_boot_auto_count = ARRAY_SIZE(t6030_ps_boot_auto),
+        .ps_aon_boot_auto = t6030_ps_aon_boot_auto,
+        .ps_aon_boot_auto_count = ARRAY_SIZE(t6030_ps_aon_boot_auto),
     },
     {
         .chip_id = T6031,
@@ -187,6 +232,12 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .ps_pa = 0x292280000ULL,
         .ps1_pa = 0x292800000ULL,
         .ps_aon_pa = 0x2a0280000ULL,
+        .ps_boot_auto = t6031_ps0_boot_auto,
+        .ps_boot_auto_count = ARRAY_SIZE(t6031_ps0_boot_auto),
+        .ps1_boot_auto = t6031_ps1_boot_auto,
+        .ps1_boot_auto_count = ARRAY_SIZE(t6031_ps1_boot_auto),
+        .ps_aon_boot_auto = t6031_ps_aon_boot_auto,
+        .ps_aon_boot_auto_count = ARRAY_SIZE(t6031_ps_aon_boot_auto),
     },
     {
         /* Harvested T6031 die (14-core M3 Max: J514m/J516m): 6 active AMCCs / 24 DCS channels
@@ -217,6 +268,12 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .ps_pa = 0x292280000ULL,
         .ps1_pa = 0x292800000ULL,
         .ps_aon_pa = 0x2a0280000ULL,
+        .ps_boot_auto = t6031_ps0_boot_auto,
+        .ps_boot_auto_count = ARRAY_SIZE(t6031_ps0_boot_auto),
+        .ps1_boot_auto = t6031_ps1_boot_auto,
+        .ps1_boot_auto_count = ARRAY_SIZE(t6031_ps1_boot_auto),
+        .ps_aon_boot_auto = t6031_ps_aon_boot_auto,
+        .ps_aon_boot_auto_count = ARRAY_SIZE(t6031_ps_aon_boot_auto),
     },
     {
         .chip_id = T8132,
@@ -300,6 +357,10 @@ static const struct hv_sleep_soc_desc hv_sleep_soc_table[] = {
         .s2idle_aon_auto_count = 6,
         .ps_pa = 0x380700000ULL,
         .ps_aon_pa = 0x388280000ULL,
+        .ps_boot_auto = t8142_ps_boot_auto,
+        .ps_boot_auto_count = ARRAY_SIZE(t8142_ps_boot_auto),
+        .ps_aon_boot_auto = t8142_ps_aon_boot_auto,
+        .ps_aon_boot_auto_count = ARRAY_SIZE(t8142_ps_aon_boot_auto),
     },
     {
         /* 3-cluster CPM power gates from Linux sleep-t6050.h (0x28062c000 + 0x120/128/130). */
@@ -356,71 +417,6 @@ static const u16 t6031_cpm_table[] = {
     0x8a0f, 0x800f, 0x8c0f, 0x9c0f, 0x9e0f, 0x810f, 0xb90f, 0xbe0f, 0xbf0f, 0xd40f, 0x980f,
 };
 static const u32 t6031_cpm_cfg[] = {0, 0, 0xffffffffU, 0, 0, 0, 0x6665, 0};
-
-/*
- * T8142 (M5) PMGR boot AUTO_ENABLE tables (derived from XNU J813 boot trace g01 /
- * Linux sleep.c, filtered strictly to passive low-speed peripheral & bus domains safe
- * to auto-gate continuously during Windows S0/S0ix).
- * Strictly excludes:
- * - all T8142 no_ps words (DCS0..7, PCPM_SRAM, SBR, PMS, PMGR_SOC_OCLA, PIOGW, AF*,
- *   AMCC, SIO, FPWM1, TRACE_FAB, DPTX_PHY, ISP_*, DISP_SMB*, NUB_AON, NUB_OCLA,
- *   NUB_FABRIC, NUB_SRAM, DEBUG_SWITCH),
- * - live-S0 coprocessor & active subsystem domains that Linux only auto-gates during
- *   full S3 commit and undoes on wake: PMS_AWL (0x138), PMC (0x140), PMS_C1PPT (0x170),
- *   SOC_RC (0x178), SOC_DPE (0x180), DISP_SYS (0x290), DISPEXT1_SYS (0x2b8),
- *   ATC0/1_COMMON (0x2c8/0x2d0), APCIE_GP (0x2f0), ANS (0x300), DISPEXT0_SYS (0x308),
- *   SIO_CPU (0x328), DISPEXT1_FE (0x3a8), APCIE_ST (0x410), DISPEXT0_FE (0x418),
- *   ST0_AUS5_AON (0x578), PMP (0x598), PMS_SRAM (0x5a0), NUB_AON_NOGATE (0x88),
- *   NUB_DOCK_CH (0x98), NUB_AWL (0xa0), and ATC0/1_USB* (0xc8..0xe0).
- * Auto-gating those in S0/S0ix causes PMS_SRAM data loss, Centauri N1 PCIe BAR
- * 0xBADC0DE2 faults, and Cycle-2 DCP S2R RTKit timeouts.
- */
-static const u32 t8142_ps_boot_auto[] = {
-    0x118, 0x120, 0x348, 0x350, 0x358, 0x360, 0x368, 0x390, 0x398, 0x3a0, 0x430,
-    0x438, 0x440, 0x448, 0x450, 0x458, 0x460, 0x468, 0x470, 0x478, 0x480, 0x488,
-};
-static const u32 t8142_ps_aon_boot_auto[] = {
-    0x58, 0x60, 0x68, 0x70, 0x78, 0xa8,
-};
-
-/*
- * T6030 (M3 Pro) PMGR boot AUTO_ENABLE tables (Linux sleep-t6030.h & sleep-t6030-ps.h,
- * filtered to the same passive peripheral & bus domains as T6031 safe in live S0/S0ix).
- * Strictly excludes live-S0 PMP/PMS/SIO/NUB/PCIe/display/NVMe domains (PMS_C1PPT 0x160,
- * SOC_DPE 0x170, SIO 0x1b8, DISP_SYS 0x1c0, SIO_CPU 0x1d0, DISP_FE 0x258, DPTX_PHY 0x408,
- * PMP 0x4c8, PMS_SRAM 0x4d0, APCIE_GP 0x500, ANS 0x510, APCIE_ST 0x568, SEP 0xc00,
- * DEBUG_GATED 0x0, NUB_SPI0 0x88, NUB_OCLA 0x90, NUB_FABRIC 0xa0, NUB_SRAM 0xa8,
- * DEBUG_SWITCH 0xb0, ATC*_USB* 0xb8..0xf0).
- */
-static const u32 t6030_ps_boot_auto[] = {
-    0x110, 0x118, 0x120, 0x238, 0x240, 0x248, 0x250, 0x298,
-    0x2a0, 0x2a8, 0x2b0, 0x2b8, 0x2c0, 0x2c8, 0x2d0,
-};
-static const u32 t6030_ps_aon_boot_auto[] = {
-    0x058, 0x060, 0x068, 0x070, 0x078, 0x098,
-};
-
-/*
- * T6031 (M3 Max) PMGR boot AUTO_ENABLE tables (Linux sleep-t6031-tables.h:718-759,
- * filtered to passive peripheral & bus domains safe in live S0/S0ix).
- * Strictly excludes live-S0 PMP/PMS/SIO/NUB/PCIe domains (APCIE_GP 0x108,
- * APCIE_GE 0x110, APCIE_ST 0x118, SOC_DPE 0x120, PMS_C1PPT 0x128, PMP 0x550,
- * PMS_SRAM 0x560, SIO 0x1f8, SIO_CPU 0x210, NUB_AON 0x090, NUB_FABRIC 0x110,
- * NUB_SRAM 0x120, DEBUG_SWITCH 0x130): PMS_SRAM loses __DATA if auto-gated without
- * a full PMP RTKit sleep/save/restore cycle, wedging ApplePmp DCS DVFS floors, and
- * APCIE_* domains own live Wi-Fi/BT/SDHost PCIe links.
- */
-static const u32 t6031_ps0_boot_auto[] = {
-    0x278, 0x280, 0x288, 0x290, 0x2e0, 0x2e8, 0x2f0, 0x2f8, 0x300, 0x308, 0x310, 0x318,
-};
-static const u32 t6031_ps1_boot_auto[] = {
-    0x100,
-    0x108,
-    0x160,
-};
-static const u32 t6031_ps_aon_boot_auto[] = {
-    0x058, 0x060, 0x068, 0x070, 0x078, 0x080, 0x098, 0x0c8, 0x0f0, 0x0f8, 0x100, 0x108,
-};
 
 static DECLARE_SPINLOCK(hv_sleep_lock);
 static bool hv_sleep_prepared;
@@ -699,55 +695,33 @@ static void hv_sleep_dcs_pg_init(const struct hv_sleep_soc_desc *desc)
 #endif
 }
 
+static u32 hv_sleep_ps_set_auto_list(u64 base, const u32 *offs, u8 n)
+{
+    u32 count = 0;
+
+    if (!base || !offs)
+        return 0;
+    for (u8 i = 0; i < n; i++)
+        if (hv_sleep_ps_set_auto(base + offs[i]))
+            count++;
+    return count;
+}
+
 /*
  * Put verified boot-active PMGR domains on AUTO_ENABLE (BIT(28)) before guest/PMP
  * startup. Never forces off any domain and strictly excludes all no_ps registers.
  */
 static void hv_sleep_pmgr_boot_auto_init(const struct hv_sleep_soc_desc *desc)
 {
-    u32 count = 0;
-
-    if (desc->chip_id == T8142) {
-        if (desc->ps_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t8142_ps_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps_pa + t8142_ps_boot_auto[i]))
-                    count++;
-        }
-        if (desc->ps_aon_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t8142_ps_aon_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps_aon_pa + t8142_ps_aon_boot_auto[i]))
-                    count++;
-        }
-    } else if (desc->chip_id == T6030) {
-        if (desc->ps_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t6030_ps_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps_pa + t6030_ps_boot_auto[i]))
-                    count++;
-        }
-        if (desc->ps_aon_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t6030_ps_aon_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps_aon_pa + t6030_ps_aon_boot_auto[i]))
-                    count++;
-        }
-    } else if (desc->chip_id == T6031 || desc->chip_id == T6034) {
-        if (desc->ps_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t6031_ps0_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps_pa + t6031_ps0_boot_auto[i]))
-                    count++;
-        }
-        if (desc->ps1_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t6031_ps1_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps1_pa + t6031_ps1_boot_auto[i]))
-                    count++;
-        }
-        if (desc->ps_aon_pa) {
-            for (size_t i = 0; i < ARRAY_SIZE(t6031_ps_aon_boot_auto); i++)
-                if (hv_sleep_ps_set_auto(desc->ps_aon_pa + t6031_ps_aon_boot_auto[i]))
-                    count++;
-        }
-    } else {
+    if (!desc->ps_boot_auto_count && !desc->ps1_boot_auto_count && !desc->ps_aon_boot_auto_count)
         return;
-    }
+
+    u32 count = 0;
+    count += hv_sleep_ps_set_auto_list(desc->ps_pa, desc->ps_boot_auto, desc->ps_boot_auto_count);
+    count +=
+        hv_sleep_ps_set_auto_list(desc->ps1_pa, desc->ps1_boot_auto, desc->ps1_boot_auto_count);
+    count += hv_sleep_ps_set_auto_list(desc->ps_aon_pa, desc->ps_aon_boot_auto,
+                                       desc->ps_aon_boot_auto_count);
 
     if (count)
         sysop("dsb sy");
@@ -994,12 +968,13 @@ static void hv_sleep_slc_mcast_on_locked(const struct hv_sleep_soc_desc *desc)
 
 #ifndef HV_SLEEP_HOST_TEST
 /*
- * Guest deep-retention idle on M1-M3 (WFI_MODE=3 with CYC_OVRD_DISABLE_WFI_RET
- * clear). _hv_entry already preserves guest x0-x30/SP/ELR/SPSR, _deep_wfi_helper
- * preserves EL2 x18-x30 across WFI, and this wrapper preserves guest FP/SIMD
- * (q0-q31, FPCR, FPSR) and arms the standby-aware EL2 wake timer.
+ * FP/SIMD-safe EL2 WFI around _deep_wfi_helper(). _hv_entry already preserves
+ * guest x0-x30/SP/ELR/SPSR, _deep_wfi_helper preserves EL2 x18-x30 across WFI,
+ * and this helper preserves guest FP/SIMD (q0-q31, FPCR, FPSR) and arms the
+ * standby-aware EL2 wake timer. On M1-M3 (set_cyc_ovrd=true), selects
+ * WFI_MODE=3 with CYC_OVRD_DISABLE_WFI_RET clear around the wait.
  */
-void hv_deep_wfi_guest(void)
+static void hv_wfi_fp_safe_impl(bool set_cyc_ovrd)
 {
     if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
         return;
@@ -1040,10 +1015,13 @@ void hv_deep_wfi_guest(void)
         : "memory");
     /* clang-format on */
 
-    u64 cyc = mrs(SYS_IMP_APL_CYC_OVRD);
-    u64 deep_cyc =
-        (cyc & ~(CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET)) | CYC_OVRD_WFI_MODE(3);
-    msr(SYS_IMP_APL_CYC_OVRD, deep_cyc);
+    u64 cyc = 0;
+    if (set_cyc_ovrd) {
+        cyc = mrs(SYS_IMP_APL_CYC_OVRD);
+        u64 deep_cyc =
+            (cyc & ~(CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET)) | CYC_OVRD_WFI_MODE(3);
+        msr(SYS_IMP_APL_CYC_OVRD, deep_cyc);
+    }
     sysop("dsb sy");
     sysop("isb");
 
@@ -1056,8 +1034,10 @@ void hv_deep_wfi_guest(void)
             _deep_wfi_helper();
     }
 
-    msr(SYS_IMP_APL_CYC_OVRD, cyc);
-    sysop("isb");
+    if (set_cyc_ovrd) {
+        msr(SYS_IMP_APL_CYC_OVRD, cyc);
+        sysop("isb");
+    }
 
     /* clang-format off */
     __asm__ volatile(
@@ -1091,96 +1071,16 @@ void hv_deep_wfi_guest(void)
     }
 }
 
-/*
- * Deep EL2 WFI on M4/M5 where CYC_OVRD is locked and hardware power-gates idle
- * cores in WFI. Preserves guest FP/SIMD state (q0-q31, FPCR, FPSR) around
- * _deep_wfi_helper() and arms the standby wake timer. Never runs on T8152.
- */
+void hv_deep_wfi_guest(void)
+{
+    hv_wfi_fp_safe_impl(true);
+}
+
 void hv_el2_wfi_fp_safe(void)
 {
     if (hv_soc_caps_get()->wfi_wipes_state)
         return;
-    if (hv_nv2_cpu_in_vm() && (hv_nv2_child_check_timers_fiq() || hv_nv2_l1_has_pending_irq()))
-        return;
-    if (hv_nv2_cpu_armed() && !hv_nv2_cpu_in_vm() && hv_nv2_l1_has_pending_irq())
-        return;
-
-    u64 cptr = mrs(SYS_CPTR_EL2);
-    bool enable_fp = (cptr & CPTR_E2H_FPEN) != CPTR_E2H_FPEN;
-    if (enable_fp) {
-        msr(SYS_CPTR_EL2, cptr | CPTR_E2H_FPEN);
-        sysop("isb");
-    }
-
-    u64 fpcr = mrs(FPCR);
-    u64 fpsr = mrs(FPSR);
-    __uint128_t qregs[32];
-    /* clang-format off */
-    __asm__ volatile(
-        ".arch_extension fp\n\t"
-        "stp q0,  q1,  [%0, #(0*16)]\n\t"
-        "stp q2,  q3,  [%0, #(2*16)]\n\t"
-        "stp q4,  q5,  [%0, #(4*16)]\n\t"
-        "stp q6,  q7,  [%0, #(6*16)]\n\t"
-        "stp q8,  q9,  [%0, #(8*16)]\n\t"
-        "stp q10, q11, [%0, #(10*16)]\n\t"
-        "stp q12, q13, [%0, #(12*16)]\n\t"
-        "stp q14, q15, [%0, #(14*16)]\n\t"
-        "stp q16, q17, [%0, #(16*16)]\n\t"
-        "stp q18, q19, [%0, #(18*16)]\n\t"
-        "stp q20, q21, [%0, #(20*16)]\n\t"
-        "stp q22, q23, [%0, #(22*16)]\n\t"
-        "stp q24, q25, [%0, #(24*16)]\n\t"
-        "stp q26, q27, [%0, #(26*16)]\n\t"
-        "stp q28, q29, [%0, #(28*16)]\n\t"
-        "stp q30, q31, [%0, #(30*16)]\n\t"
-        :
-        : "r"(qregs)
-        : "memory");
-    /* clang-format on */
-
-    sysop("dsb sy");
-    sysop("isb");
-
-    if (mrs(ISR_EL1) == 0 && !(mrs(HCR_EL2) & (HCR_VI | HCR_VF)) &&
-        __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0) {
-        hv_arm_wfi_wake();
-        if (hv_nv2_cpu_in_vm())
-            hv_nv2_child_sync_tick();
-        if (mrs(ISR_EL1) == 0 && __atomic_load_n(&hv_rendezvous_pending, __ATOMIC_ACQUIRE) == 0)
-            _deep_wfi_helper();
-    }
-
-    /* clang-format off */
-    __asm__ volatile(
-        ".arch_extension fp\n\t"
-        "ldp q0,  q1,  [%0, #(0*16)]\n\t"
-        "ldp q2,  q3,  [%0, #(2*16)]\n\t"
-        "ldp q4,  q5,  [%0, #(4*16)]\n\t"
-        "ldp q6,  q7,  [%0, #(6*16)]\n\t"
-        "ldp q8,  q9,  [%0, #(8*16)]\n\t"
-        "ldp q10, q11, [%0, #(10*16)]\n\t"
-        "ldp q12, q13, [%0, #(12*16)]\n\t"
-        "ldp q14, q15, [%0, #(14*16)]\n\t"
-        "ldp q16, q17, [%0, #(16*16)]\n\t"
-        "ldp q18, q19, [%0, #(18*16)]\n\t"
-        "ldp q20, q21, [%0, #(20*16)]\n\t"
-        "ldp q22, q23, [%0, #(22*16)]\n\t"
-        "ldp q24, q25, [%0, #(24*16)]\n\t"
-        "ldp q26, q27, [%0, #(26*16)]\n\t"
-        "ldp q28, q29, [%0, #(28*16)]\n\t"
-        "ldp q30, q31, [%0, #(30*16)]\n\t"
-        :
-        : "r"(qregs)
-        : "memory");
-    /* clang-format on */
-    msr(FPCR, fpcr);
-    msr(FPSR, fpsr);
-
-    if (enable_fp) {
-        msr(SYS_CPTR_EL2, cptr);
-        sysop("isb");
-    }
+    hv_wfi_fp_safe_impl(false);
 }
 #endif
 
