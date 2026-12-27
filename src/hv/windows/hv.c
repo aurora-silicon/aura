@@ -538,7 +538,16 @@ void hv_refresh_pmccntr_fastpath(void)
     const struct hv_soc_caps *caps = hv_soc_caps_get();
     u64 flags = 0;
 
-    if (caps->supports_sysreg_fastpath && !hv_nv2_cpu_armed()) {
+    /*
+     * Where aura redirects the guest's vectors to answer the absent PMUv3 registers, these reads
+     * have to reach hv_exc_sync(): they are how hv_track_t8142_undef_vector() sees a new vector
+     * table in time.  The NT kernel installs its vectors and reads PMCCNTR_EL0 microseconds later;
+     * answered in assembly, the ID register reads in between go unseen, the once-per-second tick is
+     * too late, and Windows stops before any driver starts.
+     */
+    bool tracks_vectors = hv_absent_pmuv3() && hv_windows_guest_compat_enabled();
+
+    if (caps->supports_sysreg_fastpath && !hv_nv2_cpu_armed() && !tracks_vectors) {
         flags |= BIT(HV_FASTPATH_CNTVCT_BIT) | BIT(HV_FASTPATH_CNTP_RO_BIT);
 #ifdef ENABLE_VGIC_MODULE
         flags |= BIT(HV_FASTPATH_ARCH_IDREGS_BIT);
