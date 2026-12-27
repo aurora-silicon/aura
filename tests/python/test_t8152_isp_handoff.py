@@ -8,11 +8,10 @@ that leaves partial edits or the ISP enabled; firmware that is not preloaded, no
 above the OS memory being handed over; a tree without the ISP being edited.
 """
 
-import shutil
 import subprocess
 from pathlib import Path
 
-import pytest
+from host_compiler import require_dtc
 from test_siliconforest_handoff import run_c
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,8 +43,7 @@ TREE = r'''/dts-v1/;
 
 
 def test_t8152_isp_handoff_shared_fill_or_camera_off(tmp_path):
-    if not shutil.which("dtc"):
-        pytest.skip("needs dtc")
+    require_dtc()
     kboot = (ROOT / "src/kboot.c").read_text()
 
     def kboot_fn(sig):

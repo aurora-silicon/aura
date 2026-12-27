@@ -92,7 +92,11 @@ prompts in the log. If it is missing, kmutil runs without it.
 
 ## Status
 
-The script has not been run in Recovery. It is a generalization of scripts that
+The script enrolled a padded Mach-O Stage 1 on a Mac mini (M6, J873g) in its 1TR
+on 2026-12-24 and 2026-12-25, with `--compress`, `--group`, `--keep` and `--log`.
+`--raw` and going back to a kept image have not been tried there.
+
+It is a generalization of scripts that
 enrolled a Mach-O Stage 1 on a MacBook Air (M3, J613) in its 1TR on 2026-11-07
 and 2026-11-08. Those scripts used the same commands and checks, apart
 from the Kernel CTRR check, the volume group lookup through `diskutil info` and the

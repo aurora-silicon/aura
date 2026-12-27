@@ -185,10 +185,10 @@ static struct copy_rule copy_rules_v10[] = {
 };
 
 /*
- * The SIO firmware that iBoot remaps above 4 GiB (T6040/T6041, T8140, T6050: sio_segments_high())
- * also reports protocol 10, but its tables differ from T6030's: only the shim records the ADT
- * describes end in the all-ones selector (the empty slots stay zero), and the response array (key
- * 0x0b) belongs to the OS driver, which publishes it as an entry count along with the segment
+ * The SIO firmware that iBoot remaps above 4 GiB on ASCWrap v6 and later (T6040/T6041, T8140,
+ * T6050) also reports protocol 10, but its tables differ from T6030's: only the shim records the
+ * ADT describes end in the all-ones selector (the empty slots stay zero), and the response array
+ * (key 0x0b) belongs to the OS driver, which publishes it as an entry count along with the segment
  * array. The tables live in the SIO DART's address space, which there begins after the preloaded
  * firmware's segments (sio_iova_base()).
  */
@@ -238,7 +238,10 @@ static struct copy_rule copy_rules_t6041[] = {
  *   0x30000, below them, in the earlier layout;
  * - from the M4 generation on (T6040/T6041, T8140, T6050; the T8132 and T8152 ADTs too) they sit
  *   at 1 TiB (remap 0x10000000000), where 0x30000 is outside the space, so the tables go on the
- *   first 16K page past the segments, in the T6041 layout.
+ *   first 16K page past the segments, in the T6041 layout;
+ * - on M2 Pro/Max/Ultra (T602x) they sit at 1 TiB as well, but behind the ASCWrap v4 of the M1 and
+ *   M2, and the 13.5 firmware reports protocol 9: the tables go past the segments, in the earlier
+ *   layout.
  * Returns 1 for segments above 4 GiB, 0 for low or no segments and -1 for a malformed property,
  * with the end of the highest segment in *end.
  */
@@ -372,7 +375,7 @@ static int add_rule(struct sio_data *siodata, int node, struct copy_rule *rule,
 }
 
 /*
- * Adds the second parameter list for a low-window SIO firmware that reports protocol 10: T6030's
+ * Adds the second parameter list for an ASCWrap v4 SIO whose firmware reports protocol 10: T6030's
  * shim records and device types, the other tables shared with the earlier list. The list is
  * optional, so a failure undoes it and leaves the earlier tables as they were.
  */
@@ -443,7 +446,12 @@ struct sio_data *sio_setup_fwdata(const char *adt_path)
         rules = copy_rules_v10;
         nrules = ARRAY_SIZE(copy_rules_v10);
         layout = "T6030";
-    } else if (high) {
+    } else if (high && !adt_is_compatible(adt, node, "iop,ascwrap-v4")) {
+        /*
+         * An ASCWrap v4 SIO in the high window (T602x) keeps the earlier layout: its protocol-9
+         * firmware crashes at its first DMA channel configuration when given T6041's shim records
+         * and device types.
+         */
         rules = copy_rules_t6041;
         nrules = ARRAY_SIZE(copy_rules_t6041);
         layout = "high-window";
@@ -455,7 +463,7 @@ struct sio_data *sio_setup_fwdata(const char *adt_path)
             goto err;
 
     /*
-     * Which layout a low-window SIO firmware takes follows the protocol it reports when it starts,
+     * Which layout an ASCWrap v4 SIO firmware takes follows the protocol it reports when it starts,
      * and only the OS sees that: the M2's 13.5 firmware reports protocol 9 and takes the earlier
      * tables; its 27.2 firmware, with the same ADT, reports protocol 10 and takes T6030's (given
      * the earlier ones, it crashes at its first DMA channel configuration). Build both: the

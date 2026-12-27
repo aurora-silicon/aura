@@ -18,11 +18,12 @@ typedef enum _dcp_shutdown_mode {
 extern bool display_is_external;
 
 int display_init(void);
+int display_init_last_stage(void);
 int display_start_dcp(void);
 int display_configure(const char *config);
 int display_configure_second(const char *config);
-bool display_second_attempted(void);
 int display_dcp_handoff_state(void);
+int display_dcpext0_handoff_state(void);
 u32 display_live_endpoints(const char *adt_path);
 bool display_set_afk_live(const char *val);
 char *display_afk_var(void);

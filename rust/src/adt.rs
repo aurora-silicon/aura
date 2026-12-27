@@ -2,7 +2,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::*;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use crate::c_size_t;
 
@@ -456,77 +456,10 @@ impl ADTNode {
         unsafe { &*self.node }.named_prop(name)
     }
 
-    // GPU initialization retains the string after the root handle drops.
-    pub fn compatible(&self, index: usize) -> Option<&'static str> {
-        intern_compatible(unsafe { &*self.node }.compatible(index)?)
+    // As with named_prop, the node's read lease protects the borrowed bytes.
+    pub fn compatible(&self, index: usize) -> Option<&str> {
+        unsafe { &*self.node }.compatible(index)
     }
-}
-
-// A length byte followed by UTF-8 bytes. ADT strings cannot contain NUL.
-// Each byte changes from zero to its final value at most once. Contenders
-// can finish a matching prefix even if its first writer was interrupted.
-static COMPAT_BYTES: [AtomicU8; 384] = [const { AtomicU8::new(0) }; 384];
-
-fn claim_byte(cell: &AtomicU8, byte: u8) -> u8 {
-    if !mmu_enabled() {
-        let old = cell.load(Ordering::Relaxed);
-        if old == 0 {
-            cell.store(byte, Ordering::Relaxed);
-            byte
-        } else {
-            old
-        }
-    } else {
-        match cell.load(Ordering::Acquire) {
-            0 => cell
-                .compare_exchange(0, byte, Ordering::AcqRel, Ordering::Acquire)
-                .map_or_else(|existing| existing, |_| byte),
-            old => old,
-        }
-    }
-}
-
-fn intern_compatible(value: &str) -> Option<&'static str> {
-    // These models select GPU quirks. They must remain available even after
-    // repeated host replacements have filled the boot-lifetime string space.
-    match value {
-        "" => return Some(""),
-        "J274AP" => return Some("J274AP"),
-        "J474sAP" => return Some("J474sAP"),
-        "J375cAP" => return Some("J375cAP"),
-        "J475cAP" => return Some("J475cAP"),
-        _ => {}
-    }
-    let len = u8::try_from(value.len()).ok()?;
-    let mut remaining = &COMPAT_BYTES[..];
-    while let Some((header, tail)) = remaining.split_first() {
-        // Never reserve a record that extends beyond the array. An existing
-        // shorter record still has to be skipped to find an earlier match.
-        let recorded = header.load(Ordering::Acquire);
-        let recorded = if recorded == 0 {
-            if tail.len() < value.len() {
-                return None;
-            }
-            claim_byte(header, len)
-        } else {
-            recorded
-        };
-        let (bytes, rest) = tail.split_at(recorded as usize);
-        if recorded == len
-            && bytes
-                .iter()
-                .zip(value.bytes())
-                .all(|(cell, b)| claim_byte(cell, b) == b)
-        {
-            // SAFETY: every byte now equals the input UTF-8 and will only be
-            // read from here on. AtomicU8 has the size and alignment of u8.
-            let immutable =
-                unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
-            return Some(unsafe { core::str::from_utf8_unchecked(immutable) });
-        }
-        remaining = rest;
-    }
-    None
 }
 
 pub fn get_reg_container(
@@ -1038,13 +971,45 @@ impl NodeHeader {
     /// Searches the node for a property with the given name, and returns it if
     /// found.
     pub fn named_prop(&self, name: &str) -> Result<&'static ADTProperty, AdtError> {
-        for p in self.properties() {
-            let p = p?;
-            if p.name() == name {
-                return Ok(p);
+        /*
+         * As next_sibling_walk(): two loads for each property that does not begin like the name,
+         * instead of a copy and a check of its whole 32-byte name. The first word holds the
+         * name's first four bytes, or all of a shorter name with its NUL.
+         */
+        let start = unsafe { adt } as usize;
+        let end = start
+            .checked_add(unsafe { adt_get_size() } as usize)
+            .ok_or(AdtError::BadOffset)?;
+        let mut head = [0u8; 4];
+        for (h, b) in head.iter_mut().zip(name.bytes()) {
+            *h = b;
+        }
+        let head = u32::from_le_bytes(head);
+        let mask = u32::MAX >> (8 * (4 - core::cmp::min(name.len() + 1, 4)));
+        let mut p = self.first_property()?.as_ptr() as usize;
+        let mut left = self.property_count;
+
+        loop {
+            // SAFETY: from_ptr() or the checks below cover this property's header
+            let (first, size) = unsafe { (*(p as *const u32), *((p + 32) as *const u32) as usize) };
+            if first & mask == head {
+                let prop = ADTProperty::from_ptr(p)?;
+                if prop.name() == name {
+                    return Ok(prop);
+                }
+            }
+            left -= 1;
+            if left == 0 {
+                return Err(AdtError::NotFound);
+            }
+            if size > 0xfffff || size > end - 36 - p {
+                return Err(AdtError::BadOffset);
+            }
+            p += 36 + ((size + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1));
+            if p > end - 36 {
+                return Err(AdtError::BadOffset);
             }
         }
-        Err(AdtError::NotFound)
     }
 
     pub fn name(&self) -> Result<&str, AdtError> {
@@ -1077,18 +1042,47 @@ impl NodeHeader {
         Err(AdtError::NotFound)
     }
 
-    /// Recursive fallback walk to the current node's next sibling.
+    /// Fallback walk to the current node's next sibling: skip this node and all below it.
+    ///
+    /// It runs before mmu_init(), when every load and store, the stack's included, is an uncached
+    /// access. So it is one loop that keeps its state in registers and reads one word per property
+    /// and two per node; the checks are those of NodeHeader::check() and ADTProperty::check_span().
     fn next_sibling_walk(&self) -> Result<&'static NodeHeader, AdtError> {
-        if self.child_count < 1 {
-            return self.next_node();
-        }
+        let start = unsafe { adt } as usize;
+        let end = start
+            .checked_add(unsafe { adt_get_size() } as usize)
+            .ok_or(AdtError::BadOffset)?;
+        let mut p = self.as_ptr() as usize;
+        let mut left = 1usize;
 
-        let mut c = self.first_child()?;
-
-        for _ in 0..self.child_count {
-            c = c.next_sibling_walk()?;
+        if p < start || p % ADT_ALIGN != 0 {
+            return Err(AdtError::BadOffset);
         }
-        Ok(c)
+        while left != 0 {
+            if end < 8 || p > end - 8 {
+                return Err(AdtError::BadOffset);
+            }
+            // SAFETY: p is aligned and the header lies inside the tree
+            let (props, children) =
+                unsafe { (*(p as *const u32), *((p + 4) as *const u32) as usize) };
+            if props == 0 || props > 2048 || children > 2048 {
+                return Err(AdtError::BadOffset);
+            }
+            p += 8;
+            for _ in 0..props {
+                if end < 36 || p > end - 36 {
+                    return Err(AdtError::BadOffset);
+                }
+                // SAFETY: as above, for the property's size field
+                let size = unsafe { *((p + 32) as *const u32) } as usize;
+                if size > 0xfffff || size > end - 36 - p {
+                    return Err(AdtError::BadOffset);
+                }
+                p += 36 + ((size + (ADT_ALIGN - 1)) & !(ADT_ALIGN - 1));
+            }
+            left = left - 1 + children;
+        }
+        NodeHeader::from_ptr(p as *const NodeHeader)
     }
 
     /// Returns a reference to the current node's closest sibling

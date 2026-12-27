@@ -44,7 +44,6 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define SZ_16K (1 << 14)
 static int chip_id = T8132, pmgr_initialized = 1;
 static void *adt;
-static int board_id = 4;
 struct node {
  const char *name;
  const u8 *instance, *config;

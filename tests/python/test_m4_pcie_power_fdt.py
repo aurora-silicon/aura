@@ -23,9 +23,25 @@ typedef int smc_dev_t;
 #define BIT(n) (1U << (n))
 #define PACKED __attribute__((packed))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-/* The T8140 APCIe tables aren't under test: no ADT. */
+/* Mirror the radio-only, SD and shared Ethernet ADT bridge layouts. */
+enum layout { RADIO, SD, LAN, UNKNOWN, MISSING_BT };
+static enum layout layout;
 static void *adt;
-static int adt_path_offset(const void *a, const char *path) { return -1; }
+static int adt_path_offset(const void *a, const char *path)
+{
+ if (!strcmp(path, "/arm-io/apcie")) return 1;
+ if (!strcmp(path, "/arm-io/apcie/pci-bridge0")) return 2;
+ if (!strcmp(path, "/arm-io/apcie/pci-bridge0/wlan")) return 3;
+ if (!strcmp(path, "/arm-io/apcie/pci-bridge0/bluetooth-pcie")) return layout == MISSING_BT ? -1 : 4;
+ if (!strcmp(path, "/arm-io/apcie/pci-bridge2")) return 5;
+ if (!strcmp(path, "/arm-io/apcie/pci-bridge2/pcie-sdreader")) return layout == SD ? 6 : -1;
+ return -1;
+}
+static int adt_get_child_count(const void *a, int node)
+{
+ if (node == 1) return layout == UNKNOWN ? 3 : layout == SD || layout == LAN ? 2 : 1;
+ return node == 2 ? 2 : 1;
+}
 static const void *adt_get_property(const void *a, int node, const char *name) { return NULL; }
 static bool adt_is_compatible(const void *a, int node, const char *c) { return false; }
 static int adt_path_offset_trace(const void *a, const char *path, int *offsets) { return -1; }
@@ -47,6 +63,7 @@ static int dart_set_bypass_fdt(void *dt, u32 phandle, u8 sid)
 ''' + production + r'''
 static void setup(void *dt, bool j713, int fault)
 {
+ layout = j713 ? RADIO : LAN;
  assert(!fdt_create_empty_tree(dt, 8192));
  assert(!fdt_setprop_string(dt, 0, "compatible", j713 ? radio_board : "apple,j773g"));
  int gpio = fdt_add_subnode(dt, 0, "gpio");
@@ -67,6 +84,7 @@ static void setup(void *dt, bool j713, int fault)
                     cpu_to_fdt32(fault == 1 ? 1 : fault == 4 ? 2 : 0)};
  assert(!fdt_setprop(dt, port, "pwren-gpios", pwren, sizeof(pwren)));
  int endpoint = fdt_add_subnode(dt, port, "wifi");
+ assert(!fdt_setprop_string(dt, endpoint, "compatible", "pci14e4,4434"));
  fdt32_t reg[] = {cpu_to_fdt32(0x10000), 0, 0, 0, 0};
  assert(!fdt_setprop(dt, endpoint, "reg", reg, sizeof(reg)));
 }
@@ -144,6 +162,7 @@ static void test_iommu_admission(void *dt)
  for (int disabled = 0; disabled <= 1; disabled++) {
   setup(dt, true, 0);
   int bad = fdt_add_subnode(dt, fdt_path_offset(dt, "/pcie/port"), "bad");
+  assert(!fdt_setprop_string(dt, bad, "compatible", "pci14e4,5f72"));
   assert(bad >= 0 && !fdt_setprop_u32(dt, bad, "reg", 0x10000));
   if (disabled) assert(!fdt_setprop_string(dt, bad, "status", "disabled"));
   check_admission(dt, disabled);
@@ -213,6 +232,7 @@ static void setup_sd(void *dt, int variant)
 {
  fdt32_t managed[] = {cpu_to_fdt32(1), cpu_to_fdt32(2)};
  setup(dt, true, 0);
+ layout = SD;
  int host = fdt_path_offset(dt, "/pcie");
  fdt32_t map[] = {cpu_to_fdt32(0x100), cpu_to_fdt32(2), cpu_to_fdt32(1), cpu_to_fdt32(2),
                   cpu_to_fdt32(0x200), cpu_to_fdt32(4), cpu_to_fdt32(1), cpu_to_fdt32(1)};
@@ -231,6 +251,7 @@ static void setup_sd(void *dt, int variant)
  fdt32_t pwren[] = {cpu_to_fdt32(3), cpu_to_fdt32(0x19), 0};
  assert(port >= 0 && !fdt_setprop(dt, port, "pwren-gpios", pwren, sizeof(pwren)));
  int endpoint = fdt_add_subnode(dt, port, "mmc");
+ assert(!fdt_setprop_string(dt, endpoint, "compatible", "pci17a0,9755"));
  fdt32_t reg[] = {cpu_to_fdt32(0x20000), 0, 0, 0, 0};
  assert(endpoint >= 0 && !fdt_setprop(dt, endpoint, "reg", reg, sizeof(reg)));
  expected_sid = 16;
@@ -266,11 +287,51 @@ static void test_smc_failure_admission(void *dt)
  }
  smc_result = 0;
 }
+static void check_unclaimed(void *dt)
+{
+ writes = bypasses = 0;
+ assert(!pcie_radio_board_fdt(dt));
+ assert(!pcie_prepare_fdt(dt) && !pcie_handoff_fdt(dt));
+ assert(pcie_disable_j713_fdt(dt) < 0 && !writes && !bypasses);
+ assert(!fdt_getprop(dt, fdt_path_offset(dt, "/pcie"), "status", NULL));
+}
+
+static void test_topology(void *dt)
+{
+ setup(dt, true, 0);
+ layout = LAN; /* Even a radio-only DT cannot claim a physical Ethernet host. */
+ check_unclaimed(dt);
+ layout = UNKNOWN;
+ check_unclaimed(dt);
+ layout = MISSING_BT;
+ check_unclaimed(dt);
+ setup_sd(dt, 0);
+ layout = RADIO; /* Extra DT reader with no corresponding ADT bridge. */
+ check_unclaimed(dt);
+ layout = SD;
+ int ep = fdt_path_offset(dt, "/pcie/port2/mmc");
+ assert(!fdt_setprop_string(dt, ep, "compatible", "pci1234,5678"));
+ check_unclaimed(dt);
+ setup(dt, true, 0);
+ int other = fdt_add_subnode(dt, 0, "another-host");
+ assert(!fdt_setprop_string(dt, other, "compatible", "apple,t8132-pcie"));
+ check_unclaimed(dt);
+ setup(dt, true, 0);
+ int port = fdt_path_offset(dt, "/pcie/port");
+ int bt = fdt_add_subnode(dt, port, "bluetooth");
+ assert(!fdt_setprop_string(dt, bt, "compatible", "pci14e4,5f72"));
+ fdt32_t reg[] = {cpu_to_fdt32(0x10100), 0, 0, 0, 0};
+ assert(!fdt_setprop(dt, bt, "reg", reg, sizeof(reg)));
+ check_admission(dt, true);
+ assert(!fdt_setprop_string(dt, bt, "compatible", "pci14e4,4434"));
+ check_unclaimed(dt);
+}
+
 int main(void)
 {
  char blob[8192];
- /* The J715's and the J604's radio ports match the J713's. */
- static const char *const boards[] = {"apple,j713", "apple,j715", "apple,j604"};
+ test_topology(blob);
+ static const char *const boards[] = {"apple,j713", "apple,j715", "apple,j604", "apple,other"};
  for (unsigned b = 0; b < sizeof(boards) / sizeof(*boards); b++) {
  radio_board = boards[b];
  for (int j713 = 0; j713 <= 1; j713++)

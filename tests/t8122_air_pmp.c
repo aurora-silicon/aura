@@ -8,6 +8,7 @@
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define T8122 0x8122
+#define ARRAY_SIZE(s) (sizeof(s) / sizeof((s)[0]))
 static void *dt;
 static void *adt;
 static u32 chip_id = T8122;
@@ -23,7 +24,9 @@ static const void *adt_getprop(void *tree, int node, const char *name, u32 *len)
 }
 static int adt_path_offset_trace(void *tree, const char *path, int *trace)
 {
-    (void)tree; assert(!strcmp(path, "/arm-io/dart-pmp")); trace[0] = 1; return 1;
+    (void)tree;
+    if (!strcmp(path, "/arm-io/dart-pmp0")) return -1;
+    assert(!strcmp(path, "/arm-io/dart-pmp")); trace[0] = 1; return 1;
 }
 static int adt_get_reg(void *tree, int *trace, const char *name, int index, u64 *base, u64 *size)
 {
@@ -31,8 +34,9 @@ static int adt_get_reg(void *tree, int *trace, const char *name, int index, u64 
     *base = raw_dart; *size = raw_dart_size; return 0;
 }
 /* Populate the board identifier only after resource admission. */
-static int dt_fill_pmp(int node)
+static int dt_fill_pmp_from(int node, const char *nub_path)
 {
+    assert(!strcmp(nub_path, "/arm-io/pmp/iop-pmp-nub"));
     fills++; return fdt_setprop_u32(dt, node, "apple,board-id", board_value);
 }
 /* SOURCE FUNCTIONS */

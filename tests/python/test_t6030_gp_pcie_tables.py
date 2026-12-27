@@ -43,6 +43,7 @@ static const u64 regs[][2] = {
     {0x59e088000, 0x4000},
 };
 static struct rec one[1], two[2];
+static int adt_get_child_count(const void *a, int node) { return -1; }
 static int adt_path_offset(const void *a, const char *path)
 {
     return !strcmp(path, "/arm-io/apcie") ? 1 : !strcmp(path, "/arm-io/ans") ? 2 : -1;

@@ -692,15 +692,27 @@ pub struct CAuxPerfState {
     freq: u64,
 }
 
+fn is_studio() -> bool {
+    ADTNode::root().is_ok_and(|root| matches!(root.compatible(0), Some("J375cAP" | "J475cAP")))
+}
+
+fn gpu_base_pstate(sgx: &ADTNode) -> u32 {
+    let root = ADTNode::root().ok();
+    match root.as_ref().and_then(|node| node.compatible(0)) {
+        // The ADT omits the base state here. Match the downstream Linux DT.
+        Some("J274AP") => 3,
+        // Keep the existing override even when the ADT specifies another state.
+        Some("J474sAP") => 3,
+        _ => sgx
+            .named_prop("gpu-perf-base-pstate")
+            .and_then(|prop| prop.u32())
+            .unwrap_or(1),
+    }
+}
+
 fn chip_hwcfg() -> Option<&'static HwConfig> {
     let chp_id = unsafe { chip_id };
-    let is_studio = match ADTNode::root() {
-        Ok(node) => {
-            let prime_compat = node.compatible(0).unwrap_or("");
-            prime_compat == "J375cAP" || prime_compat == ("J475cAP")
-        }
-        _ => false,
-    };
+    let is_studio = is_studio();
     Some(match chp_id {
         0x8103 => &hw::t8103::HWCONFIG,
         0x8112 => &hw::t8112::HWCONFIG,
@@ -847,19 +859,7 @@ pub unsafe extern "C" fn rust_fill_gpu_initdata(
     let id_version = unsafe { read32(gpu_base + 0xd04000) };
     let num_cores = unsafe { read32(gpu_base + 0xd04010) } & 0xff;
     let gpu_rev_raw = (id_version >> 8) & 0xff;
-    let compatible = ADTNode::root()
-        .and_then(|r| Ok(r.compatible(0)))
-        .unwrap_or(None);
-    let base_pstate = match compatible {
-        /* ADT has no "gpu-perf-base-pstate", use 3 as the downstream Linux DT */
-        Some("J274AP") => 3,
-        /* Apple does not do this, but they probably should */
-        Some("J474sAP") => 3,
-        _ => sgx
-            .named_prop("gpu-perf-base-pstate")
-            .and_then(|prop| prop.u32())
-            .unwrap_or(1),
-    };
+    let base_pstate = gpu_base_pstate(&sgx);
     let uat_ttb_base = match sgx
         .named_prop("gpu-region-base")
         .and_then(|prop| prop.u64())

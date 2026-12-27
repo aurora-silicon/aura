@@ -336,6 +336,25 @@ int tps6598x_read_status(tps6598x_dev_t *dev, u32 *status, u32 *data_status)
     return 0;
 }
 
+int tps6598x_power_state(tps6598x_dev_t *dev, u8 *state)
+{
+    return tps6598x_read_reg(dev, TPS_REG_POWER_STATE, state, 1) == 1 ? 0 : -1;
+}
+
+int tps6598x_read_mode(tps6598x_dev_t *dev, u8 mode[4])
+{
+    return tps6598x_read_reg(dev, TPS_REG_MODE, mode, 4) == 4 ? 0 : -1;
+}
+
+int tps6598x_command_busy(tps6598x_dev_t *dev)
+{
+    u32 cmd;
+
+    if (tps6598x_read_reg(dev, TPS_REG_CMD1, (u8 *)&cmd, sizeof(cmd)) != sizeof(cmd))
+        return -1;
+    return cmd && cmd != TPS_CMD_INVALID;
+}
+
 int tps6598x_powerup(tps6598x_dev_t *dev)
 {
     u8 power_state;

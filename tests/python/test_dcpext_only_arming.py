@@ -179,7 +179,7 @@ static int dt_set_dcp_firmware(const char *alias)
 }
 ''' + function("dt_device_set_reserved_mem") + aliases + "\n" +
         function("dt_display_transaction") +
-        function("dt_ext26_existing_reservation") + function("dt_t8122_dcpext_reserve") +
+        function("dt_dcpext_existing_reservation") + function("dt_t8122_dcpext_reserve") +
         function("dt_reserve_dcpext_ready") + function("dt_reserve_t8122_dcpext_one") +
         function("dt_reserve_t6031_dcpext_one") +
         function("adt_nub_first_segment", "static bool ") +

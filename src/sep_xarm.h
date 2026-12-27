@@ -86,6 +86,8 @@ int sep_xarm_load_nvme_with_ops(const struct sep_xarm_nvme_ops *ops, bool *keep_
 
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
 int sep_xarm_load_nvme(struct sep_xarm_store *store, void (*while_up)(void *arg), void *arg);
+/* The same store from an NVMe that is up and stays up. */
+int sep_xarm_load_default(struct sep_xarm_store *store);
 u64 sep_xarm_nvme_retained_hi(void);
 #endif
 

@@ -49,7 +49,7 @@ typedef struct dcp_dev {
 
 int dcp_connect_dptx(dcp_dev_t *dcp);
 bool dcp_dptx_needs_ap_hpd(dcp_dev_t *dcp);
-int dcp_hdmi_hpd_level(dcp_dev_t *dcp);
+int dcp_hdmi_hpd_level(dcp_dev_t *dcp, bool needed);
 int dcp_work(dcp_dev_t *dcp);
 
 dcp_dev_t *dcp_init(const display_config_t *config);

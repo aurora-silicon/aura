@@ -281,7 +281,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define T8152 0x8152
 #define T8142 0x8142
-#define ATC_ALT_MODE_TIMEOUT 100
+#define ATC_ALT_MODE_TIMEOUT 2000000
+#define ATC_PLUG_TIMEOUT 500000
 #define ACE3_REG_MODE 0
 #define ACE3_REG_STATUS 1
 #define TPS6598X_REG_DATA_STATUS 2
@@ -305,9 +306,11 @@ static u32 reg_fail_mask;
 static u64 port_reg_base[4];
 static u64 port_reg_size[4];
 
-static u64 timeout_calculate(u32 us) { (void)us; return 1; }
-static bool timeout_expired(u64 d) { (void)d; return true; }
-static void mdelay(u32 ms) { (void)ms; }
+static u64 now; /* us, passes only in mdelay() */
+static u64 plug_at, dp_at; /* when the plugs of dp_connected_mask, and their DP state, show */
+static u64 timeout_calculate(u32 us) { return now + us; }
+static bool timeout_expired(u64 d) { return now >= d; }
+static void mdelay(u32 ms) { now += (u64)ms * 1000; }
 """ + decls + r"""
 static void reset_port_regs(void)
 {
@@ -398,11 +401,11 @@ static int ace3_read(spmi_dev_t *s, u32 addr, u32 reg, u8 *buf, size_t len)
     }
     if (reg == ACE3_REG_STATUS) {
         memset(buf, 0, len);
-        buf[0] = (dp_connected_mask & BIT(addr)) ? TPS6598X_STATUS_PLUG_PRESENT : 0;
+        buf[0] = (dp_connected_mask & BIT(addr)) && now >= plug_at ? TPS6598X_STATUS_PLUG_PRESENT : 0;
         return 4;
     }
     if (reg == TPS6598X_REG_DATA_STATUS) {
-        u32 v = (dp_connected_mask & BIT(addr)) ? (TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL) : 0;
+        u32 v = (dp_connected_mask & BIT(addr)) && now >= dp_at ? (TPS6598X_DATA_DP_CONNECTION | TPS6598X_DATA_HPD_LEVEL) : 0;
         memcpy(buf, &v, 4);
         return 4;
     }
@@ -455,6 +458,26 @@ int main(void)
     probed_hpm_mask = 0;
     assert(atc_phy_find_port() == NULL);
     assert(probed_hpm_mask == BIT(0));
+
+    /* No plug in any port: the search ends once the plugs are known, not at its limit. */
+    reset_port_regs();
+    enabled_ports_mask = BIT(0) | BIT(1) | BIT(3);
+    dp_connected_mask = 0;
+    now = 0;
+    assert(atc_phy_find_port() == NULL && now == ATC_PLUG_TIMEOUT);
+
+    /* A plug seen in time keeps its port until the DP state is there. */
+    dp_connected_mask = BIT(3);
+    now = 0;
+    plug_at = 450000;
+    dp_at = 1600000;
+    found = atc_phy_find_port();
+    assert(found && !strcmp(found, "/arm-io/atc-phy3") && now == dp_at);
+
+    /* A plug without a display holds the search to its limit, as before. */
+    now = 0;
+    dp_at = UINT64_MAX;
+    assert(atc_phy_find_port() == NULL && now == ATC_ALT_MODE_TIMEOUT);
 
     /* No matching ADT ports: fails closed without probing any HPM. */
     reset_port_regs();

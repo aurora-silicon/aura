@@ -25,14 +25,14 @@ def test_failed_invalidation_retains_domain(tmp_path, t8110):
     # Register layout, domain state and invalidation bodies, through the T8110 parameters.
     definitions = source[source.index("#define DART_T8020_CONFIG "):
                          source.index("/* The two-level Gen3")]
-    # dart_gen3_tlb_invalidate() is aarch64 inline asm, and the T8020/T8110 cases never reach it:
+    # dart_gen3_tlbi() is aarch64 inline asm, and the T8020/T8110 cases never reach it:
     # replace only its body with a stub that aborts, as test_display_dart_view.py does.
-    signature = "static void dart_gen3_tlb_invalidate(dart_dev_t *dart)"
+    signature = "static void dart_gen3_tlbi(dart_dev_t *dart, u64 op, u64 hi)"
     assert definitions.count(signature) == 1
     start = definitions.index(signature)
     end = definitions.index("\n}\n", start) + 3
     definitions = (definitions[:start] + signature +
-                   "\n{\n    (void)dart;\n    abort(); /* host stub: Gen3 invalidation is not modelled */\n}\n" +
+                   "\n{\n    (void)dart, (void)op, (void)hi;\n    abort(); /* host stub: Gen3 invalidation is not modelled */\n}\n" +
                    definitions[end:])
     harness = r'''
 #include <assert.h>
@@ -52,6 +52,7 @@ enum dart_type_t { DART_T8020, DART_T8110, DART_T6000, DART_GEN3 };
 #define FIELD_PREP(m, v) (((u64)(v) << __builtin_ctzll(m)) & (m))
 #define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctzll(m))
 #define SZ_16K 0x4000
+#define SZ_32M (1 << 25)
 #define T8152 0x8152
 #define dma_wmb() ((void)0)
 static int chip_id;

@@ -142,7 +142,8 @@ def test_normal_t6034_selector_keeps_owner_optouts_before_any_probe(tmp_path, bo
 #define T6034 0x6034
 static int chip_id=T6034;
 static int probes, setups, disables;
-struct fw_version_info;
+enum { V14_8_3, V27_2 };
+struct fw_version_info { int version; };
 enum { T8122_ID_NOT_RUN };
 struct t8122_powered_identity { int result; };
 static __attribute__((unused)) struct t8122_powered_identity g15_g15c_id;
@@ -151,7 +152,16 @@ static const struct { const char *optin; } g15_soc_t6034={"aurora,t6034-gpu"};
 static void g15_disable(void *d) { disables++; }
 static int dt_measure_gpu_t6034(void *d) { probes++; return 0; }
 static int dt_set_gpu_g15(void *d,const void *soc) { assert(soc==&g15_soc_t6034);setups++;return 0; }
-''' + pick(boards, 'bool t6034_tree(') + pick(gpu, 'static bool g15_optin(') + definition(gpu, 'dt_set_gpu_t6034') + r'''
+static const struct fw_version_info *image;
+static int handoffs;
+static const struct fw_version_info *dt_t6031_gpu_image_named(void *d, const char *n) { return image; }
+static int dt_set_gpu_t6031_27(void *d, const struct fw_version_info *fw) { handoffs++; return 0; }
+static struct { unsigned num[4]; } os_firmware = {{14}};
+static int kept_off;
+static __attribute__((unused)) int dt_keep_gpu_off_g15c_27(void *d) { kept_off++; return 0; }
+static bool kboot_config_lost(void) { return false; }
+''' + pick(boards, 'bool t6034_tree(') + pick(gpu, 'static bool g15_optin(') + \
+        ''.join(pick(gpu, s) for s in ('static bool g15c_display_handed_over(', 'static bool g15c_gpu_wanted(', 'static bool g15c_new_firmware(', 'static int g15c_gpu_off(')) + definition(gpu, 'dt_set_gpu_t6034') + r'''
 int main(void)
 {
  unsigned char d[2048];assert(!fdt_create_empty_tree(d,sizeof(d)));
@@ -165,7 +175,17 @@ int main(void)
   assert(!dt_set_gpu_t6034(d));assert(!probes && !setups);
  }
  assert(!fdt_setprop_string(d,n,"aurora,t6034-gpu","1"));
- assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1);
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && !handoffs && !kept_off);
+ /* On 27.x an image no table names is not measured, even for an owner; a known one is handed over */
+ os_firmware.num[0]=27;
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && !handoffs && kept_off==1);
+ /* Nor on a version that is not in the table (0) */
+ os_firmware.num[0]=0;
+ assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1 && !handoffs && kept_off==2);
+ kept_off=1;
+ const struct fw_version_info v27={V27_2};image=&v27;
+ assert(!dt_set_gpu_t6034(d));assert(probes==2 && setups==1 && handoffs==1 && kept_off==1);
+ probes=1;
  chip_id=0x6031;assert(!dt_set_gpu_t6034(d));assert(probes==1 && setups==1);
  /* No board list: any T6034 tree is admitted; a tree of another SoC is not */
  chip_id=T6034;const char wrong[]="apple,j514m\0apple,t6031";

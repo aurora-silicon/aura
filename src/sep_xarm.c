@@ -757,7 +757,7 @@ static u64 sep_xarm_heap_high_water(void)
     return (u64)heapblock_high_water();
 }
 
-static int sep_xarm_load_default(struct sep_xarm_store *store)
+int sep_xarm_load_default(struct sep_xarm_store *store)
 {
     return sep_xarm_load(NULL, NULL, store);
 }

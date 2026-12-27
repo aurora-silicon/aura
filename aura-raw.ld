@@ -139,6 +139,12 @@ SECTIONS {
         _file_end = .;
     } :data
     .bss : ALIGN(_layout_step) {
+        /*
+         * The secondary CPUs' stacks (smp.c). Nothing reads a stack before it is written, so
+         * they lie before _bss_start, and _start_c does not spend time clearing them.
+         */
+        *(.bss.secondary_stacks)
+        . = ALIGN(_layout_step);
         _bss_start = .;
         /*
          * smp.c's SMP_SHARED state, on pages of its own: memory.c maps them uncached. It is

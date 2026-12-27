@@ -14,7 +14,8 @@
  *
  * Scenarios: unarmed, publish, repeat, wrong-image, not-running, outside-segment, power-off,
  * contract-selftest. Each runs dt_set_display_handoff() on <in.dtb>, prints what it checked and
- * exits 0 if every check passed. tests/run-t8122-display-handoff.sh runs them all.
+ * exits 0 if every check passed. tests/run-t8122-display-handoff.sh runs them all. refused-board
+ * is for tests/python/test_t8122_25g83_display_board.py: the root is a Mac 25G83 is not for.
  *
  * What "the contract" is (contract_check() below), read from the Aurora kernel:
  *  - the display enable gate (drivers/soc/apple/t6030-display-gate.c, gate_resolve()): exactly one
@@ -428,11 +429,11 @@ static u32 ttbr_of(u64 l1)
 static bool fw25;
 static bool fw27;
 static bool t6034_world; /* t6034-* scenarios: the nub names a T6034 image */
-/* T6034: the 14.7 DCP image measured on a J514M, and a made-up 27.2 one (27.2 has no row) */
+/* T6034: the 14.7 DCP image measured on a J514M, and the 26B123 one, the T6031's */
 #define T6034_UUID_14_7    "F493F03E-CC40-3D89-9A08-5F259BA2B246"
-#define T6034_UUID_27_TEST "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
+#define T6034_UUID_27_2    "0C885956-0484-36CA-97D6-0255FA2D4F9E"
 #define J613_UUID                                                                                  \
-    (t6034_world ? (fw27 ? T6034_UUID_27_TEST : T6034_UUID_14_7)                                   \
+    (t6034_world ? (fw27 ? T6034_UUID_27_2 : T6034_UUID_14_7)                                      \
      : fw25      ? "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"                                          \
      : fw27 ? "93FA4B31-BB97-3B2A-8673-49EA489EE9C1"                                                \
             : "90F849E1-B422-367E-B389-50246F8DEC47")
@@ -1058,8 +1059,19 @@ int main(int argc, char **argv)
     bool t6034_unlisted = t6034 && !strcmp(sc, "publish-unlisted-board");
     if (t6034_unlisted)
         sc = "publish";
+    /* t6034-27_2-<refusal>: that refusal's world with the 27.2 image */
+    bool t6034_27_refusal = false, other_tree = t6034 && !strcmp(sc, "27_2-other-tree");
+    const char *const refusals[] = {"27_2-wrong-image", "27_2-not-running", "27_2-outside-segment",
+                                    "27_2-power-off"};
+    for (size_t i = 0; t6034 && i < ARRAY_SIZE(refusals); i++)
+        if (!strcmp(sc, refusals[i])) {
+            t6034_27_refusal = true;
+            sc += strlen("27_2-");
+        }
+    if (other_tree)
+        sc = "publish-27_2";
     bool ext27 = t6030 && !strncmp(sc, "27_2-dcpext", strlen("27_2-dcpext"));
-    fw27 = ext27 || !strcmp(sc, "publish-27_2") || !strcmp(sc, "publish-27_2-unlisted-board") ||
+    fw27 = ext27 || t6034_27_refusal || !strcmp(sc, "publish-27_2") || !strcmp(sc, "publish-27_2-unlisted-board") ||
            !strcmp(sc, "27_2-owner-disabled") || !strcmp(sc, "27_2-m3-defaults-off") ||
            !strcmp(sc, "27_2-config-lost");
     bool unlisted_board = !strcmp(sc, "publish-27_2-unlisted-board");
@@ -1106,7 +1118,7 @@ int main(int argc, char **argv)
         o.armed = o.power_off = true;
         publish = false;
     } else if (!strcmp(sc, "missing-clock") || !strcmp(sc, "wrong-os") ||
-               !strcmp(sc, "missing-profile")) {
+               !strcmp(sc, "missing-profile") || !strcmp(sc, "refused-board")) {
         o.armed = true;
         publish = false;
     } else {
@@ -1221,14 +1233,14 @@ int main(int argc, char **argv)
 
     if (t6034) {
         int dcp = fdt_path_offset(dt, "dcp"), disp = fdt_path_offset(dt, "disp0"), len;
-        const fdt32_t *marker = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,t6034-handoff", &len);
+        const char *name = fw27 ? "apple,t6031-handoff" : "apple,t6034-handoff";
+        const fdt32_t *marker = dcp < 0 ? NULL : fdt_getprop(dt, dcp, name, &len);
         const char *uuid = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,firmware-uuid", NULL);
-        const char *want = fw27 ? T6034_UUID_27_TEST : T6034_UUID_14_7;
-        if (fw27) {
-            /* No measured 27.2 image: a dry run, and dart-dcp is never locked */
+        const char *want = fw27 ? T6034_UUID_27_2 : T6034_UUID_14_7;
+        if (other_tree)
             publish = false;
-            check(mmio_writes == 0, "T6034 27.2: no MMIO write (dart-dcp left unlocked)");
-        }
+        if (fw27 && !publish)
+            check(mmio_writes == 0, "T6034 27.2 refused: no MMIO write (dart-dcp left unlocked)");
         if (publish) {
             check(marker && len == 4 && fdt32_ld(marker) == 1, "T6034 handoff published");
             check(uuid && !strcmp(uuid, want), "T6034 dcp apple,firmware-uuid is %s", want);
@@ -1240,9 +1252,9 @@ int main(int argc, char **argv)
         check(dcp >= 0 && disp >= 0 && status_is(dt, dcp, "disabled") &&
                   status_is(dt, disp, "disabled"),
               "T6034 dcp and display still disabled");
-        check(!fdt_getprop(dt, dcp, "apple,t6031-handoff", NULL) &&
+        check(!fdt_getprop(dt, dcp, fw27 ? "apple,t6034-handoff" : "apple,t6031-handoff", NULL) &&
                   !fdt_getprop(dt, dcp, "apple,t8122-handoff", NULL),
-              "T6034: no T6031 or T8122 marker");
+              "T6034: no other marker");
     } else if (t6030) {
         /* The 14.7 output is compared separately by tests/run-t6031-unchanged.sh. */
         if (fw27 && publish) {

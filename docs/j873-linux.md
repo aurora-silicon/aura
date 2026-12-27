@@ -44,6 +44,23 @@ These inputs are not distributed by Aura. Their absence prevents the graphics
 smoke; Linux boot and SMC telemetry do not require them. This patch does not
 provide a firmware extraction workflow.
 
+### GPU firmware in Preboot
+
+The stub's Preboot boot objects contain the original Image4 files under
+`usr/standalone/firmware/FUD/`: `GFX.img4` and `Ap,GFX1Firmware.img4`.
+These are separate from the shader inputs listed above. The IM4P payloads
+contain `rkosftab` images. For J873g, `tools/g18g_firmware_identity.py` takes
+the decoded payloads and reads their `b000` and `b010` Mach-O images,
+respectively. It reports each LC_UUID, TEXT size, patchbay offset and the
+SHA-256 of TEXT after zeroing the specified boot-local fields.
+
+At handoff, `src/kboot_gpu_t8152.c` checks the ADT iop nub UUIDs and hashes
+the in-memory TEXT segments using the same normalization. A whole-file
+SHA-256 of an IMG4 file is useful for checking a copy, but differs from the
+normalized TEXT digest used for admission. The handoff check measures the
+loaded segments at that point in boot; it does not establish their contents
+later during Linux execution.
+
 ## Guarded host procedure
 
 Identify the target serial number, Aura KIS proxy port and separate Linux console

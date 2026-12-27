@@ -773,17 +773,23 @@ int mmu_map(u64 from, u64 to, u64 size)
         if (!split_ro && !split_ctrr) {
             mmu_pt_map_l2(from, to, chunk);
         } else {
+            /* One call per run of plain blocks: a call per block costs far more than its entry
+             * while every stack access is uncached (before the MMU is on). */
+            u64 run = 0;
             for (u64 offset = 0; offset < chunk; offset += block_size) {
                 u64 target = (to + offset) & PTE_TARGET_MASK;
-                if (split_ro && target < ro_end && target + block_size > ro_start) {
+                bool ro = split_ro && target < ro_end && target + block_size > ro_start;
+                if (!ro && !(split_ctrr && mmu_holds_ctrr(target, block_size)))
+                    continue;
+                if (offset > run)
+                    mmu_pt_map_l2(from + run, to + run, offset - run);
+                if (ro)
                     printf("MMU: splitting firmware RO block at 0x%lx\n", target);
-                    mmu_pt_map_l3(from + offset, to + offset, block_size);
-                } else if (split_ctrr && mmu_holds_ctrr(target, block_size)) {
-                    mmu_pt_map_l3(from + offset, to + offset, block_size);
-                } else {
-                    mmu_pt_map_l2(from + offset, to + offset, block_size);
-                }
+                mmu_pt_map_l3(from + offset, to + offset, block_size);
+                run = offset + block_size;
             }
+            if (chunk > run)
+                mmu_pt_map_l2(from + run, to + run, chunk - run);
         }
         from += chunk;
         if (valid)
