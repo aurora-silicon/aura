@@ -128,13 +128,21 @@ struct gicv3_cpuif_effect {
 /* Architectural reset state; pending and active state cleared. */
 void gicv3_cpuif_reset(struct gicv3_cpuif *c);
 /*
+ * Clear all interrupt delivery state (pending, active, pending_words, active
+ * priorities) with a release barrier while preserving interface configuration
+ * (PMR, BPR0/1, EOImode, CBPR, IGRPEN0/1, valid).
+ */
+void gicv3_cpuif_clear_irq_state(struct gicv3_cpuif *c);
+/*
  * The PE is starting again (PSCI CPU_ON): the CPU interface loses its state,
  * but interrupts already pending at its redistributor stay pending.
  */
 void gicv3_cpuif_power_on(struct gicv3_cpuif *c);
 
+bool gicv3_cpuif_is_reg(u32 reg);
 bool gicv3_cpuif_set_pending(struct gicv3_cpuif *c, u32 intid);
 void gicv3_cpuif_clear_pending(struct gicv3_cpuif *c, u32 intid);
+bool gicv3_cpuif_take_pending(struct gicv3_cpuif *c, u32 intid);
 bool gicv3_cpuif_is_pending(const struct gicv3_cpuif *c, u32 intid);
 bool gicv3_cpuif_is_active(const struct gicv3_cpuif *c, u32 intid);
 bool gicv3_cpuif_deactivate(struct gicv3_cpuif *c, u32 intid);

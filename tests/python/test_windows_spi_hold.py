@@ -11,7 +11,21 @@ import subprocess
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-GIC = (REPO / 'src/hv/windows/hv_exc_gic.c').read_text()
+WIN = REPO / 'src/hv/windows'
+GIC = (WIN / 'hv_exc_gic.c').read_text()
+
+TYPES_H = r'''
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+typedef int64_t s64;
+'''
 
 PRELUDE = r'''
 #include <assert.h>
@@ -20,23 +34,26 @@ PRELUDE = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+#include "hv_gic_cpuif.h"
 #define BIT(n) (1UL << (n))
 #define MAX_CPUS 10
-#define HV_GIC_MAX_INTID 1020
-#define HV_GIC_INTID_WORDS ((HV_GIC_MAX_INTID + 31) / 32)
-#define GICV3_CPUIF_NR_INTID 1020
-struct hv_gic_cpuif { u32 pending[HV_GIC_INTID_WORDS], active[HV_GIC_INTID_WORDS], pending_words;
-                      bool valid; };
-static struct hv_gic_cpuif gic_cpuif[MAX_CPUS];
-static bool gic_cpuif_brought_up[MAX_CPUS], gic_cpuif_blocked_logged[MAX_CPUS];
-static struct gicv3_cpuif { int x; } t8152_cpuif[MAX_CPUS];
+struct hv_t8152_cpuif_aux {
+    bool brought_up;
+    bool blocked_logged;
+};
+struct hv_soc_caps {
+    const char *name;
+};
+static const struct hv_soc_caps mock_caps = { .name = "T8142" };
+static const struct hv_soc_caps *hv_soc_caps_get(void) { return &mock_caps; }
+static struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
+static struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
 static int boot_cpu_idx = 6;
 static bool alive[MAX_CPUS];
 static __thread int this_cpu;
-static u32 enabled[HV_GIC_INTID_WORDS];
-static u64 routes[HV_GIC_MAX_INTID];
-static bool masked[HV_GIC_MAX_INTID];
+static u32 enabled[GICV3_CPUIF_WORDS];
+static u64 routes[GICV3_CPUIF_NR_INTID];
+static bool masked[GICV3_CPUIF_NR_INTID];
 #define printf(...) ((void)0)
 static int smp_id(void) { return this_cpu; }
 static bool smp_is_alive(int cpu) { return __atomic_load_n(&alive[cpu], __ATOMIC_SEQ_CST); }
@@ -50,7 +67,6 @@ static bool hv_vgic3_spi_enabled(u32 i)
 static bool hv_aic_alias_is_owned(u32 i) { return i >= 32; }
 static u32 hv_aic_alias_to_physical(u32 i) { return i; }
 static void aic_set_mask(int i, bool m) { __atomic_store_n(&masked[i], m, __ATOMIC_SEQ_CST); }
-static struct hv_gic_cpuif *hv_gic_cpuif_this(void) { return &gic_cpuif[this_cpu]; }
 static int synced, kicked;
 static void hv_gic_cpuif_sync_vi(void) { __atomic_fetch_add(&synced, 1, __ATOMIC_RELAXED); }
 static void hv_kick_cpu(int cpu) { __atomic_fetch_or(&kicked, 1 << cpu, __ATOMIC_RELAXED); }
@@ -58,16 +74,15 @@ static bool hv_soft_gic_cpuif(void) { return true; }
 static bool hv_t8152_gic(void) { return false; }
 static bool hv_t8152_gic_owned(void) { return false; }
 static void hv_t8152_gic_set_pending(u32 i) { (void)i; }
-static void hv_t8152_gic_sync_vi(void) {}
 static int hv_gic_spi_target_for_route(u64 r, u64 self) { (void)r; return (int)self; }
-static bool gicv3_cpuif_is_pending(struct gicv3_cpuif *c, u32 i) { (void)c; (void)i; return false; }
-static bool gicv3_cpuif_is_active(struct gicv3_cpuif *c, u32 i) { (void)c; (void)i; return false; }
-static void gicv3_cpuif_clear_pending(struct gicv3_cpuif *c, u32 i) { (void)c; (void)i; }
 '''
 
 MAIN = r'''
-static bool pends(int cpu, u32 i) { return hv_gic_bitmap_test(gic_cpuif[cpu].pending, i); }
-static bool held(u32 i) { return hv_gic_bitmap_test(gic_spi_held, i); }
+static bool pends(int cpu, u32 i) { return gicv3_cpuif_is_pending(&t8152_cpuif[cpu], i); }
+static bool held(u32 i)
+{
+    return (__atomic_load_n(&gic_spi_held[i / 32], __ATOMIC_ACQUIRE) & (u32)BIT(i % 32)) != 0;
+}
 static int copies(u32 i)
 {
     int n = held(i);
@@ -81,15 +96,14 @@ static u64 route_to(int cpu) { return smp_get_mpidr(cpu) & 0xff00ffffffUL & ~0x8
 static void bring_up(int cpu)
 {
     this_cpu = cpu;
-    memset(gic_cpuif[cpu].pending, 0, sizeof(gic_cpuif[cpu].pending));
-    gic_cpuif[cpu].pending_words = 0;
-    __atomic_store_n(&gic_cpuif_brought_up[cpu], true, __ATOMIC_SEQ_CST);
+    gicv3_cpuif_clear_irq_state(&t8152_cpuif[cpu]);
+    __atomic_store_n(&t8152_cpuif_aux[cpu].brought_up, true, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     hv_gic_spi_release_held();
 }
 static void start(int cpu)
 {
-    __atomic_store_n(&gic_cpuif[cpu].valid, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t8152_cpuif[cpu].valid, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&alive[cpu], true, __ATOMIC_SEQ_CST);
 }
 static void set_route(u32 i, u64 r)
@@ -110,14 +124,14 @@ static void disable(u32 i)
 }
 static void reset(void)
 {
-    memset(gic_cpuif, 0, sizeof(gic_cpuif));
-    memset(gic_cpuif_brought_up, 0, sizeof(gic_cpuif_brought_up));
+    memset(t8152_cpuif, 0, sizeof(t8152_cpuif));
+    memset(t8152_cpuif_aux, 0, sizeof(t8152_cpuif_aux));
     memset(gic_spi_held, 0, sizeof(gic_spi_held));
     memset(alive, 0, sizeof(alive));
     memset(enabled, 0, sizeof(enabled));
     memset(routes, 0, sizeof(routes));
     kicked = synced = 0;
-    gic_cpuif[boot_cpu_idx].valid = true; /* the boot CPU never sets its alive flag */
+    t8152_cpuif[boot_cpu_idx].valid = true; /* the boot CPU never sets its alive flag */
     bring_up(boot_cpu_idx);
 }
 
@@ -147,7 +161,7 @@ static void scenario(void)
 
     /* once up, delivered directly, from any CPU */
     this_cpu = 6;
-    hv_gic_pending_clear(&gic_cpuif[3], nvme);
+    assert(gicv3_cpuif_take_pending(&t8152_cpuif[3], nvme));
     hv_gic_cpuif_set_pending(nvme);
     assert(pends(3, nvme) && copies(nvme) == 1 && kicked == 1 << 3);
 
@@ -260,7 +274,7 @@ static void races(int rounds)
                 assert(!copies(i));
             else
                 assert(copies(i) == 1 && pends(want, i) &&
-                       (gic_cpuif[want].pending_words >> (i / 32) & 1));
+                       (t8152_cpuif[want].pending_words >> (i / 32) & 1));
         }
     }
 }
@@ -283,26 +297,29 @@ def test_spi_waits_for_the_cpu_it_is_routed_to(tmp_path):
     cc = shutil.which('clang')
     if cc is None:
         pytest.skip('no host clang')
+    (tmp_path / 'types.h').write_text(TYPES_H)
+    shutil.copy2(WIN / 'hv_gic_cpuif.h', tmp_path / 'hv_gic_cpuif.h')
+    shutil.copy2(WIN / 'hv_gic_cpuif.c', tmp_path / 'hv_gic_cpuif.c')
     defines = '\n'.join(line for line in GIC.splitlines()
                         if line.startswith('#define HV_GIC_IROUTER_'))
     source = (PRELUDE + defines + '\n' +
               between('static int hv_gic_spi_route_match(', 'static int hv_gic_spi_route_match(') +
-              between('static bool hv_gic_bitmap_test(', 'static bool hv_gic_bitmap_test(') +
-              between('static inline void hv_gic_pending_set(', 'static inline bool hv_gic_pending_clear(') +
               between('static u32 gic_spi_held[', 'void hv_gic_spi_reroute(') +
               MAIN.replace('ROUNDS', '4000'))
     c = tmp_path / 'spi_hold.c'
     c.write_text(source)
     subprocess.run([cc, '-std=gnu11', '-O2', '-g', '-Wall', '-Werror', '-Wno-unused-function', '-pthread',
-                    str(c), '-o', str(tmp_path / 'spi_hold')], check=True, timeout=60)
+                    '-I', str(tmp_path), str(tmp_path / 'hv_gic_cpuif.c'), str(c),
+                    '-o', str(tmp_path / 'spi_hold')], check=True, timeout=60)
     subprocess.run([str(tmp_path / 'spi_hold')], check=True, timeout=60)
 
 
 def test_bring_up_publishes_itself_after_the_reset():
     """An SPI pended between the two would be wiped, with its line still masked."""
-    up = GIC[GIC.index('if (s->igrpen1 && !was && !gic_cpuif_brought_up[cpu]) {'):]
-    up = up[:up.index('case SYSREG_ISS(ICC_SRE_EL1)')]
-    reset = up.index('memset(s->active, 0, sizeof(s->active));')
-    published = up.index('__atomic_store_n(&gic_cpuif_brought_up[cpu], true, __ATOMIC_SEQ_CST);')
+    up = GIC[GIC.index('if (fx.igrpen1_enabled && !__atomic_load_n(&aux->brought_up, __ATOMIC_ACQUIRE)) {'):]
+    up = up[up.index('} else {'):]
+    up = up[:up.index('if (fx.sgi1r)')]
+    reset = up.index('gicv3_cpuif_clear_irq_state(c);')
+    published = up.index('__atomic_store_n(&t8152_cpuif_aux[cpu].brought_up, true, __ATOMIC_SEQ_CST);')
     assert reset < up.index('hv_write_hcr(mrs(HCR_EL2) | HCR_IMO);') < published
     assert published < up.index('hv_gic_spi_release_held();')

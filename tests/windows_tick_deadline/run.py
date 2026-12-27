@@ -33,7 +33,7 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--output', required=True); a = ap.parse_args()
     out = pathlib.Path(a.output).resolve(); out.mkdir(parents=True, exist_ok=False)
     sources = {'src/hv/windows/hv.c': ['hv_host_counter','hv_arm_wfi_wake','hv_arm_tick','hv_mask_pending_tick','hv_tick_host_io','hv_tick'],
-               'src/hv/windows/hv_exc_gic.c': ['hv_gic_bitmap_first_set'],
+               'src/hv/windows/hv_exc_gic.c': ['hv_t8152_first_set'],
                'src/hv/windows/hv_exc_undef.c': ['hv_report_t8142_wfi_traps','hv_report_t8142_el0_vector','hv_report_t8142_gic_activity'],
                'src/hv/windows/hv_exc.c': ['hv_handle_wfx','hv_exc_fiq']}
     files = [ROOT/p for p in sources] + [ROOT/'src/hv/windows/tick_deadline.h', HERE/'host.h', HERE/'e2e.c', pathlib.Path(__file__), ROOT/'docs/windows-wfi-tick-deadlines.md', GATE]

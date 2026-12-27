@@ -525,6 +525,137 @@ static void case_timer_level_windows(void)
     pass("timer_level_windows");
 }
 
+static void case_is_reg(void)
+{
+    /* All 27 GICV3_ICC_* keys are recognized, and nothing else in the entire 11-bit space. */
+    static const u32 expected[] = {
+        GICV3_ICC_PMR,      GICV3_ICC_BPR0,     GICV3_ICC_BPR1,     GICV3_ICC_CTLR,
+        GICV3_ICC_SRE,      GICV3_ICC_IGRPEN0,  GICV3_ICC_IGRPEN1,  GICV3_ICC_AP0R(0),
+        GICV3_ICC_AP0R(1),  GICV3_ICC_AP0R(2),  GICV3_ICC_AP0R(3),  GICV3_ICC_AP1R(0),
+        GICV3_ICC_AP1R(1),  GICV3_ICC_AP1R(2),  GICV3_ICC_AP1R(3),  GICV3_ICC_RPR,
+        GICV3_ICC_IAR1,     GICV3_ICC_HPPIR1,   GICV3_ICC_IAR0,     GICV3_ICC_HPPIR0,
+        GICV3_ICC_NMIAR1,   GICV3_ICC_EOIR1,    GICV3_ICC_EOIR0,    GICV3_ICC_DIR,
+        GICV3_ICC_SGI1R,    GICV3_ICC_SGI0R,    GICV3_ICC_ASGI1R,
+    };
+    u32 count = 0;
+
+    for (u32 i = 0; i < sizeof(expected) / sizeof(expected[0]); i++)
+        assert(gicv3_cpuif_is_reg(expected[i]));
+
+    /* Exact equivalence with gicv3_cpuif_access() across all (CRn, CRm, op2), with zero side
+     * effects on cpu state when calling gicv3_cpuif_is_reg(). */
+    memset(&cpu, 0, sizeof(cpu));
+    struct gicv3_cpuif zero_snap = cpu;
+    for (u32 crn = 0; crn < 16; crn++) {
+        for (u32 crm = 0; crm < 16; crm++) {
+            for (u32 op2 = 0; op2 < 8; op2++) {
+                u32 key = GICV3_CPUIF_REG(crn, crm, op2);
+                bool recognized = gicv3_cpuif_is_reg(key);
+                assert(memcmp(&cpu, &zero_snap, sizeof(cpu)) == 0);
+                if (recognized)
+                    count++;
+                struct gicv3_cpuif scratch;
+                gicv3_cpuif_reset(&scratch);
+                u64 v = 0;
+                assert(gicv3_cpuif_access(&scratch, prio, prio_table, key, true, &v, &fx) ==
+                       recognized);
+            }
+        }
+    }
+    assert(count == 27);
+    pass("is_reg");
+}
+
+static u32 take_wins[GICV3_CPUIF_NR_INTID];
+
+static void *taker(void *arg)
+{
+    (void)arg;
+    for (u32 intid = 0; intid < GICV3_CPUIF_NR_INTID; intid++) {
+        if (gicv3_cpuif_take_pending(&cpu, intid))
+            __atomic_fetch_add(&take_wins[intid], 1, __ATOMIC_RELAXED);
+    }
+    return NULL;
+}
+
+static void case_take_pending(void)
+{
+    pthread_t threads[4];
+
+    fresh();
+    assert(!gicv3_cpuif_take_pending(&cpu, 42));
+    assert(gicv3_cpuif_set_pending(&cpu, 42));
+    assert(gicv3_cpuif_take_pending(&cpu, 42));
+    assert(!gicv3_cpuif_take_pending(&cpu, 42));
+    assert(!gicv3_cpuif_is_pending(&cpu, 42));
+    /* Out-of-range INTIDs fail cleanly. */
+    assert(!gicv3_cpuif_take_pending(&cpu, GICV3_CPUIF_NR_INTID));
+    assert(!gicv3_cpuif_take_pending(&cpu, 0xffffffffu));
+
+    /* Contended atomic take: every pending INTID is won by exactly one thread. */
+    memset(take_wins, 0, sizeof(take_wins));
+    for (u32 intid = 0; intid < GICV3_CPUIF_NR_INTID; intid++)
+        assert(gicv3_cpuif_set_pending(&cpu, intid));
+    for (int t = 0; t < 4; t++)
+        assert(pthread_create(&threads[t], NULL, taker, NULL) == 0);
+    for (int t = 0; t < 4; t++)
+        pthread_join(threads[t], NULL);
+    for (u32 intid = 0; intid < GICV3_CPUIF_NR_INTID; intid++) {
+        assert(take_wins[intid] == 1);
+        assert(!gicv3_cpuif_is_pending(&cpu, intid));
+    }
+    pass("take_pending");
+}
+
+static void case_clear_irq_state(void)
+{
+    fresh();
+    prio_table[3] = 0x20;
+    prio_table[18] = 0x40;
+    prio_table[996] = 0x60;
+
+    /* Program non-default config registers before clearing IRQ state. */
+    wr(GICV3_ICC_PMR, 0xd0);
+    wr(GICV3_ICC_BPR0, 4);
+    wr(GICV3_ICC_BPR1, 5);
+    wr(GICV3_ICC_CTLR, GICV3_CTLR_EOIMODE | GICV3_CTLR_CBPR);
+    wr(GICV3_ICC_IGRPEN0, 1);
+    wr(GICV3_ICC_IGRPEN1, 1);
+
+    gicv3_cpuif_set_pending(&cpu, 3);
+    gicv3_cpuif_set_pending(&cpu, 18);
+    gicv3_cpuif_set_pending(&cpu, 996);
+    assert(rd(GICV3_ICC_IAR1) == 3);
+    wr(GICV3_ICC_AP0R(0), 0x80);
+    assert(cpu.pending_words != 0 && cpu.ap0r0 != 0 && cpu.ap1r0 != 0);
+    assert(gicv3_cpuif_is_active(&cpu, 3));
+
+    gicv3_cpuif_clear_irq_state(&cpu);
+
+    /* Pending, active, summary mask, and active priorities are cleared. */
+    assert(cpu.pending_words == 0 && cpu.ap0r0 == 0 && cpu.ap1r0 == 0);
+    assert(rd(GICV3_ICC_RPR) == GICV3_CPUIF_IDLE_PRI);
+    assert(!gicv3_cpuif_is_active(&cpu, 3));
+    assert(!gicv3_cpuif_is_pending(&cpu, 18) && !gicv3_cpuif_is_pending(&cpu, 996));
+    assert(gicv3_cpuif_hppi(&cpu, prio, prio_table) == -1);
+    assert(gicv3_cpuif_deliverable(&cpu, prio, prio_table) == -1);
+
+    /* Interface configuration registers and valid bit are preserved. */
+    assert(cpu.valid);
+    assert(cpu.pmr == 0xd0 && rd(GICV3_ICC_PMR) == 0xd0);
+    assert(cpu.bpr0 == 4 && rd(GICV3_ICC_BPR0) == 4);
+    assert(cpu.bpr1 == 5);
+    assert(cpu.eoimode && cpu.cbpr);
+    assert(rd(GICV3_ICC_CTLR) == (0x400 | GICV3_CTLR_EOIMODE | GICV3_CTLR_CBPR));
+    assert(cpu.igrpen0 && rd(GICV3_ICC_IGRPEN0) == 1);
+    assert(cpu.igrpen1 && rd(GICV3_ICC_IGRPEN1) == 1);
+
+    /* Subsequent pending interrupts work normally with preserved config. */
+    assert(gicv3_cpuif_set_pending(&cpu, 18));
+    assert(gicv3_cpuif_deliverable(&cpu, prio, prio_table) == 18);
+    pass("clear_irq_state");
+}
+
 int main(void)
 {
     case_reset_values();
@@ -543,5 +674,8 @@ int main(void)
     case_windows_like();
     case_timer_gate();
     case_timer_level_windows();
+    case_is_reg();
+    case_take_pending();
+    case_clear_irq_state();
     return 0;
 }

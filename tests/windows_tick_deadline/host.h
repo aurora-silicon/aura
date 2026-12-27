@@ -53,8 +53,8 @@ static unsigned guest_updates, ipi_retries, doorbells, wfi_calls;
 static u64 wfi_trap_count[MAX_CPUS];
 static u64 el0_sync_pass, el0_sync_emul, el1_sync_pass, el1_sync_emul;
 static u32 gic_cpuif_ack_count[MAX_CPUS], gic_cpuif_eoi_count[MAX_CPUS];
-#define HV_GIC_INTID_WORDS 32
-static struct { u32 active[HV_GIC_INTID_WORDS]; } gic_cpuif[MAX_CPUS];
+#define GICV3_CPUIF_WORDS 32
+static struct { u32 active[GICV3_CPUIF_WORDS]; } t8152_cpuif[MAX_CPUS];
 static bool smp_is_alive(unsigned n) { return n < MAX_CPUS; }
 static FILE *health_log;
 static int report_printf(const char *format, ...) {

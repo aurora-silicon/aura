@@ -264,72 +264,6 @@ extern u64 hv_rendezvous_pending;
 #define HV_VGIC_TIMER_P_INTID hv_gic_timer_p_intid()
 #define HV_VGIC_TIMER_V_INTID hv_gic_timer_v_intid()
 
-
-/*
- * Guest INTID space modelled by the software CPU interface: SGIs, PPIs and the
- * whole architectural SPI range, i.e. everything below the 1020..1023 special
- * block.  hv_aic_alias.c is what keeps physical AIC lines inside it.
- */
-#define HV_GIC_MAX_INTID   1020
-#define HV_GIC_INTID_WORDS ((HV_GIC_MAX_INTID + 31) / 32)
-
-
-struct hv_gic_cpuif {
-    u64 pmr;
-    u64 bpr1;
-    u64 igrpen0;
-    u64 igrpen1;
-    u64 ctlr;
-    /*
-     * Pending/active bitmaps, indexed by guest INTID.
-     *
-     * This was a single word covering the banked 0..31 range for as long as the
-     * only producer was the architectural timer, whose GTDT GSIVs are both PPIs.
-     * J813's built-in keyboard and trackpad are the first device that has to be
-     * delivered through this interface, and their published GSIV is an SPI, so
-     * an out-of-range INTID can no longer simply be refused.
-     *
-     * There is still no distributor model here, and none is needed: on this
-     * machine the AIC *is* the distributor.  It owns masking and it decides
-     * which CPU a line targets, handing the event to that CPU's EVENT register.
-     * hv_exc_irq() therefore marks the INTID pending on exactly the interface
-     * the hardware already selected.  What these arrays add is the ability to
-     * represent that selection at all.
-     */
-    u32 pending[HV_GIC_INTID_WORDS];
-    u32 active[HV_GIC_INTID_WORDS];
-    /* Non-zero word summaries of pending[] and active[] (HV_GIC_INTID_WORDS == 32). */
-    u32 pending_words;
-    u32 active_words;
-    /*
-     * Firmware residue.  Mu's TimerDxe drives the virtual timer and leaves its
-     * last deadline expired when it exits, so an already-asserted CNTx sits
-     * there waiting the instant delivery becomes possible.  Handing that to the
-     * guest as its first interrupt is worse than dropping it: the OS has
-     * enabled its CPU interface but not yet connected the clock ISR, so nothing
-     * acknowledges the INTID, it stays active forever, and every genuine tick
-     * after it is blocked by that active bit.  That is exactly what happened --
-     * one INTID 18 delivered the moment ICC_IGRPEN1_EL1 went to 1, then silence
-     * and the same three-second HAL timeout.
-     *
-     * So the expired deadline inherited at that moment is recorded and refused
-     * until the guest programs a different one.  Nothing is written to guest
-     * state to achieve this; it is purely an observation about whose deadline
-     * is being reported.
-     */
-    u64 stale_cval_p;
-    u64 stale_cval_v;
-    /*
-     * Running priority: the priority of the interrupt currently being serviced,
-     * or 0xff when idle.  Kept alongside pmr because both gate delivery.
-     */
-    u64 running;
-    bool stale_p;
-    bool stale_v;
-    bool valid;
-};
-
-
 #define GIC_SPURIOUS_INTID 1023
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -428,7 +362,6 @@ void hv_carrier_do_eoir1(u32 intid);
 void hv_update_fiq(struct exc_info *ctx);
 
 /* Emulated GICv3 CPU interface & vSPI routing (hv_exc_gic.c) */
-extern struct hv_gic_cpuif gic_cpuif[MAX_CPUS];
 extern bool gic_cpuif_aic_logged[MAX_CPUS];
 extern u32 gic_cpuif_ack_count[MAX_CPUS];
 extern u64 gic_cpuif_clocked; /* cores whose guest took a clock tick since a sleep's wake */
@@ -441,6 +374,9 @@ struct hv_t8152_cpuif_aux {
     bool stale_p;
     bool stale_v;
     bool brought_up;
+    bool blocked_logged;
+    bool eoi_logged;
+    bool vi_logged;
     bool unknown_logged;
     /* Index 0 CNTP, 1 CNTV: the carrier, not the guest, set that timer's IMASK (gicv3_timer_gate). */
     bool timer_held[2];
@@ -452,7 +388,6 @@ extern u32 t8152_raise_by_intid[GICV3_CPUIF_NR_INTID];
 extern u32 t8152_ack_by_intid[GICV3_CPUIF_NR_INTID];
 extern u64 t8152_raise_count[MAX_CPUS];
 
-int hv_gic_bitmap_first_set(const u32 *map);
 int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);
 void hv_gic_cpuif_set_pending(u32 intid);

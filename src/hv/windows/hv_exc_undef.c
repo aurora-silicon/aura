@@ -2338,8 +2338,7 @@ void hv_report_t8142_gic_activity(void)
          * which interrupt, because "stuck in the clock" and "stuck in an IPI"
          * point at completely different faults.
          */
-        int stuck = hv_t8152_gic() ? hv_t8152_first_set(t8152_cpuif[cpu].active)
-                                   : hv_gic_bitmap_first_set(gic_cpuif[cpu].active);
+        int stuck = hv_t8152_first_set(t8152_cpuif[cpu].active);
         if (stuck >= 0)
             printf("(act=%d)", stuck);
         last_ack[cpu] = gic_cpuif_ack_count[cpu];

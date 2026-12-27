@@ -5,10 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
+#include "hv_gic_cpuif.h"
 #define MAX_CPUS 32
 #define BIT(n)   (1ULL << (n))
 static u16 num_cpus;
@@ -17,11 +14,7 @@ static int boot_cpu_idx, sender;
 static bool alive[MAX_CPUS];
 static u64 mpidrs[MAX_CPUS];
 static unsigned kicks[MAX_CPUS], local_sync;
-struct hv_gic_cpuif {
-    bool valid;
-    u32 pending[32];
-};
-static struct hv_gic_cpuif gic_cpuif[MAX_CPUS];
+static struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
 static int smp_id(void)
 {
     return sender;
@@ -50,11 +43,19 @@ static void hv_gic_cpuif_sync_vi(void)
 {
     local_sync++;
 }
+static bool hv_t8152_gic(void)
+{
+    return false;
+}
+static void hv_t8152_gic_raise(u64 cpu, u32 intid)
+{
+    gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
+}
 #include "production_sgi.inc"
 static void setup(const u8 *map, unsigned count, int boot, int self)
 {
     memset(alive, 0, sizeof(alive));
-    memset(gic_cpuif, 0, sizeof(gic_cpuif));
+    memset(t8152_cpuif, 0, sizeof(t8152_cpuif));
     memset(kicks, 0, sizeof(kicks));
     memset(redist_cpu_ids, 0xff, sizeof(redist_cpu_ids));
     memset(mpidrs, 0, sizeof(mpidrs));
@@ -68,7 +69,7 @@ static void setup(const u8 *map, unsigned count, int boot, int self)
         if (cpu >= MAX_CPUS)
             continue;
         alive[cpu] = cpu != boot;
-        gic_cpuif[cpu].valid = true;
+        t8152_cpuif[cpu].valid = true;
         mpidrs[cpu] = cpu < 6 ? cpu : 0x100 + cpu - 6;
     }
 }
@@ -76,14 +77,14 @@ static void check(const char *name, u64 expected, u32 intid)
 {
     u64 pending = 0, ipis = 0;
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-        for (unsigned word = 0; word < 32; word++) {
+        for (unsigned word = 0; word < GICV3_CPUIF_WORDS; word++) {
             u32 want = (expected & BIT(cpu)) && word == intid / 32 ? (u32)BIT(intid % 32) : 0;
-            if (gic_cpuif[cpu].pending[word] != want)
+            if (t8152_cpuif[cpu].pending[word] != want)
                 fprintf(stderr, "%s: CPU %d pending[%u]=0x%x expected 0x%x\n", name, cpu, word,
-                        gic_cpuif[cpu].pending[word], want);
-            assert(gic_cpuif[cpu].pending[word] == want);
+                        t8152_cpuif[cpu].pending[word], want);
+            assert(t8152_cpuif[cpu].pending[word] == want);
         }
-        if (gic_cpuif[cpu].pending[intid / 32] & BIT(intid % 32))
+        if (t8152_cpuif[cpu].pending[intid / 32] & BIT(intid % 32))
             pending |= BIT(cpu);
         assert(kicks[cpu] == ((expected & BIT(cpu)) && cpu != sender ? 1u : 0u));
         if (kicks[cpu])
@@ -124,7 +125,7 @@ int main(void)
     hv_gic_cpuif_send_sgi(BIT(16) | BIT(3));
     check("self-target-syncs-local-line", BIT(9), 0);
     setup(dense, 10, 6, 6);
-    gic_cpuif[9].valid = false;
+    t8152_cpuif[9].valid = false;
     hv_gic_cpuif_send_sgi(BIT(16) | BIT(3));
     check("uninitialized-interface", 0, 0);
     setup(dense, 10, 6, 6);

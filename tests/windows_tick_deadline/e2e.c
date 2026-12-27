@@ -20,8 +20,8 @@ static void wake(struct exc_info *ctx) {
 }
 static int observability(const char *path, bool quiet_irq, bool frozen_wfi, bool frozen_el1) {
     struct exc_info ctx={0}; reset(0); hv_arm_tick(false);
-    memset(gic_cpuif,0,sizeof(gic_cpuif));
-    gic_cpuif[2].active[0] = 1u << 5;
+    memset(t8152_cpuif,0,sizeof(t8152_cpuif));
+    t8152_cpuif[2].active[0] = 1u << 5;
     for(unsigned c=0;c<MAX_CPUS;c++) {
         gic_cpuif_ack_count[c]=gic_cpuif_eoi_count[c]=100;
         wfi_trap_count[c]=100;

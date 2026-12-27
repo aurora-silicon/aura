@@ -37,13 +37,21 @@ static void cpuif_reset_registers(struct gicv3_cpuif *c)
     c->igrpen1 = false;
 }
 
-void gicv3_cpuif_reset(struct gicv3_cpuif *c)
+void gicv3_cpuif_clear_irq_state(struct gicv3_cpuif *c)
 {
     for (u32 word = 0; word < GICV3_CPUIF_WORDS; word++) {
         __atomic_store_n(&c->pending[word], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&c->active[word], 0, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&c->pending_words, 0, __ATOMIC_RELEASE);
+    c->ap0r0 = 0;
+    c->ap1r0 = 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void gicv3_cpuif_reset(struct gicv3_cpuif *c)
+{
+    gicv3_cpuif_clear_irq_state(c);
     cpuif_reset_registers(c);
     c->valid = true;
 }
@@ -97,6 +105,51 @@ void gicv3_cpuif_clear_pending(struct gicv3_cpuif *c, u32 intid)
 {
     if (intid < GICV3_CPUIF_NR_INTID)
         cpuif_pending_clear(c, intid);
+}
+
+bool gicv3_cpuif_take_pending(struct gicv3_cpuif *c, u32 intid)
+{
+    if (intid >= GICV3_CPUIF_NR_INTID)
+        return false;
+    u32 word = intid / 32;
+    u32 bit = 1u << (intid % 32);
+    return (__atomic_fetch_and(&c->pending[word], ~bit, __ATOMIC_SEQ_CST) & bit) != 0;
+}
+
+bool gicv3_cpuif_is_reg(u32 reg)
+{
+    switch (reg) {
+        case GICV3_ICC_PMR:
+        case GICV3_ICC_BPR0:
+        case GICV3_ICC_BPR1:
+        case GICV3_ICC_CTLR:
+        case GICV3_ICC_SRE:
+        case GICV3_ICC_IGRPEN0:
+        case GICV3_ICC_IGRPEN1:
+        case GICV3_ICC_AP0R(0):
+        case GICV3_ICC_AP0R(1):
+        case GICV3_ICC_AP0R(2):
+        case GICV3_ICC_AP0R(3):
+        case GICV3_ICC_AP1R(0):
+        case GICV3_ICC_AP1R(1):
+        case GICV3_ICC_AP1R(2):
+        case GICV3_ICC_AP1R(3):
+        case GICV3_ICC_RPR:
+        case GICV3_ICC_IAR1:
+        case GICV3_ICC_HPPIR1:
+        case GICV3_ICC_IAR0:
+        case GICV3_ICC_HPPIR0:
+        case GICV3_ICC_NMIAR1:
+        case GICV3_ICC_EOIR1:
+        case GICV3_ICC_EOIR0:
+        case GICV3_ICC_DIR:
+        case GICV3_ICC_SGI1R:
+        case GICV3_ICC_SGI0R:
+        case GICV3_ICC_ASGI1R:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool gicv3_cpuif_is_pending(const struct gicv3_cpuif *c, u32 intid)
