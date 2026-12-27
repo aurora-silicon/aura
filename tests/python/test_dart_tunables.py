@@ -299,6 +299,15 @@ int main(void)
     const fdt32_t *out = fdt_getprop(dt, dart_node(1, 0), "apple,tunable", &len);
     assert(out && len == sizeof(board) && fdt32_to_cpu(out[0]) == 4);
 
+    /* The reserved encoder pair still needs both tables before Linux can release it. */
+    reset(0);
+    for (int i = 0; i < 2; i++)
+        assert(!fdt_setprop_string(dt, dart_node(0, i), "status", "reserved"));
+    dt_copy_dart_tunables(NULL);
+    verify_all();
+    for (int i = 0; i < 2; i++)
+        assert(!strcmp(fdt_getprop(dt, dart_node(0, i), "status", NULL), "reserved"));
+
     /* A malformed node is rolled back without losing a different node's table. */
     reset(0);
     malformed_node = 1;

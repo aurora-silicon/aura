@@ -39,9 +39,9 @@ libfdt. Covered:
      CRCs are handed over with per-node CRCs, /chosen keeps ave0's CRCs, and dart-ave1's DAPF
      handles already-programmed, skipped, and failed dapf.c states;
   14. J700 (T8140) end-to-end ADT fixtures for both unit types: an ave1-only unit (0x289100000,
-     VENC1) leaves encoder 1, both of its DARTs and all six VENC1 power states disabled with no
-     firmware reservations or CRCs, while an ave-only unit (0x285100000, VENC0) enables encoder 0,
-     both of its DARTs and its VENC0 power chain, and another SoC at 0x289100000 is not held off.
+     VENC1) with a boot controller reserves the encoder and both DARTs, with the firmware
+     handoff intact and all six power states off. Missing controller, DART or preload leaves
+     them disabled. An ave-only unit enables encoder 0 and its chain. Other SoCs are unchanged.
 
 The harness also runs one DTB against an ADT modelled from it (`dtb <in> <out> <mode>`), which
 compares two versions of the handoff on a kernel's device trees.
@@ -1203,8 +1203,8 @@ static int scenarios(void)
                                              "venc0_pipe5", "venc0_me0", "venc0_me1"};
         static const char *const v1_pds[] = {"venc1_sys", "venc1_dma", "venc1_pipe4",
                                              "venc1_pipe5", "venc1_me0", "venc1_me1"};
-        for (int unit = 0; unit < 2; unit++) {
-            /* unit 0 = ave1-only J700 (encoder 1); unit 1 = ave-only J700 (encoder 0). */
+        /* Old DT, other half, complete handoff, bad controller, missing DART, no preload. */
+        for (int unit = 0; unit < 6; unit++) {
             tree(1);
             chip_id = T8140;
             u32 ph_v0[6], ph_v1[6];
@@ -1278,8 +1278,20 @@ static int scenarios(void)
             assert(!fdt_setprop(dt, enc(0, T8140_AVE0), "iommus", iom0, sizeof(iom0)));
             assert(!fdt_setprop(dt, enc(0, T8140_AVE1), "iommus", iom1, sizeof(iom1)));
 
-            if (unit == 0) {
-                add_encoder("ave1", T8140_AVE1);
+            if (unit >= 2) {
+                int ctrl = fdt_add_subnode(dt, bus(0), "sleep-controller");
+                u32 ph;
+
+                assert(ctrl >= 0 && !fdt_generate_phandle(dt, &ph));
+                assert(!fdt_setprop_u32(dt, ctrl, "phandle", ph));
+                assert(!fdt_setprop_string(dt, ctrl, "compatible", "apple,t8140-sleep"));
+                assert(!fdt_setprop_u32(dt, enc(0, T8140_AVE1), "apple,ave-boot-controller",
+                                        unit == 3 ? ph_v0[0] : ph));
+                if (unit == 4)
+                    assert(!fdt_setprop(dt, enc(0, T8140_AVE1), "iommus", iom1, 8));
+            }
+            if (unit != 1) {
+                add_encoder("ave1", T8140_AVE1)->preloaded = unit != 5;
                 add_dart("dart-ave1", 0x10000000000ULL);
             } else {
                 add_encoder("ave", T8140_AVE0);
@@ -1294,20 +1306,26 @@ static int scenarios(void)
                                            "status", NULL);
             const char *d1_1 = fdt_getprop(dt, fdt_path_offset(dt, "/soc@200000000/iommu@2890a0000"),
                                            "status", NULL);
-            if (unit == 0) {
+            if (unit != 1) {
+                const char *expected = unit == 2 ? "reserved" : "disabled";
                 CHECK(!strcmp(status(0, T8140_AVE0), "disabled"));
-                CHECK(!strcmp(status(0, T8140_AVE1), "disabled"));
+                CHECK(!strcmp(status(0, T8140_AVE1), expected));
                 CHECK(!strcmp(d0_0, "disabled") && !strcmp(d0_1, "disabled"));
-                CHECK(!strcmp(d1_0, "disabled") && !strcmp(d1_1, "disabled"));
-                CHECK(!firmware(0, T8140_AVE1, 0) && !chosen("aurora,ave-text-crc32")[0]);
-                CHECK(strstr(logbuf, "encoder 1 has no safe power-up on 27.2 firmware yet"));
+                CHECK(!strcmp(d1_0, expected) && !strcmp(d1_1, expected));
+                if (unit == 2) {
+                    CHECK(firmware(0, T8140_AVE1, 0));
+                    CHECK(!strcmp(chosen("aurora,ave-text-crc32"), "460c7a7c"));
+                } else {
+                    CHECK(!firmware(0, T8140_AVE1, 0) && !chosen("aurora,ave-text-crc32")[0]);
+                }
                 for (int i = 0; i < 6; i++) {
                     char path[64];
                     snprintf(path, sizeof(path), "/soc@200000000/%s", v1_pds[i]);
                     const char *s = fdt_getprop(dt, fdt_path_offset(dt, path), "status", NULL);
                     CHECK(s && !strcmp(s, "disabled"));
                 }
-                puts("PASS: J700 ave1 unit leaves encoder 1, its DARTs and VENC1 power states off");
+                puts(unit == 2 ? "PASS: J700 reserved AVE1 with firmware, power off" :
+                                 "PASS: J700 unsafe or missing AVE1 stays disabled");
             } else {
                 CHECK(!strcmp(status(0, T8140_AVE0), "okay"));
                 CHECK(!strcmp(status(0, T8140_AVE1), "disabled"));
@@ -1483,4 +1501,4 @@ def test_ave_handoff(tmp_path):
     binary = build(tmp_path, (repo / "src/kboot.c").read_text())
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.count("PASS:") == 47, run.stdout
+    assert run.stdout.count("PASS:") == 51, run.stdout

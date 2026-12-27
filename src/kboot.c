@@ -5727,11 +5727,8 @@ static const char *dt_ave_adt_path(int node, char *buf, size_t size)
 }
 
 /*
- * Encoder 1 of the T8140 stays off. An A18 Pro has one of its two encoders; the ones with
- * encoder 1 (ADT "ave1", 0x289100000) take a fatal SError on the first writes to that encoder's
- * DART with 27.2 system firmware, unless its cluster is power-cycled before the encoder's SYS
- * state rises. Linux does that for encoder 0 only, so with encoder 1 enabled the kernel dies in
- * the DART's probe. Remove this once it powers up encoder 1 in that order too.
+ * Without a boot cycle before SYS rises, the first DART write can be fatal. Keep the same
+ * containment boundary for older DTs, which have no way to describe the affected instance.
  */
 static bool dt_ave_held_off(int node)
 {
@@ -5894,6 +5891,47 @@ static int dt_ave_darts(int node, u32 *darts, size_t max)
     return count;
 }
 
+/*
+ * Stage 2 can outlive its kernel. A controller phandle in the DT requests a deferred handoff,
+ * never permission to expose the hardware to an older kernel selected later in the boot.
+ */
+static bool dt_ave_can_reserve(int node, u32 *darts)
+{
+    int len;
+    const fdt32_t *ctrl = fdt_getprop(dt, node, "apple,ave-boot-controller", &len);
+    if (!ctrl || len != sizeof(*ctrl) || !dt_ave_node_disabled(node))
+        return false;
+
+    int sleep = fdt_node_offset_by_phandle(dt, fdt32_ld(ctrl));
+    if (sleep < 0 || fdt_node_check_compatible(dt, sleep, "apple,t8140-sleep") ||
+        dt_ave_node_disabled(sleep) || dt_ave_darts(node, darts, 2) != 2)
+        return false;
+
+    for (int i = 0; i < 2; i++) {
+        int dart = fdt_node_offset_by_phandle(dt, darts[i]);
+        if (dart < 0 || !dt_ave_node_disabled(dart))
+            return false;
+    }
+    return true;
+}
+
+/*
+ * Leave the power states disabled, including DMA, whose platform attach can raise SYS.
+ * "reserved" keeps the DARTs in the address-based tunable copy but out of platform probe.
+ * Publish the encoder last, after the firmware handoff and both DARTs have succeeded.
+ */
+static int dt_ave_reserve(u32 self, const u32 *darts)
+{
+    const u32 group[] = {darts[0], darts[1], self};
+
+    for (size_t i = 0; i < ARRAY_SIZE(group); i++) {
+        int node = fdt_node_offset_by_phandle(dt, group[i]);
+        if (node < 0 || fdt_setprop_string(dt, node, "status", "reserved"))
+            return -1;
+    }
+    return 0;
+}
+
 /* The encoder, its DARTs and the power states of both. */
 static int dt_ave_enable(u32 self)
 {
@@ -5982,8 +6020,10 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
         reason = "ADT node absent";
         goto disable;
     }
-    if (dt_ave_held_off(node)) {
-        reason = "encoder 1 has no safe power-up on 27.2 firmware yet";
+    bool reserve = dt_ave_held_off(node);
+    u32 boot_darts[2];
+    if (reserve && !dt_ave_can_reserve(node, boot_darts)) {
+        reason = "missing AVE boot controller or DART pair";
         goto disable;
     }
 
@@ -6173,7 +6213,11 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
      * T8140 encoders off, and this part has the one just handed over. Elsewhere every encoder
      * the SoC has is there, and the DT enables those Linux may use.
      */
-    if (t8140) {
+    if (reserve) {
+        if (dt_ave_reserve(phandle ? phandle : fdt_get_phandle(dt, node), boot_darts))
+            bail("FDT: failed to reserve AVE and its DARTs\n");
+        printf("FDT: AVE %s reserved for kernel power-up\n", path);
+    } else if (t8140) {
         if (dt_ave_enable(phandle ? phandle : fdt_get_phandle(dt, node))) {
             reason = "cannot enable it, its DARTs or its power states";
             goto disable;
