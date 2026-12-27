@@ -635,6 +635,22 @@ static int set_bus(u64 rp, u32 bus)
     return 0;
 }
 
+/* Clear a stopped port's bus numbers so a later port reusing the bus does not clash on ECAM */
+static int clear_bus(struct port_regs *pp)
+{
+    pp->bus = 0;
+    if (pp->up || !(read32(pp->ctl + PORT_STATUS) & BIT(0)))
+        return 0;
+    u32 buses = read32(pp->rp + PCI_PRIMARY_BUS);
+    if (!(buses & 0x00ffffff))
+        return 0;
+    u32 want = buses & 0xff000000;
+    write32(pp->rp + PCI_PRIMARY_BUS, want);
+    if (read32(pp->rp + PCI_PRIMARY_BUS) != want)
+        FAIL("port %d bus numbers did not clear\n", pp->p->port);
+    return 0;
+}
+
 /* F: bus numbers and the endpoint's ID */
 static int stage_f(struct port_regs *pp)
 {
@@ -654,15 +670,16 @@ static int stage_f(struct port_regs *pp)
     u32 buses = read32(rp + PCI_PRIMARY_BUS);
     if ((buses >> 8) & 0xff) {
         bus = (buses >> 8) & 0xff;
+        pp->bus = bus;
         if ((buses & 0xff) || ((buses >> 16) & 0xff) != bus || bus > T6050_GP_PORTS ||
             bus_taken(bus))
             FAIL("found bus numbers 0x%06x\n", buses & 0xffffff);
     } else {
         for (bus = 1; bus_taken(bus); bus++)
             ;
+        pp->bus = bus;
         TRY(set_bus(rp, bus));
     }
-    pp->bus = bus;
     u32 id = read32(r.ecam + ((u64)bus << 20));
     u32 class_code = read32(r.ecam + ((u64)bus << 20) + PCI_CLASS_REVISION) >> 8;
     if (pp->p->endpoint_id[0]
@@ -706,11 +723,18 @@ static int port_stop(const struct port_regs *pp)
 /* F, storage check, and G for one adopted or newly trained port */
 static int port_finish(struct port_regs *pp)
 {
-    if (stage_f(pp) < 0)
+    if (stage_f(pp) < 0) {
+        TRY(clear_bus(pp));
         return port_stop(pp);
-    TRY(storage_check("after F", false));
-    if (stage_g(pp) < 0)
+    }
+    if (storage_check("after F", false) < 0) {
+        clear_bus(pp);
+        return -1;
+    }
+    if (stage_g(pp) < 0) {
+        TRY(clear_bus(pp));
         return port_stop(pp);
+    }
     printf("pcie-t6050: port %d up, %s at %02x:00.0\n", pp->p->port, pp->p->endpoint, pp->bus);
     pp->up = true;
     return 0;

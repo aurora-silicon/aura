@@ -108,6 +108,11 @@ static u32 port_refclk_us[4];
 static bool port_perst_locked[4];
 static bool port_corrupt_storage_on_perst[4];
 static bool port_corrupt_storage_on_stage_f[4];
+static bool port_ep_silent[4];
+static u32 port_ep_cmd[4];
+static bool port_bus_partial_write[4];
+static bool port_bus_stuck[4];
+static bool port_drop_link_in_phase4[4];
 /* Relative link-up delay in us after LTSSM start; UINT64_MAX = never trains */
 static u64 port_link_delay_us[4];
 static bool shared_phy_already_up;
@@ -136,6 +141,7 @@ static u64 port_ltssm_start_us[4];
 static u64 port_link_up_us[4];
 static u64 port_stage_f_ep_read_us[4];
 static int smc_reset_calls[4];
+static int bus_clash_count;
 
 static int port_for_base(u64 addr, u64 base0)
 {
@@ -200,6 +206,11 @@ static u32 read32(u64 addr)
                 port_ctl_regs[p][off / 4] |= BIT(0);
                 port_link_up_us[p] = now_us;
             }
+            if (port_drop_link_in_phase4[p] && now_us > 0) {
+                port_drop_link_in_phase4[p] = false;
+                port_ctl_regs[p][off / 4] &= ~BIT(0);
+            }
+            return port_ctl_regs[p][off / 4];
         }
         return port_ctl_regs[p][off / 4];
     }
@@ -220,13 +231,25 @@ static u32 read32(u64 addr)
                 return rp_cfg[dev][off / 4];
             return 0xffffffff;
         }
-        /* Endpoint config space: find root port whose secondary bus == bus */
+        /* Endpoint config space: detect dual-claimed buses and let the first matching RP answer */
+        int first_rp = -1;
+        int matches = 0;
         for (int rp = 0; rp < 4; rp++) {
             if (!port_present[rp])
                 continue;
-            u32 sec = (rp_cfg[rp][0x18 / 4] >> 8) & 0xff;
-            if (sec != bus)
-                continue;
+            u32 buses = rp_cfg[rp][0x18 / 4];
+            u32 sec = (buses >> 8) & 0xff;
+            u32 sub = (buses >> 16) & 0xff;
+            if (sec == bus || (sec != 0 && bus >= sec && bus <= sub)) {
+                if (first_rp < 0)
+                    first_rp = rp;
+                matches++;
+            }
+        }
+        if (matches > 1)
+            bus_clash_count++;
+        if (first_rp >= 0) {
+            int rp = first_rp;
             if (dev != 0 || fn != 0)
                 return 0xffffffff;
             if (off == 0) {
@@ -234,12 +257,12 @@ static u32 read32(u64 addr)
                     port_stage_f_ep_read_us[rp] = now_us;
                 if (port_corrupt_storage_on_stage_f[rp])
                     nvme_regs[0x1300 / 4] = 0;
-                return endpoint_id_for_port(rp);
+                return port_ep_silent[rp] ? 0xffffffffu : endpoint_id_for_port(rp);
             }
             if (off == 0x04)
-                return 0; /* PCI_COMMAND: decoding & bus master off */
+                return port_ep_cmd[rp]; /* PCI_COMMAND: decoding & bus master off by default */
             if (off == 0x08)
-                return endpoint_class_for_port(rp);
+                return port_ep_silent[rp] ? 0xffffffffu : endpoint_class_for_port(rp);
             return 0;
         }
         return 0xffffffff;
@@ -319,6 +342,10 @@ static void write32(u64 addr, u32 val)
         u32 dev = (u32)(((addr - BASE_ECAM) >> 15) & 0x1f);
         u32 off = (u32)(addr & 0xfff);
         assert(dev < 4);
+        if (off == 0x18 && port_bus_stuck[dev] && !(val & 0x00ffffffu))
+            return; /* simulate stuck bus numbers that refuse to clear */
+        if (off == 0x18 && port_bus_partial_write[dev])
+            val &= ~0x00ff0000u; /* latch secondary bus but drop subordinate bus */
         rp_cfg[dev][off / 4] = val;
         return;
     }
@@ -678,6 +705,169 @@ int main(int argc, char **argv)
 
         assert(pcie_t6050_init() == -1);
         assert(!pr[0].up && !pr[1].up);
+        assert(pr[0].bus == 0 && (rp_cfg[2][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0);
+    } else if (!strcmp(mode, "stage_f_fail_clears_bus")) {
+        /* Port 2 endpoint reads 0xffffffff (stops in stage_f): its bus numbers must be cleared so
+         * ports 3 and 0 can reuse bus 1 without a dual-claimed secondary bus clash. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_refclk_us[0] = port_refclk_us[2] = port_refclk_us[3] = 100;
+        port_link_delay_us[2] = 10000;
+        port_link_delay_us[3] = 20000;
+        port_link_delay_us[0] = 30000;
+        port_ep_silent[2] = true;
+        init_common_hw();
+        rp_cfg[2][PCI_PRIMARY_BUS / 4] = 0xab000000u; /* preserve Secondary Latency Timer [31:24] */
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert((rp_cfg[2][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0);
+        assert(rp_cfg[2][PCI_PRIMARY_BUS / 4] == 0xab000000u);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "stage_g_fail_clears_bus")) {
+        /* Port 2 passes stage_f but fails stage_g (PCI_COMMAND decoding/bus-master enabled): its
+         * bus numbers must be cleared before port_stop so ports 3 and 0 come up with no clash. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_refclk_us[0] = port_refclk_us[2] = port_refclk_us[3] = 100;
+        port_link_delay_us[2] = 10000;
+        port_link_delay_us[3] = 20000;
+        port_link_delay_us[0] = 30000;
+        port_ep_cmd[2] = 0x0006u; /* memory space + bus master enabled */
+        init_common_hw();
+        rp_cfg[2][PCI_PRIMARY_BUS / 4] = 0xcd000000u;
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert((rp_cfg[2][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0);
+        assert(rp_cfg[2][PCI_PRIMARY_BUS / 4] == 0xcd000000u);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "adopted_stage_g_fail_clears_bus")) {
+        /* Adopted port 2 fails stage_g (non-zero DART reg): clears its bus without touching
+         * adopted port 0, and newly trained port 3 reuses bus 1 with no clash. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_adopted[0] = port_adopted[2] = true;
+        port_adopted_bus[0] = 2;
+        port_adopted_bus[2] = 1;
+        shared_phy_already_up = true;
+        port_refclk_us[3] = 100;
+        port_link_delay_us[3] = 15000;
+        init_common_hw();
+        dart_regs[2][0x200 / 4] = 1;
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert((rp_cfg[2][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "adopted_bad_bus_clears_bus")) {
+        /* Adopted port 2 has invalid sec/sub (1..2): fails stage_f bus check and clears its bus
+         * numbers so adopted port 0 (bus 2) and newly trained port 3 (bus 1) never clash. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_adopted[0] = port_adopted[2] = true;
+        port_adopted_bus[0] = 2;
+        port_adopted_bus[2] = 1;
+        shared_phy_already_up = true;
+        port_refclk_us[3] = 100;
+        port_link_delay_us[3] = 15000;
+        init_common_hw();
+        rp_cfg[2][PCI_PRIMARY_BUS / 4] = 0xef020100u; /* pri=0, sec=1, sub=2 (invalid) */
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert(rp_cfg[2][PCI_PRIMARY_BUS / 4] == 0xef000000u);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "set_bus_partial_fail_clears_bus")) {
+        /* Port 2's set_bus() fails after partially latching secondary bus: clear_bus() must still
+         * clear bits [23:0] so ports 3 and 0 reuse bus 1 without a clash. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_refclk_us[0] = port_refclk_us[2] = port_refclk_us[3] = 100;
+        port_link_delay_us[2] = 10000;
+        port_link_delay_us[3] = 20000;
+        port_link_delay_us[0] = 30000;
+        port_bus_partial_write[2] = true;
+        init_common_hw();
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert((rp_cfg[2][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "adopted_link_drop_clears_bus")) {
+        /* Adopted port 2 loses link before Phase 4 stage_f: fails before reading PCI_PRIMARY_BUS
+         * into pp->bus, yet clear_bus() must still clear its hardware bus numbers. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_adopted[0] = port_adopted[2] = true;
+        port_adopted_bus[0] = 2;
+        port_adopted_bus[2] = 1;
+        /* Drop link after Phases 1-3 advance now_us, before Phase 4 stage_f runs on port 2 */
+        port_drop_link_in_phase4[2] = true;
+        shared_phy_already_up = true;
+        port_refclk_us[3] = 100;
+        port_link_delay_us[3] = 15000;
+        init_common_hw();
+        rp_cfg[2][PCI_PRIMARY_BUS / 4] |= 0xab000000u;
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert(rp_cfg[2][PCI_PRIMARY_BUS / 4] == 0xab000000u);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "adopted_no_cap_clears_bus")) {
+        /* Adopted port 2 has no PCIe capability: fails find_pcie_cap() before setting pp->bus,
+         * yet clear_bus() must clear its hardware bus numbers so port 3 reuses bus 1 cleanly. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_adopted[0] = port_adopted[2] = true;
+        port_adopted_bus[0] = 2;
+        port_adopted_bus[2] = 1;
+        shared_phy_already_up = true;
+        port_refclk_us[3] = 100;
+        port_link_delay_us[3] = 15000;
+        init_common_hw();
+        rp_cfg[2][PCI_CAPABILITY_LIST / 4] = 0;
+
+        assert(pcie_t6050_init() == 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert((rp_cfg[2][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0);
+        assert(bus_clash_count == 0);
+        assert(pr[1].up && pr[1].bus == 3);
+        assert((rp_cfg[3][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00030300u);
+        assert(pr[2].up && pr[2].bus == 1);
+        assert((rp_cfg[0][PCI_PRIMARY_BUS / 4] & 0x00ffffffu) == 0x00010100u);
+    } else if (!strcmp(mode, "clear_bus_readback_fail")) {
+        /* Stopped port 2 refuses to clear PCI_PRIMARY_BUS: clear_bus() must fail readback and
+         * abort pcie_t6050_init() rather than letting a later port clash on ECAM. */
+        port_present[0] = port_present[2] = port_present[3] = true;
+        port_refclk_us[0] = port_refclk_us[2] = port_refclk_us[3] = 100;
+        port_link_delay_us[2] = 10000;
+        port_link_delay_us[3] = 20000;
+        port_link_delay_us[0] = 30000;
+        port_ep_silent[2] = true;
+        port_bus_stuck[2] = true;
+        init_common_hw();
+
+        assert(pcie_t6050_init() < 0);
+        assert(!pr[0].up && pr[0].bus == 0);
+        assert(bus_clash_count == 0);
     } else if (!strcmp(mode, "one_stage_fail")) {
         /* Port 2 fails PERST# lock (storage clean), ports 3 and 0 still train in parallel */
         port_present[0] = port_present[2] = port_present[3] = true;
@@ -728,6 +918,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    assert(bus_clash_count == 0);
     puts("ok");
     return 0;
 }
@@ -757,6 +948,14 @@ int main(int argc, char **argv)
     "adopted_mixed",
     "storage_fail_on_stop",
     "storage_fail_after_f",
+    "stage_f_fail_clears_bus",
+    "stage_g_fail_clears_bus",
+    "adopted_stage_g_fail_clears_bus",
+    "adopted_bad_bus_clears_bus",
+    "set_bus_partial_fail_clears_bus",
+    "adopted_link_drop_clears_bus",
+    "adopted_no_cap_clears_bus",
+    "clear_bus_readback_fail",
     "one_stage_fail",
     "smc_reset_fail",
     "all_adopted",
