@@ -471,12 +471,22 @@ void exc_irq(u64 *regs)
 
     u64 spsr = in_gl12() ? mrs(SYS_IMP_APL_SPSR_GL1) : mrs(SPSR_EL1);
     u32 reason = aic_ack();
+    u32 drained = 0;
 
     do {
         printf("Exception: IRQ (from %s) die: %lu type: %lu num: %lu mpidr: %lx cnt: %lx\n",
                get_exception_source(spsr), FIELD_GET(AIC_EVENT_DIE, reason),
                FIELD_GET(AIC_EVENT_TYPE, reason), FIELD_GET(AIC_EVENT_NUM, reason), mrs(MPIDR_EL1),
                mrs(CNTPCT_EL0));
+
+        if (++drained >= 256) {
+            printf("Exception: IRQ storm (%u unhandled); masking IRQ\n", drained);
+            if (in_gl12())
+                msr(SYS_IMP_APL_SPSR_GL1, spsr | SPSR_I);
+            else
+                msr(SPSR_EL1, spsr | SPSR_I);
+            break;
+        }
 
         reason = aic_ack();
     } while (reason);
@@ -507,16 +517,19 @@ void exc_fiq(u64 *regs)
     if (fiq_reports++ < 16)
         printf("Exception: FIQ (from %s) cnt: %lx\n", get_exception_source(spsr), mrs(CNTPCT_EL0));
 
+    bool handled = false;
     u64 reg = mrs(CNTP_CTL_EL0);
     if (reg == 0x5) {
         printf("  PHYS timer IRQ, masking\n");
         msr(CNTP_CTL_EL0, 7L);
+        handled = true;
     }
 
     reg = mrs(CNTV_CTL_EL0);
     if (reg == 0x5) {
         printf("  VIRT timer IRQ, masking\n");
         msr(CNTV_CTL_EL0, 7L);
+        handled = true;
     }
 
     if (in_el2()) {
@@ -524,11 +537,13 @@ void exc_fiq(u64 *regs)
         if (reg == 0x5) {
             printf("  PHYS EL02 timer IRQ, masking\n");
             msr(CNTP_CTL_EL02, 7L);
+            handled = true;
         }
         reg = mrs(CNTV_CTL_EL02);
         if (reg == 0x5) {
             printf("  VIRT EL02 timer IRQ, masking\n");
             msr(CNTV_CTL_EL02, 7L);
+            handled = true;
         }
     }
 
@@ -550,6 +565,7 @@ void exc_fiq(u64 *regs)
         if (mrs(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING) {
             printf("  Fast IPI IRQ, clearing\n");
             msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
+            handled = true;
         }
     }
 
@@ -571,16 +587,11 @@ void exc_fiq(u64 *regs)
             (mrs(SYS_IMP_APL_UPMSR) & UPMSR_IACT)) {
             printf("  UPMC IRQ, masking\n");
             reg_clr(SYS_IMP_APL_UPMCR0, upmcr0_imode);
+            handled = true;
         }
     }
 
-#ifdef SPTM_VIRT
-    /*
-     * Nothing claimed it. Such an FIQ returns the moment aura erets, so it arrives again at once:
-     * one trial buried the console under 600k reports and the machine then came back only by a
-     * VDM reset. Hand it over instead, while it can still be looked at.
-     */
-    if (nv2_guarded && sptm_virt_guest_live) {
+    if (!handled) {
         static u64 last;
         static u32 storm;
         u64 now = mrs(CNTPCT_EL0);
@@ -588,13 +599,26 @@ void exc_fiq(u64 *regs)
         storm = (last && now - last < mrs(CNTFRQ_EL0) / 1000) ? storm + 1 : 1;
         last = now;
         if (storm == 64) {
-            struct exc_info pctx;
-            sptm_virt_fill_ctx(&pctx, regs, in_gl12());
-            sptm_virt_report_guest(regs, pctx.elr);
-            sptm_virt_gpu_park_now(&pctx, "an FIQ no source claims, over and over");
+#ifdef SPTM_VIRT
+            /*
+             * Nothing claimed it. Such an FIQ returns the moment aura erets, so it arrives again at
+             * once: one trial buried the console under 600k reports and the machine then came back
+             * only by a VDM reset. Hand it over instead, while it can still be looked at.
+             */
+            if (nv2_guarded && sptm_virt_guest_live) {
+                struct exc_info pctx;
+                sptm_virt_fill_ctx(&pctx, regs, in_gl12());
+                sptm_virt_report_guest(regs, pctx.elr);
+                sptm_virt_gpu_park_now(&pctx, "an FIQ no source claims, over and over");
+            }
+#endif
+            printf("Exception: FIQ storm (%u unclaimed); masking FIQ\n", storm);
+            if (in_gl12())
+                msr(SYS_IMP_APL_SPSR_GL1, spsr | SPSR_F);
+            else
+                msr(SPSR_EL1, spsr | SPSR_F);
         }
     }
-#endif
 
     UNUSED(regs);
     // print_regs(regs);
