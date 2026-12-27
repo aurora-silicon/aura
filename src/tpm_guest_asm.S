@@ -104,6 +104,39 @@ tpmg_switch_stack:
     mov x0, x2
     br x1
 
+.globl tpmg_wfi_el2
+.type tpmg_wfi_el2, @function
+tpmg_wfi_el2:
+    stp x29, x30, [sp, #-128]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+    stp x25, x26, [sp, #64]
+    stp x27, x28, [sp, #80]
+    stp x18, x1,  [sp, #96]
+    mrs x2, elr_el2
+    mrs x3, spsr_el2
+    stp x2, x3,   [sp, #112]
+    msr hcr_el2, x0
+    isb
+    dsb sy
+    wfi
+    isb
+    ldp x2, x3,   [sp, #112]
+    msr elr_el2, x2
+    msr spsr_el2, x3
+    ldp x18, x1,  [sp, #96]
+    msr hcr_el2, x1
+    isb
+    ldp x19, x20, [sp, #16]
+    ldp x21, x22, [sp, #32]
+    ldp x23, x24, [sp, #48]
+    ldp x25, x26, [sp, #64]
+    ldp x27, x28, [sp, #80]
+    ldp x29, x30, [sp], #128
+    ret
+
 #ifdef TPMG_SMOKE
 /*
  * The smoke-run guest (tpm_guest.c, TPMG_SMOKE). Position independent: aura copies

@@ -27,14 +27,18 @@ extern struct iodev iodev_fb;
 #ifndef STAGE1
 extern struct iodev iodev_log;
 #endif
+#ifndef SECBOOT_SECURE_FLAVOUR
 extern struct iodev iodev_usb_vuart;
+#endif
 
 /* clang-format off */
 struct iodev *iodevs[IODEV_NUM] = {
     [IODEV_UART] = &iodev_uart,
     [IODEV_DOCKCHANNEL_UART] = &iodev_dockchannel_uart,
     [IODEV_FB] = &iodev_fb,
+#ifndef SECBOOT_SECURE_FLAVOUR
     [IODEV_USB_VUART] = &iodev_usb_vuart,
+#endif
 #ifndef STAGE1
     [IODEV_LOG] = &iodev_log,
 #endif

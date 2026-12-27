@@ -298,8 +298,12 @@ void run_actions(void)
     printf("Checking for payloads...\n");
 
     bool payload_valid = payload_run() == 0;
+#ifdef SECBOOT_SECURE_FLAVOUR
+    payload_action = stage1_proxy_payload_action(stage1_window_result, payload_valid, false, true);
+#else
     payload_action = stage1_proxy_payload_action(stage1_window_result, payload_valid,
                                                  usb_cdc_ready(), !usb_cdc_owns_carrier());
+#endif
     if (payload_action == STAGE1_PAYLOAD_NATIVE) {
         printf("Valid payload found\n");
         return;
@@ -531,10 +535,13 @@ next_stage:
         uartproxy_run(NULL);
         panic("NVMe handoff failed\n");
     }
+#ifndef SECBOOT_SECURE_FLAVOUR
     usb_cdc_cleanup();
+#endif
     exception_shutdown();
 #ifndef BRINGUP
     if (chip_id != T8152) {
+#ifndef SECBOOT_SECURE_FLAVOUR
         usb_iodev_shutdown();
 #ifndef STAGE1
         /*
@@ -543,6 +550,7 @@ next_stage:
          */
         if (kboot_reserve_usb_dma())
             printf("USB: retained DMA not fully reserved; booting on\n");
+#endif
 #endif
         /* Its firmware may still use memory the next stage will reuse. */
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
