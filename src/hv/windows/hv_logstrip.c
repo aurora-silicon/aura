@@ -15,12 +15,8 @@
 #include "hv_logstrip.h"
 #include "hv.h"
 
-#include "../../adt.h"
-#include "../../uart_regs.h"
 #include "../../utils.h"
 #include "string.h"
-
-#define LS_PAGE 0x4000UL
 
 static DECLARE_SPINLOCK(ls_lock);
 
@@ -35,13 +31,11 @@ struct ls_ring {
 
 static struct ls_ring ls_guest = {.lines = HV_LOGSTRIP_GUEST_LINES};
 static struct ls_ring ls_host = {.lines = HV_LOGSTRIP_HOST_LINES};
-static u64 ls_uart_base;
 static u64 ls_guest_bytes;
 static u64 ls_start_counter;
 static bool ls_started;
 static bool ls_forced;
 static bool ls_clean_exit;
-static u32 ls_regs[LS_PAGE / 4];
 
 static void ls_commit(struct ls_ring *r)
 {
@@ -89,52 +83,6 @@ void hv_logstrip_guest_putc(u8 c)
     ls_guest_bytes++;
     ls_putc_locked(&ls_guest, c);
     spin_unlock(&ls_lock);
-}
-
-static bool ls_uart_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
-{
-    UNUSED(ctx);
-    UNUSED(width);
-    u64 off = (addr - ls_uart_base) & (LS_PAGE - 1);
-
-    if (write) {
-        if (off == UTXH) {
-            hv_logstrip_guest_putc((u8)*val);
-        } else if (off == UTRSTAT) {
-            /* write-one-to-clear status: nothing latched here */
-        } else {
-            ls_regs[off / 4] = (u32)*val;
-        }
-        return true;
-    }
-
-    switch (off) {
-        case UTRSTAT:
-            *val = UTRSTAT_TXE | UTRSTAT_TXBE;
-            break;
-        case UFSTAT:
-        case URXH:
-            *val = 0;
-            break;
-        default:
-            *val = ls_regs[off / 4];
-            break;
-    }
-    return true;
-}
-
-int hv_logstrip_map_guest_uart(void)
-{
-    int path[8];
-    u64 base = 0, size = 0;
-    if (adt_path_offset_trace(adt, "/arm-io/uart0", path) < 0 ||
-        adt_get_reg(adt, path, "reg", 0, &base, &size) < 0 || !base)
-        return -1;
-    u64 start = ALIGN_DOWN(base, LS_PAGE);
-    if (ALIGN_UP(base + size, LS_PAGE) - start != LS_PAGE)
-        return -1;
-    ls_uart_base = start;
-    return hv_map_hook(start, ls_uart_hook, LS_PAGE);
 }
 
 void hv_logstrip_start(void)

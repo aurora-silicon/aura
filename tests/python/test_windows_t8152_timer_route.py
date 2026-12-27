@@ -56,7 +56,8 @@ def test_t8152_traps_el1_cntp_but_not_the_counter():
 def test_unrouted_guest_timer_is_masked_never_unmasked():
     exc = source("hv_exc.c")
     body = function_body(exc, "void hv_update_fiq(struct exc_info *ctx)")
-    tail = body[body.index("} else if (hv_native_aic_mu_timer_active()) {"):body.index("#else")]
+    mu_start = body.index("} else if (hv_native_aic_mu_timer_active()) {")
+    tail = body[mu_start:body.index("#endif", mu_start)]
     fallback = tail[tail.index("    } else {"):]
     assert "vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P)" in fallback
     assert "vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V)" in fallback

@@ -1149,7 +1149,6 @@ void hv_add_time(s64 time)
 
 static void hv_windows_update_carrier_readiness(struct exc_info *ctx)
 {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (ctx == NULL || !hv_native_aic_windows_active() || hv_native_aic_windows_ready() ||
         (FIELD_GET(SPSR_M, ctx->spsr) >> 2) != 1 || ctx->regs[18] == 0 ||
         PERCPU(carrier_stack_ready))
@@ -1213,16 +1212,11 @@ static void hv_windows_update_carrier_readiness(struct exc_info *ctx)
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_STACK, panic_stack, interrupt_stack);
         PERCPU(carrier_stack_ready) = true;
     }
-
-#else
-    (void)ctx;
-#endif
 }
 
 
 enum hv_carrier_queue hv_carrier_select_pending(virq_t *selected)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     enum hv_carrier_queue best_queue = HV_CARRIER_QUEUE_NONE;
     virq_t candidate;
 
@@ -1240,15 +1234,10 @@ enum hv_carrier_queue hv_carrier_select_pending(virq_t *selected)
     CONSIDER_CARRIER_QUEUE(&PERCPU(irq_queue), HV_CARRIER_QUEUE_IRQ);
 #undef CONSIDER_CARRIER_QUEUE
     return best_queue;
-#else
-    (void)selected;
-    return HV_CARRIER_QUEUE_NONE;
-#endif
 }
 
 u32 hv_carrier_do_iar1(void)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     int cpu = smp_id();
     struct hv_carrier_active_stack *st = &carrier_active[cpu];
     if (st->depth >= HV_CARRIER_MAX_ACTIVE)
@@ -1288,14 +1277,10 @@ u32 hv_carrier_do_iar1(void)
     st->depth++;
     hv_carrier_sync_active_summary(cpu);
     return selected.vintid;
-#else
-    return 0x3ff;
-#endif
 }
 
 void hv_carrier_do_eoir1(u32 intid)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     int cpu = smp_id();
     struct hv_carrier_active_stack *st = &carrier_active[cpu];
     int match = -1;
@@ -1318,9 +1303,6 @@ void hv_carrier_do_eoir1(u32 intid)
         else if (intid == HV_GIC_TIMER_V_INTID)
             PERCPU(timer_v_reflection_pending) = false;
     }
-#else
-    (void)intid;
-#endif
 }
 
 static bool hv_guest_ipi_take_tag(void)
@@ -1769,81 +1751,14 @@ void hv_update_fiq(struct exc_info *ctx)
             HV_GUEST_DIAG_INC(timer_unrouted_mask);
         }
     }
-#else
-    if (hv_timer_firing(mrs(CNTP_CTL_EL02))) {
-        fiq_pending = true;
-        vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_P);
-
-        // TODO: proper injection
-#ifdef ENABLE_VGIC_MODULE
-        if (hv_vgic3_get_free_lr() != -1) {
-            hv_vgic3_inject_irq(17,                        // vintid
-                                hv_vgic3_get_priority(17), // priority
-                                false,                     // active
-                                true,                      // pending
-                                false,                     // hw_status
-                                0                          // hw_irq
-            );
-        } else {
-            virq_t pending = {
-                .vintid = 17,
-                .priority = 0x20,
-                .active = false,
-                .pending = true,
-                .hw_status = false,
-                .hw_irq = 0,
-            };
-            virq_queue_push(&PERCPU(timer_queue), &pending);
-        }
-#endif
-    } else {
-        vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_P);
-    }
-
-    if (hv_timer_firing(mrs(CNTV_CTL_EL02))) {
-        fiq_pending = true;
-        vm_tmr_fiq_clr(VM_TMR_FIQ_ENA_ENA_V);
-
-        // TODO: proper injection
-#ifdef ENABLE_VGIC_MODULE
-        if (hv_vgic3_get_free_lr() != -1) {
-            hv_vgic3_inject_irq(18,                        // vintid
-                                hv_vgic3_get_priority(18), // priority
-                                false,                     // active
-                                true,                      // pending
-                                false,                     // hw_status
-                                0                          // hw_irq
-            );
-        } else {
-            virq_t pending = {
-                .vintid = 18,
-                .priority = 0x20,
-                .active = false,
-                .pending = true,
-                .hw_status = false,
-                .hw_irq = 0,
-            };
-            virq_queue_push(&PERCPU(timer_queue), &pending);
-        }
-#endif
-    } else {
-        vm_tmr_fiq_set(VM_TMR_FIQ_ENA_ENA_V);
-    }
 #endif
 
     fiq_pending |= (PERCPU(ipi_pending) & HV_GUEST_IPI_OUTSTANDING) || PERCPU(pmc_pending);
-#if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_VGIC_MODULE)
     (void)fiq_pending;
-#endif
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (!hv_native_aic_windows_ready() || tmr_changed)
         sysop("isb");
-#else
-    (void)tmr_changed;
-    sysop("isb");
-#endif
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+
     bool carrier_pending = hv_carrier_irq_pending();
     if (carrier_pending && !PERCPU(carrier_vi_logged)) {
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_VI, ctx ? ctx->elr : 0,
@@ -1873,13 +1788,6 @@ void hv_update_fiq(struct exc_info *ctx)
     } else if (hcr & HCR_VI) {
         hv_native_aic_apply_hcr_route(HV_NATIVE_AIC_HCR_CLEAR_VI);
     }
-#elif !defined(ENABLE_VGIC_MODULE)
-    if ((hcr & HCR_VF) && !fiq_pending) {
-        hv_write_hcr(hcr & ~HCR_VF);
-    } else if (!(hcr & HCR_VF) && fiq_pending) {
-        hv_write_hcr(hcr | HCR_VF);
-    }
-#endif
     /* Returning with a virtual IRQ/FIQ asserted: an injection the guest will take. */
     if (mrs(HCR_EL2) & (HCR_VI | HCR_VF))
         HV_GUEST_DIAG_INC(virq_exit);
@@ -2219,7 +2127,6 @@ static void hv_guest_diag_note_fiq(void)
 
 static const char *hv_guest_diag_route(void)
 {
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (!hv_native_aic_active())
         return "none";
     if (hv_native_aic_windows_ready())
@@ -2233,9 +2140,6 @@ static const char *hv_guest_diag_route(void)
     if (hv_native_aic_mu_aic_ready())
         return "wait-timer";
     return "wait-aic";
-#else
-    return "vgic";
-#endif
 }
 
 static const char *hv_guest_diag_mode(u64 spsr)
@@ -2299,11 +2203,7 @@ static void hv_t8152_gdiag_line(int cpu, const struct hv_guest_diag *cur,
     const struct gicv3_cpuif *c = &t8152_cpuif[cpu];
     u32 ack = gic_cpuif_ack_count[cpu];
     u64 raise = __atomic_load_n(&t8152_raise_count[cpu], __ATOMIC_RELAXED);
-#ifdef ENABLE_VGIC_MODULE
     u32 en = hv_vgic3_redist_enabled0(cpu);
-#else
-    u32 en = 0;
-#endif
 
     printf("HV: g%d t: v=%lx %s p=%lx %s held=%d%d pmc=%lu/%luus | en=0x%x pmr=0x%x rpr=0x%x "
            "g1=%d ack=%u raise=%lu pend=%d act=%d\n",
@@ -2364,11 +2264,7 @@ static void hv_t8152_gdiag_global(void)
         psci_changed |= __atomic_load_n(&hv_psci_calls[i], __ATOMIC_RELAXED) != last_psci[i];
 
     u32 spi[4] = {0};
-#ifdef ENABLE_VGIC_MODULE
     u32 spis = hv_vgic3_dist_enabled_spis(spi, 4);
-#else
-    u32 spis = 0;
-#endif
     if (!hv_t8152_gic_owned() && !psci_changed)
         return;
 
@@ -3370,70 +3266,11 @@ void hv_exc_irq(struct exc_info *ctx)
         }
         return;
     }
-    if (type == 0) { // maintenance IRQ?
-        u64 misr = mrs(ICH_MISR_EL2);
-        u64 eisr = mrs(ICH_EISR_EL2);
-        if (misr != 0 && eisr != 0) {
-            for (int lr = 0; lr < (int)hv_vgic3_num_lrs(); lr++) {
-                if (eisr & BIT(lr)) {
-                    u64 lr_val = hv_vgic3_read_lr(lr);
-                    u64 intd = (lr_val >> ICH_LR_VIRTUAL_SHIFT) & ICH_LR_VIRTUAL_MASK;
-                    hv_vgic3_write_lr(lr, 0);
-                    //`intd` came out of a list register, so it is a guest
-                    // INTID; aic_set_mask() wants the physical line, and only
-                    // for a line m1n1 owns (hv_aic_alias_is_owned()).
-                    if (intd > 31 && hv_aic_alias_is_owned(intd) && hv_vgic3_spi_enabled(intd))
-                        aic_set_mask(hv_aic_alias_to_physical(intd), false);
-                }
-            }
-        }
-
-        //
-        // windows-native-aic: timer_queue has no producer anymore under
-        // ENABLE_NATIVE_AIC_PASSTHROUGH -- the Windows-ready timer FIQ reflector
-        // (hv_update_fiq(), above) uses the per-CPU synthetic EVENT(2/3) bridge; it no
-        // longer pushes onto this queue or injects a timer via list register. Mu's
-        // pre-ExitBootServices path uses the separate reserved AIC software lines.
-        // This drain is therefore a permanent no-op in that mode; left in place rather than
-        // #ifndef'd out to minimize the diff and because it is harmless (an always-empty
-        // pop loop). It stays fully live (and load-bearing) when
-        // ENABLE_NATIVE_AIC_PASSTHROUGH is off, i.e. the original vGIC-distributor mode.
-        //
-        while (hv_vgic3_get_free_lr() != -1) {
-            virq_t pending;
-            if (!virq_queue_pop(&PERCPU(timer_queue), &pending))
-                break;
-            hv_vgic3_inject_irq(pending.vintid, pending.priority, pending.active, pending.pending,
-                                pending.hw_status, pending.hw_irq);
-        }
-        //
-        // windows-native-aic: sgi_queue still has a producer -- the pre-existing,
-        // vestigial ICC_SGI1R_EL1 trap-and-emulate below (case SYSREG_ISS(ICC_SGI1R_EL1))
-        // pushes onto it regardless of ENABLE_NATIVE_AIC_PASSTHROUGH. Whether this drain
-        // point is still reachable to service it depends on the same maintenance-interrupt
-        // routing question raised above; hv_exc_fiq()'s Fast-IPI-arrival handling also
-        // drains it independently (see there), so this is not the only retry point.
-        //
-        while (hv_vgic3_get_free_lr() != -1) {
-            virq_t pending;
-            if (!hv_sgi_queue_pop(&pending))
-                break;
-            hv_vgic3_inject_irq(pending.vintid, pending.priority, pending.active, pending.pending,
-                                pending.hw_status, pending.hw_irq);
-        }
-        while (hv_vgic3_get_free_lr() != -1) {
-            virq_t pending;
-            if (!virq_queue_pop(&PERCPU(irq_queue), &pending))
-                break;
-            hv_vgic3_inject_irq(pending.vintid, pending.priority, pending.active, pending.pending,
-                                pending.hw_status, pending.hw_irq);
-        }
+    if (type == 0)
         return;
-    }
 
     /*
-     * Everything below this point is guest-facing: list registers and the vGIC
-     * distributor are indexed by guest INTID, not by AIC line.  Translate the
+     * Everything below this point is guest-facing: the vGIC distributor is
      * physical line once here.  This is the identity unless an alias covers it,
      * so every platform without one is byte-for-byte unchanged; see
      * hv_aic_alias.h for why J813's MTP line needs one.
@@ -3475,7 +3312,6 @@ void hv_exc_irq(struct exc_info *ctx)
         return;
     }
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     if (hv_native_aic_windows_active() && !hv_native_aic_windows_ready()) {
         virq_t pending = {
             .vintid = guest_irq,
@@ -3492,34 +3328,7 @@ void hv_exc_irq(struct exc_info *ctx)
             hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_DEFER, irq, ctx->regs[18]);
             PERCPU(carrier_stack_defer_logged) = true;
         }
-    } else
-#endif
-        if (hv_vgic3_get_free_lr() != -1) {
-        hv_vgic3_inject_irq(guest_irq,                        // vintid
-                            hv_vgic3_get_priority(guest_irq), // priority
-                            false,                            // active
-                            true,                             // pending
-                            false,                            // hw_status
-                            0                                 // hw_irq
-        );
-    } else {
-        virq_t pending = {
-            .vintid = guest_irq,
-            .priority = hv_vgic3_get_priority(guest_irq),
-            .active = false,
-            .pending = true,
-            .hw_status = false,
-            .hw_irq = 0,
-        };
-        virq_queue_push(&PERCPU(irq_queue), &pending);
     }
-#else
-    /* The 'I' breadcrumb is now emitted at function entry, for every build. */
-    hv_get_context(ctx); /* the exit was recorded at entry, above */
-    hv_exc_entry();
-    hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_IRQ, NULL);
-    hv_exc_exit(ctx);
-    hv_wdt_breadcrumb('i');
 #endif
 }
 
@@ -3714,9 +3523,6 @@ void hv_exc_fiq(struct exc_info *ctx)
     if (cpu_features->apple_sysregs_unlocked) {
         u64 reg = mrs(SYS_IMP_APL_PMCR0);
         if ((reg & (PMCR0_IMODE_MASK | PMCR0_IACT)) == (PMCR0_IMODE_FIQ | PMCR0_IACT)) {
-#ifdef DEBUG_PMU_IRQ
-            printf("[FIQ] PMC IRQ, masking and delivering to the guest\n");
-#endif
             reg_clr(SYS_IMP_APL_PMCR0, PMCR0_IACT | PMCR0_IMODE_MASK);
             PERCPU(pmc_pending) = true;
         }
@@ -3761,21 +3567,6 @@ void hv_exc_fiq(struct exc_info *ctx)
             msr(SYS_IMP_APL_IPI_SR_EL1, IPI_SR_PENDING);
             sysop("isb");
         }
-#ifdef ENABLE_VGIC_MODULE
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-        if (!hv_native_aic_windows_active()) {
-#endif
-            while (hv_vgic3_get_free_lr() != -1) { // another CPU sent an IPI, check the sgi_queue
-                virq_t pending;
-                if (!hv_sgi_queue_pop(&pending))
-                    break;
-                hv_vgic3_inject_irq(pending.vintid, pending.priority, pending.active,
-                                    pending.pending, pending.hw_status, pending.hw_irq);
-            }
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
-        }
-#endif
-#endif
         hv_guest_ipi_take_tag();
     }
 

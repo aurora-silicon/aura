@@ -104,5 +104,5 @@ def test_m1_through_m5_rows_advertise_it_and_t8152_does_not():
                  "T8122", "T6030", "T6031", "T6032", "T6034",
                  "T8132", "T6040", "T6041", "T8140", "T8142", "T6050"):
         assert chip in flagged, chip
-    assert flagged.count("T8142") == 3
-    assert rows.count("T8142") == 3
+    assert flagged.count("T8142") == 1
+    assert rows.count("T8142") == 1

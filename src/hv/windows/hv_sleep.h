@@ -82,15 +82,10 @@ struct hv_sleep_soc_desc {
     u32 s2idle_aon_auto[HV_SLEEP_MAX_S2IDLE_WORDS];
     u8 s2idle_aon_auto_count;
 
-    /* S2RAM hardware register scaffolding */
-    u64 commit_pa;
-    u64 wdt_pa;
-    u64 wake_pa;
+    /* PMGR PS / AON auto-gating bases */
     u64 ps_pa;
     u64 ps1_pa;
     u64 ps_aon_pa;
-    u32 sram_keep_off;
-    u32 sram_keep_size;
 };
 
 const struct hv_sleep_soc_desc *hv_sleep_soc_desc_lookup(u32 soc_chip_id);

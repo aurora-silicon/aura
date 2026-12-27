@@ -127,12 +127,6 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 #define REDIST_BASE_36_BIT 0xF10000000
 #define DIST_BASE_42_BIT   0x5000000000
 #define REDIST_BASE_42_BIT 0x5100000000
-//
-// This is tentative - depends on if direct MSIs or ITS translated IRQs end up being easier to
-// implement.
-//
-#define ITS_BASE_36_BIT 0xF20000000
-#define ITS_BASE_42_BIT 0x5200000000
 
 #ifndef ENABLE_VGIC_LOGGING
 #define ENABLE_VGIC_LOGGING 0
@@ -148,8 +142,7 @@ static void hv_vgic_arm_device_delivery(u32 irq_num)
 
 vgicv3_dist *distributor;
 vgicv3_vcpu_redist *redistributors;
-vgicv3_its *interrupt_translation_service;
-static u64 dist_base, redist_base, its_base;
+static u64 dist_base, redist_base;
 static u16 num_cpus;
 /* Guest GICR frames are dense, but Apple ADT CPU IDs can be sparse. */
 static u8 redist_cpu_ids[MAX_CPUS];
@@ -163,69 +156,6 @@ static u64 igrpen1[MAX_CPUS];
  * to eight because hv_vgic3_read_lr/write_lr only encode ICH_LR0..ICH_LR7.
  */
 static u32 vgic_nr_lrs = 8;
-
-static bool handle_vgic_its_access(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
-{
-    u64 relative_addr;
-    bool register_handled;
-    bool unimplemented_reg_accessed;
-    u32 reg_num;
-    relative_addr = addr - its_base;
-    register_handled = false;
-    unimplemented_reg_accessed = false;
-    reg_num = 0;
-    if (write) {
-        switch (relative_addr) {
-            case GITS_CTLR:
-                interrupt_translation_service->its_ctl_region.gits_ctl_reg = *val;
-                register_handled = true;
-                break;
-            case GITS_BASER0 ... GITS_BASER7:
-                reg_num = (relative_addr - GITS_BASER0) / 8;
-                interrupt_translation_service->its_ctl_region.gits_baser[reg_num] = *val;
-                register_handled = true;
-                break;
-            default:
-                //
-                // we're dealing with a register that is banked n times, we need to get to the if
-                // statements.
-                //
-                break;
-        }
-
-    } else {
-        switch (relative_addr) {
-            case GITS_CTLR:
-                *val = interrupt_translation_service->its_ctl_region.gits_ctl_reg;
-                register_handled = true;
-                break;
-            case GITS_BASER0 ... GITS_BASER7:
-                reg_num = (relative_addr - GITS_BASER0) / 8;
-                *val = interrupt_translation_service->its_ctl_region.gits_baser[reg_num];
-                register_handled = true;
-                break;
-            default:
-                //
-                // we're dealing with a register that is banked n times, we need to get to the if
-                // statements.
-                //
-                break;
-        }
-    }
-
-    vgic_log("HV vGIC DEBUG [INFO] [ITS]: 0x%llx = 0x%llx ", relative_addr, *val);
-    if (write) {
-        vgic_log("[Written]");
-    } else {
-        vgic_log("[Read]");
-    }
-    if (unimplemented_reg_accessed) {
-        vgic_log("[Unimplemented]\n");
-    } else {
-        vgic_log("\n");
-    }
-    return register_handled;
-}
 
 //
 // Description:
@@ -1976,49 +1906,6 @@ void hv_vgicv3_init_redist_registers(void)
                num_cpus, num_cpus - frame);
 }
 
-/**
- * @brief hv_vgicv3_init_list_registers
- *
- * Enables the platform's list registers for use by the guest OS.
- *
- */
-void hv_vgicv3_init_list_registers(void)
-{
-    msr(ICH_LR0_EL2, 0);
-    msr(ICH_LR1_EL2, 0);
-    msr(ICH_LR2_EL2, 0);
-    msr(ICH_LR3_EL2, 0);
-    msr(ICH_LR4_EL2, 0);
-    msr(ICH_LR5_EL2, 0);
-    msr(ICH_LR6_EL2, 0);
-    msr(ICH_LR7_EL2, 0);
-}
-
-/**
- * @brief hv_vgicv3_enable_virtual_interrupts
- *
- * Enables virtual interrupts for the guest.
- *
- * Note that actual interrupts are always handled by m1n1, then passed onto the vGIC which will
- * signal the virtual interrupt to the OS.
- *
- * @return
- * 0 - success
- * -1 - there was an error.
- */
-
-int hv_vgicv3_enable_virtual_interrupts(void)
-{
-    // set VMCR to reset values, then enable virtual group 0 and 1 interrupts
-    msr(ICH_VMCR_EL2, 0);
-    msr(ICH_VMCR_EL2, (BIT(1)));
-    // bit 0 enables the virtual CPU interface registers
-    // AMO/IMO/FMO set by m1n1 on boot
-    msr(ICH_HCR_EL2, (BIT(0) | BIT(2)));
-
-    return 0;
-}
-
 u8 hv_vgic3_get_priority_cpu(int cpu, u64 intd)
 {
     u64 reg_num = 0;
@@ -2075,16 +1962,6 @@ int hv_vgic3_cpu_for_frame(u16 frame)
 u32 hv_vgic3_num_lrs(void)
 {
     return vgic_nr_lrs;
-}
-
-int hv_vgic3_get_free_lr(void)
-{
-    /* ELRSR bits above the implemented count are RES0, but mask defensively so
-     * a free-LR index is never reported for a register we cannot address. */
-    u64 elrsr = mrs(ICH_ELRSR_EL2) & (((u64)1 << vgic_nr_lrs) - 1);
-    if (!elrsr)
-        return -1;
-    return __builtin_ctzll(elrsr);
 }
 
 u64 hv_vgic3_read_lr(u32 lr_num)
@@ -2147,109 +2024,6 @@ void hv_vgic3_write_lr(u32 lr_num, u64 lr_val)
             break;
     }
     sysop("isb");
-}
-
-void hv_vgic3_inject_irq(u32 vintid, u8 priority, bool active, bool pending, bool hw_status,
-                         u64 hw_irq)
-{
-    u64 val = 0;
-    val |= (u64)(vintid & ICH_LR_VIRTUAL_MASK) << ICH_LR_VIRTUAL_SHIFT;
-    val |= (u64)(priority & ICH_LR_PRIORITY_MASK) << ICH_LR_PRIORITY_SHIFT;
-    val |= ICH_LR_GRP1;
-
-    if (active)
-        val |= ICH_LR_STATE_ACTIVE;
-    if (pending)
-        val |= ICH_LR_STATE_PENDING;
-    if (hw_status) {
-        val |= ICH_LR_HW;
-        //
-        // pINTID is a 13-bit field (bits [44:32]); an unmasked value would
-        // spill into RES0 bits and, from bit 48 up, corrupt priority/group/
-        // HW/state. Callers must not pass a physical INTID above 0x1fff.
-        //
-        val |= (hw_irq & ICH_LR_PHYSICAL_MASK) << ICH_LR_PHYSICAL_SHIFT;
-    } else {
-        val |= ICH_LR_MAINTENANCE_IRQ;
-    }
-
-    /*
-     * A GIC interrupt has one state machine per INTID.  Re-posting an INTID
-     * that is already pending or active must update that LR to
-     * active+pending, not allocate a second LR carrying the same INTID.  The
-     * latter lets Windows accept the same timer/SGI recursively before EOI,
-     * which corrupts its IRQL/context-switch state during AP startup.
-     */
-    for (u32 lr = 0; lr < vgic_nr_lrs; lr++) {
-        u64 lr_val = hv_vgic3_read_lr(lr);
-        if (!(lr_val & (ICH_LR_STATE_PENDING | ICH_LR_STATE_ACTIVE)))
-            continue;
-        if (((lr_val >> ICH_LR_VIRTUAL_SHIFT) & ICH_LR_VIRTUAL_MASK) !=
-            (vintid & ICH_LR_VIRTUAL_MASK))
-            continue;
-
-        if (pending)
-            lr_val |= ICH_LR_STATE_PENDING;
-        if (active)
-            lr_val |= ICH_LR_STATE_ACTIVE;
-        hv_vgic3_write_lr(lr, lr_val);
-        sysop("isb");
-        return;
-    }
-
-    int free_lr = hv_vgic3_get_free_lr();
-    if (free_lr < 0)
-        return;
-    hv_vgic3_write_lr(free_lr, val);
-    sysop("isb");
-}
-
-int hv_vgic3_do_iar1(void)
-{
-    u8 found_priority = 0xff;
-    int found_lr = -1;
-    for (int lr = 0; lr < (int)vgic_nr_lrs; lr++) {
-        u64 lr_val = hv_vgic3_read_lr(lr);
-        if ((lr_val & ICH_LR_STATE_PENDING) && !(lr_val & ICH_LR_STATE_ACTIVE)) {
-            u8 priority = (lr_val >> ICH_LR_PRIORITY_SHIFT) & ICH_LR_PRIORITY_MASK;
-            if (priority < found_priority) {
-                found_lr = lr;
-                found_priority = priority;
-            }
-        }
-    }
-
-    if (found_lr != -1) {
-        u64 lr_val = hv_vgic3_read_lr(found_lr);
-        lr_val &= ~ICH_LR_STATE_PENDING;
-        lr_val |= ICH_LR_STATE_ACTIVE;
-        hv_vgic3_write_lr(found_lr, lr_val);
-        return (lr_val >> ICH_LR_VIRTUAL_SHIFT) & ICH_LR_VIRTUAL_MASK;
-    }
-
-    return 0x3FF;
-}
-
-void hv_vgic3_do_eoir1(u64 reg)
-{
-    u32 intd = reg & ICH_LR_VIRTUAL_MASK;
-    for (int lr = 0; lr < (int)vgic_nr_lrs; lr++) {
-        u64 lr_val = hv_vgic3_read_lr(lr);
-        // vgic_log("CHECKING LR: 0x%lx %d %d %d\n", lr_val, intd, (lr_val >> ICH_LR_VIRTUAL_SHIFT)
-        // & ICH_LR_VIRTUAL_MASK, lr_val & ICH_LR_STATE_ACTIVE);
-        if (((lr_val >> ICH_LR_VIRTUAL_SHIFT) & ICH_LR_VIRTUAL_MASK) == intd &&
-            (lr_val & ICH_LR_STATE_ACTIVE)) {
-            // vgic_log("DOING EOIR 0x%lx, found LR%d: 0x%lx, setting to 0\n", reg, lr, lr_val);
-            if (lr_val & ICH_LR_STATE_PENDING) {
-                lr_val &= ~ICH_LR_STATE_ACTIVE;
-                hv_vgic3_write_lr(lr, lr_val);
-            } else {
-                hv_vgic3_write_lr(lr, 0);
-            }
-            sysop("isb");
-            return;
-        }
-    }
 }
 
 void hv_vgic3_set_igrpen1(u64 reg)
@@ -2359,16 +2133,8 @@ static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, boo
 
 void hv_vgicv3_init(void)
 {
-#ifdef ENABLE_VGIC_MODULE
     printf("HV vGIC DEBUG: start\n");
     vgic_inited = false;
-    //
-    // Discover the number of implemented list registers from ICH_VTR_EL2 rather
-    // than assuming eight. ICH_VTR_EL2.ListRegs (bits [4:0]) holds count-minus-one.
-    // Clamp to eight: hv_vgic3_read_lr/write_lr only encode ICH_LR0..ICH_LR7, so
-    // any extra implemented LRs stay unused until those helpers are extended.
-    //
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /*
      * Native-AIC builds instantiate GICD/GICR only as a firmware startup and
      * topology carrier.  They deliberately never enable or consume ICH list
@@ -2376,11 +2142,6 @@ void hv_vgicv3_init(void)
      */
     vgic_nr_lrs = 8;
     printf("HV vGIC DEBUG: native-AIC carrier-only mode (no ICH probe)\n");
-#else
-    vgic_nr_lrs = (u32)((mrs(ICH_VTR_EL2) & 0x1f) + 1);
-    if (vgic_nr_lrs > 8)
-        vgic_nr_lrs = 8;
-#endif
     printf("HV vGIC DEBUG: %u list registers implemented\n", vgic_nr_lrs);
     //
     // First things first - set the parameters appropriately based on whether
@@ -2401,13 +2162,12 @@ void hv_vgicv3_init(void)
         case T8142:
         case T8152:
             /*
-             * 36-bit GIC bases (0xF00000000 / 0xF10000000 / 0xF20000000) matching Mu
+             * 36-bit GIC bases (0xF00000000 / 0xF10000000) matching Mu
              * FamilyPkg PCDs for T810X, T811X, T600X (M1 Pro), T6002, T8122, T6030,
              * T6031/T6034, T8140, T8142, and T8152.
              */
             dist_base = DIST_BASE_36_BIT;
             redist_base = REDIST_BASE_36_BIT;
-            its_base = ITS_BASE_36_BIT;
             break;
         case T6001:
         case T6020:
@@ -2420,13 +2180,12 @@ void hv_vgicv3_init(void)
         case T6050:
         case T6051:
             /*
-             * 42-bit GIC bases (0x5000000000 / 0x5100000000 / 0x5200000000) matching Mu
+             * 42-bit GIC bases (0x5000000000 / 0x5100000000) matching Mu
              * FamilyPkg PCDs for T6001 (atc-phy2 occupies 0xF00000000), T602X/T6022,
              * T6032 (M3 Ultra), T8132/T6040/T6041, and T6050/T6051.
              */
             dist_base = DIST_BASE_42_BIT;
             redist_base = REDIST_BASE_42_BIT;
-            its_base = ITS_BASE_42_BIT;
             break;
         default:
             printf("HV vGIC: unsupported chip_id 0x%x, not initializing vGIC\n", chip_id);
@@ -2447,23 +2206,6 @@ void hv_vgicv3_init(void)
     printf("HV vGIC DEBUG: setting up distributor\n");
     distributor = heapblock_alloc(sizeof(vgicv3_dist));
     hv_vgicv3_init_dist_registers();
-    //
-    // Map the vGIC distributor into unoccupied MMIO space.
-    //
-    // windows-native-aic: this hv_map_hook() (and the redistributor/ITS ones below) is
-    // exactly what makes the guest see an emulated GICv3 distributor at dist_base
-    // instead of driving hardware directly. Under ENABLE_NATIVE_AIC_PASSTHROUGH we
-    // deliberately do NOT install it: the guest is meant to talk to the real AIC (its
-    // MMIO was never hooked here or anywhere else in this tree -- the only AIC-MMIO
-    // hook in the codebase is the opt-in host-debugger IRQ tracer in hv_aic.c, wired up
-    // on demand via proxy.c's hv_trace_irq(), never called from the boot path). The
-    // distributor struct above is still allocated/initialized -- hv_vgic3_get_priority()
-    // used to read it for the SPI (irq > 31) case when real AIC IRQs were translated
-    // into vGIC injections; that translation is gone too (see hv_exc.c's hv_exc_irq()),
-    // so in native-AIC-passthrough mode this struct is effectively unused, kept
-    // allocated only to minimize the diff and avoid a second flag axis. See
-    // docs/windows-native-aic.md.
-    //
     printf("HV vGIC DEBUG: mapping startup-carrier distributor into guest space\n");
     hv_map_hook(dist_base, handle_vgic_dist_access, 0x10000);
 
@@ -2472,28 +2214,8 @@ void hv_vgicv3_init(void)
     /* State is indexed by sparse physical CPU ID; guest frames stay dense. */
     redistributors = heapblock_alloc(sizeof(vgicv3_vcpu_redist) * MAX_CPUS);
     hv_vgicv3_init_redist_registers();
-    //
-    // windows-native-aic: same reasoning as the distributor above. The redistributor
-    // struct stays allocated/initialized because hv_vgic3_get_priority() still reads
-    // redistributors[cpu].sgi_region.gicr_ppi_ipriority_reg for PPI-range intids -- but
-    // in this design that's now moot too, since the timer no longer goes through
-    // hv_vgic3_get_priority()/list-register injection at all (it's an AIC software IRQ,
-    // see hv_exc.c). The guest never sees this MMIO region either way.
-    //
     printf("HV vGIC DEBUG: mapping startup-carrier redistributors into guest space\n");
     hv_map_hook(redist_base, handle_vgic_redist_access, ((0x20000) * num_cpus));
-
-    //
-    // ITS setup (for MSIs - PCIe devices usually signal via these.)
-    // Disabled for now, seems like direct injection into the guest is easier.
-    //
-    // windows-native-aic: peripherals (PCIe/MSI included) now go straight through AIC
-    // like everything else -- there is no virtual ITS to present, so skip the hook.
-    //
-    interrupt_translation_service = heapblock_alloc(sizeof(vgicv3_its));
-#ifndef ENABLE_NATIVE_AIC_PASSTHROUGH
-    hv_map_hook(its_base, handle_vgic_its_access, 0x10000);
-#endif
 
     if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
         chip_id == T6040 || chip_id == T6041 || chip_id == T8152 ||
@@ -2507,9 +2229,4 @@ void hv_vgicv3_init(void)
 
     // vGIC setup is complete.
     vgic_inited = true;
-    return;
-#else
-    printf("HV vGIC DEBUG: Disabled\n");
-    return;
-#endif // ENABLE_VGIC_MODULE
 }

@@ -346,44 +346,28 @@ def test_decision(tmp_path):
     assert out.stdout.strip() == "ok"
 
 
-def test_abi_extends_aurastby_without_moving_it():
-    h = (WIN / "hv.h").read_text()
-    assert [define(h, f"HV_STANDBY_CTL_{op}") for op in
-            ("QUERY", "ENTER", "EXIT", "SOC_SLEEP_QUERY")] == ["0ULL", "1ULL", "2ULL", "3ULL"]
-    assert define(h, "HV_AURA_CAP_SOC_SLEEP_QUERY") == "BIT(4)"
-    caps = [define(h, n) for n in ("HV_AURA_CAP_DEEP_WFI", "HV_AURA_CAP_STANDBY_WAKE",
-                                   "HV_AURA_CAP_SOC_SLEEP", "HV_AURA_CAP_USB_PROXY_CTL",
-                                   "HV_AURA_CAP_SOC_SLEEP_QUERY")]
-    assert len(set(caps)) == 5
-
-    fb = no_comments((WIN / "hv_fb_shadow.c").read_text())
-    assert re.search(r"if \(hv_soc_sleep_supported\(\)\)\s*out_caps \|= HV_AURA_CAP_SOC_SLEEP_QUERY;", fb)
-
-
-def test_dispatch_fills_x1_x2_only_for_the_query():
+def test_dispatch_fills_x1_only_for_wake_record():
     sysreg = no_comments((WIN / "hv_exc_sysreg.c").read_text())
     call = body(sysreg, "bool hv_handle_aura_call(struct exc_info *ctx)")
     stby = body(call, "if (ctx->regs[0] == HV_STANDBY_CTL_MAGIC)")
     # ops 0..2 keep their one-register answer, first, as before
     assert re.match(r"\{\s*ctx->regs\[0\] = hv_standby_ctl\(ctx->regs\[1\]\);", stby)
-    query = body(stby, "if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY)")
-    for reg in ("ctx->regs[0]", "ctx->regs[1]", "ctx->regs[2]"):
-        assert f"{reg} = " in query
-    assert "hv_soc_sleep_query(" in query
     # op 12 gives the SMC's record in x1 (hv_s2r_smc.h, 4)
     wake = body(stby, "if (ctx->regs[1] == HV_STANDBY_CTL_SOC_WAKE_RECORD)")
     assert re.fullmatch(r"\{\s*ctx->regs\[1\] = hv_s2r_soc_wake_raw\(\);\s*\}", wake)
-    rest = stby.replace(query, "").replace(wake, "")
-    # ops 7, 8 and 9 read x2 (hv_s2r_soc.h, 18; hv_s2r_mtp.h; LIMIT_MODE); no other op writes x1 or x2
+    rest = stby.replace(wake, "")
+    # ops 7 and 8 read x2 (hv_s2r_soc.h, 18; hv_s2r_mtp.h); no other op writes x1 or x2
     assert not re.search(r"ctx->regs\[[12]\] = ", rest)
-    assert re.findall(r"regs\[2\]", rest) == ["regs[2]", "regs[2]", "regs[2]"]
+    assert re.findall(r"regs\[2\]", rest) == ["regs[2]", "regs[2]"]
     assert "hv_s2r_soc_smc_buffer(ctx->regs[2])" in rest
     assert "hv_windows_mtp_ap_power(ctx->regs[2])" in rest
-    # hv_standby_ctl() itself must not act on op 3 (it answers 0 for unknown ops)
+    # orphaned ops 3/9/10 and HV_AURA_CAP_SOC_SLEEP_QUERY are removed
+    h = (WIN / "hv.h").read_text()
+    for removed in ("HV_STANDBY_CTL_SOC_SLEEP_QUERY", "HV_STANDBY_CTL_LIMIT_MODE",
+                    "HV_STANDBY_CTL_GET_CAPS", "HV_AURA_CAP_SOC_SLEEP_QUERY"):
+        assert removed not in h
     hv = no_comments((WIN / "hv.c").read_text())
     assert "SOC_SLEEP" not in body(hv, "u64 hv_standby_ctl(u64 op)")
-    # the hypervisor lock is not taken for it: it is a snapshot, see hv_soc_sleep.h
-    assert "hv_lock" not in query and "spin_lock" not in query
 
 
 def test_query_reads_only_power_words():

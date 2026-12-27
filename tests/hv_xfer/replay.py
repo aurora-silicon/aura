@@ -427,7 +427,7 @@ check("abi.exc_info_layout",
       {"c_sizeof": replay_abi(0), "py_sizeof": X.XferExcInfo.sizeof()})
 check("abi.event_number",
       replay_abi(3) == int(HV_EVENT.XFER) == 9 and replay_abi(4) == int(START.HV) and
-      replay_abi(7) == int(HV_EVENT.TPM) and replay_abi(8) == int(HV_EVENT.SYSREG_ASSIST_READY) and
+      replay_abi(8) == int(HV_EVENT.SYSREG_ASSIST_READY) and
       replay_abi(9) == int(HV_EVENT.PANIC),
       {"C HV_XFER": replay_abi(3), "py HV_EVENT.XFER": int(HV_EVENT.XFER)})
 check("abi.exc_info_extra_is_data", replay_abi(6) == ExcInfo.sizeof() - 8,

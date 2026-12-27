@@ -10,69 +10,9 @@
  */
 static const struct hv_soc_caps hv_soc_caps_table[] = {
     {
-        /* J813 (Mac17,3 / T8142 M5) */
-        .chip_id = T8142,
-        .board_id = 0x24,
-        .guest_owns_ans = true,
-        .name = "T8142",
-        .uses_cnthp_el2 = true,
-        .ecv_broken = true,
-        .trap_el1_cntpct = true,
-        .trap_el1_cntp_timer = true,
-        .disable_counter_redirect = true,
-        .slow_primary_tick = true,
-        .defer_secondary_tick = true,
-        .absent_pmuv3 = true,
-        .soft_gic_cpuif = true,
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_t8142_ecpu_cfg = true,
-        .supports_mtp_handoff = true,
-        .supports_standby_wake = true,
-        .supports_soc_sleep_query = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /* J815 (Mac17,4 / T8142 M5, 15-inch MacBook Air) */
-        .chip_id = T8142,
-        .board_id = 0x26,
-        .guest_owns_ans = true,
-        .name = "T8142",
-        .uses_cnthp_el2 = true,
-        .ecv_broken = true,
-        .trap_el1_cntpct = true,
-        .trap_el1_cntp_timer = true,
-        .disable_counter_redirect = true,
-        .slow_primary_tick = true,
-        .defer_secondary_tick = true,
-        .absent_pmuv3 = true,
-        .soft_gic_cpuif = true,
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_t8142_ecpu_cfg = true,
-        .supports_mtp_handoff = true,
-        .supports_standby_wake = true,
-        .supports_soc_sleep_query = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
         /*
-         * Generic T8142 fallback; ADT-driven MTP discovery enables handoff on laptops exposing
-         * /arm-io/mtp.
+         * T8142 (M5: J813, J815, J704); ADT-driven MTP discovery enables handoff on laptops
+         * exposing /arm-io/mtp.
          *
          * This mode does not isolate macOS, on any T8142 board: proxyclient maps all of /arm-io
          * into the guest, the internal NVMe (ANS) and the DARTs included.  The guest can read and
@@ -109,29 +49,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* J516c (Mac15,9 / T6031 M3 Max) */
-        .chip_id = T6031,
-        .board_id = 0x46,
-        .name = "T6031",
-        .lower_tick_when_fb_paused = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .standalone_cpufreq_init = true,
-        .supports_t6031_boot_dvfs = true,
-        .supports_mtp_handoff = true,
-        .supports_deep_wfi_cap = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .init_t6031_dapf = true,
-        .alias_port2_axi2af = true,
-        .preferred_tick_cpu = 3,
-    },
-    {
-        /* Generic T6031 fallback (J514c 14" M3 Max 16c) */
+        /* T6031 (M3 Max 16c: J514c 14", J516c 16") */
         .chip_id = T6031,
         .board_id = 0,
         .name = "T6031",
@@ -176,36 +94,12 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     },
     {
         /*
-         * J514s (Mac15,6 / T6030 M3 Pro 14"). Not an isolating mode: every /arm-io device is
+         * T6030 (M3 Pro: J514s 14", J516s 16"). Not an isolating mode: every /arm-io device is
          * the guest's, ANS and every DART included (proxyclient maps them as HW), so the guest
          * can read and write the whole internal disk, macOS's container included, and DMA
          * anywhere its DARTs reach. The reset path shuts its NVMe controller down
          * (guest_owns_ans) so a reset never drops writes it was told were committed.
          */
-        .chip_id = T6030,
-        .board_id = 0x04,
-        .name = "T6030",
-        .guest_owns_ans = true,
-        .lower_tick_when_fb_paused = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .standalone_cpufreq_init = true,
-        .supports_mtp_handoff = true,
-        .supports_t6031_boot_dvfs = true,
-        .supports_deep_wfi_cap = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .restore_proxy_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .init_t6031_dapf = true,
-        .alias_port2_axi2af = true,
-        .preferred_tick_cpu = 3,
-    },
-    {
-        /* Generic T6030 fallback (J516s 16" M3 Pro) */
         .chip_id = T6030,
         .board_id = 0,
         .name = "T6030",
@@ -249,31 +143,9 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     },
     {
         /*
-         * J613 (Mac15,12 / T8122 M3 MacBook Air 13"). Not an isolating mode, as J514s: the
-         * guest reaches the whole internal disk, so the reset path shuts its NVMe controller
-         * down (guest_owns_ans).
-         */
-        .chip_id = T8122,
-        .board_id = 0x30,
-        .name = "T8122",
-        .guest_owns_ans = true,
-        .lower_tick_when_fb_paused = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_mtp_handoff = true,
-        .supports_deep_wfi_cap = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .hide_notch = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /*
-         * Generic T8122 (M3) fallback (J615 15" Air, J504 14" MBP, J433/J434 iMac).
+         * T8122 (M3: J613 13" Air, J615 15" Air, J504 14" MBP, J433/J434 iMac).
+         * Not an isolating mode, as T6030: the guest reaches the whole internal disk, so the
+         * reset path shuts its NVMe controller down (guest_owns_ans).
          * hide_notch is safe for non-notched iMacs because hv_fb_hidden_rows() also
          * requires /product/partially-occluded-display in the live ADT.
          */
@@ -345,29 +217,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* J316s (MacBookPro18,1 / T6000 M1 Pro, board-id 0x0a). */
-        .chip_id = T6000,
-        .board_id = 0x0a,
-        .name = "T6000",
-        .lower_tick_when_fb_paused = true,
-        .trap_el1_cntp_timer = true,
-        .smc_trap_chicken = true,
-        .poll_timer_rearm = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .t6000_boot_pstate = true,
-        .supports_deep_wfi_cap = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .standalone_board_prep = true,
-        .map_el2_adt_alias = true,
-        .adt_36bit_va = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /* Generic T6000 (M1 Pro, 36-bit VA). */
+        /* T6000 (M1 Pro: J314s, J316s; 36-bit VA). */
         .chip_id = T6000,
         .board_id = 0,
         .name = "T6000",
@@ -435,26 +285,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* J313 (MacBookAir10,1 / T8103 M1, board-id 0x26, 36-bit VA) */
-        .chip_id = T8103,
-        .board_id = 0x26,
-        .name = "T8103",
-        .lower_tick_when_fb_paused = true,
-        .trap_el1_cntp_timer = true,
-        .quiesce_guest_vtimer = true,
-        .smc_trap_chicken = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_deep_wfi_cap = true,
-        .supports_standby_wake = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .adt_36bit_va = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /* T8103 (M1, 36-bit VA) */
+        /* T8103 (M1: J313 Air, J293 MBP, J274 mini, J456/J457 iMac; 36-bit VA) */
         .chip_id = T8103,
         .board_id = 0,
         .name = "T8103",
@@ -543,40 +374,6 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /*
-         * J713 (Mac16,12 / T8132 M4 MacBook Air 13", board-id 0x2c).
-         * absent_pmuv3 on every T8132 row: read on a J773g, PMCR_EL0, PMCCNTR_EL0 and
-         * PMINTENSET_EL1 are UNDEF at EL1 and at EL2.
-         * quiesce_guest_vtimer likewise: exception_initialize() leaves CNTV_CTL 7 with an
-         * expired CVAL, which the timer reflection replayed about 128,000 times a second.
-         * soft_gic_cpuif: with the hardware interface, device interrupts are left for the guest
-         * to read from the AIC, and Windows PE without AicHal froze at its first USB interrupt.
-         * CNTP/CNTV and ECV work natively there, so those stay at the defaults (like M3).
-         * supports_deep_wfi_cap stays false on M4+ because CYC_OVRD is locked
-         * (apple_sysregs_unlocked == false; M4-M5 use EL2 WFI + AURASLP).
-         */
-        .chip_id = T8132,
-        .board_id = 0x2c,
-        .name = "T8132",
-        .quiesce_guest_vtimer = true,
-        .absent_pmuv3 = true,
-        .soft_gic_cpuif = true,
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
-        .guest_owns_ans = true,
-        .lower_tick_when_fb_paused = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_mtp_handoff = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
         /* J773g (Mac16,10 / T8132 M4 Mac mini, board-id 0x2a, desktop: no internal MTP) */
         .chip_id = T8132,
         .board_id = 0x2a,
@@ -601,8 +398,16 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     },
     {
         /*
-         * Generic T8132 (M4) fallback; mtp_boards[] selects supported laptop boards
-         * (J713, J715, J604). CPU rules as on the J713 row.
+         * Generic T8132 (M4: J713, J715, J604, etc.).
+         * absent_pmuv3 on every T8132 row: read on a J773g, PMCR_EL0, PMCCNTR_EL0 and
+         * PMINTENSET_EL1 are UNDEF at EL1 and at EL2.
+         * quiesce_guest_vtimer likewise: exception_initialize() leaves CNTV_CTL 7 with an
+         * expired CVAL, which the timer reflection replayed about 128,000 times a second.
+         * soft_gic_cpuif: with the hardware interface, device interrupts are left for the guest
+         * to read from the AIC, and Windows PE without AicHal froze at its first USB interrupt.
+         * CNTP/CNTV and ECV work natively there, so those stay at the defaults (like M3).
+         * supports_deep_wfi_cap stays false on M4+ because CYC_OVRD is locked
+         * (apple_sysregs_unlocked == false; M4-M5 use EL2 WFI + AURASLP).
          */
         .chip_id = T8132,
         .board_id = 0,
@@ -627,32 +432,9 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     },
     {
         /*
-         * J616s (Mac16,7 / T6040 M4 Pro MacBook Pro 16", board-id 0x06).
+         * T6040 (M4 Pro: J614s, J616s).
          * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
          * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
-         */
-        .chip_id = T6040,
-        .board_id = 0x06,
-        .name = "T6040",
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
-        .guest_owns_ans = true,
-        .lower_tick_when_fb_paused = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_mtp_handoff = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /*
-         * Generic T6040 (M4 Pro) fallback; mtp_boards[] selects supported laptop boards
-         * (J614s, J616s). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
          */
         .chip_id = T6040,
         .board_id = 0,
@@ -674,32 +456,9 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     },
     {
         /*
-         * J616c (Mac16,5 / T6041 M4 Max MacBook Pro 16", board-id 0x06).
+         * T6041 (M4 Max: J614c, J616c).
          * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
          * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
-         */
-        .chip_id = T6041,
-        .board_id = 0x06,
-        .name = "T6041",
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
-        .guest_owns_ans = true,
-        .lower_tick_when_fb_paused = true,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_mtp_handoff = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /*
-         * Generic T6041 (M4 Max) fallback; mtp_boards[] selects supported laptop boards
-         * (J614c, J616c). Timer/PMU/ECV/soft-GIC workarounds deferred to live boot.
          */
         .chip_id = T6041,
         .board_id = 0,
@@ -739,34 +498,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* J714s (Mac17,9 / T6050 M5 Pro 14") */
-        .chip_id = T6050,
-        .board_id = 0x08,
-        .name = "T6050",
-        .uses_cnthp_el2 = true,
-        .ecv_broken = true,
-        .trap_el1_cntpct = true,
-        .trap_el1_cntp_timer = true,
-        .disable_counter_redirect = true,
-        .slow_primary_tick = true,
-        .defer_secondary_tick = true,
-        .absent_pmuv3 = true,
-        .soft_gic_cpuif = true,
-        .gic_timer_p_ppi = 17,
-        .gic_timer_v_ppi = 18,
-        .supports_nv2 = true,
-        .supports_cpufreq_hvc = true,
-        .supports_mtp_handoff = true,
-        .supports_standby_wake = true,
-        .supports_sysreg_fastpath = true,
-        .log_tso_boot_sysregs = true,
-        .release_non_proxy_usb = true,
-        .restore_hpm_irqs = true,
-        .map_el2_adt_alias = true,
-        .preferred_tick_cpu = -1,
-    },
-    {
-        /* Generic T6050 (M5 Pro / Max) fallback; ADT-driven MTP discovery handles laptops. */
+        /* T6050 (M5 Pro / Max: J714s, etc.); ADT-driven MTP discovery handles laptops. */
         .chip_id = T6050,
         .board_id = 0,
         .name = "T6050",

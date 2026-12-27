@@ -330,8 +330,6 @@ u64 replay_abi(u32 which)
             return sizeof(struct exc_info);
         case 6:
             return offsetof(struct exc_info, extra);
-        case 7:
-            return HV_TPM;
         case 8:
             return HV_SYSREG_ASSIST_READY;
         case 9:
