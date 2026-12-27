@@ -6,12 +6,12 @@
 #include "types.h"
 
 /*
- * J813 (T8142, board_id 0x24) AOP audio for Windows (AppleAopAudio, ACPI\AURA8157,
- * Mu J813BoardPkg AUDIO.asl), built in with WINDOWS_AUDIO=1.
+ * T8142 (J813/J815/J704) AOP audio for Windows (AppleAopAudio, ACPI\AURA8157),
+ * built in by default with WINDOWS=1 (WINDOWS_AUDIO=1, runtime-gated by live ADT).
  *
  * Shared audio handoff ABI:
  *   - 0xF70008000 (16 KiB, RO): struct j804_audio_handoff + the J813 extension
- *   - 0xF80000000 (16 MiB, RW): the DMA arena, mapped in dart-aop (0x390fc0000) streams
+ *   - 0xF80000000 (16 MiB, RW): the DMA arena, mapped in ADT /arm-io/dart-aop streams
  *       0 (AOP), 8 (admac-base-ns), 11 (admac-leap-s) at DVA 0x110_0000_0000 + offset
  *       1 (setup port)                                at DVA 0x200_0000_0000 + offset
  * All other audio MMIO is the identity MMIO map hv_boot_windows_mu_standalone() gives the guest.
@@ -65,5 +65,9 @@ struct j804_audio_handoff {
 
 int hv_audio_j813_prepare(void);
 bool hv_audio_j813_ready(void);
+
+#ifdef HV_AUDIO_J813_HOST_TEST
+void hv_audio_j813_host_reset(void);
+#endif
 
 #endif

@@ -34,7 +34,6 @@
 #define J813_BOARD_ID 0x24
 #define J815_BOARD_ID 0x26
 
-#define J813_DART_AOP_BASE 0x390FC0000UL
 #define T8110_TLB_CMD          0x80UL
 #define T8110_TLB_CMD_BUSY     BIT(31)
 #define T8110_TLB_FLUSH_SID    (1U << 8)
@@ -122,12 +121,12 @@ static inline u64 t8110_leaf_pte(u64 pa)
            FIELD_PREP(T8110_PTE_SP_END, 0xfff) | T8110_PTE_VALID;
 }
 
-static bool t8110_flush_sid(u32 sid)
+static bool t8110_flush_sid(u64 dart_base, u32 sid)
 {
-    write32(J813_DART_AOP_BASE + T8110_TLB_CMD, T8110_TLB_FLUSH_SID | sid);
+    write32(dart_base + T8110_TLB_CMD, T8110_TLB_FLUSH_SID | sid);
     for (int i = 0; i < 10000; i++) {
         u32 v = 0;
-        if (!safe_read32(J813_DART_AOP_BASE + T8110_TLB_CMD, &v))
+        if (!safe_read32(dart_base + T8110_TLB_CMD, &v))
             return false;
         if (!(v & T8110_TLB_CMD_BUSY))
             return true;
@@ -136,19 +135,40 @@ static bool t8110_flush_sid(u32 sid)
     return false;
 }
 
+static bool audio_j813_find_dart_aop(u64 *base_out)
+{
+    if (!adt)
+        return false;
+
+    int trace[8];
+    int dart = adt_path_offset_trace(adt, "/arm-io/dart-aop", trace);
+    u64 base = 0, size = 0;
+
+    if (dart < 0 || adt_path_offset(adt, "/arm-io/aop") < 0)
+        return false;
+    if (!adt_is_compatible(adt, dart, "dart,t8110"))
+        return false;
+    if (adt_get_reg(adt, trace, "reg", 0, &base, &size) < 0 || !base || size < 0x2000UL)
+        return false;
+
+    *base_out = base;
+    return true;
+}
+
 /*
  * Point a vacant root slot of each stream at one L1 (entry 0 -> one L2 of 1024 leaf PTEs).
  * Returns the mask of streams that now translate the arena.
  */
-static u32 audio_j813_map_dart(u64 arena_pa, u64 dram_lo, u64 dram_hi,
+static u32 audio_j813_map_dart(u64 dart_base, u32 protect, u64 arena_pa, u64 dram_lo, u64 dram_hi,
                                struct j813_audio_handoff *h)
 {
     u64 *l1 = memalign(T8110_PAGE, T8110_PAGE);
     u64 *l2 = memalign(T8110_PAGE, T8110_PAGE);
     u32 mapped = 0;
-    u32 protect = 0;
 
     if (!l1 || !l2) {
+        free(l1);
+        free(l2);
         printf("HV: J813 Audio: cannot allocate dart-aop tables\n");
         return 0;
     }
@@ -161,10 +181,6 @@ static u32 audio_j813_map_dart(u64 arena_pa, u64 dram_lo, u64 dram_hi,
     dc_cvac_range(l1, T8110_PAGE);
     sysop("dsb sy");
 
-    if (!safe_read32(J813_DART_AOP_BASE + T8110_PROTECT, &protect)) {
-        printf("HV: J813 Audio: dart-aop register read faulted\n");
-        return 0;
-    }
     h->ext_dart_protect = protect;
 
     u64 l1_pte = t8110_table_pte((u64)l1);
@@ -172,8 +188,8 @@ static u32 audio_j813_map_dart(u64 arena_pa, u64 dram_lo, u64 dram_hi,
         u32 sid = j813_streams[n].sid;
         u32 tcr = 0, ttbr = 0;
 
-        if (!safe_read32(J813_DART_AOP_BASE + T8110_TCR(sid), &tcr) ||
-            !safe_read32(J813_DART_AOP_BASE + T8110_TTBR(sid), &ttbr)) {
+        if (!safe_read32(dart_base + T8110_TCR(sid), &tcr) ||
+            !safe_read32(dart_base + T8110_TTBR(sid), &ttbr)) {
             printf("HV: J813 Audio: dart-aop SID %u read faulted\n", sid);
             continue;
         }
@@ -194,6 +210,20 @@ static u32 audio_j813_map_dart(u64 arena_pa, u64 dram_lo, u64 dram_hi,
             continue;
         }
 
+#ifdef HV_AUDIO_J813_HOST_TEST
+        extern u64 host_audio_root_read64(u64 root, u32 idx);
+        extern void host_audio_root_write64(u64 root, u32 idx, u64 val);
+        u64 cur = host_audio_root_read64(root, idx);
+        if (cur & T8110_PTE_VALID) {
+            if (cur != l1_pte) {
+                printf("HV: J813 Audio: dart-aop SID %u slot %u in use (0x%lx); skipped\n", sid,
+                       idx, cur);
+                continue;
+            }
+        } else {
+            host_audio_root_write64(root, idx, l1_pte);
+        }
+#else
         volatile u64 *entry = (volatile u64 *)(root + 8ULL * idx);
         dc_civac_range((void *)entry, 8);
         u64 cur = *entry;
@@ -208,7 +238,8 @@ static u32 audio_j813_map_dart(u64 arena_pa, u64 dram_lo, u64 dram_hi,
             dc_cvac_range((void *)entry, 8);
             sysop("dsb sy");
         }
-        if (!t8110_flush_sid(sid)) {
+#endif
+        if (!t8110_flush_sid(dart_base, sid)) {
             printf("HV: J813 Audio: dart-aop SID %u TLB flush did not complete\n", sid);
             continue;
         }
@@ -322,7 +353,11 @@ int hv_audio_j813_prepare(void)
     if (chip_id != T8142 ||
         (board_id != J813_BOARD_ID && board_id != J815_BOARD_ID && board_id != J704_BOARD_ID))
         return 0;
-    if (audio_j813_prepared)
+    if (audio_j813_prepared || !adt)
+        return 0;
+
+    u64 dart_base = 0;
+    if (!audio_j813_find_dart_aop(&dart_base))
         return 0;
 
     int chosen = adt_path_offset(adt, "/chosen");
@@ -333,9 +368,17 @@ int hv_audio_j813_prepare(void)
         return 0;
     }
 
+    u32 protect = 0;
+    if (!safe_read32(dart_base + T8110_PROTECT, &protect)) {
+        printf("HV: J813 Audio: dart-aop register read faulted; audio disabled\n");
+        return 0;
+    }
+
     struct j813_audio_handoff *h = memalign(SZ_16K, HV_AUDIO_HANDOFF_SIZE);
     void *arena = memalign(SZ_16K, HV_AUDIO_ARENA_SIZE);
     if (!h || !arena) {
+        free(h);
+        free(arena);
         printf("HV: J813 Audio: cannot allocate the arena/handoff; audio disabled\n");
         return 0;
     }
@@ -346,7 +389,8 @@ int hv_audio_j813_prepare(void)
     memset(arena, 0, HV_AUDIO_ARENA_SIZE);
     sysop("dsb sy");
 
-    u32 mapped = audio_j813_map_dart((u64)arena, dram_base, dram_base + dram_size, h);
+    u32 mapped =
+        audio_j813_map_dart(dart_base, protect, (u64)arena, dram_base, dram_base + dram_size, h);
     if ((mapped & (BIT(0) | BIT(1))) != (BIT(0) | BIT(1))) {
         printf("HV: J813 Audio: AOP or setup-port stream not mapped (0x%x); audio disabled\n",
                mapped);
@@ -392,3 +436,10 @@ int hv_audio_j813_prepare(void)
            (b->flags & J813_AUDIO_FLAG_DCBLK_VALID) ? "valid" : "absent");
     return 0;
 }
+
+#ifdef HV_AUDIO_J813_HOST_TEST
+void hv_audio_j813_host_reset(void)
+{
+    audio_j813_prepared = false;
+}
+#endif
