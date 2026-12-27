@@ -17,7 +17,7 @@ start = source.index("static bool dt_port_available(")
 end = source.index("\n__attribute__", start)
 
 
-def check(t, nodes, expected, present=2):
+def check(t, nodes, expected, present=2, root=""):
     dts = """
 /dts-v1/;
 / {
@@ -31,6 +31,7 @@ def check(t, nodes, expected, present=2):
         dart: iommu@702f00000 { reg = <7 0x02f00000 0 0x1000>; #iommu-cells = <1>; };
 """ + nodes + """
     };
+""" + root + """
 };
 """
     subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(t / "in.dtb"), "-"],
@@ -38,8 +39,9 @@ def check(t, nodes, expected, present=2):
     subprocess.run([str(t / "test"), str(t / "in.dtb"), str(t / "out.dtb"), str(present)],
                    check=True)
     for node, status in expected.items():
+        path = node if node.startswith("/") else "/soc/" + node
         got = subprocess.run(["fdtget", "-t", "s", "-d", "absent", str(t / "out.dtb"),
-                              "/soc/" + node, "status"], check=True,
+                              path, "status"], check=True,
                              capture_output=True, text=True).stdout.strip()
         assert got == status, (node, status, got, present, nodes)
 
@@ -93,6 +95,26 @@ with tempfile.TemporaryDirectory(prefix="aura-usb-pruning-") as tmp:
         controller = "absent" if present else "disabled"
         check(t, cio + usb, {CIO: router, CIO + "/iommu": router, CIO + "/nhi": router,
                             DRD: controller, PHY: controller, DART: controller}, present)
+
+    # Some boards have root controllers alongside /soc. Others have both an
+    # addressed SoC and a separate /soc. Neither sibling may hide the other.
+    addressed = """
+    soc@700000000 {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+    """ + cio + "};"
+    for present in (0, 2):
+        state = "absent" if present else "disabled"
+        check(t, "", {"/" + DRD: state, "/" + CIO: state, PHY: state, DART: state},
+              present, root=usb + cio)
+        check(t, usb, {DRD: state, "/soc@700000000/" + CIO: state, PHY: state, DART: state},
+              present, root=addressed)
+
+    # A disabled bus must stay unchanged. Unrelated USB descendants are not DRDs.
+    check(t, "hub { " + usb + " };",
+          {"hub/" + DRD: "absent", "/soc@700000000/" + CIO: "absent"}, 0,
+          root=addressed.replace("ranges;", 'ranges; status = "disabled";'))
 
     # A different subsystem can keep either provider alive. Skip unavailable subtrees.
     check(t, usb + """

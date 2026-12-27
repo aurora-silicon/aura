@@ -13595,29 +13595,38 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             bail_cleanup("Error getting /arm-io/%s regs\n", name);
     }
 
-    for (u32 die = 0; die < die_count; ++die) {
-        char path[32] = "/soc";
+    /* Keep rejecting incomplete multi-die trees, including the legacy /soc/dieN layout. */
+    for (u32 die = 0; die_count > 1 && die < die_count; ++die) {
+        char path[32];
+        snprintf(path, sizeof(path), "/soc/die%u", die);
+        if (fdt_path_offset(dt, path) >= 0)
+            continue;
+        u64 die_unit_addr = die * pmgr_die_stride() + 0x200000000;
+        snprintf(path, sizeof(path), "/soc@%lx", die_unit_addr);
+        if (fdt_path_offset(dt, path) < 0)
+            bail_cleanup("FDT: %s node not found in devtree\n", path);
+    }
 
-        if (die_count > 1) {
-            // pre-linux submission multi-die path
-            // can probably removed the next time someone read this comment.
-            snprintf(path, sizeof(path), "/soc/die%u", die);
-            int die_node = fdt_path_offset(dt, path);
-            if (die_node < 0) {
-                /* this should use aliases for the soc nodes */
-                u64 die_unit_addr = die * pmgr_die_stride() + 0x200000000;
-                snprintf(path, sizeof(path), "/soc@%lx", die_unit_addr);
-            }
-        }
-
-        int soc = fdt_path_offset(dt, path);
-        if (soc < 0 && die_count == 1) {
-            /* Newer trees (e.g. T6040) place their devices at the root. */
-            soc = fdt_path_offset(dt, "/");
-            snprintf(path, sizeof(path), "/");
-        }
-        if (soc < 0)
-            bail("FDT: %s node not found in devtree\n", path);
+    /*
+     * T6040 can put controllers at the root alongside /soc. T6050 can have both /soc
+     * and /soc@... siblings. A path lookup of "/soc" would select just the first one.
+     * Walk the actual buses and do not descend into e.g. USB hubs or I2C muxes.
+     */
+    int level = -1, soc = -1;
+    bool in_soc = false;
+    while ((soc = fdt_next_node(dt, soc, &level)) >= 0 && level >= 0) {
+        if (level > 2)
+            continue;
+        const char *bus = fdt_get_name(dt, soc, NULL);
+        if (!bus)
+            bail_cleanup("FDT: missing bus name\n");
+        if (level == 1)
+            in_soc = (!strcmp(bus, "soc") || !strncmp(bus, "soc@", 4)) && dt_port_available(soc);
+        if (level && !in_soc)
+            continue;
+        if (level == 2 && (strncmp(bus, "die", 3) || bus[3] < '0' || bus[3] > '7' ||
+                           bus[4] || !dt_port_available(soc)))
+            continue;
 
         // parse ranges for address translation
         struct dt_ranges_tbl ranges[DT_MAX_RANGES] = {0};
@@ -13646,11 +13655,11 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
                 continue;
 
             if (dt_port_suppliers(node, phandles, &phcnt, max_phandles, false))
-                bail_cleanup("FDT: invalid or excessive suppliers of %s/%s\n", path, name);
+                bail_cleanup("FDT: invalid or excessive suppliers of %s/%s\n", bus, name);
 
-            printf("FDT: Disabling missing device %s/%s\n", path, name);
+            printf("FDT: Disabling missing device %s/%s\n", bus, name);
             if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
-                bail_cleanup("FDT: failed to set status property of %s/%s\n", path, name);
+                bail_cleanup("FDT: failed to set status property of %s/%s\n", bus, name);
 
             // disable child devices
             int child;
@@ -13658,12 +13667,15 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             {
                 if (fdt_setprop_string(dt, child, "status", "disabled") < 0) {
                     const char *child_name = fdt_get_name(dt, child, NULL);
-                    bail_cleanup("FDT: failed to set status property of %s/%s/%s\n", path, name,
+                    bail_cleanup("FDT: failed to set status property of %s/%s/%s\n", bus, name,
                                  child_name);
                 }
             }
         }
     }
+
+    if (soc < 0 || level >= 0)
+        bail_cleanup("FDT: failed to walk port buses\n");
 
     /*
      * All missing primaries on every die are now unavailable. Keep suppliers still needed by
