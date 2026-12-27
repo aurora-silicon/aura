@@ -4,7 +4,6 @@
 
 #include "display.h"
 #include "adt.h"
-#include "assert.h"
 #include "dcp.h"
 #include "dcp_iboot.h"
 #include "display_route.h"
@@ -871,13 +870,17 @@ int display_configure(const char *config)
     // Sonoma bug workaround
     mdelay(100);
 
-    // Find best modes
+    /* A hotplug between the status query and either list can change its
+     * length. Treat inconsistent lists like a failed mode query. */
     dcp_timing_mode_t *tmodes, tbest;
     if ((ret = dcp_ib_get_timing_modes(iboot, &tmodes)) < 0) {
         printf("display: failed to get timing modes\n");
         return -1;
     }
-    assert(ret == timing_cnt);
+    if (ret != timing_cnt) {
+        printf("display: timing mode count changed from %d to %d\n", timing_cnt, ret);
+        return -1;
+    }
     display_choose_timing_mode(tmodes, timing_cnt, &tbest, &want);
 
     dcp_color_mode_t *cmodes, cbest;
@@ -885,7 +888,10 @@ int display_configure(const char *config)
         printf("display: failed to get color modes\n");
         return -1;
     }
-    assert(ret == color_cnt);
+    if (ret != color_cnt) {
+        printf("display: color mode count changed from %d to %d\n", color_cnt, ret);
+        return -1;
+    }
     display_choose_color_mode(cmodes, color_cnt, &cbest);
 
     // Set mode

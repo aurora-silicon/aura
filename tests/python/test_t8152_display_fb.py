@@ -382,7 +382,8 @@ static u64 top_of_memory_alloc(size_t s)
 
 /* iBoot: one connected sink with a scripted mode list, one 32 bpp color mode. */
 static dcp_timing_mode_t modes[4];
-static int nmodes, set_mode_failures;
+static int nmodes, set_mode_failures, set_mode_calls;
+static int hpd_timings, hpd_colors;
 static dcp_color_mode_t color = {.valid = 1, .bpp = 32};
 static u64 scanout;
 static dcp_dev_t *scanout_dcp;
@@ -395,8 +396,8 @@ static int dcp_ib_get_hpd(dcp_iboot_if_t *ib, int *timing_cnt, int *color_cnt)
         *timing_cnt = *color_cnt = 0;
         return 0;
     }
-    *timing_cnt = nmodes;
-    *color_cnt = 1;
+    *timing_cnt = hpd_timings ? hpd_timings : nmodes;
+    *color_cnt = hpd_colors ? hpd_colors : 1;
     return 1;
 }
 static int dcp_ib_get_timing_modes(dcp_iboot_if_t *ib, dcp_timing_mode_t **m) { (void)ib; *m = modes; return nmodes; }
@@ -404,6 +405,7 @@ static int dcp_ib_get_color_modes(dcp_iboot_if_t *ib, dcp_color_mode_t **m) { (v
 static int dcp_ib_set_mode(dcp_iboot_if_t *ib, dcp_timing_mode_t *t, dcp_color_mode_t *c)
 {
     (void)ib; (void)t; (void)c;
+    set_mode_calls++;
     if (set_mode_failures) {
         set_mode_failures--;
         return -1;
@@ -680,6 +682,27 @@ static void missing_size_with_rate(void)
     picks(list, 3, "1920x1080@60", 1920, 1080, 60);
 }
 
+/* The lists can change between the status query and the modeset. */
+static void changed_mode_count(int timings, int colors)
+{
+    boot(T8152);
+    t8152_config = &display_config_j873_hdmi;
+    struct boot_video before = cur_boot_args.video;
+    hpd_timings = timings;
+    hpd_colors = colors;
+    assert(display_configure(NULL) < 0);
+    assert(hpd_queries == 1 && !set_mode_calls && !scanout && !allocations);
+    assert(!memcmp(&before, &cur_boot_args.video, sizeof(before)));
+
+    /* A later attempt with stable lists succeeds on the same controller. */
+    hpd_timings = hpd_colors = 0;
+    assert(display_configure(NULL) == 1);
+    assert(dcps_started == 1 && hpd_queries == 2 && set_mode_calls == 1);
+    assert_scanout_owned(1);
+}
+static void timing_list_grew(void) { changed_mode_count(1, 1); }
+static void color_list_shrank(void) { changed_mode_count(2, 2); }
+
 static void t8152_hpd_pin_decides(void)
 {
     /* An unreadable pin keeps the asserted report and the status wait. */
@@ -797,6 +820,8 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"second-display-identity", second_display_identity},
     {"t8152-failed-start-state", t8152_failed_start_state},
     {"t8152-dcpext0-state", t8152_dcpext0_state},
+    {"timing-list-grew", timing_list_grew},
+    {"color-list-shrank", color_list_shrank},
     {"t8152-hpd-pin-decides", t8152_hpd_pin_decides},
     {"t8152-hpd-low-skips-status-wait", t8152_hpd_low_skips_status_wait},
     {"usbc-sink-wait", usbc_sink_wait},
@@ -835,7 +860,7 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "other-chip-no-room", "other-chip-growth-remaps",
               "second-display-failure-restores-first", "second-display-identity",
               "t8152-failed-start-state", "t8152-dcpext0-state",
-              "t8152-hpd-pin-decides",
+              "timing-list-grew", "color-list-shrank", "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait", "usbc-sink-wait",
               "t8152-hdmi-alone-takes-the-largest-mode", "t8152-hdmi-alone-falls-back",
               "t8152-hdmi-alone-no-dcp", "size-without-rate", "missing-size-with-rate")
