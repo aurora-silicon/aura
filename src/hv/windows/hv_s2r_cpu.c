@@ -164,14 +164,6 @@ void hv_s2r_cpu_init(int freeze)
            s2r_freeze_others ? ", then together" : "");
 }
 
-void hv_s2r_cpu_limit(int cycle, int freeze)
-{
-    if (!freeze)
-        s2r_freeze_others = 0;
-    if (!cycle)
-        __atomic_store_n(&s2r_cpu_on, false, __ATOMIC_RELEASE);
-}
-
 unsigned long long hv_s2r_cpu_cores(void)
 {
     u64 cores = 0;

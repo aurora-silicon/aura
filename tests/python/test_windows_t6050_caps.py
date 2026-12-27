@@ -43,7 +43,7 @@ def field(row, name):
 def test_every_t6050_row_names_the_timer_ppis():
     rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "chip_id") == "T6050"]
     boards = sorted(field(r, "board_id") for r in rows)
-    assert "0" in boards and "0x08" in boards, boards
+    assert boards == ["0"], boards
     for row in rows:
         board = field(row, "board_id")
         assert field(row, "gic_timer_p_ppi") == "17", f"T6050 board {board}"
@@ -53,7 +53,6 @@ def test_every_t6050_row_names_the_timer_ppis():
 def test_t6050_board_rows_precede_the_chip_default():
     rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "chip_id") == "T6050"]
     assert field(rows[-1], "board_id") == "0"
-    assert field(rows[0], "board_id") == "0x08"
 
 
 def test_every_t6050_mtp_board_gets_the_handoff():

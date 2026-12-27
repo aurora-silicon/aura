@@ -2052,11 +2052,10 @@ class HV(Reloadable):
             chosen = self.adt["/chosen"]
             chosen._properties.pop(USB_DISABLED_PROPERTY, None)
             chosen._types.pop(USB_DISABLED_PROPERTY, None)
-            prop_name = ("aura,windows-usb-passthrough-adt"
-                         if self.windows_usb == "passthrough-adt"
-                         else f"aura,windows-usb-{self.windows_usb}")
-            chosen._properties[prop_name] = 1
-            chosen._types[prop_name] = (Int32ul, False)
+            if self.windows_usb in USB_ADT_PROFILES:
+                prop_name = f"aura,windows-usb-{self.windows_usb}"
+                chosen._properties[prop_name] = 1
+                chosen._types[prop_name] = (Int32ul, False)
             self.windows_usb_removed = []
             print(f"Windows USB {self.windows_usb}: preserving non-proxy USB-C/USB4 ADT nodes for guest")
             return

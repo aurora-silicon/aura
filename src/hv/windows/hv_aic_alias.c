@@ -666,18 +666,3 @@ u32 hv_aic_alias_to_published(u32 physical)
 
     return physical;
 }
-
-bool hv_aic_alias_lookup_physical(u32 physical, u32 *published)
-{
-    u32 count;
-    const struct hv_aic_alias *table = hv_aic_alias_table(&count);
-
-    for (u32 i = 0; i < count; i++) {
-        if (table[i].physical == physical) {
-            *published = table[i].published;
-            return true;
-        }
-    }
-
-    return false;
-}

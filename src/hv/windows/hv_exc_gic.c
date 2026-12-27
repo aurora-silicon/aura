@@ -161,14 +161,8 @@ bool hv_t8152_gic_owned(void)
 
 static u8 hv_t8152_gic_priority(void *opaque, u32 intid)
 {
-#ifdef ENABLE_VGIC_MODULE
     /* The guest's own GICR/GICD_IPRIORITYR value for that PE's bank. */
     return hv_vgic3_get_priority_cpu((int)(uintptr_t)opaque, intid);
-#else
-    (void)opaque;
-    (void)intid;
-    return 0;
-#endif
 }
 
 /* The measured trap-all configuration on this CPU (see above). */
@@ -259,13 +253,7 @@ bool hv_t8152_gic_deactivate_hw(u32 intid)
 
 bool hv_t8152_gic_ppi_enabled_pub(u64 cpu, u32 intid)
 {
-#ifdef ENABLE_VGIC_MODULE
     return intid < 32 && (hv_vgic3_redist_enabled0((int)cpu) & BIT(intid)) != 0;
-#else
-    (void)cpu;
-    (void)intid;
-    return true;
-#endif
 }
 
 bool hv_t8152_gic_ppi_active_pub(u64 cpu, u32 intid)
@@ -555,13 +543,7 @@ static void hv_t8152_gic_timer_pend(bool physical, u32 intid)
 /* The guest's GICR_ISENABLER0 bit for an SGI/PPI on this CPU's redistributor. */
 static bool hv_t8152_gic_ppi_enabled(u64 cpu, u32 intid)
 {
-#ifdef ENABLE_VGIC_MODULE
     return intid < 32 && (hv_vgic3_redist_enabled0((int)cpu) & BIT(intid)) != 0;
-#else
-    (void)cpu;
-    (void)intid;
-    return true;
-#endif
 }
 
 /*
@@ -960,17 +942,12 @@ bool hv_gic_cpuif_active(void)
  */
 static u8 hv_gic_cpuif_priority(u32 intid)
 {
-#ifdef ENABLE_VGIC_MODULE
     /*
      * The guest's own GICR_IPRIORITYR state, as recorded by the vGIC carrier's
      * redistributor hooks.  Using anything else would invent a priority the OS
      * never chose and then filter against it.
      */
     return hv_vgic3_get_priority(intid);
-#else
-    (void)intid;
-    return 0;
-#endif
 }
 
 /*
@@ -1482,14 +1459,9 @@ void hv_gic_cpuif_send_sgi(u64 val)
 /* Whether the guest has that PPI on at its redistributor; also yes while that is not known. */
 static bool hv_gic_cpuif_ppi_on(u64 cpu, u32 intid)
 {
-#ifdef ENABLE_VGIC_MODULE
     u32 enabled = hv_vgic3_redist_enabled0((int)cpu); /* 0: not known */
 
     return intid < 32 && (enabled == 0 || (enabled & BIT(intid)) != 0);
-#else
-    (void)cpu;
-    return intid < 32;
-#endif
 }
 
 /*
@@ -1606,7 +1578,6 @@ bool hv_gic_cpuif_timer_reaches_guest(bool physical)
 bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32],
                                                bool probe)
 {
-#if defined(ENABLE_VGIC_MODULE) && defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     if (probe || !hv_native_aic_windows_active() || hv_native_aic_windows_ready())
         return false;
 
@@ -1649,15 +1620,6 @@ bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[
             }
             return true;
 
-        case SYSREG_ISS(ICC_IGRPEN1_EL1):
-            if (is_read)
-                regs[rt] = hv_vgic3_get_igrpen1();
-            else
-                hv_vgic3_set_igrpen1(regs[rt]);
-            hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CARRIER_SYSREG, is_read ? 0 : BIT(32),
-                                       regs[rt]);
-            return true;
-
         case SYSREG_ISS(ICC_BPR1_EL1):
             if (is_read)
                 regs[rt] = 0;
@@ -1680,14 +1642,6 @@ bool hv_handle_native_aic_carrier_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[
         default:
             return false;
     }
-#else
-    (void)reg;
-    (void)is_read;
-    (void)rt;
-    (void)regs;
-    (void)probe;
-    return false;
-#endif
 }
 
 bool hv_handle_t8142_gic_cpuif(u64 reg, bool is_read, u64 rt, u64 regs[32], bool probe)

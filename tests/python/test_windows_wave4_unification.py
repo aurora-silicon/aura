@@ -175,7 +175,6 @@ static int exc_count = 0;
 
 static u32 chip_id = 0;
 static u64 hv_windows_flags = 0;
-static bool hv_windows_soft_gic_auto = false;
 static int dummy_adt_storage = 1;
 static void *adt = &dummy_adt_storage;
 
@@ -337,7 +336,6 @@ static void setup_soc(u32 chip, const char *path, const char *compat, u32 shared
     chip_id = chip;
     adt = &dummy_adt_storage;
     hv_windows_flags = HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL;
-    hv_windows_soft_gic_auto = true;
     exc_guard = GUARD_OFF;
     exc_count = 0;
     m_apcie_path = path;
@@ -375,7 +373,7 @@ int main(void)
     /* 1. T8103 macOS 11 (4/port) and macOS 12+ (5/port): 0x168 + vGIC it_lines=20. */
     setup_soc(T8103, "/arm-io/apcie", "apcie,t8103", 6, 4, 3, 0x168, 0x7);
     hv_windows_disable_nested_el2();
-    assert(hv_windows_flags == 0 && !hv_windows_soft_gic_auto && exc_guard == GUARD_OFF);
+    assert(hv_windows_flags == 0 && exc_guard == GUARD_OFF);
     assert(m_write_count == 3 && m_msiaddr[0] == 0xfffff000u && m_msiaddr[2] == 0xfffff000u);
     assert(m_vgic_calls == 1 && m_vgic_it_lines == 20u);
 

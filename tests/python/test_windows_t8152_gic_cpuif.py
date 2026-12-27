@@ -125,9 +125,10 @@ def test_t8152_trap_all_configuration_matches_measurement_f():
         assert forbidden not in t8152_code, forbidden
     sync = function_body(gic, "static void hv_t8152_gic_sync_vi(void)")
     assert "gicv3_cpuif_deliverable" in sync and "HCR_VI" in sync
-    # The physical IRQ path marks the INTID pending before any ICH_MISR/EISR read.
+    # The physical IRQ path marks the INTID pending and never touches ICH_MISR/EISR.
     irq = function_body(exc, "void hv_exc_irq(struct exc_info *ctx)")
-    assert irq.index("if (hv_t8152_gic_owned())") < irq.index("mrs(ICH_MISR_EL2)")
+    assert "if (hv_t8152_gic_owned())" in irq
+    assert "mrs(ICH_MISR_EL2)" not in irq and "mrs(ICH_EISR_EL2)" not in irq
 
 
 def test_mu_phase_unchanged_until_the_os_owns_the_gic():

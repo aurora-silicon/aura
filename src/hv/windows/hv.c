@@ -12,7 +12,6 @@
 #include "display.h"
 #include "exception.h"
 #include "fb.h"
-#include "fb_capture.h"
 #include "firmware.h"
 #include "guest_diag.h"
 #include "gxf.h"
@@ -192,11 +191,7 @@ static void hv_configure_guest_wfi_mode(void)
     if (!cpu_features->apple_sysregs_unlocked)
         return;
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     const u64 mode = 2;
-#else
-    const u64 mode = 0;
-#endif
     reg_mask(SYS_IMP_APL_CYC_OVRD, CYC_OVRD_WFI_MODE_MASK | CYC_OVRD_DISABLE_WFI_RET,
              CYC_OVRD_WFI_MODE(mode));
     sysop("isb");
@@ -316,8 +311,6 @@ void hv_safe_reset(const char *why)
     flush_and_reboot();
 }
 
-static bool hv_windows_soft_gic_auto;
-
 int hv_windows_configure(u64 flags)
 {
     const struct hv_soc_caps *caps = hv_soc_caps_get();
@@ -330,11 +323,8 @@ int hv_windows_configure(u64 flags)
         return -1;
     if ((flags & (HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL)) && !caps->supports_nv2)
         return -1;
-    bool soft_gic_auto = false;
-    if ((flags & HV_WINDOWS_NESTED_EL2) && !(flags & HV_WINDOWS_SOFT_GIC_TRAPALL)) {
+    if ((flags & HV_WINDOWS_NESTED_EL2) && !(flags & HV_WINDOWS_SOFT_GIC_TRAPALL))
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
-        soft_gic_auto = true;
-    }
     if ((flags & HV_WINDOWS_SERIAL_CDC) &&
         ((flags & HV_WINDOWS_SERIAL_CAPTURE) || uartproxy_iodev < IODEV_USB0 ||
          uartproxy_iodev >= IODEV_USB0 + USB_IODEV_COUNT))
@@ -348,7 +338,6 @@ int hv_windows_configure(u64 flags)
     if ((flags & HV_WINDOWS_SERIAL_CAPTURE) && !hv_windows_serial_available())
         return -1;
     hv_windows_flags = flags;
-    hv_windows_soft_gic_auto = soft_gic_auto;
     return 0;
 }
 
@@ -452,7 +441,6 @@ static bool hv_apcie_msi_params(int node, u32 *shared_out, u32 *msiaddr_off_out)
 void hv_windows_disable_nested_el2(void)
 {
     hv_windows_flags &= ~(HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_SOFT_GIC_TRAPALL);
-    hv_windows_soft_gic_auto = false;
 
     /*
      * When FEAT_NV2 GICv2m arms apcie/apcie0 PORT_MSIADDR (+0x168 on M1/M2
@@ -1068,16 +1056,6 @@ int hv_init(void)
 
     if (chip_id != T8103)
         pcie_shutdown();
-#if defined(ENABLE_NATIVE_AIC_PASSTHROUGH) && defined(ENABLE_J414S_WINDOWS_USB_HOST_HANDOFF)
-    /*
-     * The internal PHY host signal does not control connector VBUS.  Put each
-     * unused J414s CD3217/TPS6598x policy controller into its source-preferred
-     * dual-role configuration while its IRQs are still masked.  The exact
-     * proxy-selected controller remains untouched.
-     */
-    if (platform_is_j414s())
-        usb_hpm_handoff_host(uartproxy_iodev);
-#endif
     // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
     if (display_is_external && display_start_dcp() >= 0)
         display_shutdown(DCP_QUIESCED);
@@ -1137,18 +1115,6 @@ int hv_init(void)
     // UNKNOWN: do we need to bring TGE back? might have misunderstood why it was there at the
     // start. leaving it off for now.
     //
-#ifndef ENABLE_VGIC_MODULE
-    hv_write_hcr(HCR_API | // Allow PAuth instructions
-                 HCR_APK | // Allow PAuth key registers
-                 HCR_TEA | // Trap external aborts
-                 HCR_RW |  // AArch64 guest
-                 HCR_TSC | // Trap SMC exceptions (only writable on Blizzard/Avalanche cores as the
-                           // previous generations used a chicken bit for this.)
-                 HCR_AMO | // Trap SError exceptions
-                 HCR_IMO | // Trap IRQ exceptions (for now)
-                 HCR_FMO | // Trap FIQ exceptions (effectively required for now)
-                 HCR_VM);  // Enable stage 2 translation
-#elif defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
     //
     // windows-native-aic transform -- primary HCR_EL2 site (secondary cores inherit
     // this exact value verbatim, see hv_secondary_info.hcr below and
@@ -1171,12 +1137,8 @@ int hv_init(void)
     //
     // HCR_EL2.TID3 is kept: it is unrelated to IRQ/FIQ routing. It still lets m1n1 OR
     // in the "GICv3 CPU interface present" bit on a trapped ID_AA64PFR0_EL1 read
-    // (hv_exc.c, SYSREG_ISS(ID_AA64PFR0_EL1) case) for whatever UEFI/HAL GIC probing
-    // logic may still run before/alongside the native AIC HAL extension; the vGIC
-    // virtual CPU interface itself (ICH_*) is left enabled per-core (see
-    // hv_vgicv3_enable_virtual_interrupts() calls below and in hv_init_secondary())
-    // but is no longer used for timer delivery, only for the pre-existing, vestigial
-    // ICC_SGI1R_EL1 SGI-emulation path -- see docs/windows-native-aic.md.
+    // (hv_exc_sysreg.c, SYSREG_ISS(ID_AA64PFR0_EL1) case) for whatever UEFI/HAL GIC
+    // probing logic may still run before/alongside the native AIC HAL extension.
     //
     hv_write_hcr(HCR_API |  // Allow PAuth instructions
                  HCR_APK |  // Allow PAuth key registers
@@ -1189,20 +1151,6 @@ int hv_init(void)
                  HCR_AMO |  // Trap SError exceptions
                  HCR_FMO |  // Hold timer FIQ until Mu's AIC and timer handlers are ready.
                  HCR_VM);   // Enable stage 2 translation
-#else
-    hv_write_hcr(HCR_API |  // Allow PAuth instructions
-                 HCR_APK |  // Allow PAuth key registers
-                 HCR_TEA |  // Trap external aborts
-                 HCR_RW |   // AArch64 guest
-                 HCR_TSC |  // Trap SMC exceptions (only writable on Blizzard/Avalanche cores as the
-                            // previous generations used a chicken bit for this.)
-                 HCR_TID3 | // Trap ID group 3 registers (AA64 PFR, MMFR, ISAR, AFR ID registers) -
-                            // required to support the vanilla ArmGicDxe UEFI driver.
-                 HCR_AMO |  // Trap SError exceptions
-                 HCR_IMO |  // Trap IRQ exceptions (for now)
-                 HCR_FMO |  // Trap FIQ exceptions (effectively required for now)
-                 HCR_VM);   // Enable stage 2 translation
-#endif
     hv_trap_smc_chicken();
 
     /*
@@ -1274,17 +1222,6 @@ int hv_init(void)
     //
     printf("DEBUG: setting up PSCI\n");
     hv_psci_init();
-#ifdef ENABLE_VGIC_MODULE
-#ifndef ENABLE_NATIVE_AIC_PASSTHROUGH
-    //
-    // m1n1_windows change: set up the vGIC
-    //
-
-    //
-    hv_vgicv3_init();
-    init_vgic_irq_queues();
-#endif
-#endif
 
     // Compute tick interval
     hv_tick_interval = mrs(CNTFRQ_EL0) / HV_TICK_RATE;
@@ -1301,12 +1238,7 @@ int hv_init(void)
 
     if (hv_has_ecv) {
         printf("HV: ECV enabled\n");
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
         msr(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT | CNTHCTL_EL1PCTEN);
-#else
-        reg_set(CNTHCTL_EL2, CNTHCTL_EL1NVVCT | CNTHCTL_EL1NVPCT | CNTHCTL_EL1TVT |
-                                 CNTHCTL_EL1PTEN | CNTHCTL_EL1PCTEN);
-#endif
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
     } else {
         printf("HV: No ECV supported\n");
@@ -3143,11 +3075,6 @@ static int hv_start_session(void *entry, u64 regs[4])
             hv_secondary_info.gxf_config = mrs(SYS_IMP_APL_GXF_CONFIG_EL1);
     }
 
-#if defined(ENABLE_VGIC_MODULE) && !defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
-    hv_vgicv3_enable_virtual_interrupts();
-    hv_vgicv3_init_list_registers();
-#endif
-
     const struct hv_soc_caps *caps = hv_soc_caps_get();
 
     if (caps->disable_counter_redirect && cpu_features->counter_redirect) {
@@ -3351,15 +3278,10 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
 
     hv_t8152_quiesce_guest_vtimer(false);
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     /* T8152: a CPU started by the guest OS gets a CPU interface fresh from reset. */
     hv_t8152_gic_cpu_start();
     /* APs started by Windows inherit the post-EBS FIQ bridge policy. */
     hv_native_aic_enter_cpu();
-#elif defined(ENABLE_VGIC_MODULE)
-    hv_vgicv3_enable_virtual_interrupts();
-    hv_vgicv3_init_list_registers();
-#endif
 
     hv_configure_guest_wfi_mode();
 
@@ -4001,7 +3923,7 @@ void hv_arm_wfi_wake(void)
 bool hv_standby_wake_supported(void)
 {
     return hv_soc_caps_get()->supports_standby_wake && hv_fast_ipi() &&
-           !hv_windows_nested_el2_enabled() && !hv_s2r_standby_disabled();
+           !hv_windows_nested_el2_enabled();
 }
 
 static void hv_standby_apply_enter_locked(u64 standby_interval)
@@ -4080,10 +4002,8 @@ u64 hv_standby_ctl(u64 op)
     if (op == HV_STANDBY_CTL_QUERY)
         return (u64)__atomic_load_n(&hv_standby_active, __ATOMIC_ACQUIRE) |
                ((u64)__atomic_load_n(&hv_standby_entries, __ATOMIC_RELAXED) << 32);
-    if (op == HV_STANDBY_CTL_GET_CAPS)
-        return hv_s2r_caps_word(hv_windows_hib_fb != 0);
     if (op == HV_STANDBY_CTL_ENTER) {
-        if (!hv_standby_wake_supported() || hv_s2r_standby_disabled() || hv_s2r_test_armed())
+        if (!hv_standby_wake_supported() || hv_s2r_test_armed())
             return 0;
         hv_standby_enter();
         return 1;
@@ -4162,94 +4082,6 @@ void hv_maybe_exit(void)
     }
 }
 
-#ifdef ENABLE_GUEST_PC_SAMPLER
-/*
- * See ENABLE_GUEST_PC_SAMPLER in config.h.  Driven from the EL2 host tick, so
- * it reports guest progress even when the guest has stopped producing output
- * of its own -- which is the normal state once an EFI application takes the
- * console.
- *
- * The per-sample PC delta is the useful part: a guest making progress moves by
- * large and irregular amounts, while one wedged in a spin loop stays inside a
- * span of a few dozen bytes.  SPSR and VBAR_EL1 then say which kind of stall
- * it is:
- *   - VBAR_EL1 moving off the firmware's vector table proves the guest has
- *     installed its own exception handlers, so firmware-side assists no longer
- *     see the guest's traps at all.
- *   - SPSR.I separates a guest sitting with interrupts masked (typically
- *     inside an exception handler) from one spinning with them enabled
- *     (typically waiting on an interrupt that is never delivered).
- */
-static void hv_sample_guest_pc(struct exc_info *ctx)
-{
-    static u32 ticks;
-    static u64 seq;
-    static u64 prev_pc;
-
-    /*
-     * The host tick rate is chip-dependent -- T8142 deliberately runs the
-     * primary tick at HV_SLOW_TICK_RATE, not HV_TICK_RATE -- so derive the
-     * reporting interval from the interval actually armed.  Keying off the
-     * compile-time constant instead silently stretches the report period by
-     * the ratio between the two rates.
-     */
-    u32 per_report = 1;
-    if (hv_tick_interval)
-        per_report = (u32)(mrs(CNTFRQ_EL0) / hv_tick_interval);
-    if (per_report < 1)
-        per_report = 1;
-
-    if (++ticks < per_report)
-        return;
-    ticks = 0;
-
-    u64 pc = ctx->elr;
-    s64 delta = (s64)(pc - prev_pc);
-
-    u64 n = seq++;
-
-    printf("HV: guest[%ld] pc=0x%lx d=%s0x%lx spsr=0x%lx EL%ld%s vbar_el1=0x%lx "
-           "sp_el1=0x%lx lr=0x%lx\n",
-           n, pc, delta < 0 ? "-" : "+", delta < 0 ? (u64)-delta : (u64)delta, ctx->spsr,
-           (ctx->spsr >> 2) & 3, (ctx->spsr & BIT(7)) ? " I-masked" : "", mrs(VBAR_EL12),
-           ctx->sp[1], ctx->regs[30]);
-
-    /*
-     * The guest's own EL1 fault state.  A guest stopped inside its exception
-     * path leaves the triage registers standing, and the ESR exception class
-     * names the failure outright rather than leaving it to inference.
-     *
-     * These MUST use the _EL12 aliases.  m1n1 runs at EL2 with HCR_EL2.E2H
-     * set, and under E2H the plain _EL1 register names are redirected to their
-     * _EL2 counterparts when named from EL2 -- so mrs(ESR_EL1) here would
-     * silently report ESR_EL2, i.e. m1n1's own last trap, not the guest's
-     * fault.  Same reason hv.c writes the guest's vectors via VBAR_EL12.
-     *
-     * x1/x2/x3 are printed alongside because a guest fault-capture stub has
-     * typically just read ELR/SPSR/ESR into them, so they corroborate the
-     * sysregs independently.
-     */
-    printf("HV: guest[%ld]   el1 esr=0x%lx ec=0x%lx elr=0x%lx far=0x%lx spsr_el1=0x%lx "
-           "x1=0x%lx x2=0x%lx x3=0x%lx\n",
-           n, mrs(ESR_EL12), (mrs(ESR_EL12) >> 26) & 0x3f, mrs(ELR_EL12), mrs(FAR_EL12),
-           mrs(SPSR_EL12), ctx->regs[1], ctx->regs[2], ctx->regs[3]);
-
-    /*
-     * For an undefined instruction, the opcode itself is the whole story: it
-     * names the register the hardware refused.  Fetch it rather than inferring
-     * from where the guest stopped.
-     */
-    if (mrs(ESR_EL12) == 0x02000000) {
-        u64 fault_pa = hv_translate(mrs(ELR_EL12), false, false, NULL);
-        if (fault_pa)
-            printf("HV: guest[%ld]   undef insn 0x%08x at 0x%lx\n", n, read32(fault_pa),
-                   mrs(ELR_EL12));
-    }
-
-    prev_pc = pc;
-}
-#endif
-
 static void hv_tick_host_io(struct exc_info *ctx)
 {
     usb_proxy_ctl_service(uartproxy_iodev);
@@ -4312,9 +4144,6 @@ void hv_tick(struct exc_info *ctx)
 
     if (report)
         hv_fb_report();
-#ifdef ENABLE_GUEST_PC_SAMPLER
-    hv_sample_guest_pc(ctx);
-#endif
     /*
      * The host tick is the only place EL2 regains control from a guest that
      * has wedged itself, so it is where an absent-system-register hang has to

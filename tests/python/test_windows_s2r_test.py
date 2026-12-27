@@ -141,7 +141,6 @@ def test_the_guest_cannot_open_or_close_the_tests_epochs():
     enter = ctl[ctl.index('HV_STANDBY_CTL_ENTER'):]
     assert enter.index('hv_s2r_test_armed()') < enter.index('hv_standby_enter();')
     assert re.search(r'if \(!hv_s2r_test_armed\(\)\)\s+hv_standby_leave\(\);', ctl)
-    assert body(S2R, 'hv_s2r_limit_mode').count('!hv_s2r_test_armed()') == 2
 
 
 def test_the_soc_never_sleeps_in_it():

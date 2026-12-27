@@ -404,9 +404,6 @@ int main(void)
         assert(d != NULL);
         assert(d->chip_id == all_chips[i]);
         assert(d->name != NULL && d->name[0] != '\0');
-        assert(d->commit_pa != 0);
-        assert(d->wdt_pa != 0);
-        assert(d->wake_pa != 0);
         assert(d->ps_pa != 0);
         assert(d->ps_aon_pa != 0);
     }

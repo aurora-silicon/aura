@@ -62,11 +62,4 @@ u32 hv_aic_alias_to_published(u32 physical);
  */
 bool hv_aic_alias_is_owned(u32 published);
 
-/*
- * Is this physical AIC line one of the aliased (owned) lines?  Unlike
- * hv_aic_alias_to_published(), a miss is a miss: the trap-all GIC IRQ path
- * pends a hardware line only when this says yes, and masks every other line.
- */
-bool hv_aic_alias_lookup_physical(u32 physical, u32 *published);
-
 #endif

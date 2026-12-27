@@ -146,8 +146,7 @@ typedef enum _hv_entry_type {
     HV_CPU_SWITCH,
     HV_VIRTIO,
     HV_PANIC,
-    HV_TPM,  /* one event per TPM command -- see hv_tpm.c */
-    HV_XFER, /* one event per bulk-channel doorbell -- see hv_xfer.c */
+    HV_XFER = 9, /* one event per bulk-channel doorbell -- see hv_xfer.c */
     /* Mu has initialized its vectors and reached a safe exception-hook point. */
     HV_SYSREG_ASSIST_READY,
 } hv_entry_type;
@@ -314,7 +313,6 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
 #define HV_AURA_CAP_SOC_SLEEP       BIT(2)
 #define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
-#define HV_AURA_CAP_SOC_SLEEP_QUERY BIT(4)
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
@@ -322,15 +320,12 @@ void hv_standby_pacing_exit(u32 client);
  * (hv.c).  x1 = op.  Returns x0 = 1 accepted, 0 refused (HV_AURA_CAP_STANDBY_WAKE clear); EXIT
  * is never refused, and with winsleep=2 and up its x0 is the last finished epoch's report word
  * instead of 1, bit 0 still set (hv_s2r_report_word() in hv_s2r.h).  QUERY
- * returns the state in bit 0 and the number of entries in bits 32..63.  SOC_SLEEP_QUERY
- * (HV_AURA_CAP_SOC_SLEEP_QUERY) changes nothing and returns x0..x2 as hv_soc_sleep.h describes;
- * a firmware without it returns x0 = 0.
+ * returns the state in bit 0 and the number of entries in bits 32..63.
  */
 #define HV_STANDBY_CTL_MAGIC        0x4155524153544259ULL /* "AURASTBY" */
 #define HV_STANDBY_CTL_QUERY        0ULL
 #define HV_STANDBY_CTL_ENTER        1ULL
 #define HV_STANDBY_CTL_EXIT         2ULL
-#define HV_STANDBY_CTL_SOC_SLEEP_QUERY 3ULL
 /*
  * winsleep=5 (hv_s2r_soc.h): SOC_ALLOW says the guest stopped its devices and starts them cold
  * after a sleep; x0 = 1 accepted, 0 refused (no standby epoch, or the query says NO_COMMIT).
@@ -357,18 +352,6 @@ void hv_standby_pacing_exit(u32 client);
  * while PENDING is.  EXIT takes an idle back.
  */
 #define HV_STANDBY_CTL_SOC_MTP_AP_POWER 8ULL
-/*
- * LIMIT_MODE / GET_CAPS: UEFI Setup sleep-mode selector (before the first standby epoch).
- * LIMIT_MODE monotonically clamps hv_s2r_mode down to x2 (0..5), never raising it above the
- * payload's winsleep=.  Returns bit 63 | effective mode, or 0 if x2 is out of range or a
- * standby epoch has already started.  GET_CAPS takes no x2 and returns:
- *   bit 63     valid (1)
- *   bits 0..7  effective hv_s2r_mode
- *   bits 8..15 payload hv_s2r_mode (winsleep=)
- *   bit 16     winhib=1 enabled
- */
-#define HV_STANDBY_CTL_LIMIT_MODE 9ULL
-#define HV_STANDBY_CTL_GET_CAPS   10ULL
 /* SOC_DETAIL: what the last epoch's report word has no room for, hv_s2r_soc_detail_word(). */
 #define HV_STANDBY_CTL_SOC_DETAIL 11ULL
 /*
@@ -481,11 +464,7 @@ void hv_psci_init(void);
 void hv_psci_cpu_parked(int cpu);
 #ifdef ENABLE_VGIC_MODULE
 void hv_vgicv3_init(void);
-// Bounded vGIC trace counters -- see hv_vgic.c VGIC_TRACE_LIMIT.
-void hv_vgic3_trace_summary(void);
 void init_vgic_irq_queues(void);
-void hv_vgicv3_init_list_registers(void);
-int hv_vgicv3_enable_virtual_interrupts(void);
 #endif
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 //
@@ -578,21 +557,13 @@ void hv_native_aic_trace_context(u16 code, const struct exc_info *ctx);
 void hv_native_aic_trace_dump(void);
 
 /*
- * Timer/IPI/EVENT and deferred-IRQ release traces are useful in a diagnostic
- * image but cost an atomic sequence update plus nine architectural/context
- * stores per occurrence.  The production bridge keeps its plain per-CPU
- * counters and all rare/failure records while compiling routine traffic out
- * completely.
+ * Routine timer/IPI/EVENT and deferred-IRQ release traces compile out in the
+ * production bridge; plain per-CPU counters and rare/failure records stay live.
  */
-#ifdef ENABLE_NATIVE_AIC_HOT_TRACE
-#define HV_NATIVE_AIC_HOT_TRACE(code, arg0, arg1) hv_native_aic_trace_record((code), (arg0), (arg1))
-#else
 #define HV_NATIVE_AIC_HOT_TRACE(code, arg0, arg1)                                                  \
     do {                                                                                           \
     } while (0)
 #endif
-#endif
 bool hv_handle_psci_smc(struct exc_info *ctx);
-int hv_handle_psci_smc_python_entry(uint64_t regs[4]);
 
 #endif

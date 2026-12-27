@@ -44,7 +44,7 @@ def field(row, name):
 def test_every_t8142_row_names_the_timer_ppis():
     rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "chip_id") == "T8142"]
     boards = sorted(field(r, "board_id") for r in rows)
-    assert "0" in boards and len(rows) >= 3, boards
+    assert boards == ["0"], boards
     for row in rows:
         board = field(row, "board_id")
         assert field(row, "gic_timer_p_ppi") == "17", f"T8142 board {board}"
@@ -61,7 +61,7 @@ def test_every_t8142_mtp_board_gets_the_handoff():
     # row (board-specific or chip default) must allow HV_WINDOWS_MTP and match stage_pa.
     rows = {field(r, "board_id"): r for r in caps_rows(PLATFORM.read_text())
             if field(r, "chip_id") == "T8142"}
-    assert "0" in rows and "0x24" in rows and "0x26" in rows
+    assert "0" in rows
     for board, row in rows.items():
         assert field(row, "supports_mtp_handoff") == "true", board
     mtp_src = MTP.read_text()

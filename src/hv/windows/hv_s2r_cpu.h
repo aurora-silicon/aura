@@ -227,7 +227,6 @@ static inline enum hv_s2r_freeze_verdict hv_s2r_freeze_decide(const struct hv_s2
 
 /* hv_s2r_cpu.c, at EL2 */
 void hv_s2r_cpu_init(int freeze);
-void hv_s2r_cpu_limit(int cycle, int freeze);
 /* For the test of the steps (hv_s2r_test.h): the cores that can be asked; whether its step has
  * passed; whether something failed; the counts for the tick's record. */
 unsigned long long hv_s2r_cpu_cores(void);

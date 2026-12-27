@@ -24,8 +24,6 @@ struct hv_s2r_rehearsal {
 };
 
 static enum hv_s2r_mode hv_s2r_mode;
-static enum hv_s2r_mode hv_s2r_payload_mode;
-static bool hv_s2r_standby_locked_off;
 static struct hv_s2r_rehearsal *hv_s2r_rehearsals; /* MAX_CPUS of them */
 static bool hv_s2r_rehearsing;
 static u64 hv_s2r_cpus_ok;   /* this epoch, by CPU index */
@@ -39,55 +37,12 @@ static u32 hv_s2r_last_word;
 void hv_s2r_set_mode(enum hv_s2r_mode mode)
 {
     hv_s2r_mode = mode;
-    hv_s2r_payload_mode = mode;
 }
 
 /* Failure mode 2. */
 int hv_s2r_standby_wanted(void)
 {
     return __atomic_load_n(&hv_s2r_mode, __ATOMIC_ACQUIRE) >= HV_S2R_STANDBY;
-}
-
-int hv_s2r_standby_disabled(void)
-{
-    return __atomic_load_n(&hv_s2r_standby_locked_off, __ATOMIC_ACQUIRE) ? 1 : 0;
-}
-
-unsigned long long hv_s2r_limit_mode(unsigned long long max_mode)
-{
-    enum hv_s2r_mode cur;
-
-    if (max_mode > HV_S2R_SOC)
-        return 0;
-    if (hv_standby_ctl(HV_STANDBY_CTL_QUERY) != 0)
-        return 0;
-
-    cur = __atomic_load_n(&hv_s2r_mode, __ATOMIC_ACQUIRE);
-    if (max_mode < (unsigned long long)cur) {
-        __atomic_store_n(&hv_s2r_mode, (enum hv_s2r_mode)max_mode, __ATOMIC_RELEASE);
-        if (max_mode < HV_S2R_SOC)
-            hv_s2r_soc_disarm();
-        /* The test runs the steps itself, whatever the guest may do. */
-        if (max_mode < HV_S2R_FREEZE && !hv_s2r_test_armed())
-            hv_s2r_cpu_limit(max_mode >= HV_S2R_CYCLE, 0);
-        if (max_mode < HV_S2R_REHEARSE && !hv_s2r_test_armed())
-            __atomic_store_n(&hv_s2r_rehearsing, false, __ATOMIC_RELEASE);
-        printf("HV: s2r: mode limited %d -> %d by firmware\n", (int)cur, (int)max_mode);
-        cur = (enum hv_s2r_mode)max_mode;
-    }
-    if (max_mode == HV_S2R_OFF)
-        __atomic_store_n(&hv_s2r_standby_locked_off, true, __ATOMIC_RELEASE);
-
-    return (1ULL << 63) | (unsigned long long)cur;
-}
-
-unsigned long long hv_s2r_caps_word(int winhib)
-{
-    unsigned long long cur = (unsigned long long)__atomic_load_n(&hv_s2r_mode, __ATOMIC_ACQUIRE);
-    unsigned long long payload = (unsigned long long)hv_s2r_payload_mode;
-
-    return (1ULL << 63) | (cur & 0xFFULL) | ((payload & 0xFFULL) << 8) |
-           ((winhib ? 1ULL : 0ULL) << 16);
 }
 
 void hv_s2r_init(void)
@@ -147,7 +102,7 @@ void hv_s2r_test_start(u64 now, u64 freq)
 {
     if (!hv_s2r_test.start_s)
         return;
-    if (!hv_s2r_rehearsals || hv_s2r_payload_mode < HV_S2R_FREEZE) {
+    if (!hv_s2r_rehearsals || hv_s2r_mode < HV_S2R_FREEZE) {
         printf("HV: s2r: test ignored: it needs winsleep=4 and up\n");
         hv_s2r_test.start_s = 0;
         return;

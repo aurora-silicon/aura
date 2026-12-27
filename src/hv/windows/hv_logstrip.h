@@ -15,8 +15,6 @@
  */
 #define HV_LOGSTRIP_SECONDS 300
 
-/* Trap the guest's uart0 page (16K aligned, from the ADT) into the emulation. */
-int hv_logstrip_map_guest_uart(void);
 /* Feed a single guest UART byte (used when another hook already owns uart0). */
 void hv_logstrip_guest_putc(u8 c);
 /* Start the visibility window (call right before the guest starts). */

@@ -155,23 +155,6 @@
 #define GIC_REDIST_IGRPMODR0   0x10D00
 #define GIC_REDIST_NSACR       0x10E00
 
-#define GITS_CTLR          0x000
-#define GITS_IIDR          0x004
-#define GITS_TYPER         0x008
-#define GITS_CBASER        0x080
-#define GITS_CWRITER       0x088
-#define GITS_CREADR        0x090
-#define GITS_BASER_NR_REGS 8
-#define GITS_BASER0        0x100
-#define GITS_BASER1        0x108
-#define GITS_BASER2        0x110
-#define GITS_BASER3        0x118
-#define GITS_BASER4        0x120
-#define GITS_BASER5        0x128
-#define GITS_BASER6        0x130
-#define GITS_BASER7        0x138
-#define GITS_PIDR2         GICR_PIDR2
-
 #define ICH_LR_VIRTUAL_MASK    0xffff
 #define ICH_LR_VIRTUAL_SHIFT   0
 #define ICH_LR_CPUID_MASK      0x7
@@ -517,68 +500,6 @@ typedef struct vgicv3_redistributor_region {
     vgicv3_redistributor_sgi_region_t sgi_region;
 } vgicv3_vcpu_redist;
 
-//
-// ITS registers
-//
-
-typedef struct vgicv3_its_ctl_region {
-    // 0x0 - GITS_CTLR
-    unsigned int gits_ctl_reg;
-    // 0x4 - GITS_IIDR
-    unsigned int gits_iidr;
-    // 0x8 - GITS_TYPER
-    uint64_t gits_type_reg;
-    // 0x10 - GITS_MPAMIDR
-    unsigned int gits_mpamidr;
-    // 0x14 - GITS_PARTIDR
-    unsigned int gits_partidr;
-    // 0x18 - GITS_MPIDR
-    unsigned int gits_mpidr;
-    // 0x1C - reserved
-    unsigned int gits_reserved0;
-    // 0x20-0x3C - IMPDEF reserved
-    unsigned int gits_impdef_reserved0[7];
-    // 0x40 - GITS_STATUSR
-    unsigned int gits_statusr;
-    // 0x44 - reserved
-    unsigned int gits_reserved1;
-    // 0x48 - GITS_UMSIR
-    uint64_t gits_umsir;
-    // 0x50-0x7C - reserved
-    unsigned int gits_reserved2[11];
-    // 0x80 - GITS_CBASER
-    uint64_t gits_cbaser;
-    // 0x88 - GITS_CWRITER
-    uint64_t gits_cwriter;
-    // 0x90 - GITS_CREADR
-    uint64_t gits_creadr;
-    // 0x98-0xFC - reserved
-    unsigned int gits_reserved3[25];
-    // 0x100-0x138 - GITS_BASER(0-7)
-    uint64_t gits_baser[8];
-    // 0x140-0xBFFC - reserved
-    unsigned int gits_reserved4[12207];
-    // 0xC000-0xFFCC - IMPDEF registers
-    unsigned int gits_impdef_reserved1[4083];
-    // 0xFFD0-0xFFFC - ID register reserved
-    unsigned int gits_impdef_reserved2[11];
-} vgicv3_its_ctl_region_t;
-
-typedef struct vgicv3_its_translation_region {
-    // 0x0-0x3C - reserved
-    unsigned int gits_translation_reserved0[15];
-    // 0x40 - GITS_TRANSLATER
-    unsigned int gits_translater;
-    // 0x44-0xFFFC - reserved
-    unsigned int gits_translation_reserved1[16366];
-} vgicv3_its_translation_region_t;
-
-typedef struct vgicv3_its_region {
-    vgicv3_its_ctl_region_t its_ctl_region;
-    // TODO: check if there needs to be a filler here.
-    vgicv3_its_translation_region_t its_translation_region;
-} vgicv3_its;
-
 /* vGIC */
 
 void hv_vgicv3_init(void);
@@ -586,10 +507,6 @@ void hv_vgicv3_init(void);
 void hv_vgicv3_init_dist_registers(void);
 
 void hv_vgicv3_init_redist_registers(void);
-
-void hv_vgicv3_init_list_registers(void);
-
-int hv_vgicv3_enable_virtual_interrupts(void);
 
 u8 hv_vgic3_get_priority(u64 intd);
 u8 hv_vgic3_get_priority_cpu(int cpu, u64 intd);
@@ -603,21 +520,12 @@ u64 hv_vgic3_spi_route(u32 intid);
 u16 hv_vgic3_num_cpus(void);
 int hv_vgic3_cpu_for_frame(u16 frame);
 
-int hv_vgic3_get_free_lr(void);
-
 u64 hv_vgic3_read_lr(u32 lr_num);
 
 void hv_vgic3_write_lr(u32 lr_num, u64 lr_val);
 
 /* Implemented ICH_LR<n>_EL2 count, discovered from ICH_VTR_EL2 at init. */
 u32 hv_vgic3_num_lrs(void);
-
-void hv_vgic3_inject_irq(u32 vintid, u8 priority, bool active, bool pending, bool hw_status,
-                         u64 hw_irq);
-
-int hv_vgic3_do_iar1(void);
-
-void hv_vgic3_do_eoir1(u64 reg);
 
 void hv_vgic3_set_igrpen1(u64 reg);
 

@@ -2,10 +2,8 @@
 
 #include "hv_exc_internal.h"
 #include "hv_psci_suspend.h"
-#include "hv_s2r.h"
 #include "hv_s2r_soc.h"
 #include "hv_sleep.h"
-#include "hv_soc_sleep.h"
 #include "usb.h"
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -448,7 +446,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             regs[rt] = get_ticks() - mrs(CNTVOFF_EL2);
             return true;
             /* Architectural timer, for ECV */
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
 #define SYSREG_MAP_REFLECT(sr, to, physical, control)                                              \
     case SYSREG_ISS(sr):                                                                           \
         if (is_read) {                                                                             \
@@ -474,14 +471,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             return true;
             SYSREG_MAP_REFLECT(SYS_CNTP_TVAL_EL0, SYS_CNTP_TVAL_EL02, true, false)
 #undef SYSREG_MAP_REFLECT
-#else
-            SYSREG_MAP(SYS_CNTV_CTL_EL0, SYS_CNTV_CTL_EL02)
-            SYSREG_MAP(SYS_CNTV_CVAL_EL0, SYS_CNTV_CVAL_EL02)
-            SYSREG_MAP(SYS_CNTV_TVAL_EL0, SYS_CNTV_TVAL_EL02)
-            SYSREG_MAP(SYS_CNTP_CTL_EL0, SYS_CNTP_CTL_EL02)
-            SYSREG_MAP(SYS_CNTP_CVAL_EL0, SYS_CNTP_CVAL_EL02)
-            SYSREG_MAP(SYS_CNTP_TVAL_EL0, SYS_CNTP_TVAL_EL02)
-#endif
             /* Spammy stuff seen on t600x p-cores */
             /* These are PMU/PMC registers */
             SYSREG_APPLE_PASS(sys_reg(3, 2, 15, 12, 0));
@@ -516,9 +505,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMESR0)
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMESR1)
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMSR)
-#ifndef DEBUG_PMU_IRQ
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMC0)
-#endif
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMC1)
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMC2)
             SYSREG_APPLE_PASS(SYS_IMP_APL_PMC3)
@@ -576,44 +563,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
         case SYSREG_ISS(ICC_IGRPEN0_EL1):
             if (is_read)
                 regs[rt] = 0;
-            return true;
-#endif
-
-#if defined(ENABLE_VGIC_MODULE) && !defined(ENABLE_NATIVE_AIC_PASSTHROUGH)
-        case SYSREG_ISS(ICC_IAR1_EL1):
-            if (is_read)
-                regs[rt] = hv_vgic3_do_iar1();
-            return true;
-        case SYSREG_ISS(ICC_IGRPEN1_EL1):
-            if (is_read)
-                regs[rt] = hv_vgic3_get_igrpen1();
-            else
-                hv_vgic3_set_igrpen1(regs[rt]);
-            return true;
-        case SYSREG_ISS(ICC_BPR1_EL1):
-            if (is_read)
-                regs[rt] = 0;
-            return true;
-        case SYSREG_ISS(ICC_EOIR1_EL1):
-            if (is_read) {
-                regs[rt] = 0;
-            } else {
-                u32 eoi_intid = (u32)(regs[rt] & GENMASK(23, 0));
-
-                hv_vgic3_do_eoir1(regs[rt]);
-                /*
-                 * regs[rt] is a guest-written register: unbounded, and a
-                 * guest INTID rather than a physical line.  Passing it
-                 * straight to aic_set_mask() was an arbitrary MMIO write --
-                 * that function derives `die = irq / max_irq` on a signed
-                 * int, so a large or negative value walks the address
-                 * outside the AIC aperture and bus-errors.  Mask the INTID
-                 * field, translate it, and only touch a line we own.
-                 */
-                if (eoi_intid >= 32 && hv_aic_alias_is_owned(eoi_intid) &&
-                    hv_vgic3_spi_enabled(eoi_intid))
-                    aic_set_mask(hv_aic_alias_to_physical(eoi_intid), false);
-            }
             return true;
 #endif
 
@@ -1398,7 +1347,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             } else {
                 u64 value = regs[rt];
 
-#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
                 if (value & (CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK))
                     hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_WFI_POLICY, value, ctx->elr);
                 /*
@@ -1412,10 +1360,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 value &=
                     ~(CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK | CYC_OVRD_WFI_MODE_MASK);
                 value |= CYC_OVRD_WFI_MODE(2);
-#else
-                if (value & (CYC_OVRD_DISABLE_WFI_RET | CYC_OVRD_FIQ_MODE_MASK))
-                    return false;
-#endif
                 msr(SYS_IMP_APL_CYC_OVRD, value);
                 sysop("isb");
             }
@@ -1514,16 +1458,9 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             ctx->regs[0] = hv_s2r_soc_smc_buffer(ctx->regs[2]);
         if (ctx->regs[1] == HV_STANDBY_CTL_SOC_MTP_AP_POWER)
             ctx->regs[0] = hv_windows_mtp_ap_power(ctx->regs[2]);
-        if (ctx->regs[1] == HV_STANDBY_CTL_LIMIT_MODE)
-            ctx->regs[0] = hv_s2r_limit_mode(ctx->regs[2]);
-        /* The two ops with more than x0 to say; the others leave x1 and x2 as they were. */
+        /* The op with more than x0 to say; the others leave x1 and x2 as they were. */
         if (ctx->regs[1] == HV_STANDBY_CTL_SOC_WAKE_RECORD) {
             ctx->regs[1] = hv_s2r_soc_wake_raw();
-        } else if (ctx->regs[1] == HV_STANDBY_CTL_SOC_SLEEP_QUERY) {
-            struct hv_soc_sleep_answer a = hv_soc_sleep_query();
-            ctx->regs[0] = a.reasons;
-            ctx->regs[1] = a.coprocs;
-            ctx->regs[2] = a.vcpus;
         }
         return true;
     }
@@ -1712,19 +1649,6 @@ bool hv_handle_msr(struct exc_info *ctx, u64 iss)
             }
             return false;
         }
-#ifdef DEBUG_PMU_IRQ
-        case SYSREG_ISS(SYS_IMP_APL_PMC0):
-            if (!cpu_features->apple_sysregs_unlocked)
-                return false;
-            if (is_read) {
-                regs[rt] = mrs(SYS_IMP_APL_PMC0);
-            } else {
-                msr(SYS_IMP_APL_PMC0, regs[rt]);
-                printf("msr(SYS_IMP_APL_PMC0, 0x%04lx_%08lx)\n", regs[rt] >> 32,
-                       regs[rt] & 0xFFFFFFFF);
-            }
-            return true;
-#endif
     }
 
     return false;
