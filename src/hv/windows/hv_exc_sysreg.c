@@ -336,7 +336,6 @@ static bool hv_ipi_dispatch(int target, bool global, u64 reg_val)
     hv_el2_cause(HV_EL2_IRQ);
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
     __atomic_fetch_add(&pcpu[target].guest_ipi_send_count, 1, __ATOMIC_RELAXED);
-    HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_IPI_SEND, target, reg_val);
     if (hv_guest_ipi_queue_pre_config_carrier(target))
         return true;
 #endif

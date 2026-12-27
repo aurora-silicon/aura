@@ -46,9 +46,6 @@ keeps the legacy pair. This change lets a Windows boot profile ask for it.
 
 ## Replay
 
-`proxyclient/tools/windows_unified_display_e2e.py --out DIR` (host only, no hardware) runs this
-tree and 2e3a4e6b side by side in separate processes on synthetic ADTs and covers 1 to 8: byte
-equality with the key absent, the exact added property, inherited copies, every refusal, the
-existing admission of boot 148's profile, and the real `HardwareSession.prepare()` over a model
-transport (a wrong board refuses before `bootstrap_port`; both HVs receive the selection). It then
-rejects mutations of the change and writes `DIR/result.json`.
+Unified display profile admission and `/chosen` ADT marker checks are covered by the host test suite
+(`tests/python/test_windows_wave3_unification.py`, `tests/python/test_windows_wave4_unification.py`,
+`tests/python/test_windows_wave5_unification.py`) and `proxyclient/tools/windows_hv_e2e.py`.

@@ -114,12 +114,6 @@ static void hv_t8152_gic_route_cpu(void)
         hv_write_hcr(want);
 }
 
-void hv_t8152_gic_route_cpu_pub(void)
-{
-    if (hv_t8152_gic_owned())
-        hv_t8152_gic_route_cpu();
-}
-
 void hv_t8152_gic_restore_ich_only(void)
 {
     if (!hv_t8152_gic_owned())
