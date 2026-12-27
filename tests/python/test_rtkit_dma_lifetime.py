@@ -39,9 +39,13 @@ typedef unsigned long u64;
 #define ALIGN_UP(x, a) (((x) + (a) - 1) & ~((a) - 1))
 #define dma_wmb() ((void)0)
 #define rtkit_printf(...) ((void)0)
-#define IOVA_MASK ((1ULL << 36) - 1)
+/* An address in a DART window: the table walk ignores the tag, a flush does not. */
+#define IOVA ((1ULL << 38) | 0x4000)
 typedef struct dart_dev dart_dev_t;
-struct dart_params { void (*tlb_invalidate)(dart_dev_t *); };
+struct dart_params {
+    void (*tlb_invalidate)(dart_dev_t *);
+    void (*tlb_invalidate_range)(dart_dev_t *, uintptr_t, size_t);
+};
 struct dart_dev {
     bool failed, locked, legacy_mutable;
     uintptr_t regs;
@@ -59,8 +63,6 @@ typedef struct {
     u64 dva_base;
     struct rtkit_buffer syslog_bfr, crashlog_bfr, ioreport_bfr, oslog_bfr;
 } rtkit_dev_t;
-/* The session's DART translates 36 bits here, as a two-table stream does. */
-static u64 rtkit_iova_mask(const rtkit_dev_t *rtk) { return IOVA_MASK; }
 static bool fail_tlbi, reject_map, fail_iova, fail_sart_add, fail_sart_remove;
 static unsigned allocations, physical_frees, owner_frees, iova_allocs, iova_frees;
 static unsigned writes, polls, published, unmapped, sart_adds, sart_removes;
@@ -103,11 +105,11 @@ static u64 iova_alloc(iova_domain_t *d, size_t size)
 {
     iova_allocs++;
     assert(size == SZ_16K);
-    return fail_iova ? 0 : 0x4000;
+    return fail_iova ? 0 : IOVA;
 }
 static void iova_free(iova_domain_t *d, u64 address, size_t size)
 {
-    assert(address == 0x4000 && size == SZ_16K);
+    assert(address == IOVA && size == SZ_16K);
     iova_frees++;
 }
 static bool sart_add_allowed_region(sart_dev_t *s, void *p, size_t size)
@@ -125,18 +127,25 @@ static bool sart_remove_allowed_region(sart_dev_t *s, void *p, size_t size)
 void dart_unmap(dart_dev_t *, uintptr_t, size_t);
 bool rtkit_free_buffer(rtkit_dev_t *, struct rtkit_buffer *);
 '''
-    for signature in ("static void dart_t8110_tlb_invalidate(", "int dart_map_flags(",
+    for signature in ("static void dart_t8110_tlb_invalidate(",
+                      "static void dart_tlb_invalidate_range(", "int dart_map_flags(",
                       "int dart_map(", "bool dart_unmap_checked(", "void dart_unmap("):
         harness += function(dart, signature)
     for signature in ("bool rtkit_map(", "bool rtkit_unmap(", "bool rtkit_alloc_buffer(",
                       "bool rtkit_free_buffer(", "void rtkit_free("):
         harness += function(rtkit, signature)
     harness += r'''
+static void flush_range(dart_dev_t *d, uintptr_t iova, size_t len)
+{
+    assert(iova == IOVA && len == SZ_16K);
+    dart_t8110_tlb_invalidate(d);
+}
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     int mode = atoi(argv[1]);
-    struct dart_params params = {.tlb_invalidate = dart_t8110_tlb_invalidate};
+    struct dart_params params = {.tlb_invalidate = dart_t8110_tlb_invalidate,
+                                 .tlb_invalidate_range = flush_range};
     dart_dev_t dart = {.regs = 0x1000, .device = 1, .params = &params};
     rtkit_dev_t rtk = {.name = "test", .dart = &dart, .dva_base = 1ULL << 40};
     struct rtkit_buffer *bfr = &rtk.syslog_bfr;
@@ -159,7 +168,7 @@ int main(int argc, char **argv)
     }
     assert(allocated == (mode != 1));
     assert(bfr->bfr == backing && bfr->owned && bfr->sz == SZ_16K);
-    assert(bfr->dva == (rtk.dart ? (0x4000 | rtk.dva_base) : (u64)backing));
+    assert(bfr->dva == (rtk.dart ? (IOVA | rtk.dva_base) : (u64)backing));
     for (size_t i = 0; i < bfr->sz; i++)
         assert(((u8 *)backing)[i] == 0);
     if (mode == 1 || mode == 2 || mode == 5 || mode >= 8) {

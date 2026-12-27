@@ -21,7 +21,7 @@ JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
 WARN=${WARN:-8192}
 # Built into the ESP Stage 2 only (ESP_STAGE2): a Stage 1 that links one of these fails, and so
 # does an ESP Stage 2 that does not.
-STAGE2_ONLY='dt_set_dcpext_handoff kboot_prepare_dt kboot_boot boot_storage_load rust_fill_gpu_initdata rust_usb4_router_uuid isp_init sio_setup_fwdata pcie_t6050_init hv_init dapf_init cpufreq_init j873_usb_prep XzDecode gxf_init gl2_ftpm_blob_start'
+STAGE2_ONLY='dt_set_dcpext_handoff kboot_prepare_dt kboot_boot boot_storage_load rust_fill_gpu_initdata rust_usb4_router_uuid isp_init sio_setup_fwdata pcie_t6050_init hv_init dapf_init cpufreq_init t8152_usb_prep XzDecode gxf_init gl2_ftpm_blob_start'
 # Linked into Stage 1 with STAGE1_DISPLAY=1 (default) and omitted with STAGE1_DISPLAY=0.
 STAGE1_DISPLAY_SYMS='dcp_init atc_t8103_find_dp_port dptx_phy_init afk_init'
 status=0

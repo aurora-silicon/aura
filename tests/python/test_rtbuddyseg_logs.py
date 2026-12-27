@@ -495,6 +495,13 @@ def test_rtbuddyseg_runs_after_mte_carveout(tmp_path):
 #define SYS_IMP_APL_TAG_OFFSET_EL2 1
 #define TAG_OFFSET_BASE GENMASK(41, 20)
 #define TAG_OFFSET_LOCK BIT(63)
+#define TAG_OFFSET_TIMEOUT_MS 1000
+#define MAX_CPUS 6
+#define SMP_TIMEOUT -2
+#define dc_cvac_range(p, n) ((void)(p), (void)(n))
+#define NO_ANSWER "a CPU did not report its TagOffset_EL2"
+#define DIFFERS "the CPUs do not share one tag storage"
+#define REFUSED(reason) assert(!strcmp(mte_check_cpus(TAG_OK) ?: "", reason))
 ''' + layout + "\n" + foreach + r'''
 struct adt_property { const char *name; u32 size; const void *value; };
 #define ADT_FOREACH_PROPERTY(a, n, p)                                                              \
@@ -515,11 +522,38 @@ static volatile int exc_guard;
 #define GUARD_SILENT 0
 #define GUARD_OFF 0
 #define sysop(x) ((void)0)
+#define TAG_OK (0x101f0000000UL | TAG_OFFSET_LOCK)
+/* Six CPUs, one of them (dead_cpu) never started. */
+static const int boot_cpu_idx = 1;
+static int this_cpu = 1, dead_cpu = 3, busy_cpu = -1, stuck_cpu = -1, deaf_cpu = -1, fault_cpu = -1, asked;
+static u64 tag_offset[MAX_CPUS] = {TAG_OK, TAG_OK, TAG_OK, 0, TAG_OK, TAG_OK}, smp_ret;
 static u64 mrs(int reg)
 {
     if (reg == SYS_ID_AA64PFR1_EL1)
         return (u64)MTE_PFR1_MTE2 << 8;
-    return (0x101f0000000UL) | TAG_OFFSET_LOCK;
+    return tag_offset[this_cpu];
+}
+static bool smp_is_alive(int cpu) { return cpu != dead_cpu; }
+static int smp_call0(int cpu, u64 (*func)(void))
+{
+    assert(cpu != boot_cpu_idx && cpu != dead_cpu);
+    if (cpu == busy_cpu)
+        return -1;
+    if (cpu == deaf_cpu)
+        return SMP_TIMEOUT;
+    this_cpu = cpu;
+    smp_ret = cpu == fault_cpu ? 0xacce5515abad1deaUL : func();
+    this_cpu = boot_cpu_idx;
+    asked++;
+    return 0;
+}
+static int smp_wait_timed(int cpu, u64 *ret, u32 ms)
+{
+    (void)ms;
+    if (cpu == stuck_cpu)
+        return SMP_TIMEOUT;
+    *ret = smp_ret;
+    return 0;
 }
 static bool ctxr_exec_window(u64 *base, u64 *size) { (void)base; (void)size; return false; }
 static bool in_exec_window(u64 start, u64 size) { (void)start; (void)size; return false; }
@@ -557,11 +591,9 @@ static const void *adt_getprop(const void *a, int node, const char *name, u32 *l
 {
     (void)a;
     static u64 dbase = RAM, dsize = DRAM_SIZE;
-    static u32 dies = 1;
     if (node == 1 && !strcmp(name, "dram-base")) { if (len) *len = 8; return &dbase; }
     if (node == 1 && !strcmp(name, "dram-size")) { if (len) *len = 8; return &dsize; }
     if (node == 2 && !strcmp(name, "RTBuddySeg")) { if (len) *len = sizeof(rtbuddy); return rtbuddy; }
-    if (node == 3 && !strcmp(name, "die-count")) { if (len) *len = 4; return &dies; }
     if (node == 5 && !strcmp(name, "segment-ranges")) { if (len) *len = sizeof(segs); return segs; }
     if (node == 5 && !strcmp(name, "segment-names")) { if (len) *len = sizeof(seg_names); return seg_names; }
     return NULL;
@@ -578,6 +610,8 @@ static int adt_getprop_copy(const void *a, int node, const char *name, void *out
 #define ADT_GETPROP(a, n, k, v) adt_getprop_copy(a, n, k, (v), sizeof(*(v)))
 #define ADT_GETPROP_ARRAY(a, n, k, arr) adt_getprop_copy(a, n, k, (arr), sizeof(arr))
 ''' + definition(mte_src, "static bool mte_range_overlaps(") + \
+        definition(mte_src, "static u64 mte_read_tag_offset(void)") + \
+        definition(mte_src, "static const char *mte_check_cpus(") + \
         definition(mte_src, "static const char *mte_check_tag_storage(") + \
         definition(mte_src, "int kboot_mte_reserve(") + r'''
 static int dt_set_mte_tag_storage(u64 dram_base, u64 dram_size, u64 ram_start, u64 *ram_end)
@@ -627,6 +661,38 @@ int main(void)
     assert(fdt_subnode_offset(tree, resv, "mte-tag-storage@101f0000000") >= 0);
     assert(fdt_subnode_offset(tree, resv, "os-log@10004000000") >= 0);
     assert(fdt_subnode_offset(tree, resv, "os-log@101f0000000") < 0);
+    /* Every running CPU but the boot one was asked for its TagOffset_EL2. */
+    assert(asked == 4);
+
+    /* One CPU, on whichever die, that uses other storage or gives no answer keeps MTE off. */
+    assert(!mte_check_cpus(TAG_OK));
+    tag_offset[5] = TAG_OK + 0x100000;
+    REFUSED(DIFFERS);
+    tag_offset[5] = TAG_OK & ~TAG_OFFSET_LOCK;
+    REFUSED(DIFFERS);
+    tag_offset[5] = TAG_OK, fault_cpu = 2;
+    REFUSED(DIFFERS);
+    fault_cpu = -1, busy_cpu = 0;
+    REFUSED(NO_ANSWER);
+    busy_cpu = -1, deaf_cpu = 0;
+    REFUSED(NO_ANSWER);
+    deaf_cpu = -1, stuck_cpu = 4;
+    REFUSED(NO_ANSWER);
+    stuck_cpu = -1;
+    assert(!mte_check_cpus(TAG_OK));
+    tag_offset[4] ^= TAG_OK ^ (TAG_OK + 0x200000);
+    fresh();
+    node_at("/", "chosen");
+    node_at("/", "memory");
+    node_at("/", "reserved-memory");
+    assert(!dt_set_memory());
+    chosen = fdt_path_offset(tree, "/chosen");
+    mte_note = fdt_getprop(tree, chosen, "aurora,mte", NULL);
+    assert(mte_note && !strcmp(mte_note, "off: " DIFFERS));
+    resv = fdt_path_offset(tree, "/reserved-memory");
+    assert(fdt_subnode_offset(tree, resv, "mte-tag-storage@101f0000000") < 0);
+    mreg = fdt_getprop(tree, fdt_path_offset(tree, "/memory"), "reg", &len);
+    assert(mreg && len == 16 && fdt64_ld(&mreg[1]) == DRAM_SIZE);
     puts("PASS rtbuddyseg after mte carveout");
     return 0;
 }

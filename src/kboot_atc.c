@@ -720,10 +720,16 @@ static int j700_atc_prepare_group(int *adt_path, int adt_node, const struct j700
     return 0;
 }
 
+/* This PHY's driver takes the AXI2AF list and the DP lists that dt_export_j700_atc() writes. */
+static bool dt_is_t8140_atcphy(const void *dt, int fdt_node)
+{
+    return !fdt_node_check_compatible(dt, fdt_node, "apple,t8140-atcphy");
+}
+
+/* Any T8140 PHY, whatever the board: the ADT node must have the banks the lists are for. */
 static void dt_export_j700_atc(void *dt, int adt_node, int fdt_node)
 {
-    if (chip_id != T8140 || fdt_node_check_compatible(dt, 0, "apple,j700") ||
-        fdt_node_check_compatible(dt, fdt_node, "apple,t8140-atcphy"))
+    if (!dt_is_t8140_atcphy(dt, fdt_node))
         return;
 
     fdt_delprop(dt, fdt_node, j700_list_names[J700_AXI2AF]);
@@ -1187,7 +1193,7 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
             atc_note_absent(&absent, tunables[i].adt_name);
             continue;
         }
-        if (chip_id == T8140 && !fdt_node_check_compatible(dt, 0, "apple,j700") &&
+        if (dt_is_t8140_atcphy(dt, fdt_node) &&
             !strcmp(tunables[i].fdt_name, "apple,tunable-axi2af"))
             continue;
         ret = dt_append_atc_tunable(dt, adt_node, fdt_node, &tunables[i]);
@@ -1268,9 +1274,7 @@ cleanup:
     for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8152_usb3); i++)
         fdt_delprop(dt, fdt_node, atc_tunables_t8152_usb3[i].fdt_name);
     for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t8130); i++)
-        if (chip_id != T8140 || fdt_node_check_compatible(dt, 0, "apple,j700") ||
-            strcmp(atc_tunables_t8130[i].fdt_name, "apple,tunable-axi2af"))
-            fdt_delprop(dt, fdt_node, atc_tunables_t8130[i].fdt_name);
+        fdt_delprop(dt, fdt_node, atc_tunables_t8130[i].fdt_name);
     fdt_delprop(dt, fdt_node, "apple,tunable-common-a");
     fdt_delprop(dt, fdt_node, "apple,tunable-common");
 

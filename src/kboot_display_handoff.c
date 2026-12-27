@@ -77,9 +77,9 @@
  *
  * T6034 (M3 Max with the 30-core GPU, every board: J514M, J516M): the T6031 handoff with every
  * address, DVA window and segment from the ADT, no board list, armed by chosen.aurora,t6034-dcp=1
- * (a dt_set_m3_defaults() default) and published with marker apple,t6034-handoff on
- * apple,t6034-dcp / apple,t6034-display-subsystem nodes. The 14.7 row pins the DCP image measured
- * on a J514M; 27.2 has no measured image yet, so there it is a dry run with dart-dcp unlocked.
+ * (a dt_set_m3_defaults() default). On 27.2 the image is the T6031's, and so are the marker and the
+ * device tree nodes. The 14.7 row pins the DCP image measured on a J514M and publishes with marker
+ * apple,t6034-handoff on apple,t6034-dcp / apple,t6034-display-subsystem nodes.
  *
  * T6041 display block of the M4 Pro (chip T6040) and of the M4 Max (chip T6041, the same block at
  * the same addresses), with the desktop 26.6.2 DCP firmware: the T6031 handoff with T6041 values.
@@ -296,8 +296,6 @@ struct dcp_soc {
     int nnubs;
 };
 
-static const char *const dcp_boards_t6030[] = {"apple,j516s", "apple,j514s", NULL};
-
 /* T6030 (M3 Pro J514s/J516s) DCP images by OS: the 14.7 native image and the 27.2 image. */
 static const struct dcp_fw dcp_fws_t6030[] = {
     {.os_fw = V14_7, .os_fw_name = "14.7", .uuid = DCP6_UUID},
@@ -311,8 +309,7 @@ static const struct dcp_soc dcp_soc_t6030 = {
     .name = "T6030",
     .chip = T6030,
     .compat = "apple,t6030",
-    .boards = dcp_boards_t6030,
-    .boards_desc = "J516S/J514S",
+    .boards_desc = "T6030",
     .dcp_compat = "apple,t6030-dcp",
     .disp_compat = "apple,t6030-display-subsystem",
     .marker = "apple,t6030-handoff",
@@ -377,15 +374,12 @@ static const struct dcp_soc dcp_soc_t8122 = {
     .pmgr_disp_cpu = 0x2d0710000UL,
 };
 
-/* Both Air models use the exact 25G83 DCP profile; J615 also requires its opt-in. */
-static const char *const dcp_boards_j613[] = {"apple,j613", "apple,j615", NULL};
-
+/* The exact 25G83 DCP profile. dcp6_check_dt() asks t8122_25g83_board() which Macs may use it. */
 static const struct dcp_soc dcp_soc_j613_25g83 = {
     .name = "J613-25G83",
     .chip = T8122,
     .compat = "apple,t8122",
-    .boards = dcp_boards_j613,
-    .boards_desc = "J613/J615",
+    .boards_desc = "T8122",
     .dcp_compat = "apple,t8122-dcp",
     .disp_compat = "apple,t8122-display-subsystem",
     .marker = "apple,j613-25g83-mapping-handoff",
@@ -456,10 +450,9 @@ static const struct dcp_soc dcp_soc_t6031 = {
  * from the ADT, both DARTs' DVA windows from their ADT vm-base/vm-size, the segments from the
  * iop-dcp-nub and the display power state from /arm-io/dcp's clock-gates. A board is admitted by
  * its ADT's DCP image: on 14.7 it must be the image measured on a J514M (F493F03E-..., the J516C
- * image). No T6034 27.2 image has been measured yet, so 27.2 has no row: there the handoff is a
- * dry run that leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses
- * the image could not undo it), until a measured 27.2 uuid is pinned. Armed by
- * chosen.aurora,t6034-dcp=1
+ * image). 27.2 has its own profile, dcp_soc_t6034_27. An image no row names gets a dry run that
+ * leaves dart-dcp unlocked (the lock stays until reset, and a kernel that refuses the image could
+ * not undo it). Armed by chosen.aurora,t6034-dcp=1
  * (dt_set_m3_defaults() sets it unless a config line set it); marker apple,t6034-handoff, and
  * the kernel device tree must use apple,t6034-dcp and apple,t6034-display-subsystem.
  */
@@ -483,6 +476,35 @@ static const struct dcp_soc dcp_soc_t6034 = {
     .fws = dcp_fws_t6034,
     .nfws = ARRAY_SIZE(dcp_fws_t6034),
     .ext = true, /* dcpext0/1, opt-in by aurora,t6034-dcpext / -dispext */
+};
+
+/*
+ * T6034 on 27.2 (26B123). Its image is the T6031's: the 26B123 build manifest gives J514M and
+ * J516M the same t603xdcp file, digest for digest, as J514C and J516C, and the device trees in
+ * that build describe dcp, dart-dcp, disp0 and dart-disp0 with the same bytes. So the kernel
+ * drives it as it drives a T6031's: the T6034 device trees describe the block with the T6031
+ * nodes, and the marker is the T6031's. Addresses still come from the ADT, as above. The switch
+ * stays aurora,t6034-dcp. No external displays.
+ */
+static const struct dcp_fw dcp_fws_t6034_27[] = {
+    {.os_fw = V27_2, .os_fw_name = "27.2", .uuid = "0C885956-0484-36CA-97D6-0255FA2D4F9E"},
+};
+
+static const struct dcp_soc dcp_soc_t6034_27 = {
+    .name = "T6034",
+    .chip = T6034,
+    .compat = "apple,t6034",
+    .boards_desc = "T6034",
+    .dcp_compat = "apple,t6031-dcp",
+    .disp_compat = "apple,t6031-display-subsystem",
+    .marker = "apple,t6031-handoff",
+    .optin = "aurora,t6034-dcp",
+    .oslog_always = true,
+    .adt_psreg = true,
+    .chip_gate = true,
+    .log_streams = true,
+    .fws = dcp_fws_t6034_27,
+    .nfws = ARRAY_SIZE(dcp_fws_t6034_27),
 };
 
 /*
@@ -2374,9 +2396,8 @@ static int dcp6_check_dt(void *dt, struct dcp6_dt *n)
     if ((!dcp6.fw || dcp6.fw->os_fw != V27_2) && !dcp6_board_ok(dt))
         bail("not a %s device tree\n", soc->boards_desc);
     if (soc->fw25 && !t8122_25g83_board(dt))
-        bail(
-            "J615 25G83 is experimental: no display handoff without chosen." T8122_25G83_J615_OPT_IN
-            "=1\n");
+        bail("25G83 is experimental on this Mac: no display handoff without "
+             "chosen." T8122_25G83_J615_OPT_IN "=1\n");
 
     char p1[sizeof(n->piodma)], p2[sizeof(n->piodma)];
     int dcp = dcp6_alias_path(dt, "dcp", n->dcp, sizeof(n->dcp));
@@ -6300,6 +6321,56 @@ static T6050_TEXT int t6050_route(void *dt, const char *path, int n, bool fixed)
     return 0;
 }
 
+/*
+ * The PLL calibration of the DPTX PHY behind an engine's HDMI port. It belongs to the machine and
+ * only its live ADT has it, so a tree that carries none gets the ADT's; one with any of its own
+ * keeps that. A word the ADT lacks (or has as ~0) is left out: Linux then leaves its field alone.
+ */
+static T6050_TEXT int t6050_hdmi_phy_cal(void *dt, const char *path)
+{
+    static const char *const cal[][2] = {
+        {"DCOCFG", "apple,pll-dcocfg"}, {"DTCVREG", "apple,pll-dtcvreg"},
+        {"DTCCAL", "apple,pll-dtccal"}, {"DCDADJ", "apple,pll-dcdadj"},
+        {"DLFCFG", "apple,pll-dlfcfg"}, {"RODCOROLEAKCOMP", "apple,pll-rodcoroleakcomp"},
+    };
+    int len, node = -1, count = 0;
+    char a[32], phy_path[T6050_PATH];
+
+    const fdt32_t *phys = fdt_getprop(dt, kboot_fdt_path_exact(dt, path), "phys", &len);
+    int phy = phys && len >= 4 ? fdt_node_offset_by_phandle(dt, fdt32_ld(phys)) : -1;
+    if (phy < 0 || fdt_node_check_compatible(dt, phy, "apple,t6050-dptx-phy"))
+        return 0;
+    for (size_t i = 0; i < ARRAY_SIZE(cal); i++)
+        if (fdt_getprop(dt, phy, cal[i][1], NULL))
+            return 0;
+
+    /* The ADT's node for it: the same windows, which the ADT lists as dptx, core */
+    const fdt64_t *reg = fdt_getprop(dt, phy, "reg", &len);
+    for (int i = 0; reg && len == 32 && node < 0 && i < 2; i++) {
+        u64 dptx, core;
+        snprintf(a, sizeof(a), "/arm-io/lpdptx-phy%d", i);
+        if (!t6050_adt_reg(a, 0, &dptx, NULL) && !t6050_adt_reg(a, 1, &core, NULL) &&
+            core == fdt64_ld(&reg[0]) && dptx == fdt64_ld(&reg[2]))
+            node = adt_path_offset(adt, a);
+    }
+    if (node < 0) {
+        dlog("%s: no ADT node for its HDMI PHY: no PLL calibration\n", path);
+        return 0;
+    }
+    if (fdt_get_path(dt, phy, phy_path, sizeof(phy_path)))
+        return -1;
+    for (size_t i = 0; i < ARRAY_SIZE(cal); i++) {
+        u32 val;
+        if (dcp6_adt_u32(node, cal[i][0], &val) || val == ~0U)
+            continue;
+        if (fdt_setprop_u32(dt, kboot_fdt_path_exact(dt, phy_path), cal[i][1], val))
+            return -1;
+        count++;
+    }
+    dlog("%s: %d PLL calibration word(s) from %s\n", phy_path, count, a);
+    return 0;
+}
+
 /* The apple,t6050-dcpext node whose coprocessor is at `coproc`, or -1 */
 static T6050_TEXT int t6050_ext_node(void *dt, u64 coproc)
 {
@@ -6453,6 +6524,8 @@ static T6050_TEXT int t6050_ext_one(void *dt, int n)
     if ((t6050.headless || routes || (hdmi && !typec)) && t6050_route(dt, path[0], n, false))
         return -1;
     if (hdmi && typec && t6050_route(dt, path[0], n, true))
+        return -1;
+    if (hdmi && t6050_hdmi_phy_cal(dt, path[0]))
         return -1;
     dlog("dcpext%d handed off: bw-scratch 0x%x\n", n, bw);
     return 0;
@@ -7168,6 +7241,8 @@ int dt_set_display_handoff(void *dt)
 
     if (dcp6.soc->chip == T8122 && dcp25_selected(dt))
         dcp6.soc = &dcp_soc_j613_25g83;
+    if (dcp6.soc == &dcp_soc_t6034 && firmware_os_components() == V27_2)
+        dcp6.soc = &dcp_soc_t6034_27;
 
     if (dcp6.soc->t6050) {
         if (chip_id != T6050)

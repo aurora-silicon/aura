@@ -210,21 +210,27 @@ static bool key_block_valid(void)
     return valid;
 }
 
+#ifndef SECBOOT_ENFORCE
 static bool block_enforces(void)
 {
     return key_block_valid() && (key_block.flags & KEY_FLAG_ENFORCE);
 }
+#endif
 #else
+#ifndef SECBOOT_ENFORCE
 static bool block_enforces(void)
 {
     return false;
 }
 #endif
+#endif
 #else
+#ifndef SECBOOT_ENFORCE
 static bool block_enforces(void)
 {
     return false;
 }
+#endif
 #endif
 
 bool secboot_enforcing(void)
@@ -350,6 +356,18 @@ int secboot_check_payloads(u8 *p, u8 **next)
     }
     u32 record_size;
     memcpy(&record_size, p + SIG_TAG_LEN, 4);
+    if (record_size < SIG_TAG_LEN + 4) {
+        *next = NULL;
+#ifdef SECBOOT_CHECKS
+        struct measurement *m = add("payloads", SECBOOT_BAD_FORMAT);
+        if (!m)
+            return -1;
+        return settle(m, "payloads");
+#else
+        printf("secboot: invalid payload signature record size 0x%x\n", record_size);
+        return 0;
+#endif
+    }
     *next = p + record_size;
 #ifdef SECBOOT_CHECKS
     struct measurement *m = add("payloads", SECBOOT_BAD_FORMAT);
@@ -393,10 +411,17 @@ enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
 #endif
 }
 
+#ifdef SECBOOT_CHECKS
+static bool is_img4_end(const u8 *p)
+{
+    return p[0] == 0x30 && p[1] == 0x83 && !memcmp(p + 5, "\x16\x04IMG4", 6);
+}
+#endif
+
 u8 *secboot_payload_next(u8 *p)
 {
 #ifdef SECBOOT_CHECKS
-    if (!secboot_enforcing())
+    if (!refuses_unverified())
         return p;
     static const char *const loader_lines[] = {
         /*
@@ -416,14 +441,14 @@ u8 *secboot_payload_next(u8 *p)
      * Skip what is refused instead of stopping: a stop would also drop the allowed lines after
      * it (nvme.adopt above all, without which a T8140 never reaches its disk again).
      */
-    while (covered_end && p >= covered_end && p[0] && memcmp(p + 5, "\x16\x04IMG4", 6)) {
+    while (covered_end && p >= covered_end && p[0] && !is_img4_end(p)) {
 #ifdef ESP_STAGE2
         /*
          * An image trailer that the loading stage left in place (a Stage 1 older than the
          * trailer appends its lines after it): step over the record and its footer.
          */
         u32 record_size;
-        if (!memcmp(p, SIG_TAG, SIG_TAG_LEN)) {
+        if (!strncmp((const char *)p, SIG_TAG, SIG_TAG_LEN)) {
             memcpy(&record_size, p + SIG_TAG_LEN, 4);
             if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY && record_size <= 4096 &&
                 !memcmp(p + record_size + 8, TRAILER_MAGIC, 8)) {
@@ -439,7 +464,10 @@ u8 *secboot_payload_next(u8 *p)
                 ok = true;
         if (ok)
             return p;
-        u8 *nl = memchr(p, '\n', 2048);
+        size_t len = 0;
+        while (len < 2048 && p[len] && p[len] != '\n')
+            len++;
+        u8 *nl = (len < 2048 && p[len] == '\n') ? p + len : NULL;
         bool text = nl && memchr(p, '=', nl - p);
         for (u8 *c = p; text && c < nl; c++)
             if (*c < 0x20 || *c >= 0x7f)
@@ -811,8 +839,7 @@ void secboot_export_fdt(void *dt)
     int flen = 0;
     const char *fl = fdt_getprop(dt, chosen, "aurora,stage1-flavour", &flen);
     char fbuf[8] = {0};
-    if (fl && flen > 0 && flen <= (int)sizeof(fbuf) &&
-        (!strcmp(fl, "dev") || !strcmp(fl, "secure"))) {
+    if (fl && ((flen == 4 && !memcmp(fl, "dev", 4)) || (flen == 7 && !memcmp(fl, "secure", 7)))) {
         memcpy(fbuf, fl, flen);
         fdt_delprop(dt, chosen, "aurora,stage1-flavour");
         chosen = fdt_path_offset(dt, "/chosen");

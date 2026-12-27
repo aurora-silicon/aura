@@ -10,5 +10,6 @@ int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fd
  * the latest console tail on boot without growing or modifying FAT metadata. */
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
+void boot_storage_log_payload_rejection(const char *uuid);
 
 #endif

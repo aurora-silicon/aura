@@ -224,6 +224,9 @@ const struct fw_version_info fw_versions[NUM_FW_VERSIONS] = {
     // follow the beta rows above (N.M beta = {N, M-1, 98, k}, as 26.3 beta = {26, 2, 98, 1}); the
     // beta index k = 1 is assumed, the iBoot string does not say which beta it is.
     [V27_3B]     = {V27_3B,     "27.3 beta",   {27, 2, 98, 1}, 4, "mBoot-20457.60.65.0.1"},
+    // macOS 27.4 dev beta 1 (26D5036g), read from a Mac16,8 (J614s, M4 Pro): system and OS iBoot
+    // alike. Follows the beta row numbering above (N.M beta = {N, M-1, 98, k}).
+    [V27_4B1]    = {V27_4B1,    "27.4 beta",   {27, 3, 98, 1}, 4, "mBoot-20457.80.49.0.1"},
     // clang-format on
 };
 

@@ -52,6 +52,7 @@ bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st);
 rtkit_dev_t *rtkit_init(const char *name, asc_dev_t *asc, dart_dev_t *dart,
                         iova_domain_t *dart_iovad, sart_dev_t *sart, bool sram);
 bool rtkit_quiesce(rtkit_dev_t *rtk);
+bool rtkit_quiesce_timed(rtkit_dev_t *rtk, u32 timeout_usec);
 bool rtkit_sleep(rtkit_dev_t *rtk);
 bool rtkit_idle(rtkit_dev_t *rtk);
 bool rtkit_idle_timed(rtkit_dev_t *rtk, u32 timeout_usec);

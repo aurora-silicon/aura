@@ -48,8 +48,6 @@ typedef uint32_t u32;
 static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
 static void *dt, *adt;
 static u32 chip_id = T8122;
-#define V26_6_2 2662
-static const struct { int version; } os_firmware = {147};
 static bool chosen_lost;
 static int dt_ext26_retain_cpu(const char *alias) { (void)alias; assert(0 && "native CPU lease on classic path"); return -1; }
 static void dt_ext26_step(const char *step) { (void)step; }
@@ -130,7 +128,7 @@ static int set_u32(void *tree, int node, const char *name, uint32_t value)
 ''' + function("dt_enable_dcp_with_typec_routes") +
         function("dt_device_set_reserved_mem") +
         function("dt_reserve_asc_segments_at") + function("dt_reserve_asc_segments") + function("dt_reserve_asc_firmware") + aliases + "\n" +
-        function("dt_ext26_existing_reservation") + function("dt_t8122_dcpext_reserve") +
+        function("dt_dcpext_existing_reservation") + function("dt_t8122_dcpext_reserve") +
         function("dt_display_transaction") +
         "static int dt_ext26_reserve(const char *alias) { return -1; }\n"
         "static int dt_ext26_snapshot(const char *alias) { return 0; }\n" +

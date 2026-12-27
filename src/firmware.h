@@ -194,6 +194,7 @@ enum fw_version {
     V27_0,
     V27_2,
     V27_3B,
+    V27_4B1,
     NUM_FW_VERSIONS,
 };
 

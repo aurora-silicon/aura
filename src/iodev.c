@@ -418,7 +418,6 @@ void *iodev_get_opaque(iodev_id_t id)
     return iodevs[id]->opaque;
 }
 
-#ifndef STAGE1
 size_t iodev_console_snapshot(char *dst, size_t max_len)
 {
     if (!dst || max_len == 0)
@@ -445,4 +444,3 @@ size_t iodev_console_snapshot(char *dst, size_t max_len)
 
     return copy;
 }
-#endif

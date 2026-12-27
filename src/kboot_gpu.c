@@ -2335,7 +2335,8 @@ static int g15_probed_hw(void *dt, int gpu, const struct g15_soc *soc, u32 *core
 int dt_gpu_t6031_27_check(void *dt)
 {
     int gpu = fdt_path_offset(dt, "gpu");
-    return gpu < 0 ? -1 : g15_probed_check(dt, gpu, &g15_soc_t6031);
+    return gpu < 0 ? -1
+                   : g15_probed_check(dt, gpu, chip_id == T6034 ? &g15_soc_t6034 : &g15_soc_t6031);
 }
 
 /*
@@ -2452,10 +2453,7 @@ int dt_gpu_t8122_26_calibrate(void *dt)
     if (ret)
         return ret;
     int gpu = fdt_path_offset(dt, "gpu");
-    if (gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-power-model", 1))
-        return -1;
-    return fdt_setprop_string(dt, gpu, "apple,j613-gpu-power-model",
-                              "g15s-fuse-scaled-experimental");
+    return gpu < 0 || fdt_setprop_u32(dt, gpu, "apple,gpu-power-model", 1) ? -1 : 0;
 }
 
 /* Whether /chosen has `name` = "1" */
@@ -2952,13 +2950,55 @@ static AURA_XTEXT void t6031_gpu_probe(void *dt)
            g15_g15c_id.core_mask[2]);
 }
 
+/* aura handed this Mac's internal display to the kernel (kboot_display_handoff.c) */
+static bool g15c_display_handed_over(void *dt)
+{
+    int dcp = fdt_path_offset(dt, "dcp"), len;
+    const fdt32_t *marker = dcp < 0 ? NULL : fdt_getprop(dt, dcp, "apple,t6031-handoff", &len);
+    return marker && len == 4 && fdt32_ld(marker) == 1;
+}
+
+/*
+ * Whether an M3 Max gets its GPU. A config line decides, and so does the J516C's default
+ * (dt_set_m3_defaults()). Without either, only a known 27.2 image gets it, which the kernel
+ * starts from this Mac's own ADT with no stand-in power values, and only beside a display that
+ * was handed over. A lost config line may have been a =0, so then there is no GPU.
+ */
+static bool g15c_gpu_wanted(void *dt, const char *name)
+{
+    int chosen = fdt_path_offset(dt, "/chosen");
+
+    if (kboot_config_lost() || chosen < 0)
+        return false;
+    if (fdt_getprop(dt, chosen, name, NULL))
+        return g15_optin(dt, name);
+    if (fdt_getprop(dt, chosen, "aurora,m3-defaults", NULL) && !g15_optin(dt, "aurora,m3-defaults"))
+        return false;
+    if (!g15c_display_handed_over(dt))
+        return false;
+    const struct fw_version_info *image = dt_t6031_gpu_image_named(NULL, NULL);
+    return image && image->version == V27_2;
+}
+
+/* macOS 26 or later. A version not in the table reads 0 and counts as later. */
+static bool g15c_new_firmware(void)
+{
+    return !os_firmware.num[0] || os_firmware.num[0] >= 26;
+}
+
+/* The GPU stays off: from macOS 26 on, its firmware is loaded where the kernel would use the RAM */
+static int g15c_gpu_off(void *dt)
+{
+    g15_disable(dt);
+    return g15c_new_firmware() ? dt_keep_gpu_off_g15c_27(dt) : 0;
+}
+
 /*
  * T6031 (J514C/J516C): the firmware image facts, the bounded powered identity read, then the GPU
- * setup (which itself touches no GPU hardware). Each part is fail-soft; all three
- * require chosen.aurora,t6031-gpu=1 because this profile uses unmeasured power stand-ins. On a
- * J516C dt_set_m3_defaults() sets it unless a config line set it (=0 keeps all three off); a
- * J514C owner sets it with their own line. A known 27.2 image gets the 27.2 handoff instead of
- * the GPU setup (dt_set_gpu_t6031_27(): no stand-ins, the same switch).
+ * setup (which itself touches no GPU hardware). Each part is fail-soft, and all three need
+ * g15c_gpu_wanted(). The setup uses unmeasured power stand-ins, so on 14.x it is the J516C's
+ * default and otherwise the owner's choice. A known 27.2 image gets the 27.2 handoff instead
+ * (dt_set_gpu_t6031_27(): no stand-ins).
  */
 static int dt_set_gpu_t6031(void *dt)
 {
@@ -2966,18 +3006,22 @@ static int dt_set_gpu_t6031(void *dt)
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6031_board(dt)) {
         printf("FDT: GPU: T6031: not a J514C/J516C device tree, nothing done\n");
-        return 0;
+        return g15c_gpu_off(dt);
     }
-    if (!g15_optin(dt, g15_soc_t6031.optin)) {
-        g15_disable(dt);
-        printf("FDT: GPU: T6031: requires chosen.%s=1: no identity read, no GPU handoff\n",
+    if (!g15c_gpu_wanted(dt, g15_soc_t6031.optin)) {
+        printf("FDT: GPU: T6031: chosen.%s is not 1, or without it no known 27.2 image beside a "
+               "display that was handed over: no identity read, no GPU handoff\n",
                g15_soc_t6031.optin);
-        return 0;
+        return g15c_gpu_off(dt);
     }
     g15_g15c_fw = dt_t6031_gpu_image(dt);
+    bool image_27 = g15_g15c_fw && g15_g15c_fw->version == V27_2;
+    /* An image of a later macOS that is not known here has no setup: do not power the GPU */
+    if (!image_27 && g15c_new_firmware())
+        return g15c_gpu_off(dt);
     t6031_gpu_probe(dt);
     /* The kernel starts a 27.2 image from the ADT: none of the 14.x setup applies. */
-    if (g15_g15c_fw && g15_g15c_fw->version == V27_2)
+    if (image_27)
         return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6031);
 }
@@ -3005,8 +3049,7 @@ static int dt_measure_gpu_t6034(void *dt)
     if (gpu < 0 || fdt_node_check_compatible(dt, gpu, "apple,agx-t6034"))
         return 0;
     /*
-     * The caller, dt_set_gpu_t6034(), has already required chosen.aurora,t6034-gpu=1 (g15_optin();
-     * after a lost config line dt_set_m3_defaults() has dropped every aurora,t6034- line).
+     * The caller, dt_set_gpu_t6034(), has already asked g15c_gpu_wanted().
      * The probe reads the GPU at the ADT's own /arm-io/sgx window (no other chip's base), and
      * only when the device tree's gpu "sgx" reg is that same window, before anything is powered.
      */
@@ -3047,18 +3090,25 @@ static int dt_measure_gpu_t6034(void *dt)
     return 0;
 }
 
-/* Any T6034 tree (no board list) and the owner's choice, then the measured G15C handoff. */
+/*
+ * Any T6034 tree (no board list): as on T6031, a known 27.2 image gets the 27.2 handoff by default,
+ * and the 14.x setup with its stand-in power values stays the owner's choice.
+ */
 static int dt_set_gpu_t6034(void *dt)
 {
     g15_g15c_fw = NULL;
     g15_g15c_id = (struct t8122_powered_identity){.result = T8122_ID_NOT_RUN};
     if (!t6034_tree(dt))
         return 0;
-    if (!g15_optin(dt, g15_soc_t6034.optin)) {
-        g15_disable(dt);
-        return 0;
-    }
+    if (!g15c_gpu_wanted(dt, g15_soc_t6034.optin))
+        return g15c_gpu_off(dt);
+    const struct fw_version_info *image = dt_t6031_gpu_image_named(NULL, NULL);
+    bool image_27 = image && image->version == V27_2;
+    if (!image_27 && g15c_new_firmware())
+        return g15c_gpu_off(dt);
     dt_measure_gpu_t6034(dt);
+    if (image_27)
+        return dt_set_gpu_t6031_27(dt, g15_g15c_fw);
     return dt_set_gpu_g15(dt, &g15_soc_t6034);
 }
 
@@ -3130,17 +3180,16 @@ int t8122_read_powered_identity(void *dt, int gpu)
     return identity.result == T8122_ID_POWER_OFF_FAILED ? GPU26_ERR_FATAL : 0;
 }
 
-static bool t8122_identity_matches_j613(void *dt)
+static bool t8122_identity_matches_g15g(void *dt)
 {
     int node = fdt_path_offset(dt, "/chosen/aurora,t8122-gpu-powered-identity");
     static const struct {
         const char *name;
         u32 value;
     } expected[] = {
-        {"schema-version", 1},       {"probe-result", T8122_ID_PASS},
-        {"id-version", 0x07022000},  {"id-counts-1", 0x0011010a},
-        {"id-counts-2", 0x00040404}, {"core-mask-0", 0x37e},
-        {"core-mask-1", 0},          {"core-mask-2", 0},
+        {"schema-version", 1},       {"probe-result", T8122_ID_PASS}, {"id-version", 0x07022000},
+        {"id-counts-1", 0x0011010a}, {"id-counts-2", 0x00040404},     {"core-mask-1", 0},
+        {"core-mask-2", 0},
     };
     if (node < 0)
         return false;
@@ -3150,18 +3199,24 @@ static bool t8122_identity_matches_j613(void *dt)
         if (!raw || len != sizeof(*raw) || fdt32_ld(raw) != expected[i].value)
             return false;
     }
-    return true;
+    int len = 0;
+    const fdt32_t *raw_mask = fdt_getprop(dt, node, "core-mask-0", &len);
+    if (!raw_mask || len != sizeof(*raw_mask))
+        return false;
+    u32 mask = fdt32_ld(raw_mask);
+    int cores = __builtin_popcount(mask);
+    return (mask & ~0x3ffU) == 0 && (cores == 8 || cores == 10);
 }
 
 /* Publish an ABI claim only for this boot's exact owner-approved image and
- * measured J613 identity. GPU and mailbox status remain disabled.
+ * measured T8122 G15G identity. GPU and mailbox status remain disabled.
  */
 static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info *image)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int gpu = fdt_path_offset(dt, "/soc/gpu@292400000");
-    if (chosen < 0 || gpu < 0 || fdt_node_check_compatible(dt, 0, "apple,j613") ||
-        !t8122_identity_matches_j613(dt))
+    if (chosen < 0 || gpu < 0 || fdt_node_check_compatible(dt, 0, "apple,t8122") ||
+        !t8122_identity_matches_g15g(dt))
         return;
 
     int len = 0;
@@ -3185,11 +3240,11 @@ static void t8122_admit_image_metadata(void *dt, const struct gfx_fw_image_info 
         printf("FDT: GPU: T8122 exact image metadata matched but ABI property could not be set\n");
         return;
     }
-    printf("FDT: GPU: T8122 J613 exact image metadata admitted; GPU and ASC remain disabled\n");
+    printf("FDT: GPU: T8122 exact image metadata admitted; GPU and ASC remain disabled\n");
 }
 
 /* Separate one-boot ASC register preflight. Publish both status changes only
- * after all J613 identity, image, reservation and opt-in checks have passed.
+ * after all T8122 identity, image, reservation and opt-in checks have passed.
  * Linux's diagnostic driver still returns ENODEV without RTKit or DRM setup.
  */
 static void t8122_enable_asc_preflight(void *dt)
@@ -3208,7 +3263,7 @@ static void t8122_enable_asc_preflight(void *dt)
     int chosen = fdt_path_offset(dt, "/chosen");
     int gpu = fdt_path_offset(dt, "/soc/gpu@292400000");
     int mailbox = fdt_path_offset(dt, "/soc/mbox@292408000");
-    if (chosen < 0 || gpu < 0 || mailbox < 0 || !t8122_identity_matches_j613(dt))
+    if (chosen < 0 || gpu < 0 || mailbox < 0 || !t8122_identity_matches_g15g(dt))
         return;
     int len = 0;
     const char *optin = fdt_getprop(dt, chosen, "aurora,t8122-gpu-asc-preflight", &len);
@@ -5595,7 +5650,7 @@ int dt_set_gpu(void *dt)
                    "OS firmware %s exists yet; add its identity to gfx_fw_images and a T6032 GPU "
                    "setup, then opt in\n",
                    os_firmware.string);
-            return 0;
+            return g15c_gpu_off(dt);
         case T8122: {
             int dcp = fdt_path_offset(dt, "dcp"), len;
             const fdt32_t *profile =

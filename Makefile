@@ -82,13 +82,17 @@ BASE_CFLAGS := -Os -Wall -g -Wundef -Werror=strict-prototypes -fno-common -fno-P
 
 CFG :=
 # A dual-monitor ESP image does not fit below _file_limit with plain log
-# strings, so pack them by default. A Clang build without a secure-boot policy
-# also omits loader frame pointers and folds identical functions whose
-# addresses are insignificant. Resident objects have separate compile and link
-# flags. Keep the existing build defaults for other toolchains and secure images.
-ifeq ($(ESP_STAGE2)$(GL2_PTMON)$(USE_CLANG)$(filter audit enforce,$(SECBOOT)),111)
+# strings, so pack them by default. A Clang build also omits loader frame
+# pointers: with a secure-boot policy the image otherwise ends within a few
+# hundred bytes of the next 16 KiB step. Without a policy it also folds
+# identical functions whose addresses are insignificant. Resident objects have
+# separate compile and link flags. Keep the existing build defaults for other
+# toolchains, and the link defaults for secure images.
+ifeq ($(ESP_STAGE2)$(GL2_PTMON)$(USE_CLANG),111)
 BASE_CFLAGS += -fomit-frame-pointer
+ifeq ($(filter audit enforce,$(SECBOOT)),)
 GL2_LOADER_LDFLAGS := --icf=safe
+endif
 endif
 ifeq ($(ESP_STAGE2),1)
 PACK_LOGS ?= 1
@@ -428,9 +432,9 @@ OBJECTS += \
 	gl2_ftpm_loader.o \
 	gxf.o gxf_asm.o \
 	isp.o \
-	j873.o \
+	bringup_t8152.o \
 	mitigations.o \
-	j813_n1.o pcie_fdt.o pcie_t6050.o \
+	pcie_t8142.o pcie_fdt.o pcie_t6050.o \
 	sep.o \
 	sio.o \
 	$(KBOOT_OBJECTS) \
