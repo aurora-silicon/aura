@@ -2779,12 +2779,42 @@ static void test_sep_async_busy_hold_and_cancel(void)
     assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rv, 4, &hw_ops, &hw));
     assert(gate.guest_sks_in_flight == 0);
 
+    /* Guest SKS op committed in ATTEST_SEP_REQ_DONE (before READ/CLOSE poll) must go straight to
+     * HW instead of stalling indefinitely if the attestation client stops polling. */
+    memset(dev_out, 0xdd, sizeof(dev_out));
+    assert(attest_sep_channel_start(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out)) ==
+           ATTEST_ST_PENDING);
+    assert(hw.tx_n == 3);
+    u8 el2_seq_done = (u8)((hw.tx[2].msg0 >> 16) & 0xffU);
+    async_write_fake_sks_reply(sh_out, fake_dev, sizeof(fake_dev));
+    u64 done_rsp0 = (u64)ATTEST_SEP_EP_SKS_DEFAULT |
+                    ((u64)(ATTEST_SKS_OP_PERFORM_OP | ATTEST_SKS_REPLY_BIT) << 8) |
+                    ((u64)el2_seq_done << 16) | (0x100ULL << 48);
+    async_hw_push_rx(&hw, done_rsp0, 0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_CTRL, rv, 2, &hw_ops, &hw));
+    assert(gate.el2_req_state == ATTEST_SEP_REQ_DONE);
+    assert(gate.guest_sks_q_count == 0 && gate.guest_sks_in_flight == 0);
+
+    held = true;
+    assert(attest_sep_gate_mbox_commit(&gate, guest_sks_m0, 0, &hw_ops, &hw, &held) ==
+           ATTEST_SEP_ALLOW);
+    assert(!held && gate.guest_sks_q_count == 0 && gate.guest_sks_in_flight == 1);
+    assert(hw.tx_n == 4 && hw.tx[3].msg0 == guest_sks_m0);
+
+    assert(attest_sep_channel_poll(&gate, &hw_ops, &hw, &out_len) == ATTEST_ST_OK);
+    assert(out_len == sizeof(fake_dev) && memcmp(dev_out, fake_dev, sizeof(fake_dev)) == 0);
+    assert(gate.el2_req_state == ATTEST_SEP_REQ_IDLE);
+
+    async_hw_push_rx(&hw, gsks_rsp0, 0);
+    assert(attest_sep_gate_mbox_recv(&gate, ATTEST_SEP_MBOX_I2A_RECV0, rv, 4, &hw_ops, &hw));
+    assert(gate.guest_sks_in_flight == 0);
+
     /* Cancel on CLOSE: late EL2 reply is dropped silently and caller dev_out stays untouched. */
     memset(dev_out, 0xcc, sizeof(dev_out));
     assert(attest_sep_channel_start(&gate, &hw_ops, &hw, ool, ool_len, dev_out, sizeof(dev_out)) ==
            ATTEST_ST_PENDING);
-    assert(hw.tx_n == 3);
-    u8 el2_seq2 = (u8)((hw.tx[2].msg0 >> 16) & 0xffU);
+    assert(hw.tx_n == 5);
+    u8 el2_seq2 = (u8)((hw.tx[4].msg0 >> 16) & 0xffU);
     attest_sep_channel_cancel(&gate, &hw_ops, &hw);
     assert(gate.el2_req_cancelled && attest_sep_channel_is_busy(&gate));
     /* Queue a guest SKS op while cancelled EL2 reply is still in flight. */
@@ -2803,7 +2833,7 @@ static void test_sep_async_busy_hold_and_cancel(void)
     assert(gate.el2_req_state == ATTEST_SEP_REQ_IDLE && !gate.el2_req_cancelled);
     for (size_t i = 0; i < sizeof(dev_out); i++)
         assert(dev_out[i] == 0xcc);
-    assert(gate.guest_sks_q_count == 0 && gate.guest_sks_in_flight == 1 && hw.tx_n == 4);
+    assert(gate.guest_sks_q_count == 0 && gate.guest_sks_in_flight == 1 && hw.tx_n == 6);
 
     /* Non-blocking attest_engine_prepare_oska / finish_bundle + finish_provision_refkey. */
     static const u32 idxs[ATTEST_PCR_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14};

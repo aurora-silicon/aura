@@ -936,7 +936,9 @@ enum attest_sep_verdict attest_sep_gate_mbox_commit(struct attest_sep_gate *gate
     u8 selector = (u8)((msg0 >> 8) & 0xffU);
     u8 ty = (u8)((msg0 >> 16) & 0xffU);
     if (sep_msg_touches_sks_buf(gate, msg0) &&
-        (gate->el2_req_state != ATTEST_SEP_REQ_IDLE || gate->guest_sks_q_count > 0 ||
+        ((gate->el2_req_state != ATTEST_SEP_REQ_IDLE &&
+          gate->el2_req_state != ATTEST_SEP_REQ_DONE) ||
+         gate->guest_sks_q_count > 0 ||
          (ep == gate->sks_ep && gate->guest_sks_in_flight > 0))) {
         if (!sep_guest_sks_q_push(gate, msg0, msg1)) {
             gate->blocked_malformed++;
