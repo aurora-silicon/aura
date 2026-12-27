@@ -266,10 +266,15 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
     for (int i = 1; i < cnt; i++) {
         COMPARE(modes[i].valid, best->valid);
         if (want && want->valid) {
-            COMPARE(modes[i].width == want->width && modes[i].height == want->height,
-                    best->width == want->width && best->height == want->height);
+            bool match = modes[i].width == want->width && modes[i].height == want->height;
+            COMPARE(match, best->width == want->width && best->height == want->height);
             /* Without a wanted rate, the rules below choose it. */
             if (want->fps) {
+                /* If neither size matches, prefer the sink's own modes before
+                 * comparing rates. A converter may add a matching rate. */
+                if (!match) {
+                    COMPARE(!(modes[i].pad[0] & 0x40), !(best->pad[0] & 0x40));
+                }
                 COMPARE(-abs((long)modes[i].fps - (long)want->fps),
                         -abs((long)best->fps - (long)want->fps));
             }
