@@ -3082,6 +3082,7 @@ bool hv_nv2_handle_l1_nv1_sysreg(struct exc_info *ctx, u64 esr)
 
 void hv_nv2_report(void)
 {
+#ifndef RELEASE
     if (!hv_windows_nested_el2_enabled())
         return;
 
@@ -3137,4 +3138,5 @@ void hv_nv2_report(void)
         last_tlbi = tlbi;
         last_maint = maint;
     }
+#endif
 }

@@ -28,6 +28,7 @@ static bool windows_ready_claimed;
 
 #define HV_NATIVE_AIC_TRACE_DEPTH 64
 
+#ifndef RELEASE
 /*
  * This is intentionally not part of hv_pcpu_data: that structure is a live
  * debugger ABI with an exact 0x800-byte size.  A trace entry keeps enough
@@ -129,6 +130,7 @@ void hv_native_aic_trace_dump(void)
         }
     }
 }
+#endif
 
 bool hv_native_aic_active(void)
 {
@@ -429,8 +431,10 @@ bool hv_native_aic_windows_controller_ready(const char *source)
 void hv_native_aic_transition_init(void)
 {
     printf("HV: windows-native-aic: initializing transition state\n");
+#ifndef RELEASE
     memset(native_aic_trace, 0, sizeof(native_aic_trace));
     memset(native_aic_trace_head, 0, sizeof(native_aic_trace_head));
+#endif
     __atomic_store_n(&native_aic_active, true, __ATOMIC_RELEASE);
     __atomic_store_n(&mu_aic_ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&mu_timer_ready, false, __ATOMIC_RELEASE);

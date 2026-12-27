@@ -290,26 +290,26 @@ void hv_psci_init(void)
 {
     const unsigned char *topology_tree = hv_psci_build_adt_topology();
 
-    printf("PSCI DEBUG: ADT topology tree built\n");
-    printf("PSCI DEBUG: allocating RAM for locks\n");
+    hv_dbg_printf("PSCI DEBUG: ADT topology tree built\n");
+    hv_dbg_printf("PSCI DEBUG: allocating RAM for locks\n");
     psci_locks = malloc(((psci_num_clusters + NUM_SYSTEMS_ACTIVE) * sizeof(spinlock_t)));
     if (!psci_locks)
         panic("PSCI setup failed to allocate domain locks\n");
-    printf("PSCI DEBUG: populating power domain tree\n");
+    hv_dbg_printf("PSCI DEBUG: populating power domain tree\n");
     unsigned int populated_cores = hv_psci_populate_power_domain_tree(topology_tree);
     if (populated_cores != psci_num_cores)
         panic("PSCI setup fatal error: topology populated %u of %u ADT CPUs\n", populated_cores,
               psci_num_cores);
-    printf("PSCI DEBUG: updating power level limits\n");
+    hv_dbg_printf("PSCI DEBUG: updating power level limits\n");
     hv_psci_update_power_level_limits();
 
-    printf("PSCI DEBUG: Number of cores for PSCI nodes is %d\n", psci_num_cores);
+    hv_dbg_printf("PSCI DEBUG: Number of cores for PSCI nodes is %d\n", psci_num_cores);
 
-    printf("PSCI DEBUG: Number of clusters for PSCI nodes is %d\n", psci_num_clusters);
-    printf("PSCI DEBUG: Total number of nodes in power domain tree is %d (%d cores, %d clusters, "
-           "%d system)\n",
-           (psci_num_clusters + psci_num_cores + NUM_SYSTEMS_ACTIVE), psci_num_cores,
-           psci_num_clusters, NUM_SYSTEMS_ACTIVE);
+    hv_dbg_printf("PSCI DEBUG: Number of clusters for PSCI nodes is %d\n", psci_num_clusters);
+    hv_dbg_printf("PSCI DEBUG: Total number of nodes in power domain tree is %d (%d cores, %d "
+                  "clusters, %d system)\n",
+                  (psci_num_clusters + psci_num_cores + NUM_SYSTEMS_ACTIVE), psci_num_cores,
+                  psci_num_clusters, NUM_SYSTEMS_ACTIVE);
 
     /* Public Windows bring-up exposes only implemented virtual CPU services.
      * CPU_OFF parks the core (hv_psci_turn_off_cpu()); nothing is powered
@@ -400,12 +400,13 @@ unsigned int hv_psci_populate_power_domain_tree(const unsigned char *power_domai
     int level = (int)PSCI_MAX_POWER_LEVEL;
 
     while (level >= (int)PSCI_CPU_POWER_LEVEL) {
-        printf("PSCI DEBUG: current level is %d\n", level);
+        hv_dbg_printf("PSCI DEBUG: current level is %d\n", level);
         number_of_nodes_at_next_level = 0U;
         for (i = 0; i < number_of_nodes_at_level; i++) {
             assert(parent_node_index <= psci_num_clusters + 1);
             num_children = power_domain_tree_map[parent_node_index];
-            printf("PSCI DEBUG: number of children in level %d is %d\n", level, num_children);
+            hv_dbg_printf("PSCI DEBUG: number of children in level %d is %d\n", level,
+                          num_children);
             for (j = node_index; j < (node_index + num_children); j++) {
                 unsigned int storage_index = j;
                 if (level == (int)PSCI_CPU_POWER_LEVEL) {
@@ -413,9 +414,9 @@ unsigned int hv_psci_populate_power_domain_tree(const unsigned char *power_domai
                         panic("PSCI setup fatal error: topology CPU index %u is out of range\n", j);
                     storage_index = psci_active_cpu_ids[j];
                 }
-                printf("PSCI DEBUG: initializing power domain node %d (storage %d) with parent %d, "
-                       "at level %d\n",
-                       j, storage_index, (parent_node_index - 1), level);
+                hv_dbg_printf("PSCI DEBUG: initializing power domain node %d (storage %d) with "
+                              "parent %d, at level %d\n",
+                              j, storage_index, (parent_node_index - 1), level);
                 hv_psci_initialize_power_domain_node((uint16_t)storage_index,
                                                      parent_node_index - 1U, (unsigned char)level);
             }
@@ -500,7 +501,7 @@ int hv_psci_validate_power_state(unsigned int power_state,
     unsigned int power_state_id;
     int i;
     if (hv_psci_power_state_sanity_check(power_state) != 0) {
-        printf("PSCI DEBUG: power state sanity check failed or code buggy\n");
+        hv_dbg_printf("PSCI DEBUG: power state sanity check failed or code buggy\n");
         return PSCI_STATUS_INVALID_PARAMETERS;
     }
     for (i = 0; !!valid_idle_states[i]; i++) {
@@ -752,8 +753,8 @@ void hv_psci_coordinate_power_states(unsigned int end_power_level,
         // If the coordinated state is normal running operaiton, break out early.
         //
         if ((current_state_info->power_domain_state[level]) == PSCI_ON_STATE) {
-            printf("PSCI DEBUG: current state info says: %d, evaluated as PSCI on state\n",
-                   (current_state_info->power_domain_state[level]));
+            hv_dbg_printf("PSCI DEBUG: current state info says: %d, evaluated as PSCI on state\n",
+                          (current_state_info->power_domain_state[level]));
             break;
         }
 
@@ -925,7 +926,8 @@ void hv_psci_acquire_power_domain_tree_locks(unsigned int end_power_level,
     // Acquire the spinlock for levels above the CPU (clusters + system)
     //
     for (unsigned int level = 1U; level < end_power_level; level++) {
-        printf("PSCI DEBUG: current level: %d, ending power level %d\n", level, end_power_level);
+        hv_dbg_printf("PSCI DEBUG: current level: %d, ending power level %d\n", level,
+                      end_power_level);
         parent_index = parent_nodes[level - 1U];
         hv_psci_get_lock(&psci_non_cpu_nodes[parent_index]);
     }
@@ -1448,12 +1450,15 @@ uint64_t hv_psci_mem_protect(unsigned int enable_mem_protect)
     return PSCI_STATUS_NOT_SUPPORTED;
 }
 
+#ifndef RELEASE
 u32 hv_psci_calls[HV_PSCI_CALL_SLOTS];
+#endif
 
 bool hv_handle_psci_smc(struct exc_info *ctx)
 {
     uint64_t function_id = ctx->regs[0];
 
+#ifndef RELEASE
     if (!hv_psci_is_cpu_suspend(function_id)) {
         u32 slot = (u32)function_id & 0x1f;
 
@@ -1462,6 +1467,7 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
             slot = HV_PSCI_CALL_SLOTS - 1;
         __atomic_fetch_add(&hv_psci_calls[slot], 1, __ATOMIC_RELAXED);
     }
+#endif
     uint64_t a1 = ctx->regs[1], a2 = ctx->regs[2], a3 = ctx->regs[3];
     if (!(function_id & SMC_64_FUNCTION)) {
         a1 = (uint32_t)a1;

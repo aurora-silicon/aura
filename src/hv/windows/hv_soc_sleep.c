@@ -58,6 +58,7 @@ static struct {
 } hv_soc_sleep_timers[MAX_CPUS];
 static u32 hv_soc_sleep_headroom[HV_SOC_SLEEP_HEADROOM_COUNT];
 
+#ifndef RELEASE
 /* Failure mode 16: which guest code reached a trapped page in the epoch, by its address. */
 #define HV_SOC_SLEEP_TRAPS 12
 static struct hv_soc_sleep_trap {
@@ -66,6 +67,7 @@ static struct hv_soc_sleep_trap {
     u32 count;
 } hv_soc_sleep_traps[HV_SOC_SLEEP_TRAPS];
 static u32 hv_soc_sleep_traps_more;
+#endif
 
 /* hv_soc_sleep_gate_words()'s view of the ADT's PMGR table (failure mode 12). */
 static int hv_soc_sleep_pmgr_lookup(void *ctx, unsigned int die, unsigned int id,
@@ -305,6 +307,7 @@ void hv_soc_sleep_sample(void)
 /* From every trapped access of the guest: a few loads outside a standby epoch. */
 void hv_soc_sleep_note_trap(unsigned long long pc, unsigned long long ipa)
 {
+#ifndef RELEASE
     if (!__atomic_load_n(&hv_soc_sleep_ready, __ATOMIC_ACQUIRE) || pc == 0 ||
         !(hv_standby_ctl(HV_STANDBY_CTL_QUERY) & 1))
         return;
@@ -321,8 +324,13 @@ void hv_soc_sleep_note_trap(unsigned long long pc, unsigned long long ipa)
         return;
     }
     __atomic_add_fetch(&hv_soc_sleep_traps_more, 1, __ATOMIC_RELAXED);
+#else
+    (void)pc;
+    (void)ipa;
+#endif
 }
 
+#ifndef RELEASE
 static void hv_soc_sleep_print_traps(void)
 {
     u32 more = __atomic_exchange_n(&hv_soc_sleep_traps_more, 0, __ATOMIC_RELAXED);
@@ -339,6 +347,7 @@ static void hv_soc_sleep_print_traps(void)
     if (more)
         printf("HV: soc sleep: epoch trapped accesses: %u from elsewhere\n", more);
 }
+#endif
 
 /* From hv_standby_ctl() as the epoch ends: one line for the whole epoch, then a clean start. */
 void hv_soc_sleep_epoch_end(void)
@@ -354,7 +363,9 @@ void hv_soc_sleep_epoch_end(void)
     }
     for (int i = 0; i < MAX_CPUS; i++)
         __atomic_store_n(&hv_soc_sleep_deadline[i], 0, __ATOMIC_RELAXED);
+#ifndef RELEASE
     hv_soc_sleep_print_traps();
+#endif
     if (!total)
         return;
     printf("HV: soc sleep: epoch guest timer headroom <1ms %u <10ms %u <100ms %u <1s %u <10s %u "

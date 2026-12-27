@@ -59,9 +59,15 @@ struct hv_guest_diag {
     u64 pmc_last;
 } __attribute__((aligned(64)));
 
+#ifdef RELEASE
+#define HV_GUEST_DIAG_INC(field)                                                                   \
+    do {                                                                                           \
+    } while (0)
+#else
 extern struct hv_guest_diag hv_guest_diag[MAX_CPUS];
 
 #define HV_GUEST_DIAG_INC(field) (hv_guest_diag[smp_id()].field++)
+#endif
 
 /* vUART TX-full edges, recorded by hv_vuart.c's update_irq() and printed by the report. */
 struct hv_vuart_diag {
@@ -72,16 +78,22 @@ struct hv_vuart_diag {
     bool full;
 };
 
-extern struct hv_vuart_diag hv_vuart_diag;
-
 /*
  * PSCI calls by function number (function ID bits [4:0], SMC32 and SMC64 alike),
  * counted by hv_handle_psci_smc() with relaxed atomics, any CPU.  Slot 31 also
  * takes IDs outside the PSCI range (0x84000000 / 0xc4000000 + 0..0x1f).
  */
 #define HV_PSCI_CALL_SLOTS 32
+
+#ifdef RELEASE
+static inline void hv_guest_diag_report(void)
+{
+}
+#else
+extern struct hv_vuart_diag hv_vuart_diag;
 extern u32 hv_psci_calls[HV_PSCI_CALL_SLOTS];
 
 void hv_guest_diag_report(void);
+#endif
 
 #endif

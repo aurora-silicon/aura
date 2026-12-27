@@ -95,11 +95,12 @@ bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, u64 regs[32])
 
     if (reg == SYSREG_ISS(SYS_PMCCNTR_EL0)) {
         if (is_read) {
-            struct hv_guest_diag *d = &hv_guest_diag[smp_id()];
-
             regs[rt] = hv_host_counter();
+#ifndef RELEASE
+            struct hv_guest_diag *d = &hv_guest_diag[smp_id()];
             d->pmc_reads++;
             d->pmc_last = regs[rt];
+#endif
         }
         return true;
     }
@@ -142,6 +143,7 @@ bool hv_handle_software_pmu(u64 reg, bool is_read, u64 rt, u64 regs[32])
  * Each record has one writer, its CPU, and its own 64-byte line, as in
  * struct hv_el2_acct.  The boot CPU only reads them, once, after the join.
  */
+#ifndef RELEASE
 struct hv_tlbi_traps {
     u64 os;    /* the four forms the rewrite handles: VMALLE1OS, VAE1OS, ASIDE1OS, RVAE1OS */
     u64 is;    /* EL1 inner-shareable: op1 0, CRn 8, CRm 3 or the range forms' CRm 2 */
@@ -149,9 +151,11 @@ struct hv_tlbi_traps {
 } ALIGNED(64);
 
 static struct hv_tlbi_traps hv_tlbi_traps[MAX_CPUS];
+#endif
 
 static inline void hv_count_tlbi_trap(u64 reg)
 {
+#ifndef RELEASE
     u64 crn = FIELD_GET(ESR_ISS_MSR_CRn, reg);
 
     if (FIELD_GET(ESR_ISS_MSR_OP0, reg) != 1 || (crn != 8 && crn != 9))
@@ -184,10 +188,14 @@ static inline void hv_count_tlbi_trap(u64 reg)
 
     /* Single writer: a relaxed store keeps the boot CPU's later load untorn. */
     __atomic_store_n(kind, *kind + 1, __ATOMIC_RELAXED);
+#else
+    (void)reg;
+#endif
 }
 
 void hv_report_tlbi_traps(void)
 {
+#ifndef RELEASE
     static bool reported;
     u64 os = 0, is = 0, other = 0;
 
@@ -202,6 +210,7 @@ void hv_report_tlbi_traps(void)
     }
 
     printf("HV TLBI TRAPS os=%lu is=%lu other=%lu\n", os, is, other);
+#endif
 }
 
 /* ID_AA64PFR0_EL1.EL0 and .EL1 both 0b0001: no AArch32 at EL0 or EL1 (Arm ARM). */
@@ -726,7 +735,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     calculated |= PMCR_FZO;
                 }
                 calculated |= ((BIT(6)) | (BIT(7)));
-                printf("HV PMUv3 Redirect: mrs x%ld, PMCR_EL0 = 0x%lx\n", rt, calculated);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCR_EL0 = 0x%lx\n", rt, calculated);
                 regs[rt] = calculated;
             } else {
                 //
@@ -785,7 +794,7 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     msr(SYS_IMP_APL_PMCR0, pmcr0_value);
                     sysop("isb");
                 }
-                printf("HV PMUv3 Redirect (OK): msr PMCR_EL0, x%ld = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCR_EL0, x%ld = 0x%lx\n", rt, regs[rt]);
             }
             return true;
             SYSREG_APPLE_MAP(SYS_PMCCNTR_EL0, SYS_IMP_APL_PMC0)
@@ -809,8 +818,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 // backwards.)
                 //
                 calculated_value |= BIT(27);
-                printf("HV PMUv3 Redirect: mrs x%ld, PMCCFILTR_EL0 = 0x%lx\n", rt,
-                       calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCCFILTR_EL0 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 u64 pmcr1_value = mrs(SYS_IMP_APL_PMCR1);
@@ -831,7 +840,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 sysop("isb");
                 msr(SYS_IMP_APL_PMCR1, pmcr1_value);
                 sysop("isb");
-                printf("HV PMUv3 Redirect (OK): msr PMCCFILTR_EL0, x%ld = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCCFILTR_EL0, x%ld = 0x%lx\n", rt,
+                              regs[rt]);
             }
             return true;
         case SYSREG_ISS(SYS_PMCEID0_EL0):
@@ -840,13 +850,13 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             //
             if (is_read) {
                 regs[rt] = 0;
-                printf("HV PMUv3 Redirect: mrs x%ld, PMCEID0_EL0 = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCEID0_EL0 = 0x%lx\n", rt, regs[rt]);
             } else {
                 //
                 // Do nothing here.
                 //
-                printf("HV PMUv3 Redirect (skipped write): msr PMCEID0_EL0, x%ld = 0x%lx\n", rt,
-                       regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMCEID0_EL0, x%ld = 0x%lx\n",
+                              rt, regs[rt]);
             }
             return true;
         case SYSREG_ISS(SYS_PMCEID1_EL0):
@@ -855,10 +865,10 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             //
             if (is_read) {
                 regs[rt] = 0;
-                printf("HV PMUv3 Redirect: mrs x%ld, PMCEID1_EL0 = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCEID1_EL0 = 0x%lx\n", rt, regs[rt]);
             } else {
-                printf("HV PMUv3 Redirect (skipped write): msr PMCEID1_EL0, x%ld = 0x%lx\n", rt,
-                       regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMCEID1_EL0, x%ld = 0x%lx\n",
+                              rt, regs[rt]);
             }
             return true;
         case SYSREG_ISS(SYS_PMCNTENCLR_EL0):
@@ -872,8 +882,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 if ((pmcr0_value & BIT(0)) != 0) {
                     calculated_value |= BIT(31);
                 }
-                printf("HV PMUv3 Redirect: mrs x%ld, PMCNTENCLR_EL0 = 0x%lx\n", rt,
-                       calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCNTENCLR_EL0 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
@@ -889,8 +899,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     sysop("isb");
                     msr(SYS_IMP_APL_PMCR0, pmcr0_value);
                     sysop("isb");
-                    printf("HV PMUv3 Redirect (OK): msr PMCNTENCLR_EL0, x%ld = 0x%lx\n", rt,
-                           regs[rt]);
+                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCNTENCLR_EL0, x%ld = 0x%lx\n", rt,
+                                  regs[rt]);
                 }
             }
             return true;
@@ -905,8 +915,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 if ((pmcr0_value & BIT(0)) != 0) {
                     calculated_value |= BIT(31);
                 }
-                printf("HV PMUv3 Redirect: mrs x%ld, PMCNTENSET_EL0 = 0x%lx\n", rt,
-                       calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMCNTENSET_EL0 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
@@ -922,8 +932,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     sysop("isb");
                     msr(SYS_IMP_APL_PMCR0, pmcr0_value);
                     sysop("isb");
-                    printf("HV PMUv3 Redirect (OK): msr PMCNTENSET_EL0, x%ld = 0x%lx\n", rt,
-                           regs[rt]);
+                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMCNTENSET_EL0, x%ld = 0x%lx\n", rt,
+                                  regs[rt]);
                 }
             }
             return true;
@@ -966,8 +976,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 if ((pmcr0_value & BIT(12)) != 0) {
                     calculated_value |= BIT(31);
                 }
-                printf("HV PMUv3 Redirect: mrs x%ld, PMINTENCLR_EL1 = 0x%lx\n", rt,
-                       calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMINTENCLR_EL1 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
@@ -982,8 +992,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     sysop("isb");
                     msr(SYS_IMP_APL_PMCR0, pmcr0_value);
                     sysop("isb");
-                    printf("HV PMUv3 Redirect (OK): msr PMINTENCLR_EL1, x%ld = 0x%lx\n", rt,
-                           regs[rt]);
+                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMINTENCLR_EL1, x%ld = 0x%lx\n", rt,
+                                  regs[rt]);
                 }
             }
             return true;
@@ -997,8 +1007,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                 if ((pmcr0_value & BIT(12)) != 0) {
                     calculated_value |= BIT(31);
                 }
-                printf("HV PMUv3 Redirect: mrs x%ld, PMINTENSET_EL1 = 0x%lx\n", rt,
-                       calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMINTENSET_EL1 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 u64 pmcr0_value = mrs(SYS_IMP_APL_PMCR0);
@@ -1013,8 +1023,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                     sysop("isb");
                     msr(SYS_IMP_APL_PMCR0, pmcr0_value);
                     sysop("isb");
-                    printf("HV PMUv3 Redirect (OK): msr PMINTENSET_EL1, x%ld = 0x%lx\n", rt,
-                           regs[rt]);
+                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMINTENSET_EL1, x%ld = 0x%lx\n", rt,
+                                  regs[rt]);
                 }
             }
             return true;
@@ -1024,10 +1034,10 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             //
             if (is_read) {
                 regs[rt] = 0;
-                printf("HV PMUv3 Redirect: mrs x%ld, PMMIR_EL1 = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMMIR_EL1 = 0x%lx\n", rt, regs[rt]);
             } else {
-                printf("HV PMUv3 Redirect (skipped write): msr PMMIR_EL1, x%ld = 0x%lx\n", rt,
-                       regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMMIR_EL1, x%ld = 0x%lx\n",
+                              rt, regs[rt]);
             }
             return true;
         case SYSREG_ISS(SYS_PMOVSCLR_EL0):
@@ -1047,7 +1057,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                         calculated_value |= BIT(31);
                     }
                 }
-                printf("HV PMUv3 Redirect: mrs x%ld, PMOVSCLR_EL0 = 0x%lx\n", rt, calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMOVSCLR_EL0 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 //
@@ -1072,8 +1083,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                         msr(SYS_IMP_APL_PMCR0, pmcr0_value);
                         sysop("isb");
                     }
-                    printf("HV PMUv3 Redirect (OK): msr PMOVSCLR_EL0, x%ld = 0x%lx\n", rt,
-                           regs[rt]);
+                    hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMOVSCLR_EL0, x%ld = 0x%lx\n", rt,
+                                  regs[rt]);
                 }
             }
             return true;
@@ -1094,7 +1105,8 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
                         calculated_value |= BIT(31);
                     }
                 }
-                printf("HV PMUv3 Redirect: mrs x%ld, PMOVSSET_EL0 = 0x%lx\n", rt, calculated_value);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMOVSSET_EL0 = 0x%lx\n", rt,
+                              calculated_value);
                 regs[rt] = calculated_value;
             } else {
                 //
@@ -1107,21 +1119,21 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             // for now hardcode to set the cycle counter, this will very likely need to change
             if (is_read) {
                 regs[rt] = 31;
-                printf("HV PMUv3 Redirect: mrs x%ld, PMSELR_EL0 = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMSELR_EL0 = 0x%lx\n", rt, regs[rt]);
             } else {
-                printf("HV PMUv3 Redirect (skipped write): msr PMSELR_EL0, x%ld = 0x%lx\n", rt,
-                       regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect (skipped write): msr PMSELR_EL0, x%ld = 0x%lx\n",
+                              rt, regs[rt]);
             }
             return true;
         // SYSREG_APPLE_MAP(SYS_PMSWINC_EL0, SYS_IMP_APL_PMC3)
         case SYSREG_ISS(SYS_PMUSERENR_EL0):
             if (is_read) {
                 regs[rt] = PERCPU(guest_pmuserenr);
-                printf("HV PMUv3 Redirect: mrs x%ld, PMUSERENR_EL0 = 0x%lx\n", rt, regs[rt]);
+                hv_dbg_printf("HV PMUv3 Redirect: mrs x%ld, PMUSERENR_EL0 = 0x%lx\n", rt, regs[rt]);
             } else {
                 PERCPU(guest_pmuserenr) = regs[rt] & ~PMUSERENR_RESERVED;
-                printf("HV PMUv3 Redirect (OK): msr PMUSERENR_EL0, x%ld = 0x%lx\n", rt,
-                       PERCPU(guest_pmuserenr));
+                hv_dbg_printf("HV PMUv3 Redirect (OK): msr PMUSERENR_EL0, x%ld = 0x%lx\n", rt,
+                              PERCPU(guest_pmuserenr));
             }
             return true;
 #ifdef ENABLE_VGIC_MODULE
@@ -1609,12 +1621,15 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
     return false;
 }
 
-bool hv_handle_smc(struct exc_info *ctx) {
+bool hv_handle_smc(struct exc_info *ctx)
+{
     if (hv_handle_aura_call(ctx))
         return true;
+#ifndef RELEASE
     /* CPU_SUSPEND is the guest's idle path: logging each call would flood the console. */
     if (!hv_psci_is_cpu_suspend(ctx->regs[0]))
         printf("PSCI SMC DEBUG: handling PSCI request 0x%lx\n", ctx->regs[0]);
+#endif
     bool handled_smc = hv_handle_psci_smc(ctx);
     return handled_smc;
 }

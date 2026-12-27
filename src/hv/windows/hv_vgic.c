@@ -2133,7 +2133,7 @@ static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, boo
 
 void hv_vgicv3_init(void)
 {
-    printf("HV vGIC DEBUG: start\n");
+    hv_dbg_printf("HV vGIC DEBUG: start\n");
     vgic_inited = false;
     /*
      * Native-AIC builds instantiate GICD/GICR only as a firmware startup and
@@ -2141,8 +2141,8 @@ void hv_vgicv3_init(void)
      * registers, so probing ICH_VTR_EL2 is both unnecessary and invalid on M5.
      */
     vgic_nr_lrs = 8;
-    printf("HV vGIC DEBUG: native-AIC carrier-only mode (no ICH probe)\n");
-    printf("HV vGIC DEBUG: %u list registers implemented\n", vgic_nr_lrs);
+    hv_dbg_printf("HV vGIC DEBUG: native-AIC carrier-only mode (no ICH probe)\n");
+    hv_dbg_printf("HV vGIC DEBUG: %u list registers implemented\n", vgic_nr_lrs);
     //
     // First things first - set the parameters appropriately based on whether
     // we're running on a 36-bit or 42-bit platform.
@@ -2203,27 +2203,28 @@ void hv_vgicv3_init(void)
     //
     // Step 1 - distributor setup.
     //
-    printf("HV vGIC DEBUG: setting up distributor\n");
+    hv_dbg_printf("HV vGIC DEBUG: setting up distributor\n");
     distributor = heapblock_alloc(sizeof(vgicv3_dist));
     hv_vgicv3_init_dist_registers();
-    printf("HV vGIC DEBUG: mapping startup-carrier distributor into guest space\n");
+    hv_dbg_printf("HV vGIC DEBUG: mapping startup-carrier distributor into guest space\n");
     hv_map_hook(dist_base, handle_vgic_dist_access, 0x10000);
 
     /* Redistributor setup */
-    printf("HV vGIC DEBUG: setting up redistributors\n");
+    hv_dbg_printf("HV vGIC DEBUG: setting up redistributors\n");
     /* State is indexed by sparse physical CPU ID; guest frames stay dense. */
     redistributors = heapblock_alloc(sizeof(vgicv3_vcpu_redist) * MAX_CPUS);
     hv_vgicv3_init_redist_registers();
-    printf("HV vGIC DEBUG: mapping startup-carrier redistributors into guest space\n");
+    hv_dbg_printf("HV vGIC DEBUG: mapping startup-carrier redistributors into guest space\n");
     hv_map_hook(redist_base, handle_vgic_redist_access, ((0x20000) * num_cpus));
 
     if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
         chip_id == T6040 || chip_id == T6041 || chip_id == T8152 ||
         (chip_id == T8103 && hv_windows_nested_el2_enabled())) {
+#ifndef RELEASE
         u32 spi_base = v2m_spi_base();
-        printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
-               V2M_BASE_T6031, spi_base,
-               spi_base + V2M_SPI_COUNT_T6031 - 1);
+        hv_dbg_printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
+                      V2M_BASE_T6031, spi_base, spi_base + V2M_SPI_COUNT_T6031 - 1);
+#endif
         hv_map_hook(V2M_BASE_T6031, handle_vgic_v2m_access, 0x1000);
     }
 
