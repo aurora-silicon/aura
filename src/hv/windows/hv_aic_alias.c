@@ -619,7 +619,7 @@ static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)
         return hv_aic_aliases_t6031;
     }
 
-    if (chip_id == T8103 && hv_windows_nested_el2_enabled()) {
+    if (chip_id == T8103 && hv_t8152_gic()) {
         *count = ARRAY_SIZE(hv_aic_aliases_t8103);
         return hv_aic_aliases_t8103;
     }
