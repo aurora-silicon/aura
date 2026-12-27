@@ -1339,6 +1339,7 @@ int display_init(void)
 
     int node = adt_path_offset(adt, disp_path);
     if (node < 0) {
+#ifdef ESP_STAGE2
         if (display_hdmi_route_config()) {
             display_is_external = true;
             printf("display: Display is external (no %s)\n", disp_path);
@@ -1346,6 +1347,10 @@ int display_init(void)
             printf("%s node not found!\n", disp_path);
             return -1;
         }
+#else
+        printf("%s node not found!\n", disp_path);
+        return -1;
+#endif
     } else {
         display_is_external = adt_getprop(adt, node, "external", NULL);
         if (display_is_external)
