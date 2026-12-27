@@ -417,6 +417,11 @@ static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
     {1009, 1406}, /* dart-apciec0: TBT PCIe0 DART fault */
     {1010, 1592}, /* acio0: USB4/TBT NHI RX ring 1 */
     {1011, 1580}, /* acio0: USB4/TBT NHI TX ring 1 */
+    /* External DisplayPort audio (admac-dispext0..3; verified free [1015..1018] in live J714s ADT) */
+    {1015, 1092}, /* admac-dispext0 */
+    {1016, 1164}, /* admac-dispext1 */
+    {1017, 1236}, /* admac-dispext2 */
+    {1018, 1308}, /* admac-dispext3 */
     /*
      * apcie0 GICv2m PCIe MSI vectors (N1 Wi-Fi/BT + GL9755 SDXC + apciec0..2 under FEAT_NV2 GICv3).
      * Live J714s 27.2 ADT walk confirms [205..255] has zero AIC3 hardware lines
