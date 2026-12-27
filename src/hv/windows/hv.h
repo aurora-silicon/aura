@@ -42,6 +42,7 @@ void hv_refresh_pmccntr_fastpath(void);
 void hv_refresh_cntpct_fastpath_cpu(void);
 void hv_reset_stolen_time(void);
 bool hv_windows_soft_gic_trapall_enabled(void);
+void hv_windows_disable_soft_gic_trapall(void);
 bool hv_windows_can_prepare_device(void);
 /* The guest session has started (hv_start passed its readiness check); stays set after. */
 bool hv_windows_guest_entered(void);
@@ -91,6 +92,7 @@ bool hv_soft_gic_cpuif(void);
 bool hv_t8152_gic(void);
 bool hv_t8152_gic_owned(void);
 void hv_t8152_gic_claim(const char *why);
+void hv_t8152_gic_release(void);
 bool hv_t8152_gic_enter_cpu(bool os_phase);
 void hv_t8152_gic_cpu_start(void);
 /* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */

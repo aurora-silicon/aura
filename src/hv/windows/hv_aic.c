@@ -6,6 +6,7 @@
 #include "hv.h"
 #include "hv_exc_internal.h"
 #include "hv_nv2.h"
+#include "hv_platform.h"
 #include "hv_vgic.h"
 #include "smp.h"
 #include "string.h"
@@ -216,6 +217,8 @@ void hv_native_aic_enter_cpu(void)
         msr(ICH_VMCR_EL2, BIT(1));
         msr(ICH_HCR_EL2, BIT(0) | BIT(12));
     } else {
+        if (hv_native_aic_windows_ready())
+            hv_t8152_gic_reset_for_el1();
         msr(ICH_HCR_EL2, 0);
     }
     sysop("isb");
@@ -379,12 +382,19 @@ bool hv_native_aic_windows_controller_ready(const char *source)
         return false;
 
     /*
-     * T8152 publishes no AIC CSRT, so no native AIC HAL extension exists there:
+     * T8152 (soft_gic_trapall) and FEAT_NV2 (hv_windows_nested_el2_enabled)
+     * publish no AIC CSRT, so no native AIC HAL extension exists there:
      * the guest drives the emulated GICv3, and handing it the AIC would clear
      * HCR_EL2.IMO under an OS that expects GIC delivery.  Keep the software
      * CPU interface.
+     *
+     * On bare-metal EL1 boots where standalone winmu= armed trap-all software
+     * GICv3 for stock WinPE compatibility (!soft_gic_trapall && !nested_el2),
+     * an installed Windows with AicHal takes ownership here: release trap-all
+     * software GICv3 cleanly and transition to native AIC.
      */
-    if (hv_t8152_gic_owned()) {
+    bool trapall_owned = hv_t8152_gic_owned();
+    if (trapall_owned && (hv_soc_caps_get()->soft_gic_trapall || hv_windows_nested_el2_enabled())) {
         static bool refused_logged;
         if (!refused_logged) {
             refused_logged = true;
@@ -406,6 +416,8 @@ bool hv_native_aic_windows_controller_ready(const char *source)
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return false;
 
+    if (trapall_owned)
+        hv_t8152_gic_release();
     hv_carrier_retire_active_sgis();
     __atomic_store_n(&windows_aic_enabled, true, __ATOMIC_RELEASE);
     hv_native_aic_enter_cpu();

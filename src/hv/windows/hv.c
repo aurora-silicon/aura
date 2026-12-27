@@ -557,7 +557,13 @@ void hv_refresh_pmccntr_fastpath(void)
 
 bool hv_windows_soft_gic_trapall_enabled(void)
 {
-    return (hv_windows_flags & HV_WINDOWS_SOFT_GIC_TRAPALL) != 0;
+    return (__atomic_load_n(&hv_windows_flags, __ATOMIC_ACQUIRE) & HV_WINDOWS_SOFT_GIC_TRAPALL) !=
+           0;
+}
+
+void hv_windows_disable_soft_gic_trapall(void)
+{
+    __atomic_fetch_and(&hv_windows_flags, ~(u64)HV_WINDOWS_SOFT_GIC_TRAPALL, __ATOMIC_RELEASE);
 }
 
 bool hv_windows_guest_entered(void)
@@ -2610,6 +2616,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         flags |= HV_WINDOWS_FB_SHADOW;
     if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
+    if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
+        flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;

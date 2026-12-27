@@ -335,6 +335,44 @@ void hv_t8152_gic_claim(const char *why)
            why, (int)smp_id(), HV_T8152_ICH_HCR_TRAPALL);
 }
 
+/*
+ * Cooperative handoff from bare-metal EL1 trap-all software GICv3 back to
+ * native AicHal (standalone winmu= on M1-M4 Pro/Max/A18 Pro when installed
+ * Windows loads HalExtAppleInterruptController.dll).  Only called when
+ * !soft_gic_trapall && !hv_windows_nested_el2_enabled().
+ */
+void hv_t8152_gic_release(void)
+{
+    u16 nframes = hv_vgic3_num_cpus();
+
+    hv_windows_disable_soft_gic_trapall();
+    __atomic_store_n(&t8152_gic_owned, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&t8152_gic_claimed, false, __ATOMIC_RELEASE);
+
+    for (u16 frame = 0; frame < nframes; frame++) {
+        int cpu = hv_vgic3_cpu_for_frame(frame);
+        if (cpu < 0 || cpu >= MAX_CPUS)
+            continue;
+        if (__atomic_load_n(&t8152_cpuif[cpu].pending[0], __ATOMIC_ACQUIRE) & 0xffffu) {
+#ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
+            PERCPU_N(cpu, ipi_pending) |= HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER;
+#endif
+        }
+        for (u32 word = 1; word < GICV3_CPUIF_WORDS; word++) {
+            u32 bits = __atomic_load_n(&t8152_cpuif[cpu].pending[word], __ATOMIC_ACQUIRE) |
+                       __atomic_load_n(&t8152_cpuif[cpu].active[word], __ATOMIC_ACQUIRE);
+            while (bits) {
+                u32 intid = word * 32u + (u32)__builtin_ctz(bits);
+                bits &= bits - 1;
+                if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
+                    aic_set_mask(hv_aic_alias_to_physical(intid), false);
+            }
+        }
+        gicv3_cpuif_reset(&t8152_cpuif[cpu]);
+    }
+    hv_t8152_gic_reset_for_el1();
+}
+
 bool hv_t8152_gic_enter_cpu(bool os_phase)
 {
     if (!hv_t8152_gic())
