@@ -8949,14 +8949,14 @@ static int dt_t8140_recheck_display(void)
     const char *status = ext < 0 ? NULL : fdt_getprop(dt, ext, "status", NULL);
     if (!healthy) {
         printf("kboot: DCP changed state before handoff; disabling display\n");
-        if (dt_t8140_refuse_display() || fdt_pack(dt))
+        if (fdt_open_into(dt, dt, dt_bufsize) || dt_t8140_refuse_display() || fdt_pack(dt))
             return -1;
     } else if (status && !strcmp(status, "okay") &&
                (pmgr_power_is_on(0, "DISPEXT0_CPU") != 1 ||
                 !dt_t8140_validate_dcp_asc("/arm-io/dcpext", "dcpext", ASC_INHERITED_IDLE))) {
         /* The internal panel does not depend on the external DCP. */
         printf("kboot: DCPEXT changed state before handoff; disabling it\n");
-        if (dt_t8140_disable_dcpext())
+        if (fdt_open_into(dt, dt, dt_bufsize) || dt_t8140_disable_dcpext())
             return -1;
         if (dt_t8140_audit_display_iommus()) {
             printf(
