@@ -56,6 +56,16 @@ int main(void)
     detect_firmware(&os_firmware, "mBoot-18000.161.100.701.1");
     assert(firmware_os_components() == V_UNKNOWN);
 
+    detect_firmware(&info, "mBoot-20457.61.4");
+    assert(info.version == V27_3);
+    assert(!strcmp(info.string, "27.3"));
+    assert(info.num_length == 3);
+    assert(info.num[0] == 27 && info.num[1] == 3 && info.num[2] == 0);
+    assert(V27_2 < V27_3B && V27_3B < V27_3 && V27_3 < V27_4B1);
+
+    detect_firmware(&os_firmware, "mBoot-20457.61.4");
+    assert(firmware_os_components() == V27_3);
+
     detect_firmware(&info, "mBoot-18000.161.91");
     assert(info.version == V_UNKNOWN);
     assert(!strcmp(info.iboot, "mBoot-18000.161.91"));
