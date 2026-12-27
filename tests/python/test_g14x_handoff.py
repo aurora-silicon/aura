@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT AND GPL-2.0-only
-"""Run the G14X handoff cases with the host libfdt fixture."""
+"""Exercise GPU dispatch with absent SGX and the G14X handoff on real FDTs."""
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +12,7 @@ import pytest
 def test_g14x_handoff():
     root = Path(__file__).resolve().parents[2]
     scenarios = (
+        "gpu-absent-sgx gpu-absent-sgx-firmware "
         "g14s-27-pmp-domain g14s-27-handoff g14c-27-pmp-domain g14c-27-identity "
         "g14c-27-handoff g14c-27-aux-opp g14c-27-opp-overflow g14d-27-handoff"
     )

@@ -5579,6 +5579,41 @@ static void gpu_log_leakage(const char *label, const float *values, u32 count)
 
 int dt_set_gpu(void *dt)
 {
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    if (sgx < 0) {
+        /* Never advertise a previous G18G admission if this boot skips the GPU. */
+        if (chip_id == T8152) {
+            int chosen = fdt_path_offset(dt, "/chosen");
+            int ret =
+                chosen < 0 ? chosen : fdt_delprop(dt, chosen, "aurora,g18g-gpu-firmware-profile");
+            if (ret && ret != -FDT_ERR_NOTFOUND)
+                bail("FDT: GPU: cannot clear the G18G firmware profile\n");
+        }
+
+        /* Without SGX we cannot account for UAT memory backing preloaded
+         * firmware. Check both ASCs and independent copies on their nubs. */
+        if (sgx != -FDT_ERR_NOTFOUND || adt_path_offset(adt, "/arm-io") < 0)
+            bail("ADT: GPU: cannot determine SGX presence\n");
+        static const char *const paths[] = {
+            "/arm-io/gfx-asc",  "/arm-io/gfx-asc/iop-gfx-nub",   "/arm-io/gfx-asc/iop-gfx-nub0",
+            "/arm-io/gfx1-asc", "/arm-io/gfx1-asc/iop-gfx1-nub",
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
+            int node = adt_path_offset(adt, paths[i]);
+            if (node == -FDT_ERR_NOTFOUND)
+                continue;
+            u32 len, zero = 0;
+            if (node < 0)
+                bail("ADT: GPU: cannot read %s\n", paths[i]);
+            const void *loaded = adt_getprop(adt, node, "pre-loaded", &len);
+            if ((loaded && (len != sizeof(zero) || memcmp(loaded, &zero, sizeof(zero)))) ||
+                adt_getprop(adt, node, "segment-ranges", &len))
+                bail("ADT: GPU: %s has firmware without SGX, refusing handoff\n", paths[i]);
+        }
+        /* The final DT pass disables the GPU, private mailboxes and power domains. */
+        return 0;
+    }
+
     /* Select G17C by its block compatible; dt_set_gpu_g17c() validates the ADT layout. */
     if (t6050_g17c_applies(dt))
         return dt_set_gpu_g17c(dt);
@@ -5680,10 +5715,6 @@ int dt_set_gpu(void *dt)
     bool downstream_dtb = false;
     for (size_t i = 0; i < ARRAY_SIZE(downstream_compat); i++)
         downstream_dtb |= !fdt_node_check_compatible(dt, gpu, downstream_compat[i]);
-
-    int sgx = adt_path_offset(adt, "/arm-io/sgx");
-    if (sgx < 0)
-        bail("ADT: GPU: /arm-io/sgx node not found\n");
 
     const struct fw_version_info *compat = gpu_initdata_compat();
     size_t data_a_size, data_b_size, globals_size;

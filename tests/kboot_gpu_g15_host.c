@@ -750,6 +750,110 @@ static int run(void)
     return dt_set_gpu(dtbuf);
 }
 
+#ifdef G15_NEW
+static const char g18g_profile[] = "aurora,g18g-gpu-firmware-profile";
+
+/* A missing SGX must bypass dispatch, including the G17C compatible check
+ * and the T8152 firmware admission path. The later block pass owns status
+ * withdrawal. Neither dispatch nor a skipped handoff may lose reservations. */
+static void gpu_absent_sgx(void)
+{
+    static const struct {
+        u32 chip;
+        const char *compatible;
+    } chips[] = {
+        {T8103, "apple,agx-t8103"}, {T8112, "apple,agx-t8112"}, {T6000, "apple,agx-t6000"},
+        {T6001, "apple,agx-t6001"}, {T6002, "apple,agx-t6002"}, {T6020, "apple,agx-t6020"},
+        {T6021, "apple,agx-t6021"}, {T6022, "apple,agx-t6022"}, {T6030, "apple,agx-t6030"},
+        {T6031, "apple,agx-t6031"}, {T8122, "apple,agx-t8122"}, {T8132, "apple,agx-t8132"},
+        {T6040, "apple,agx-t6040"}, {T6041, "apple,agx-t6041"}, {T8140, "apple,agx-t8140"},
+        {T8142, "apple,agx-t8142"}, {T6050, "apple,agx-g17s"},  {T6050, "apple,agx-g17c"},
+        {T6050, "apple,agx-g17d"},  {T8152, "apple,agx-t8152"},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(chips); i++) {
+        struct fixture f = {chips[i].chip, chips[i].compatible, NULL, 1, 1, 65536};
+        prepare(&f);
+        os_firmware = fw_versions[V27_2];
+        hnode("/arm-io/sgx")->path = "/arm-io/sgx-spare";
+        hnode("/arm-io/gfx-asc")->path = "/arm-io/unused";
+        hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = "/arm-io/unused/nub";
+        assert(adt_path_offset(adt, "/arm-io/sgx") < 0);
+        if (chip_id == T8152)
+            CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), g18g_profile, "old"));
+        bool dual = chip_id == T6050 || chip_id == T8140 || chip_id == T8142 || chip_id == T8152;
+        CHK(fdt_setprop_u32(dtbuf, fdt_path_offset(dtbuf, "/soc/mbox@292408000"), "#mbox-cells",
+                            0));
+        if (dual) {
+            int second = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "mbox@2");
+            CHK(second);
+            CHK(fdt_setprop_u32(dtbuf, second, "phandle", 21));
+            CHK(fdt_setprop_u32(dtbuf, second, "#mbox-cells", 0));
+            CHK(fdt_setprop_string(dtbuf, second, "status", "disabled"));
+            CHK(fdt_appendprop_u32(dtbuf, fdt_path_offset(dtbuf, "gpu"), "mboxes", 21));
+        }
+        CHK(fdt_add_mem_rsv(dtbuf, FW_TEXT, 0x4000));
+        const char *path = "/reserved-memory/uat-ttbs";
+        int region = fdt_path_offset(dtbuf, path);
+        fdt64_t reg[] = {cpu_to_fdt64(FW_DATA), cpu_to_fdt64(0x4000)};
+        CHK(fdt_setprop(dtbuf, region, "reg", reg, sizeof(reg)));
+        CHK(fdt_setprop_string(dtbuf, region, "status", "okay"));
+
+        assert(!run());
+        assert(!pmgr_enables && !pmgr_disables && !mmio_reads && !unguarded_faults && !trace_len);
+        assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+        if (dual)
+            assert(!strcmp(status_of(dtbuf, "/soc/mbox@2"), "disabled"));
+        assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "disabled"));
+        assert(prop_len(dtbuf, "/chosen", g18g_profile) < 0);
+        uint64_t base, size;
+        assert(!fdt_get_mem_rsv(dtbuf, 0, &base, &size) && base == FW_TEXT && size == 0x4000);
+        assert(!strcmp(status_of(dtbuf, path), "okay"));
+        assert(prop_len(dtbuf, path, "reg") == sizeof(reg));
+        region = fdt_path_offset(dtbuf, path);
+        assert(!memcmp(fdt_getprop(dtbuf, region, "reg", NULL), reg, sizeof(reg)));
+    }
+}
+
+/* A remaining firmware segment list cannot be dropped with the SGX node.
+ * One copy on the ASC or a nub suffices, even when the other copy is absent. */
+static void gpu_absent_sgx_firmware(void)
+{
+    static const char *const paths[] = {
+        "/arm-io/gfx-asc",  "/arm-io/gfx-asc/iop-gfx-nub",   "/arm-io/gfx-asc/iop-gfx-nub0",
+        "/arm-io/gfx1-asc", "/arm-io/gfx1-asc/iop-gfx1-nub",
+    };
+    struct adt_segment_ranges seg = {FW_TEXT, FW_VA, FW_TEXT, 0x4000, 0};
+    for (size_t i = 0; i < ARRAY_SIZE(paths); i++) {
+        prepare(&t8122_fx);
+        chip_id = i == 0 ? T8122 : i == 3 ? T6050 : T8152;
+        hnode("/arm-io/sgx")->path = "/arm-io/sgx-spare";
+        hdel(paths[0], "segment-ranges");
+        hdel(paths[1], "segment-ranges");
+        hdel(paths[1], "pre-loaded");
+        hset(paths[i], "segment-ranges", &seg, sizeof(seg));
+        CHK(fdt_add_mem_rsv(dtbuf, FW_DATA, 0x4000));
+        if (chip_id == T8152)
+            CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), g18g_profile, "old"));
+        assert(run() < 0);
+        assert(prop_len(dtbuf, "/chosen", g18g_profile) < 0);
+        uint64_t base, size;
+        assert(!fdt_get_mem_rsv(dtbuf, 0, &base, &size) && base == FW_DATA && size == 0x4000);
+        hdel(paths[i], "segment-ranges");
+        hset_u32(paths[i], "pre-loaded", 1);
+        assert(run() < 0);
+        hset(paths[i], "pre-loaded", "", 1);
+        assert(run() < 0);
+        hset_u32(paths[i], "pre-loaded", 0);
+        assert(!run());
+        hnode("/arm-io")->path = "/other-bus";
+        assert(run() < 0);
+        assert(!pmgr_enables && !pmgr_disables && !mmio_reads && !unguarded_faults && !trace_len);
+        assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "disabled"));
+        expect_gpu_off(dtbuf);
+    }
+}
+#endif
+
 /* T6030: results must match the pre-refactor setup. */
 static void t6030_dry(void)
 {
@@ -4859,6 +4963,10 @@ static const struct {
     const char *name;
     void (*fn)(void);
 } scenarios[] = {
+#ifdef G15_NEW
+    {"gpu-absent-sgx", gpu_absent_sgx},
+    {"gpu-absent-sgx-firmware", gpu_absent_sgx_firmware},
+#endif
 #ifdef G15_FW26
 #ifdef G15_NEW
     {"t6030-27-handoff", t6030_27_handoff},
@@ -5090,11 +5198,12 @@ int main(int argc, char **argv)
     return strcmp(argv[1], "list") ? 2 : 0;
 }
 
-/* No fixture here is a T8152. */
+/* The only T8152 fixture here omits the entire GPU. */
 int dt_set_gpu_t8152(void *dt)
 {
     (void)dt;
-    return 0;
+    assert(!"unexpected T8152 firmware admission in the absent-SGX fixture");
+    return -1;
 }
 
 /* These fixtures exercise G15/M3 only. Fail if dispatch unexpectedly reaches M4. */
