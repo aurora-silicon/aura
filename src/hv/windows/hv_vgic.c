@@ -80,10 +80,6 @@ static u8 redist_cpu_ids[MAX_CPUS];
 static u64 igrpen1[MAX_CPUS];
 static u32 vgic_nr_lrs = 8;
 
-_Static_assert(offsetof(vgicv3_redistributor_sgi_region_t, gicr_ppi_ipriority_reg) ==
-                   offsetof(vgicv3_redistributor_sgi_region_t, gicr_sgi_ipriority_reg) + 16,
-               "GICR_IPRIORITYR0-7 must be contiguous");
-
 /* W1C error-status register (GICD_STATUSR / GICR_STATUSR): bits [3:0] W1C, [31:4] RES0. */
 static void vgic_rw_statusr(u32 *reg, u64 *val, bool write)
 {
@@ -497,7 +493,7 @@ static bool handle_vgic_redist_access(struct exc_info *ctx, u64 addr, u64 *val, 
                            relative_addr == GIC_REDIST_ISACTIVER0);
             break;
         case GIC_REDIST_IPRIORITYR0 ... GIC_REDIST_IPRIORITYR7 + 3:
-            vgic_rw_priority((u8 *)sgi->gicr_sgi_ipriority_reg, 32,
+            vgic_rw_priority(sgi->gicr_ipriority_reg, sizeof(sgi->gicr_ipriority_reg),
                              (u32)(relative_addr - GIC_REDIST_IPRIORITYR0), val, write, width);
             break;
         case GIC_REDIST_ICFGR0:
@@ -615,7 +611,7 @@ void hv_vgicv3_init_redist_registers(void)
 u8 hv_vgic3_get_priority_cpu(int cpu, u64 intd)
 {
     if (intd <= 31)
-        return ((const u8 *)redistributors[cpu].sgi_region.gicr_sgi_ipriority_reg)[intd];
+        return redistributors[cpu].sgi_region.gicr_ipriority_reg[intd];
     if (intd > 1019)
         return 0;
     return ((const u8 *)distributor->gicd_interrupt_priority_regs)[intd];

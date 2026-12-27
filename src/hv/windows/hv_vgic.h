@@ -171,9 +171,8 @@ typedef struct vgicv3_redistributor_sgi_region {
     unsigned int gicr_isenabler0;
     unsigned int gicr_ispendr0;
     unsigned int gicr_isactiver0;
-    /* Keep SGI (0..15) and PPI (16..31) priority words contiguous for byte indexing. */
-    unsigned int gicr_sgi_ipriority_reg[4];
-    unsigned int gicr_ppi_ipriority_reg[4];
+    /* GICR_IPRIORITYR0-7, one byte per SGI (0..15) and PPI (16..31). */
+    u8 gicr_ipriority_reg[32];
     unsigned int gicr_icfgr0;
     unsigned int gicr_icfgr1;
     unsigned int gicr_igrpmodr0;

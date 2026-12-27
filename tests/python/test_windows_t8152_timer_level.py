@@ -107,7 +107,8 @@ def test_redistributor_enable_and_priority_model_is_trapall_gic_gated():
     assert "__atomic_fetch_or(&sgi->gicr_isenabler0, (u32)*val," in en_blk
     assert "__atomic_fetch_and(&sgi->gicr_isenabler0, ~(u32)*val," in en_blk
     assert "isactiver" not in en_blk and "icactiver" not in en_blk
-    assert "vgic_rw_priority((u8 *)sgi->gicr_sgi_ipriority_reg, 32," in redist
+    assert "u8 gicr_ipriority_reg[32];" in source("hv_vgic.h")
+    assert "vgic_rw_priority(sgi->gicr_ipriority_reg, sizeof(sgi->gicr_ipriority_reg)," in redist
 
 
 def test_report_lines_are_trapall_gic_lock_free_and_on_the_tick():
