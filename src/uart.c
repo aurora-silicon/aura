@@ -45,8 +45,11 @@ void uart_putbyte(u8 c)
     if (!uart_base)
         return;
 
-    while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE))
-        ;
+    u64 timeout = timeout_calculate(100000);
+    while (!(read32(uart_base + UTRSTAT) & UTRSTAT_TXBE)) {
+        if (timeout_expired(timeout))
+            return;
+    }
 
     write32(uart_base + UTXH, c);
 }
