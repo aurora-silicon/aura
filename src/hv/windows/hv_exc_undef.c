@@ -1595,6 +1595,7 @@ bool wfi_trap_logged;
 
 static void hv_report_t8142_wfi_traps(void)
 {
+#ifndef RELEASE
     printf("HV: %s: guest WFIs held at EL2:", hv_absent_pmu_chip());
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (cpu > 0 && !smp_is_alive(cpu))
@@ -1602,10 +1603,12 @@ static void hv_report_t8142_wfi_traps(void)
         printf(" cpu%d=%ld", cpu, wfi_trap_count[cpu]);
     }
     printf("\n");
+#endif
 }
 
 static void hv_report_t8142_el0_vector(void)
 {
+#ifndef RELEASE
     u64 el0_pass = 0;
     u64 el1_pass = 0;
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
@@ -1619,6 +1622,7 @@ static void hv_report_t8142_el0_vector(void)
     printf("HV: %s: redirected sync vectors: EL0 %ld emulated / %ld passed, "
            "EL1 %ld emulated / %ld passed\n",
            hv_absent_pmu_chip(), el0_sync_emul, el0_pass, el1_sync_emul, el1_pass);
+#endif
 }
 
 /*
@@ -1639,6 +1643,7 @@ static void hv_report_t8142_el0_vector(void)
  */
 static void hv_report_t8142_current_process(struct exc_info *ctx)
 {
+#ifndef RELEASE
     static char seen[24][16];
     static u32 seen_count;
 
@@ -1691,6 +1696,9 @@ static void hv_report_t8142_current_process(struct exc_info *ctx)
 
     printf("HV: %s: guest process now running: \"%s\" (pid %ld, EPROCESS 0x%lx)\n",
            hv_absent_pmu_chip(), name, read64(pa + HV_NT_EPROCESS_PID_OFF), process);
+#else
+    (void)ctx;
+#endif
 }
 
 static void hv_report_t8142_dead_process(u64 code, u64 param1)
@@ -2292,6 +2300,7 @@ void hv_dump_t8142_bugcheck_stack(struct exc_info *ctx)
 
 void hv_report_t8142_gic_activity(void)
 {
+#ifndef RELEASE
     static u32 last_ack[MAX_CPUS];
     static u32 last_eoi[MAX_CPUS];
     static u64 report_next;
@@ -2345,6 +2354,7 @@ void hv_report_t8142_gic_activity(void)
         last_eoi[cpu] = gic_cpuif_eoi_count[cpu];
     }
     printf("\n");
+#endif
 }
 
 void hv_scan_t8142_guest_modules(void)

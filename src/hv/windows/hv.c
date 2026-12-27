@@ -810,6 +810,7 @@ bool hv_csm_prepare(u64 flags, u64 *caps_out)
 
 static void hv_windows_log_boot_ctxr(void)
 {
+#ifndef RELEASE
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
         u64 lo = 0, hi = 0;
         if (!ctxr_range(hv_ctxr_all[i].kind, &lo, &hi))
@@ -838,6 +839,7 @@ static void hv_windows_log_boot_ctxr(void)
                    chip_id, aidr, (int)!!(aidr & AIDR_EL1_TSO), actlr_el2, actlr_el12,
                    (int)!!(actlr_el12 & ACTLR_EL1_EnTSO));
     }
+#endif
 }
 
 extern char _data_start[], _bss_end[];
@@ -1209,7 +1211,7 @@ int hv_init(void)
     // can tag guest-originated Fast-IPIs before the target core takes the FIQ.
     // The generic Python HV.init() path sets hacr.TRAP_IPI=1, whereas
     // boot_windows.py returns early to preserve C-owned HCR/HACR policy.
-    printf("DEBUG: setting up HACR\n");
+    hv_dbg_printf("DEBUG: setting up HACR\n");
     if (cpu_features->apple_sysregs_unlocked) {
         uint64_t hacr_val = mrs(HACR_EL2) | BIT(56);
         if (cpu_features->fast_ipi)
@@ -1220,7 +1222,7 @@ int hv_init(void)
     //
     // m1n1_windows change: initialize PSCI.
     //
-    printf("DEBUG: setting up PSCI\n");
+    hv_dbg_printf("DEBUG: setting up PSCI\n");
     hv_psci_init();
 
     // Compute tick interval

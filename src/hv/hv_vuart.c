@@ -83,7 +83,7 @@ static void update_irq(void)
     if (!vuart_tx_only)
         tx_ready = iodev_can_write(IODEV_USB_VUART);
 #endif
-#ifdef AURA_WINDOWS
+#if defined(AURA_WINDOWS) && !defined(RELEASE)
     /* Edges only; the 1 Hz report prints them (never print from here). */
     if (tx_ready == hv_vuart_diag.full) {
         if (tx_ready) {

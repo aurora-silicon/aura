@@ -55,8 +55,10 @@ static u32 *hv_fb_scanout;
 static u32 hv_fb_stride_px;
 static u32 hv_fb_height;
 static u64 hv_fb_cursor; /* lines converted since start; the line is cursor % height */
+#ifndef RELEASE
 static u32 hv_fb_lines;
 static u64 hv_fb_report_next;
+#endif
 static u64 hv_fb_epoch; /* when pass 0 of the paced idle conversion was due */
 
 /* Per-CPU cost of the conversion, one writer each, summed once a second by hv_fb_report(). */
@@ -499,8 +501,10 @@ void hv_fb_convert_slice(u32 lines)
     if (__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
         return;
 
+#ifndef RELEASE
     struct hv_fb_cost *cost = &hv_fb_cost[smp_id()];
     u64 t0 = hv_host_counter();
+#endif
     u32 start = __atomic_fetch_add(&hv_fb_cursor, lines, __ATOMIC_RELAXED) % hv_fb_height;
     u32 end = start + lines;
     if (end > hv_fb_height)
@@ -519,7 +523,9 @@ void hv_fb_convert_slice(u32 lines)
                        (size_t)(end - start) * hv_fb_stride_px * sizeof(u32));
         sysop("dsb sy");
     }
+#ifndef RELEASE
     u64 t1 = hv_host_counter();
+#endif
 
     for (u32 y = start; y < end; y++) {
         const u32 *src = hv_fb_source + (size_t)y * hv_fb_stride_px;
@@ -543,11 +549,13 @@ void hv_fb_convert_slice(u32 lines)
     if (end > hv_fb_logstrip_top())
         hv_fb_stamp_logstrip_scanout();
 
+#ifndef RELEASE
     u64 t2 = hv_host_counter();
     __atomic_store_n(&cost->maint, cost->maint + (t1 - t0), __ATOMIC_RELAXED);
     __atomic_store_n(&cost->copy, cost->copy + (t2 - t1), __ATOMIC_RELAXED);
     __atomic_store_n(&cost->lines, cost->lines + (end - start), __ATOMIC_RELAXED);
     __atomic_fetch_add(&hv_fb_lines, end - start, __ATOMIC_RELAXED);
+#endif
 }
 
 /*
@@ -566,8 +574,10 @@ static bool hv_fb_idle_due(void)
     if (!period)
         return true;
     if ((s64)(now - due) < 0) {
+#ifndef RELEASE
         struct hv_fb_cost *cost = &hv_fb_cost[smp_id()];
         __atomic_store_n(&cost->paced, cost->paced + 1, __ATOMIC_RELAXED);
+#endif
         return false;
     }
     if (now - due > period)
@@ -602,6 +612,7 @@ void hv_fb_convert_idle(void)
  */
 void hv_fb_report(void)
 {
+#ifndef RELEASE
     u64 now = get_ticks();
     if (now < hv_fb_report_next)
         return;
@@ -637,6 +648,9 @@ void hv_fb_report(void)
     }
     /* One line per guest CPU that ran since the last report (guest_diag.h). */
     hv_guest_diag_report();
+#else
+    (void)hv_fb_cost;
+#endif
 }
 
 bool hv_fb_shadow_active(void)

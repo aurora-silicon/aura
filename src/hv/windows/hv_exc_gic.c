@@ -42,6 +42,7 @@ u32 gic_cpuif_eoi_count[MAX_CPUS];
  */
 struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
 struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
+#ifndef RELEASE
 /*
  * 1 Hz report counters (hv_t8152_gic_report).  Owner-written except the
  * per-INTID arrays and raise counts, which an SGI sender updates for its
@@ -50,6 +51,7 @@ struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
 u32 t8152_raise_by_intid[GICV3_CPUIF_NR_INTID];
 u32 t8152_ack_by_intid[GICV3_CPUIF_NR_INTID];
 u64 t8152_raise_count[MAX_CPUS];
+#endif
 
 /* Lowest INTID set in a CPU-interface bitmap, or -1. */
 int hv_t8152_first_set(const u32 *map)
@@ -405,10 +407,12 @@ void hv_t8152_gic_raise(u64 cpu, u32 intid)
 {
     if (intid >= GICV3_CPUIF_NR_INTID)
         return;
+#ifndef RELEASE
     if (!gicv3_cpuif_is_pending(&t8152_cpuif[cpu], intid)) {
         __atomic_fetch_add(&t8152_raise_by_intid[intid], 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&t8152_raise_count[cpu], 1, __ATOMIC_RELAXED);
     }
+#endif
     gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
 }
 
@@ -1063,8 +1067,10 @@ static bool hv_soft_gic_access_common(u64 cpu, u32 crn, u32 crm, u32 op2, u32 ke
     if (fx.acknowledged >= 0) {
         gic_cpuif_ack_count[cpu]++;
         hv_gic_cpuif_note_clock(cpu, (u32)fx.acknowledged);
+#ifndef RELEASE
         if (trapall && fx.acknowledged < GICV3_CPUIF_NR_INTID)
             __atomic_fetch_add(&t8152_ack_by_intid[fx.acknowledged], 1, __ATOMIC_RELAXED);
+#endif
         if (!gic_cpuif_acked[cpu]) {
             gic_cpuif_acked[cpu] = true;
             printf("HV: %s: guest acknowledged emulated INTID %d on CPU %d from pc 0x%lx "

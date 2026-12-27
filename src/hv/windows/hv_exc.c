@@ -43,6 +43,7 @@ struct hv_pcpu_data pcpu[MAX_CPUS];
  * Each record has one writer, its CPU; the boot CPU only reads it, once a
  * second, in hv_report_t8142_el2_acct().  Nothing here prints or takes a lock.
  */
+#ifndef RELEASE
 struct hv_el2_acct {
     u64 ticks[HV_EL2_CAUSES]; /* exclusive stay time per cause, host counter units */
     u64 count[HV_EL2_CAUSES]; /* stays per cause; HV_EL2_LOCK counts bhl acquisitions */
@@ -66,9 +67,11 @@ static inline bool hv_el2_acct_active(void)
 {
     return hv_absent_pmuv3();
 }
+#endif
 
 void hv_el2_enter(u64 cause)
 {
+#ifndef RELEASE
     if (!hv_el2_acct_active())
         return;
     struct hv_el2_acct *a = &hv_el2_acct[smp_id()];
@@ -76,10 +79,14 @@ void hv_el2_enter(u64 cause)
     a->entered = hv_host_counter();
     a->lock_wait = 0;
     a->cause = cause;
+#else
+    (void)cause;
+#endif
 }
 
 void hv_el2_exit(void)
 {
+#ifndef RELEASE
     if (!hv_el2_acct_active())
         return;
     struct hv_el2_acct *a = &hv_el2_acct[smp_id()];
@@ -95,12 +102,17 @@ void hv_el2_exit(void)
     hv_el2_add(&a->count[cause], 1);
     if (stay > __atomic_load_n(&a->longest, __ATOMIC_RELAXED))
         __atomic_store_n(&a->longest, stay, __ATOMIC_RELAXED);
+#endif
 }
 
 void hv_el2_cause(u32 cause)
 {
+#ifndef RELEASE
     if (cause < HV_EL2_LOCK)
         hv_el2_acct[smp_id()].cause = cause;
+#else
+    (void)cause;
+#endif
 }
 
 /*
@@ -112,28 +124,38 @@ void hv_el2_cause(u32 cause)
  */
 void hv_el2_site_cause(u32 insn)
 {
+#ifndef RELEASE
     u32 key = (insn >> 5) & 0x7fff; /* o0:op1:CRn:CRm:op2 */
     u32 crm = (key >> 3) & 0xf;
     bool icc = (key & 0x7f80) == 0x4600 && (crm == 8 || crm == 9 || crm == 11 || crm == 12);
 
     hv_el2_cause(icc || key == 0x4230 ? HV_EL2_IRQ : HV_EL2_ABS);
+#else
+    (void)insn;
+#endif
 }
 
 static void hv_el2_lock_acquired(u64 started)
 {
+#ifndef RELEASE
     struct hv_el2_acct *a = &hv_el2_acct[smp_id()];
     u64 now = hv_host_counter();
 
     a->lock_wait += now - started;
     a->lock_taken = now;
     hv_el2_add(&a->count[HV_EL2_LOCK], 1);
+#else
+    (void)started;
+#endif
 }
 
 static void hv_el2_lock_released(void)
 {
+#ifndef RELEASE
     struct hv_el2_acct *a = &hv_el2_acct[smp_id()];
 
     hv_el2_add(&a->held, hv_host_counter() - a->lock_taken);
+#endif
 }
 
 void hv_bhl_release_for_slow_op(void)
@@ -144,16 +166,22 @@ void hv_bhl_release_for_slow_op(void)
 
 void hv_bhl_reacquire_for_slow_op(void)
 {
+#ifndef RELEASE
     u64 lock_started = hv_host_counter();
+#else
+    u64 lock_started = 0;
+#endif
     hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
 }
 
+#ifndef RELEASE
 static u64 hv_el2_us(u64 ticks, u64 freq)
 {
     return (ticks / freq) * 1000000 + ((ticks % freq) * 1000000) / freq;
 }
+#endif
 
 /*
  * One line per live CPU, boot CPU included, from the 1 Hz T8142 housekeeping
@@ -162,6 +190,7 @@ static u64 hv_el2_us(u64 ticks, u64 freq)
  */
 void hv_report_t8142_el2_acct(void)
 {
+#ifndef RELEASE
     static u64 last_ticks[MAX_CPUS][HV_EL2_CAUSES];
     static u64 last_count[MAX_CPUS][HV_EL2_CAUSES];
     static u64 last_held[MAX_CPUS];
@@ -214,6 +243,7 @@ void hv_report_t8142_el2_acct(void)
                us[HV_EL2_ABS], n[HV_EL2_VEC], us[HV_EL2_VEC], n[HV_EL2_SYNC], us[HV_EL2_SYNC],
                n[HV_EL2_WFI], us[HV_EL2_WFI], n[HV_EL2_LOCK], us[HV_EL2_LOCK], held_us);
     }
+#endif
 }
 
 #ifdef ENABLE_NATIVE_AIC_PASSTHROUGH
@@ -264,6 +294,9 @@ static volatile u32 native_irq_rearm_last_captured_event[MAX_CPUS];
 static bool native_irq_rearm_replay_valid[MAX_CPUS];
 static u32 native_irq_rearm_replay_event[MAX_CPUS];
 
+u64 hv_timer_skew;
+
+#ifndef RELEASE
 /*
  * Timer reflection latency evidence lives outside hv_pcpu_data so the stable
  * debugger ABI remains exactly 0x800 bytes.  Every field has one CPU-local
@@ -292,15 +325,12 @@ struct hv_native_aic_timer_diag {
     u64 repost_stale_count[2];
 };
 
-
 static struct hv_native_aic_timer_diag native_aic_timer_diag[MAX_CPUS];
 
 static unsigned int hv_timer_diag_source(bool physical)
 {
     return physical ? 0 : 1;
 }
-
-u64 hv_timer_skew;
 
 /* What the CVAL of this core's EL02 timer compares with. */
 static u64 hv_guest_timer_counter(bool physical)
@@ -376,6 +406,23 @@ static void hv_timer_diag_note_ipi_bypass(void)
             diag->max_ipi_bypass_age[source] = age;
     }
 }
+#else
+static inline void hv_timer_diag_note_fiq(bool physical)
+{
+    (void)physical;
+}
+static inline void hv_timer_diag_note_event(bool physical)
+{
+    (void)physical;
+}
+static inline void hv_timer_diag_note_rearm(bool physical)
+{
+    (void)physical;
+}
+static inline void hv_timer_diag_note_ipi_bypass(void)
+{
+}
+#endif
 
 static bool hv_carrier_irq_pending(void);
 
@@ -593,7 +640,9 @@ static void hv_timer_swirq_clear(int cpu)
 //
 void hv_timer_reflect_init(void)
 {
+#ifndef RELEASE
     memset(native_aic_timer_diag, 0, sizeof(native_aic_timer_diag));
+#endif
     memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
     memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
 #ifdef ENABLE_VGIC_MODULE
@@ -936,7 +985,9 @@ static void hv_native_aic_progress_deferred_irq(void)
  * number that separates "the timer bridge is delivering" from "EL2 is posting
  * doorbells nobody collects"; see hv_native_aic_delivery_report().
  */
+#ifndef RELEASE
 static u32 native_event_read_count[MAX_CPUS];
+#endif
 
 /*
  * One line per second once Windows owns the AIC, answering the only question
@@ -951,6 +1002,7 @@ static u32 native_event_read_count[MAX_CPUS];
  */
 void hv_native_aic_delivery_report(void)
 {
+#ifndef RELEASE
     u32 fiq = 0, evrd = 0, unread = 0;
     u64 hcr = mrs(HCR_EL2);
     u64 spsr = mrs(SPSR_EL2);
@@ -974,6 +1026,7 @@ void hv_native_aic_delivery_report(void)
            "igrpen1=%d elr=0x%lx\n",
            fiq, evrd, unread, !!(hcr & HCR_IMO), !!(hcr & HCR_VI), !!(spsr & BIT(7)),
            (int)((spsr >> 2) & 3), !!hv_vgic3_get_igrpen1(), (unsigned long)mrs(ELR_EL2));
+#endif
 }
 
 void hv_native_aic_doorbell_sync(void)
@@ -1828,7 +1881,9 @@ bool hv_native_aic_event_read(u64 raw_event, u64 *event)
     if (!hv_native_aic_windows_ready() || event == NULL)
         return false;
 
+#ifndef RELEASE
     native_event_read_count[smp_id()]++;
+#endif
 
     if (raw_event != 0 && !reserved) {
         HV_NATIVE_AIC_HOT_TRACE(HV_NATIVE_AIC_TRACE_EVENT_REAL, raw_event,
@@ -2015,18 +2070,24 @@ void hv_timer_reflect_guest_rearm(bool physical, bool control_write, u64 value,
  */
 u64 hv_timer_reflect_guest_repost(bool physical)
 {
+#ifndef RELEASE
     unsigned int source = hv_timer_diag_source(physical);
     struct hv_native_aic_timer_diag *diag = &native_aic_timer_diag[smp_id()];
+#endif
     bool pending =
         physical ? PERCPU(timer_p_reflection_pending) : PERCPU(timer_v_reflection_pending);
     bool unread = physical ? PERCPU(timer_p_event_unread) : PERCPU(timer_v_event_unread);
 
     if (!hv_native_aic_windows_ready() || !pending) {
+#ifndef RELEASE
         diag->repost_stale_count[source]++;
+#endif
         return HV_TIMER_REFLECT_REPOST_STALE;
     }
     if (unread) {
+#ifndef RELEASE
         diag->repost_already_unread_count[source]++;
+#endif
         return HV_TIMER_REFLECT_REPOST_ALREADY_UNREAD;
     }
 
@@ -2034,14 +2095,17 @@ u64 hv_timer_reflect_guest_repost(bool physical)
         PERCPU(timer_p_event_unread) = true;
     else
         PERCPU(timer_v_event_unread) = true;
+#ifndef RELEASE
     diag->repost_count[source]++;
     hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_TIMER_REPOST, source,
                                diag->repost_count[source]);
+#endif
     hv_native_aic_doorbell_sync();
     return HV_TIMER_REFLECT_REPOSTED;
 }
 #endif
 
+#ifndef RELEASE
 /*
  * Where each guest CPU is, once a second (see guest_diag.h).  The counters are
  * owner-written and read here without a lock; the snapshot is refreshed on every
@@ -2352,6 +2416,20 @@ void hv_guest_diag_report(void)
 }
 
 #undef HV_GDIAG_DELTA
+#else
+static inline void hv_guest_diag_snapshot(struct exc_info *ctx)
+{
+    (void)ctx;
+}
+static inline void hv_guest_diag_note_sync(struct exc_info *ctx, u32 ec)
+{
+    (void)ctx;
+    (void)ec;
+}
+static inline void hv_guest_diag_note_fiq(void)
+{
+}
+#endif
 
 static void hv_get_context(struct exc_info *ctx)
 {
@@ -2434,7 +2512,11 @@ static inline bool hv_rendezvous_requested(void)
 static void hv_rendezvous_quiesce(void)
 {
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+#ifndef RELEASE
     u64 lock_started = hv_host_counter();
+#else
+    u64 lock_started = 0;
+#endif
     hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);
@@ -2451,7 +2533,11 @@ static void hv_exc_entry(void)
         sysop("msr daifclr, 4");
 
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
+#ifndef RELEASE
     u64 lock_started = hv_host_counter();
+#else
+    u64 lock_started = 0;
+#endif
     hv_windows_trial_lock_wait();
     spin_lock(&bhl);
     hv_el2_lock_acquired(lock_started);

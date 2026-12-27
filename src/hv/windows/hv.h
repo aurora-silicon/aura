@@ -7,6 +7,14 @@
 
 #include "../../../config.h"
 
+#ifdef RELEASE
+#define hv_dbg_printf(...)                                                                         \
+    do {                                                                                           \
+    } while (0)
+#else
+#define hv_dbg_printf(...) printf(__VA_ARGS__)
+#endif
+
 #include "exception.h"
 #include "hv_nv2.h"
 #include "hv_sleep.h"
@@ -552,9 +560,26 @@ enum hv_native_aic_trace_code {
     HV_NATIVE_AIC_TRACE_TIMER_REPOST,
 };
 
+#ifdef RELEASE
+static inline void hv_native_aic_trace_record(u16 code, u64 arg0, u64 arg1)
+{
+    (void)code;
+    (void)arg0;
+    (void)arg1;
+}
+static inline void hv_native_aic_trace_context(u16 code, const struct exc_info *ctx)
+{
+    (void)code;
+    (void)ctx;
+}
+static inline void hv_native_aic_trace_dump(void)
+{
+}
+#else
 void hv_native_aic_trace_record(u16 code, u64 arg0, u64 arg1);
 void hv_native_aic_trace_context(u16 code, const struct exc_info *ctx);
 void hv_native_aic_trace_dump(void);
+#endif
 
 /*
  * Routine timer/IPI/EVENT and deferred-IRQ release traces compile out in the

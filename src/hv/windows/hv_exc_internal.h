@@ -384,9 +384,11 @@ struct hv_t8152_cpuif_aux {
 };
 
 extern struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
+#ifndef RELEASE
 extern u32 t8152_raise_by_intid[GICV3_CPUIF_NR_INTID];
 extern u32 t8152_ack_by_intid[GICV3_CPUIF_NR_INTID];
 extern u64 t8152_raise_count[MAX_CPUS];
+#endif
 
 int hv_t8152_first_set(const u32 *map);
 bool hv_gic_cpuif_active(void);

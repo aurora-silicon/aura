@@ -1,5 +1,6 @@
 /* spDx-License-Identifier: MIT */
 
+#include "../../../build/build_cfg.h"
 #include "exception.h"
 #include "hv_el2_acct.h"
 #include "smp_asm.h"
@@ -421,12 +422,16 @@ _v_hv_sync:
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!
     bl _hv_entry
+#ifndef RELEASE
     mov x19, x0
     mov x0, #HV_EL2_SYNC
     bl hv_el2_enter
     mov x0, x19
     bl hv_exc_sync
     bl hv_el2_exit
+#else
+    bl hv_exc_sync
+#endif
 
     b _hv_return
 
@@ -437,12 +442,16 @@ _v_hv_irq:
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!
     bl _hv_entry
+#ifndef RELEASE
     mov x19, x0
     mov x0, #HV_EL2_IRQ
     bl hv_el2_enter
     mov x0, x19
     bl hv_exc_irq
     bl hv_el2_exit
+#else
+    bl hv_exc_irq
+#endif
 
     b _hv_return
 
@@ -453,12 +462,16 @@ _v_hv_fiq:
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!
     bl _hv_entry
+#ifndef RELEASE
     mov x19, x0
     mov x0, #HV_EL2_IRQ
     bl hv_el2_enter
     mov x0, x19
     bl hv_exc_fiq
     bl hv_el2_exit
+#else
+    bl hv_exc_fiq
+#endif
 
     b _hv_return
 
@@ -469,12 +482,16 @@ _v_hv_serr:
     sub sp, sp, #(SIZEOF_EXC_INFO - 32 * 8)
     str x30, [sp, #-16]!
     bl _hv_entry
+#ifndef RELEASE
     mov x19, x0
     mov x0, #HV_EL2_SYNC
     bl hv_el2_enter
     mov x0, x19
     bl hv_exc_serr
     bl hv_el2_exit
+#else
+    bl hv_exc_serr
+#endif
 
     b _hv_return
 
