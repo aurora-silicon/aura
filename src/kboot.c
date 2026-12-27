@@ -25,6 +25,7 @@
 #include "isp.h"
 #include "kboot_atc.h"
 #include "kboot_audio.h"
+#include "kboot_binning.h"
 #include "kboot_display_facts.h"
 #include "kboot_display_t8142.h"
 #include "kboot_gpu_t8122.h"
@@ -15755,6 +15756,8 @@ static int dt_prepare_t8152(void)
      * firmware-owned, and their device tree describes them without a table.
      */
     static const char *const usb4_darts[] = {"dart-acio", "dart-apciec", NULL};
+    if (dt_prune_absent_blocks(dt))
+        bail("FDT: cannot exclude absent devices\n");
     dt_copy_dart_tunables(usb4_darts);
     if (dt_set_fb2_t8152())
         return -1;
@@ -16367,6 +16370,8 @@ int kboot_prepare_dt(void *fdt)
     if (t8142_radio_prepare(dt))
         bail("FDT: T8142 radio preparation failed\n");
 
+    if (dt_prune_absent_blocks(dt))
+        bail("FDT: cannot exclude absent devices\n");
     /* Fail-soft: one malformed or unmatched ADT table must not stop boot. */
     dt_copy_dart_tunables(NULL);
 
@@ -16654,7 +16659,8 @@ int kboot_boot(void *kernel)
             printf("FDT: J614s ISP handoff failed, keeping ISP disabled\n");
         }
         free(aop_tree);
-        if (fdt_pack(dt))
+        /* The late ISP handoff can re-enable its DARTs after the first pass. */
+        if (dt_prune_absent_blocks(dt) || fdt_pack(dt))
             return -1;
     }
     dt_add_legacy_aliases();

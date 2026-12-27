@@ -108,6 +108,7 @@ static int dt_set_nvram(void) { return 0; }
 static int kboot_setup_atc(void *tree) { assert(tree == dt); return leaf("atc"); }
 static int dt_set_acio_tunables(void) { return leaf("acio"); }
 static int dt_set_pcie_tunables(void) { return leaf("pcie"); }
+static int dt_prune_absent_blocks(void *tree) { assert(tree == dt); return leaf("prune"); }
 static void dt_copy_dart_tunables(const char *const *darts)
 {
     assert(darts[0] && !strcmp(darts[0], "dart-acio"));
@@ -203,7 +204,7 @@ int main(void)
     assert(cfg && len == 4 && cfg[1] == 0x0f);
     assert(!strcmp(calls,
                    "amp speaker_id serial display afk gpu dcpext dcp_state cpus mac "
-                   "atc acio pcie dart fb2 legacy memory logs "));
+                   "atc acio pcie prune dart fb2 legacy memory logs "));
 
     /* 2. No CPMS profile, non-minimal mode: same audio setup, skips minimal-only steps. */
     cpms_mode = CPMS_NONE;
@@ -213,7 +214,7 @@ int main(void)
     assert(amp_written == 1);
     assert(speaker_id_called == 1);
     assert(fdt_path_offset(dt, "/chosen/aurora-speaker-safety") < 0);
-    assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie dart fb2 legacy memory logs "));
+    assert(!strcmp(calls, "amp speaker_id dcp_state cpus mac atc acio pcie prune dart fb2 legacy memory logs "));
 
     /* 3. Complete CPMS profile: replaces stale node and publishes all profile properties. */
     cpms_mode = CPMS_COMPLETE;
