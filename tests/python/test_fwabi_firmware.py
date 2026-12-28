@@ -22,6 +22,17 @@ def test_tables_equal_facts():
     assert own >= 40 and gpu >= 7
 
 
+def test_g13c_273_nub_identities():
+    expected = next(g['uuids'] for g in FACTS['gpu_images']
+                    if g['build'] == '26C62' and g['image'] == 'armfw_g13x')
+    _, rows, errors = gen.rows(SOURCE, FACTS['gpu_nub_text'])
+    assert not errors, errors
+    found = [uid for soc, ver, family, uid in rows
+             if (soc, ver, family) == ('T6001', 'V27_3', 'g13x')]
+    assert len(set(expected)) == 2
+    assert sorted(found) == sorted(expected)
+
+
 def test_g14c_handoff_covers_both_image_revisions():
     # Membership alone would let one revision disappear or be listed twice.
     _, rows, bad = gen.rows(SOURCE)

@@ -3677,6 +3677,31 @@ static void g13c_27_identity(void)
     assert(!g13c_target.pmp_label && g13c_target.zero_data_flag_3seg && g13c_target.sram_optional);
 }
 
+static void g13c_273_identity(void)
+{
+    /* Both b000 and c000 carry the second identifier on 26C62. */
+    static const char *const ids[] = {
+        "0B808AC8-F750-3F44-B3C8-059F4C71BDA0",
+        "D033C848-5559-3910-8987-4F49D5F94A61",
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(ids); ++i) {
+        prepare_g13x(T6001, "apple,agx-t6001", ids[i]);
+        os_firmware = fw_versions[V27_3];
+        const struct fw_version_info *ver = firmware_gfx_version_ex(T6001, true);
+        assert(ver && ver->version == V27_3);
+        assert(firmware_gfx_version(T6001) == (i ? ver : NULL));
+        assert(!firmware_gfx_version_ex(T6000, true));
+        assert(!firmware_gfx_version_ex(T6002, true));
+        struct adt_segment_ranges wrong = {fw_text, 0xffffff8000000000UL, fw_text, 0x50000, 1};
+        hset("/arm-io/gfx-asc", "segment-ranges", &wrong, sizeof(wrong));
+        assert(!firmware_gfx_version_ex(T6001, true));
+    }
+    prepare_g13x(T6001, "apple,agx-t6001", "00000000-0000-0000-0000-000000000000");
+    os_firmware = fw_versions[V27_3];
+    assert(!firmware_gfx_version_ex(T6001, true));
+}
+
 static void g13d_27_identity(void)
 {
     for (size_t i = 0; i < ARRAY_SIZE(g13x_uuids); i++) {
@@ -3685,6 +3710,64 @@ static void g13d_27_identity(void)
         assert(ver && ver->version == V27_2);
     }
     assert(!g13d_target.pmp_label && g13d_target.zero_data_flag_3seg && g13d_target.sram_optional);
+}
+
+static void g13c_273_handoff(void)
+{
+    prepare_27_start();
+    const char *nub = "/arm-io/gfx-asc/iop-gfx-nub0";
+    hnode("/arm-io/gfx-asc/iop-gfx-nub")->path = nub;
+    hset("/arm-io/sgx", "compatible", "gpu,t6000", sizeof("gpu,t6000"));
+    hdel("/arm-io/sgx", "perf-states-sram");
+    u64 ro = T27_DATA + 0x9c000;
+    struct adt_segment_ranges segs[3] = {
+        {T27_TEXT, FW_VA, T27_TEXT, 0x54000, 1},
+        {T27_DATA, FW_VA + 0x54000, T27_DATA, 0x9c000, 0},
+        {ro, FW_VA + 0xf0000, ro, 0x8000, 0},
+    };
+    hset("/arm-io/gfx-asc", "segment-ranges", segs, sizeof(segs));
+    hset(nub, "segment-ranges", segs, sizeof(segs));
+    hset_u64("/arm-io/sgx", "gfx-data-shared-ro-base", ro);
+    int gpu = fdt_path_offset(dtbuf, "gpu");
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6000"));
+    os_firmware = fw_versions[V27_3];
+    const struct fw_version_info *image = &fw_versions[V27_3];
+    static u8 before[sizeof(dtbuf)];
+    memcpy(before, dtbuf, sizeof(dtbuf));
+    assert(dt_set_gpu_g14g_handoff(dtbuf, image) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
+
+    CHK(fdt_setprop_string(dtbuf, gpu, "compatible", "apple,agx-t6001"));
+    memcpy(before, dtbuf, sizeof(dtbuf));
+    os_firmware = fw_versions[V27_2];
+    assert(dt_set_gpu_g14g_handoff(dtbuf, image) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
+    os_firmware = fw_versions[V27_3];
+
+    /* A valid, contiguous mapping with a longer RO tail is a different layout. */
+    segs[2].size += 0x4000;
+    hset("/arm-io/gfx-asc", "segment-ranges", segs, sizeof(segs));
+    hset(nub, "segment-ranges", segs, sizeof(segs));
+    hset_u64("/arm-io/sgx", "gfx-data-shared-ro-size", segs[2].size);
+    assert(dt_set_gpu_g14g_handoff(dtbuf, image) < 0);
+    assert(!memcmp(before, dtbuf, sizeof(dtbuf)));
+
+    segs[2].size -= 0x4000;
+    hset("/arm-io/gfx-asc", "segment-ranges", segs, sizeof(segs));
+    hset(nub, "segment-ranges", segs, sizeof(segs));
+    hset_u64("/arm-io/sgx", "gfx-data-shared-ro-size", segs[2].size);
+    CHK(dt_set_gpu_g14g_handoff(dtbuf, image));
+    assert(!strcmp(status_of(dtbuf, "gpu"), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(t27_region_size("fw-text") == 0x54000);
+    assert(t27_region_size("fw-data") == 0xa4000);
+    const char *props[] = {"apple,firmware-version", "apple,firmware-compat"};
+    for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
+        int len;
+        const fdt32_t *v = gpu_prop(props[i], &len);
+        assert(v && len == 12 && fdt32_ld(v) == 27 && fdt32_ld(v + 1) == 3 && !fdt32_ld(v + 2));
+    }
+    assert(!pmgr_enables && !mmio_reads && !unguarded_faults);
 }
 
 static void g13d_27_handoff(void)
@@ -4952,6 +5035,8 @@ static const struct {
 #if !defined(CHAINLOADING) || defined(ESP_STAGE2)
     {"g13s-27-identity", g13s_27_identity},
     {"g13c-27-identity", g13c_27_identity},
+    {"g13c-273-identity", g13c_273_identity},
+    {"g13c-273-handoff", g13c_273_handoff},
     {"g13d-27-identity", g13d_27_identity},
     {"g13d-27-handoff", g13d_27_handoff},
     {"g14d-27-identity", g14d_27_identity},

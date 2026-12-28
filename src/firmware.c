@@ -457,6 +457,12 @@ static const struct gfx_fw_image gfx_fw_images[] = {
     {T6000, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
     {T6001, V27_2, "g13x 27.2 a000", {0}, 0, 0, 0x54000, false, "3BAD6BBD-6D18-3427-9776-1A0C02008A05"},
     {T6001, V27_2, "g13x 27.2 b000", {0}, 0, 0, 0x54000, false, "880C4EF1-9C13-347F-A841-59CFD839C7A3"},
+    /*
+     * The G13C b000 and c000 images in 26C62 share a nub UUID and InitData
+     * layout. Keep a000 available only to the diagnostic lookup.
+     */
+    {T6001, V27_3, "g13x 27.3 a000", {0}, 0, 0, 0x54000, true, "0B808AC8-F750-3F44-B3C8-059F4C71BDA0"},
+    {T6001, V27_3, "g13x 27.3 b000/c000", {0}, 0, 0, 0x54000, false, "D033C848-5559-3910-8987-4F49D5F94A61"},
 #endif
 };
 // clang-format on
