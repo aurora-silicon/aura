@@ -190,6 +190,14 @@ void smc_set_timeout(smc_dev_t *smc, u32 usec)
     smc->timeout_usec = usec;
 }
 
+void smc_shutdown_timed(smc_dev_t *smc, u32 timeout_usec)
+{
+    if (!smc)
+        return;
+    rtkit_quiesce_timed(smc->rtkit, timeout_usec);
+    smc_detach(smc);
+}
+
 void smc_shutdown(smc_dev_t *smc)
 {
     rtkit_quiesce(smc->rtkit);
@@ -365,6 +373,27 @@ int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
         memcpy(buf, smc->shmem, rsize);
     }
     return 0;
+}
+
+int smc_key_size(smc_dev_t *smc, u32 key, u8 *size)
+{
+    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_GET_KEY_INFO) | FIELD_PREP(SMC_WRITE_KEY_KEY, key);
+    int ret = smc_cmd_raw(smc, msg, NULL);
+    if (!ret) {
+        sysop("dsb sy");
+        *size = read8((u64)smc->shmem);
+    }
+    return ret;
+}
+
+int smc_write_u8(smc_dev_t *smc, u32 key, u8 value)
+{
+    write8((u64)smc->shmem, value);
+    sysop("dsb sy");
+    u64 msg = FIELD_PREP(SMC_MSG_TYPE, SMC_WRITE_KEY);
+    msg |= FIELD_PREP(SMC_WRITE_KEY_SIZE, sizeof(value));
+    msg |= FIELD_PREP(SMC_WRITE_KEY_KEY, key);
+    return smc_cmd(smc, msg, NULL);
 }
 
 int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)

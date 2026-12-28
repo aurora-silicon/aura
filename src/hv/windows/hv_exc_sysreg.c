@@ -1063,6 +1063,18 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             ctx->regs[2] = caps;
             return true;
         }
+#ifdef AURA_CSM_SMC
+        if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
+            hv_csm_power_read(&ctx->regs[1]);
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            return true;
+        }
+        if (ctx->regs[1] == HV_CSM_CTL_OP_POWER_CLOSE && hv_csm_power_available()) {
+            hv_csm_power_close();
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            return true;
+        }
+#endif
         if (ctx->regs[1] == HV_CSM_CTL_OP_ENUM_CPUS) {
             u64 mpidr = 0, meta = 0;
             bool ok = hv_psci_get_cpu_info((unsigned int)ctx->regs[2], &mpidr, &meta);

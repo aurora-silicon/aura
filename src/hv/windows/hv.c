@@ -710,6 +710,10 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
         caps |= HV_CSM_CTL_CAP_NV2_ARMED;
     if (xfer_base)
         caps |= HV_CSM_CTL_CAP_XFER_READY;
+#ifdef AURA_CSM_SMC
+    if (hv_csm_power_available())
+        caps |= HV_CSM_CTL_CAP_POWER;
+#endif
 
     if (cpu_count_out)
         *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
@@ -720,6 +724,13 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
 
 static u64 hv_csm_saved_cnthctl;
 static bool hv_csm_cnthctl_saved;
+
+#ifdef AURA_CSM_SMC
+bool hv_csm_power_prepared(void)
+{
+    return hv_csm_cnthctl_saved && hv_csm_power_available();
+}
+#endif
 
 bool hv_csm_set_tso(bool enable, u64 *caps_out)
 {
@@ -736,6 +747,9 @@ bool hv_csm_set_tso(bool enable, u64 *caps_out)
         }
         hv_windows_flags &= ~HV_WINDOWS_TSO;
         hv_secondary_info.actlr_el1 = hv_guest_actlr_read();
+#ifdef AURA_CSM_SMC
+        hv_csm_power_close();
+#endif
         if (hv_csm_cnthctl_saved) {
             msr(CNTHCTL_EL2, hv_csm_saved_cnthctl);
             sysop("isb");
@@ -1377,7 +1391,11 @@ static int hv_start_session(void *entry, u64 regs[4]);
 
 int hv_start(void *entry, u64 regs[4])
 {
-    return hv_start_session(entry, regs);
+    int ret = hv_start_session(entry, regs);
+#ifdef AURA_CSM_SMC
+    hv_csm_power_close();
+#endif
+    return ret;
 }
 
 static bool standalone_mu_active;
@@ -1579,6 +1597,9 @@ static void hv_t8103_prepare_board(bool standalone)
 
 static void hv_windows_standalone_power_off(void)
 {
+#ifdef AURA_CSM_SMC
+    hv_csm_power_close();
+#endif
     /* Windows blanks the display before SYSTEM_OFF, which can leave hv_sleep_prepared
      * active (SLC off, s2idle_aon_auto set on NUB_SPMI0). Restore before NVMe/SMC/PMU. */
     if (hv_sleep_is_prepared())
@@ -1637,6 +1658,9 @@ static void hv_windows_standalone_power_off(void)
  */
 static void hv_windows_standalone_restart(void)
 {
+#ifdef AURA_CSM_SMC
+    hv_csm_power_close();
+#endif
     int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
     reboot_set_guest_restart();
     hv_exit_step(PMU_WIN_RESET);
