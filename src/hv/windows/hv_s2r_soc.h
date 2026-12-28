@@ -191,6 +191,14 @@
  *     and Windows stands still without a crash.  So it stays as it is
  *     (hv_gic_cpuif_timer_inherited()), and a PPI the guest has off is not delivered at all.
  *     Found by reading; no sleep has needed a correction yet.
+ * 30. The USB-C ports' controllers (hv_s2r_t8142_usb.h), which the guest runs with its own xHCI
+ *     driver and has no vote for.  Their domains go off with the others, and that driver cannot
+ *     set up again what the firmware did once: after such a wake it lost both controllers until a
+ *     restart.  So they are saved after the last refusal, before arm() changes their power words,
+ *     and set up again once every domain is back, under the watchdog and before any core runs the
+ *     guest.  It never refuses, and one that does not come back is held in reset and reported,
+ *     not a failure of the sleep: the guest loses that port, as it did both before.  A port that
+ *     is not where the ADT has it is left out.
  *
  * Kept free of other aura headers so the host tests can compile it alone.
  */

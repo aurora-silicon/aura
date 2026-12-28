@@ -29,6 +29,7 @@
  *     hv_s2r_t8142_woke()
  *     hv_s2r_t8142_restore_early()
  *       the other cores started, all at once, then PCIe up and the rest of EL2
+ *     hv_s2r_t8142_restore_late()       every other domain, for what needs one with the watchdog on
  *     hv_s2r_t8142_finish()             also the way back from any point after prepare()
  *
  * Ways this can go wrong, and what each part does about it:
@@ -104,6 +105,7 @@ struct hv_s2r_t8142_commit {
     uint32_t pmp_lowered;
     uint32_t disp_adma_lowered;
     uint32_t early_restored;
+    uint32_t late_restored;
     uint64_t off_lowered;
     uint32_t aon_lowered;
     uint32_t extra_lowered;
@@ -123,7 +125,7 @@ struct hv_s2r_t8142_commit {
 
     uint8_t wake_at[4]; /* the PMU's clock at the alarm, in its byte order */
 
-    /* asked again at the end of finish() */
+    /* asked again at the end of restore_late() */
     uint32_t again_n;
     uint32_t again_saved[HV_S2R_T8142_AGAIN];
     uint64_t again_pa[HV_S2R_T8142_AGAIN];
@@ -131,7 +133,7 @@ struct hv_s2r_t8142_commit {
     /* for the caller's log */
     uint32_t seconds;  /* the alarm, from prepare() or alarm_soon() */
     uint32_t still_on; /* domains that did not go off */
-    uint32_t late;     /* domains that did not come back, by the end of finish() */
+    uint32_t late;     /* domains that did not come back, by the end of restore_late() */
     uint64_t late_pa;  /* the first of them */
     uint32_t slow;     /* domains that only came back when asked again */
     uint64_t slow_pa;  /* the first of them */
@@ -181,6 +183,8 @@ void hv_s2r_t8142_alarm_soon(struct hv_s2r_t8142_commit *c);
 int hv_s2r_t8142_alarm(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_woke(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_restore_early(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
+/* The rest of the domains.  finish() does it too, where nobody did it before. */
+void hv_s2r_t8142_restore_late(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 void hv_s2r_t8142_finish(struct hv_s2r_t8142_commit *c, const struct hv_s2r_t8142_io *io);
 
 #endif
