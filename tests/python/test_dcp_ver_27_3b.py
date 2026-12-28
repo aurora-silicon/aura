@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "proxyclient"))
 
 from aura.constructutils import Ver
-from aura.proxyutils import VERSION_MAP
+from aura.proxyutils import VERSION_MAP, ProxyUtils
 
 
 @pytest.fixture
@@ -73,3 +73,20 @@ def test_set_version_on_the_m5_accepts_soc_generation_h17():
         assert not Ver.check("G < G15X")
     finally:
         Ver._version.update(saved)
+
+
+def test_m1_max_27_3_release(monkeypatch):
+    # iBoot can report the same system firmware with an older per-OS stub.
+    u = ProxyUtils.__new__(ProxyUtils)
+    chosen = _FakeNode(chip_id=0x6001, firmware_version=b"mBoot-20457.61.4\0",
+                       system_firmware_version="mBoot-20457.61.4")
+    u.adt = _FakeADT({"/arm-io": _FakeNode(soc_generation="H13"), "/chosen": chosen})
+    monkeypatch.setattr(Ver, "_version", Ver._version.copy())
+    Ver.set_version(u)
+    assert u.version == u.sfr_version == "V27_3"
+    assert Ver.check("V > V27_3B && G == G13")
+
+    chosen.firmware_version = "iBoot-8422.141.2"
+    Ver.set_version(u)
+    assert Ver.check("V == V13_5")
+    assert u.sfr_version == "V27_3"
