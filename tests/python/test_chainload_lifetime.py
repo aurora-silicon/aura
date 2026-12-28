@@ -8,7 +8,7 @@ import subprocess
 def test_chainload_releases_loaded_image(tmp_path):
     source = (Path(__file__).resolve().parents[2] / "src/chainload.c").read_text()
     start = source.index("int chainload_load(")
-    source = source[start:source.index("#else", start)]
+    source = source[source.index("static void stage1_ctxr_pin("):source.index("#else", start)]
     harness = r'''
 #include <assert.h>
 #include <stdbool.h>

@@ -617,6 +617,23 @@ static bool chainload_start_trial(char **vars, size_t *var_cnt, size_t var_capac
     return true;
 }
 
+/* Report only the CTXR pin protocol after chainload verification. A missing
+ * property prevents userspace from updating the CTXR pin. */
+static void stage1_ctxr_pin(const char *spec, char **vars, size_t *var_cnt, size_t capacity)
+{
+#ifndef ESP_STAGE2
+    static char name[] = "chosen.aurora,stage1-ctxr-pin=v1";
+    const char *path = strchr(spec, ';');
+    if (path && !strcmp(path + 1, "m1n1/boot-ctxr.bin") && *var_cnt < capacity)
+        vars[(*var_cnt)++] = name;
+#else
+    (void)spec;
+    (void)vars;
+    (void)var_cnt;
+    (void)capacity;
+#endif
+}
+
 int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_capacity)
 {
 #if defined(DEBUGUSB_PROXY) && !defined(ESP_STAGE2)
@@ -744,8 +761,10 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
     if (ret == 0) {
         size_t run_size = size;
         ret = secboot_check_chainload(image, &run_size, vars, var_cnt, var_capacity);
-        if (ret == 0)
+        if (ret == 0) {
+            stage1_ctxr_pin(spec, vars, var_cnt, var_capacity);
             ret = chainload_image(image, run_size, vars, *var_cnt);
+        }
         rust_free_image(image, size);
     }
     if (ret && trial) {
@@ -758,8 +777,10 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
         if (ret == 0) {
             size_t run_size = size;
             ret = secboot_check_chainload(image, &run_size, vars, var_cnt, var_capacity);
-            if (ret == 0)
+            if (ret == 0) {
+                stage1_ctxr_pin(spec, vars, var_cnt, var_capacity);
                 ret = chainload_image(image, run_size, vars, *var_cnt);
+            }
             rust_free_image(image, size);
         }
     }
