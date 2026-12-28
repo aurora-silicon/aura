@@ -57,6 +57,7 @@ def test_only_explicit_guest_ans_boards_claim_guest_owns_ans():
         ("T8132", "0x2a"), ("T8132", "0"),
         ("T6040", "0"),
         ("T6041", "0"),
+        ("T6050", "0"),
     ]
 
 
