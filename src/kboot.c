@@ -10941,7 +10941,7 @@ static const struct pmp_device_dvfs_policy pmp_device_dvfs_policies[] = {
      .source = "VENC-SOC-VMAX",
      .alternate_source = "VENC-AVE-VMAX",
      .main_source = "VENC-SOC-VMAX"},
-    {.label = "pmp-avd-sys", .source = "AVD-SOC-VMAX"},
+    {.label = "pmp-avd-sys", .source = "AVD-SOC-VMAX", .main_source = "AVD-SOC-VMAX"},
     {.label = "pmp-jpg", .source = "JPG-SOC-VNOM", .alternate_source = "JPG1-SOC-VNOM"},
     {.label = "pmp-msr0", .source = "MSR0-AVMSR-VMAX"},
     {.label = "pmp-scodec", .source = "SCODEC-SOC-VMAX"},
