@@ -176,10 +176,19 @@ int sep_xarm_load_nvme(struct sep_xarm_store *store, void (*while_up)(void *arg)
     return sep_xarm_load_default(store);
 }
 static const char identity[] = "deadbeef-0000-1111-2222-333344445555\n";
+static u8 ftpm_nv_blob[1120];
 int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
                     size_t trial_capacity)
 {
     assert(!proxy_request && !trial && !trial_capacity);
+    if (!strcmp(spec, ESP ";aurora/gl2-ftpm-nv.bin")) {
+        if (!is("ftpm-nv") && !is("ftpm-nv-at-once"))
+            return -1;
+        memset(ftpm_nv_blob, 0x5a, sizeof(ftpm_nv_blob));
+        *image = ftpm_nv_blob;
+        *size = sizeof(ftpm_nv_blob);
+        return 0;
+    }
     assert(!strcmp(spec, ESP ";aurora/sep-os-identity"));
     if (is("bad-identity-file")) {
         *image = (void *)"nonsense";
@@ -270,7 +279,7 @@ CHOSEN_UUID
 static int run_scenario(const char *name, const char *out_path)
 {
     static u8 payload[32768] ALIGNED(8), tree[65536] ALIGNED(8);
-    static const char *const at_once[] = {"at-once", "identity-file-at-once"};
+    static const char *const at_once[] = {"at-once", "identity-file-at-once", "ftpm-nv-at-once"};
 
     scenario = name;
     ram_base = (u64)(uintptr_t)ram;
@@ -532,6 +541,15 @@ def test_the_identity_file_counts_early_too(stage2):
     log, early = stage2("identity-file")
     assert SEALED in log and UNTOUCHED not in log
     assert early == at_once and early != stage2("at-once")[1]
+
+
+def test_the_ftpm_nv_blob_is_staged_early_and_at_once(stage2):
+    log, at_once = stage2("ftpm-nv-at-once")
+    assert SEALED in log and "SEP CSR: staged fTPM NV blob from ESP (1120 B)" in log
+    log, early = stage2("ftpm-nv")
+    assert SEALED in log and UNTOUCHED not in log
+    assert "SEP CSR: staged fTPM NV blob from ESP (1120 B)" in log
+    assert early == at_once
 
 
 @pytest.mark.parametrize("scenario", ["other-chip", "no-esp", "cpu-missing", "no-other-cpu",

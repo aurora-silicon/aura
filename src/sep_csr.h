@@ -298,8 +298,7 @@ int sep_csr_record(u32 event_type, u32 verdict, const char *component, const voi
                    size_t len);
 
 /* Reserve before dt_set_memory(), finish after the warm firmware split. */
-#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
-#ifdef GL2_PTMON
+#ifdef ESP_STAGE2
 struct sep_stage2_gl2_info {
     bool xart_attached;
     bool xart_refused;
@@ -318,6 +317,10 @@ struct sep_stage2_gl2_info {
 const struct sep_stage2_gl2_info *sep_csr_stage2_gl2_info(const u8 **nv_blob_out,
                                                           size_t *nv_len_out);
 void sep_csr_stage2_wipe_nv_blob(void);
+#endif
+
+#if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
+#ifdef GL2_PTMON
 int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize);
 int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize);
 #endif

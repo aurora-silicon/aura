@@ -1674,12 +1674,13 @@ int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_re
                     size_t trial_capacity);
 void rust_free_image(void *image, size_t size);
 
-#ifdef GL2_PTMON
 #define Stage2FtpmNvBlobSize 1120u
 static u8 stage2_ftpm_nv_buf[Stage2FtpmNvBlobSize];
 static struct sep_stage2_gl2_info stage2_gl2_info;
+#ifdef GL2_PTMON
 static dart_dev_t *stage2_sep_dart;
 static u64 stage2_sks_hw_in_pa;
+#endif
 
 void sep_csr_stage2_wipe_nv_blob(void)
 {
@@ -1722,7 +1723,6 @@ static void stage2_esp_try_load_ftpm_nv(const char *esp)
         vp[i] = 0;
     rust_free_image(data, size);
 }
-#endif
 
 /* The ESP is the one Stage 1 names in /chosen; Stage 2 has no Stage 1 config block of its own. */
 static const char *stage2_esp(const void *dt)
@@ -1772,9 +1772,7 @@ static void stage2_esp_os_identity_while_up(void *arg)
 {
     struct stage2_esp_os_identity_req *req = arg;
     req->ret = stage2_esp_os_identity(req->esp, req->uuid, &req->found);
-#ifdef GL2_PTMON
     stage2_esp_try_load_ftpm_nv(req->esp);
-#endif
 }
 
 /* What the SEP gets from the device trees, besides the OS identity. */
@@ -1874,12 +1872,12 @@ static void stage2_report_sep(void *dt, const struct stage2_sep_inputs *in,
         printf("SEP CSR: warm SEP attach failed, stopping\n");
     if (xarm->refused)
         printf("SEP CSR: xART refused %u of %u\n", xarm->refused, xarm->log_count);
-#ifdef GL2_PTMON
     if (xarm->has_os_uuid) {
         stage2_gl2_info.has_os_uuid = true;
         memcpy(stage2_gl2_info.os_uuid, xarm->os_uuid, sizeof(stage2_gl2_info.os_uuid));
     }
     stage2_gl2_info.xart_refused = xarm->refused != 0;
+#ifdef GL2_PTMON
     if (!ret && (h->flags & SEP_HANDOFF_FLAG_SKS_OOL_LIVE)) {
         int dpath[8];
         u64 dpa = 0, dsz = 0;
@@ -1931,14 +1929,11 @@ static int stage2_try_attach_sep(void *dt, const struct stage2_sep_inputs *in,
     struct stage2_esp_os_identity_req esp_id = {.esp = stage2_esp(dt)};
     int xart_ret = sep_xarm_load_nvme(&stage2_sep.store, stage2_esp_os_identity_while_up, &esp_id);
     if (esp_id.ret) {
-#ifdef GL2_PTMON
         sep_csr_stage2_wipe_nv_blob();
-#endif
         if (!xart_ret)
             sep_xarm_free(&stage2_sep.store);
         return 1;
     }
-#ifdef GL2_PTMON
     if (esp_id.found) {
         memcpy(stage2_gl2_info.os_uuid, esp_id.uuid, sizeof(stage2_gl2_info.os_uuid));
         stage2_gl2_info.has_os_uuid = true;
@@ -1949,16 +1944,13 @@ static int stage2_try_attach_sep(void *dt, const struct stage2_sep_inputs *in,
         if (uuid_str && !sep_xarm_parse_uuid(uuid_str, ulen, stage2_gl2_info.os_uuid))
             stage2_gl2_info.has_os_uuid = true;
     }
-#endif
     if (xart_ret) {
         printf("SEP CSR: xART unavailable\n");
         return 1;
     }
 
-#ifdef GL2_PTMON
     stage2_gl2_info.xart_attached = true;
     stage2_gl2_info.xart_kind1_rev = sep_xarm_kind1_revision(&stage2_sep.store);
-#endif
 
     int ret = stage2_setup_sep(in, fw_pa, fw_size, fw_iova);
     if (ret)
@@ -2114,9 +2106,9 @@ void sep_csr_stage2_start(const void *fdt, const char *esp)
 #ifdef GL2_PTMON
     stage2_sks_hw_in_pa = 0;
     stage2_sep_dart = NULL;
+#endif
     memset(&stage2_gl2_info, 0, sizeof(stage2_gl2_info));
     stage2_esp_try_load_ftpm_nv(esp);
-#endif
 
     stage2_region = top_of_memory_alloc(SEP_HANDOFF_TOTAL_SIZE);
 #ifdef GL2_PTMON
@@ -2128,19 +2120,15 @@ void sep_csr_stage2_start(const void *fdt, const char *esp)
     dc_cvac_range((void *)h->region_pa, h->region_size);
     int ret = stage2_setup_sep(in, 0, 0, 0);
     if (ret > 0) {
-#ifdef GL2_PTMON
         sep_csr_stage2_wipe_nv_blob();
-#endif
         sep_xarm_free(&stage2_sep.store);
         return;
     }
     stage2_early.started = true;
-#ifdef GL2_PTMON
     stage2_gl2_info.xart_attached = true;
     stage2_gl2_info.xart_kind1_rev = sep_xarm_kind1_revision(&stage2_sep.store);
     stage2_gl2_info.has_os_uuid = true;
     memcpy(stage2_gl2_info.os_uuid, uuid, sizeof(uuid));
-#endif
     strcpy(stage2_early.esp, esp);
     memcpy(stage2_sep.xarm.os_uuid, uuid, sizeof(uuid));
     stage2_sep.xarm.has_os_uuid = true;
@@ -2191,10 +2179,8 @@ static int stage2_seal_early(void *dt, const struct stage2_sep_inputs *in,
         same = false;
     if (!same) {
         printf("SEP CSR: this is not the device tree the SEP was started for\n");
-#ifdef GL2_PTMON
         sep_csr_stage2_wipe_nv_blob();
         memset(&stage2_gl2_info, 0, sizeof(stage2_gl2_info));
-#endif
     } else if (!stage2_early.failed)
         ret = sep_csr_ratchet_and_lock(&stage2_sep.tp, h, log, (void *)h->sks_in_pa,
                                        (void *)h->sks_out_pa, log->slot_flags);
@@ -2211,9 +2197,9 @@ void sep_csr_stage2_reserve(const void *dt)
 #ifdef GL2_PTMON
     stage2_sks_hw_in_pa = 0;
     stage2_sep_dart = NULL;
+#endif
     memset(&stage2_gl2_info, 0, sizeof(stage2_gl2_info));
     sep_csr_stage2_wipe_nv_blob();
-#endif
     u64 fw[2];
     if ((stage2_warm_sep_present() || stage2_cold_sep_loaded(fw)) && dt &&
         fdt_path_offset(dt, "/chosen") >= 0 && payload_takes_sep_handoff(dt)) {
