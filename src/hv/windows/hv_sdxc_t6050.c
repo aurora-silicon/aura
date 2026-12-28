@@ -415,9 +415,6 @@ static int sdxc_train_port1(void)
                read32(sdxc_port_base + PORT_MSICFG), msicfg_mask, msimap255_mask,
                read32(sdxc_port_base + 0x13cu), read32(sdxc_i2axi_base + 0x00u),
                read32(sdxc_i2axi_base + 0x40u), read32(sdxc_i2axi_base + 0x84u));
-        printf("HV: T6050 AIC3 cfg: ans2338=0x%x usb1451=0x%x msi1824=0x%x msi1856=0x%x msi1984=0x%x\n",
-               aic_irq_config(2338), aic_irq_config(1451), aic_irq_config(1824),
-               aic_irq_config(1856), aic_irq_config(1984));
         ret = 0;
     }
 out:
