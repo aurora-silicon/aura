@@ -2780,14 +2780,23 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
         if (chip_id == T6050 && board_id == 0x08) {
             u8 n1_desc[128];
-            if (hv_windows_n1_prepare(n1_desc, sizeof(n1_desc)) == 0) {
+            int n1_rc = hv_windows_n1_prepare(n1_desc, sizeof(n1_desc));
+            if (n1_rc == 0) {
                 if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                                   "aura,windows-n1-v1", n1_desc,
                                                   sizeof(n1_desc))) {
                     printf("HV: standalone failed to insert /chosen/aura,windows-n1-v1\n");
                 }
+            } else if (n1_rc == -2) {
+                printf("HV: T6050 standalone N1 prepare could not prove quiesce/drain; "
+                       "quarantining and aborting boot\n");
+                hv_windows_quarantine();
+                standalone_mu_active = false;
+                return -1;
             } else {
-                printf("HV: T6050 standalone N1 prepare failed (non-fatal)\n");
+                printf("HV: T6050 standalone N1 prepare failed (%d, device held in reset; "
+                       "continuing without N1)\n",
+                       n1_rc);
             }
         }
     }
@@ -2947,7 +2956,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                     snprintf(pname, sizeof(pname), "%s-size", sgx_regions[i]);
                     if (ADT_GETPROP(adt, sgx, pname, &rsize) != sizeof(rsize) || !rsize)
                         continue;
-                    if (((rbase | rsize) & (SZ_16K - 1)) || rbase + rsize > (1ULL << 42))
+                    if (((rbase | rsize) & (SZ_16K - 1)) || rbase + rsize < rbase ||
+                        rbase + rsize > (1ULL << 42))
                         continue;
                     if (rbase < guest_phys_base || rbase + rsize > mapped_ram_top) {
                         if (hv_map_hw(rbase, rbase, rsize) < 0)

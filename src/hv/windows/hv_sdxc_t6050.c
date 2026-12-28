@@ -95,8 +95,8 @@
 #define SDXC_DART_PTE_SP_STRT 0xfff0000000000000UL /* GENMASK(63, 52) */
 #define SDXC_DART_TCR_ON      0x9u                 /* TRANSLATE_ENABLE | FOUR_LEVEL */
 
-/* Up to 1024 16 KiB tables (16 MiB arena): covers 32 GiB RAM (24 GiB uses ~722 tables). */
-#define SDXC_DART_MAX_TABLES 1024u
+/* Up to 4096 16 KiB tables (covers up to 128 GiB RAM; 24 GiB allocates ~722 tables). */
+#define SDXC_DART_MAX_TABLES 4096u
 #define SDXC_DART_TABLE_SZ   (SDXC_DART_PTES * sizeof(u64))
 #define SDXC_DART_IAS_LIMIT  (1UL << SDXC_DART_IAS)
 #define SDXC_DART_L2_SPAN    (1UL << SDXC_DART_L2_SHIFT)
@@ -267,7 +267,8 @@ static int sdxc_train_port1(void)
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
     int ret = -1;
-    exc_guard = GUARD_MARK | GUARD_SILENT;
+    /* Mixed MMIO reads and writes: use GUARD_SKIP so faulting stores never clobber Rt. */
+    exc_guard = GUARD_SKIP | GUARD_SILENT;
 
     for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
         write32(sdxc_port_base + port_reset[i][0], port_reset[i][1]);
@@ -617,8 +618,15 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
     sysop("dsb sy");
     if (sdxc_t8110_tlbi(SDXC_SID) < 0) {
         printf("HV: T6050 SDXC: dart-apcie1 TLBI failed\n");
+        write32(sdxc_dart_base + DART_DISABLE_STREAMS, en_mask);
         write32(sdxc_dart_base + DART_TCR(SDXC_SID), 0);
         write32(sdxc_dart_base + DART_TTBR(SDXC_SID), 0);
+        if (sids > 18u) {
+            write32(sdxc_dart_base + DART_TCR(16u), 0);
+            write32(sdxc_dart_base + DART_TTBR(16u), 0);
+            write32(sdxc_dart_base + DART_TCR(18u), 0);
+            write32(sdxc_dart_base + DART_TTBR(18u), 0);
+        }
         free(arena);
         return -1;
     }
@@ -635,9 +643,15 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
     if ((en & BIT(SDXC_SID)) == 0 || tcr_rb != SDXC_DART_TCR_ON || ttbr_rb != ttbr) {
         printf("HV: T6050 SDXC: dart-apcie1 verify failed (en=%#x tcr=%#x ttbr=%#x)\n", en, tcr_rb,
                ttbr_rb);
-        write32(sdxc_dart_base + DART_DISABLE_STREAMS, BIT(SDXC_SID));
+        write32(sdxc_dart_base + DART_DISABLE_STREAMS, en_mask);
         write32(sdxc_dart_base + DART_TCR(SDXC_SID), 0);
         write32(sdxc_dart_base + DART_TTBR(SDXC_SID), 0);
+        if (sids > 18u) {
+            write32(sdxc_dart_base + DART_TCR(16u), 0);
+            write32(sdxc_dart_base + DART_TTBR(16u), 0);
+            write32(sdxc_dart_base + DART_TCR(18u), 0);
+            write32(sdxc_dart_base + DART_TTBR(18u), 0);
+        }
         free(arena);
         return -1;
     }
@@ -649,6 +663,18 @@ static int sdxc_setup_dart(u64 ram_base, u64 ram_end)
     return 0;
 }
 
+static inline void pci_ecam_fill_ones(u64 *val, int width)
+{
+    if (width >= 0 && width <= 6) {
+        size_t bytes = 1UL << width;
+        if (bytes > HV_MAX_RW_SIZE)
+            bytes = HV_MAX_RW_SIZE;
+        memset(val, 0xff, bytes);
+    } else {
+        val[0] = ~0ULL;
+    }
+}
+
 static bool sdxc_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
 {
     UNUSED(ctx);
@@ -656,16 +682,16 @@ static bool sdxc_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
 
     /* Only synthetic 00:00.0 (offset 0x000..0xFFF) maps to physical 02:00.0 (GL9755). */
     if (off >= 0x1000UL || !sdxc_ready) {
-        if (!write) {
-            val[0] = ~0ULL;
-            if (width > 3)
-                val[1] = ~0ULL;
-        }
+        if (!write)
+            pci_ecam_fill_ones(val, width);
         return true;
     }
 
     u64 pa = sdxc_ep_ecam + off;
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
     if (write) {
+        exc_guard = GUARD_SKIP | GUARD_SILENT;
         switch (width) {
             case 0:
                 write8(pa, (u8)val[0]);
@@ -684,7 +710,10 @@ static bool sdxc_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
             default:
                 break;
         }
+        sysop("dsb sy");
+        sysop("isb");
     } else {
+        exc_guard = GUARD_MARK | GUARD_SILENT;
         switch (width) {
             case 0:
                 val[0] = read8(pa);
@@ -702,10 +731,15 @@ static bool sdxc_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
                 break;
             }
             default:
-                val[0] = ~0ULL;
+                pci_ecam_fill_ones(val, width);
                 break;
         }
+        sysop("dsb sy");
+        sysop("isb");
+        if (exc_count != before)
+            pci_ecam_fill_ones(val, width);
     }
+    exc_guard = saved;
     return true;
 }
 
@@ -775,7 +809,7 @@ void hv_sdxc_t6050_teardown(const char *why)
     sdxc_ready = false;
     if (sdxc_ep_ecam) {
         enum exc_guard_t saved = exc_guard;
-        exc_guard = GUARD_MARK | GUARD_SILENT;
+        exc_guard = GUARD_SKIP | GUARD_SILENT;
         write16(sdxc_ep_ecam + 0x04, 0x0000u);
         sysop("dsb sy");
         exc_guard = saved;
@@ -865,6 +899,8 @@ struct tbt_port_state {
     const struct tbt_port_cfg *cfg;
     bool ready;
     bool bars_direct;
+    u64 fenced_ticks;
+    u32 fenced_serrors;
     u64 ecam_base;
     u64 port0_base;
     struct tbt_trace_entry trace[TBT_TRACE_RING];
@@ -879,8 +915,8 @@ static bool tbt_bar_ur_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write
 {
     UNUSED(ctx);
     UNUSED(addr);
-    if (!write && width >= 0 && width <= 6)
-        memset(val, 0xff, 1UL << width);
+    if (!write)
+        pci_ecam_fill_ones(val, width);
     return true;
 }
 
@@ -902,20 +938,40 @@ static bool tbt_port_link_is_up(const struct tbt_port_state *p)
  * PCIe Unsupported-Request (UR) hook (while powered off or link-down). Calling
  * this per-port prevents unplugging an eGPU or dock on one port from wedging
  * the AXI fabric or disturbing live devices on sibling USB-C/TB5 ports.
+ * Returns true when bars_direct transitioned to the requested state.
  * Caller holds bhl.
  */
-static void tbt_set_bars_direct(struct tbt_port_state *p, bool direct)
+static bool tbt_set_bars_direct(struct tbt_port_state *p, bool direct)
 {
     if (!p || !p->ready || p->bars_direct == direct)
-        return;
+        return false;
     if (direct) {
-        if (hv_map_hw_ngnre(p->cfg->bar64_cpu, p->cfg->bar64_cpu, HV_TBT_T6050_BAR64_SIZE) < 0 ||
-            hv_map_hw_ngnre(p->cfg->bar32_cpu, p->cfg->bar32_cpu, HV_TBT_T6050_BAR32_SIZE) < 0)
-            return;
+        if (hv_map_hw_ngnre(p->cfg->bar64_cpu, p->cfg->bar64_cpu, HV_TBT_T6050_BAR64_SIZE) < 0)
+            return false;
+        if (hv_map_hw_ngnre(p->cfg->bar32_cpu, p->cfg->bar32_cpu, HV_TBT_T6050_BAR32_SIZE) < 0) {
+            (void)hv_map_hook(p->cfg->bar64_cpu, tbt_bar_ur_hook, HV_TBT_T6050_BAR64_SIZE);
+            sysop("dsb ishst");
+            sysop("tlbi vmalls12e1is");
+            sysop("dsb ish");
+            sysop("isb");
+            return false;
+        }
+        p->fenced_ticks = 0ULL;
+        p->fenced_serrors = 0u;
     } else {
-        if (hv_map_hook(p->cfg->bar64_cpu, tbt_bar_ur_hook, HV_TBT_T6050_BAR64_SIZE) < 0 ||
-            hv_map_hook(p->cfg->bar32_cpu, tbt_bar_ur_hook, HV_TBT_T6050_BAR32_SIZE) < 0)
-            return;
+        int r64 = hv_map_hook(p->cfg->bar64_cpu, tbt_bar_ur_hook, HV_TBT_T6050_BAR64_SIZE);
+        int r32 = hv_map_hook(p->cfg->bar32_cpu, tbt_bar_ur_hook, HV_TBT_T6050_BAR32_SIZE);
+        if (r64 < 0 || r32 < 0) {
+            if (r64 == 0 || r32 == 0) {
+                sysop("dsb ishst");
+                sysop("tlbi vmalls12e1is");
+                sysop("dsb ish");
+                sysop("isb");
+            }
+            return false;
+        }
+        p->fenced_ticks = mrs(CNTPCT_EL0);
+        p->fenced_serrors = 0u;
     }
     sysop("dsb ishst");
     sysop("tlbi vmalls12e1is");
@@ -924,6 +980,7 @@ static void tbt_set_bars_direct(struct tbt_port_state *p, bool direct)
     p->bars_direct = direct;
     printf("HV: T6050 TBT%u: BAR64/32 Stage-2 switched to %s\n", p->cfg->index,
            direct ? "direct nGnRE" : "UR guard hook");
+    return true;
 }
 
 static void tbt_trace_push(struct tbt_port_state *p, u32 off, u32 val, bool write, int width,
@@ -953,7 +1010,10 @@ static struct tbt_port_state *tbt_port_for_bar_ipa(u64 ipa)
         struct tbt_port_state *p = &tbt_ports[i];
         if (!p->ready)
             continue;
-        if (ipa >= p->cfg->bar64_cpu && ipa < p->cfg->bar64_cpu + 0x0280000000ULL)
+        if ((ipa >= p->cfg->bar64_cpu &&
+             ipa < p->cfg->bar64_cpu + HV_TBT_T6050_BAR64_SIZE) ||
+            (ipa >= p->cfg->bar32_cpu &&
+             ipa < p->cfg->bar32_cpu + HV_TBT_T6050_BAR32_SIZE))
             return p;
     }
     return NULL;
@@ -964,11 +1024,8 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
     UNUSED(ctx);
     struct tbt_port_state *p = tbt_port_for_ecam(addr);
     if (!p) {
-        if (!write) {
-            val[0] = ~0ULL;
-            if (width > 3)
-                val[1] = ~0ULL;
-        }
+        if (!write)
+            pci_ecam_fill_ones(val, width);
         return true;
     }
 
@@ -979,11 +1036,8 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
 
     /* Apple apciec* exposes only Root Port 00:00.0 on bus 0. */
     if (bus == 0u && (dev != 0u || fn != 0u)) {
-        if (!write) {
-            val[0] = ~0ULL;
-            if (width > 3)
-                val[1] = ~0ULL;
-        }
+        if (!write)
+            pci_ecam_fill_ones(val, width);
         return true;
     }
 
@@ -991,22 +1045,16 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
     u32 ps = 0;
     if (sdxc_guarded_read32(p->cfg->pmgr_pa, &ps) < 0 || (ps & 0xffu) != 0xffu) {
         tbt_set_bars_direct(p, false);
-        if (!write) {
-            val[0] = ~0ULL;
-            if (width > 3)
-                val[1] = ~0ULL;
-        }
+        if (!write)
+            pci_ecam_fill_ones(val, width);
         return true;
     }
 
     u32 sts = 0;
     if (sdxc_guarded_read32(p->port0_base + PORT_STATUS, &sts) < 0 || (sts & BIT(0)) == 0u) {
         tbt_set_bars_direct(p, false);
-        if (!write) {
-            val[0] = ~0ULL;
-            if (width > 3)
-                val[1] = ~0ULL;
-        }
+        if (!write)
+            pci_ecam_fill_ones(val, width);
         return true;
     }
 
@@ -1015,11 +1063,8 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
         if (sdxc_guarded_read32(p->port0_base + PORT_LINKSTS, &linksts) < 0 ||
             (linksts & BIT(0)) == 0u) {
             tbt_set_bars_direct(p, false);
-            if (!write) {
-                val[0] = ~0ULL;
-                if (width > 3)
-                    val[1] = ~0ULL;
-            }
+            if (!write)
+                pci_ecam_fill_ones(val, width);
             return true;
         }
         tbt_set_bars_direct(p, true);
@@ -1033,9 +1078,9 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
     u64 pa = p->ecam_base + off;
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
-    exc_guard = GUARD_MARK | GUARD_SILENT;
 
     if (write) {
+        exc_guard = GUARD_SKIP | GUARD_SILENT;
         switch (width) {
             case 0:
                 write8(pa, (u8)val[0]);
@@ -1062,6 +1107,7 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
             printf("HV: T6050 TBT%u: ECAM W FAULT %02x:%02x.%u+%03x w=%d v=0x%x\n", p->cfg->index,
                    bus, dev, fn, (u32)(off & 0xfffu), width, (u32)val[0]);
     } else {
+        exc_guard = GUARD_MARK | GUARD_SILENT;
         switch (width) {
             case 0:
                 val[0] = read8(pa);
@@ -1079,16 +1125,14 @@ static bool tbt_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write, 
                 break;
             }
             default:
-                val[0] = ~0ULL;
+                pci_ecam_fill_ones(val, width);
                 break;
         }
         sysop("dsb sy");
         sysop("isb");
         u8 fl = (exc_count != before) ? 1u : 0u;
         if (fl) {
-            val[0] = ~0ULL;
-            if (width > 3)
-                val[1] = ~0ULL;
+            pci_ecam_fill_ones(val, width);
             printf("HV: T6050 TBT%u: ECAM R FAULT %02x:%02x.%u+%03x w=%d\n", p->cfg->index, bus,
                    dev, fn, (u32)(off & 0xfffu), width);
         }
@@ -1169,19 +1213,7 @@ u32 hv_tbt_t6050_ready_mask(void)
 
 bool hv_tbt_t6050_is_bar_ipa(u64 ipa)
 {
-    if (tbt_ready_mask == 0u)
-        return false;
-    /* T6050 apciec0..3 BAR64 (8 GiB) + BAR32 (2 GiB) apertures:
-     *   apciec0: 0x0800000000..0x0a80000000 (TBT0 / PCI3)
-     *   apciec1: 0x0c00000000..0x0e80000000 (TBT1 / PCI1)
-     *   apciec2: 0x1000000000..0x1280000000 (TBT2 / PCI2)
-     *   apciec3: 0x1400000000..0x1680000000
-     */
-    for (u64 base = 0x0800000000ULL; base <= 0x1400000000ULL; base += 0x0400000000ULL) {
-        if (ipa >= base && ipa < base + 0x0280000000ULL)
-            return true;
-    }
-    return false;
+    return tbt_port_for_bar_ipa(ipa) != NULL;
 }
 
 void hv_tbt_t6050_on_bar_fault(u64 ipa)
@@ -1200,75 +1232,96 @@ void hv_tbt_t6050_on_bar_fault(u64 ipa)
     }
 }
 
+#define TBT_SERROR_DRAIN_MS  500ULL
+#define TBT_SERROR_MAX_DRAIN 16u
+
 /*
- * On T6050 (M5 Pro), when a tunneled Thunderbolt/USB4 PCIe device loses power,
- * hot-unplugs, or transitions to D3hot during Windows restart/shutdown, an
- * in-flight BAR MMIO access on apciec0..2 raises an asynchronous guest SError
- * (ESR_EC_SERROR) in addition to synchronous external aborts. Fence any down
- * port (or all active ports on a kernel SError) back to the UR guard hook and
- * absorb bounded bursts once Windows has enumerated any TBT port so Windows
- * completes clean surprise removal or shutdown instead of halting the guest.
+ * On T6050 (M5 Pro), when a tunneled Thunderbolt/USB4 PCIe device loses power
+ * or hot-unplugs, an in-flight posted BAR MMIO access on apciec0..2 can raise an
+ * asynchronous kernel SError (ESR_EC_SERROR) in addition to synchronous external
+ * aborts. Only absorb when:
+ *  - the guest was in EL1 (kernel) with an architectural non-UC async SError
+ *    (or IMPDEF syndrome) and, where accessible, a non-recursive L2C access fault;
+ *  - a port is actively transitioning bars_direct from true -> false on link
+ *    loss right now, or is within a bounded drain window (<= 500 ms, <= 16
+ *    SErrors) immediately after such a transition.
+ * Idle or empty ports never trigger absorption.
  * Caller holds bhl.
  */
-bool hv_tbt_t6050_try_absorb_serror(u64 esr, u64 elr)
+bool hv_tbt_t6050_try_absorb_serror(const struct exc_info *ctx)
 {
-    static u64 win_start_ticks;
-    static u32 win_count;
     static u32 total_absorbed;
 
-    if (chip_id != T6050 || tbt_ready_mask == 0u)
+    if (!ctx || chip_id != T6050 || tbt_ready_mask == 0u)
         return false;
-    if (FIELD_GET(ESR_EC, esr) != ESR_EC_SERROR)
+    if (FIELD_GET(ESR_EC, ctx->esr) != ESR_EC_SERROR)
         return false;
 
-    bool any_traced = false;
-    bool any_down = false;
+    /* Never absorb EL0 or non-kernel SErrors. */
+    if ((FIELD_GET(SPSR_M, ctx->spsr) >> 2) == 0u || ctx->elr < 0xffff800000000000ULL)
+        return false;
+
+    /* When ESR_EL2 reports an architectural RAS syndrome (IDS == 0), require
+     * async SError (DFSC == 0x11) and reject Uncontainable (AET == 0). */
+    if (!(ctx->esr & ESR_ISS_SERROR_IDS)) {
+        if (FIELD_GET(ESR_ISS_SERROR_DFSC, ctx->esr) != ESR_ISS_SERROR_DFSC_ASYNC)
+            return false;
+        if (FIELD_GET(ESR_ISS_SERROR_AET, ctx->esr) == ESR_ISS_SERROR_AET_UC)
+            return false;
+    }
+
+    u64 l2c_sts = 0;
+    bool have_l2c = cpu_features->apple_sysregs_unlocked;
+    if (have_l2c) {
+        l2c_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        if (!(l2c_sts & L2C_ERR_STS_ACCESS_FAULT) || (l2c_sts & L2C_ERR_STS_RECURSIVE_FAULT))
+            return false;
+    }
+
+    u64 now = mrs(CNTPCT_EL0);
+    u64 freq = mrs(CNTFRQ_EL0);
+    u64 drain_ticks = freq ? ((freq * TBT_SERROR_DRAIN_MS) / 1000ULL) : 12000000ULL;
+
+    struct tbt_port_state *matched = NULL;
+    bool transitioned = false;
     u32 up_mask = 0u;
     for (u32 i = 0u; i < HV_TBT_T6050_MAX_PORTS; i++) {
         struct tbt_port_state *p = &tbt_ports[i];
         if (!p->ready)
             continue;
-        if (p->trace_idx > 0u)
-            any_traced = true;
         if (tbt_port_link_is_up(p)) {
             up_mask |= BIT(i);
-        } else {
-            if (p->bars_direct)
-                tbt_set_bars_direct(p, false);
-            if (p->trace_idx > 0u)
-                any_down = true;
+            continue;
         }
-    }
-    if (!any_traced)
-        return false;
-    if (!any_down) {
-        if (elr < 0xffff800000000000ULL)
-            return false;
-        for (u32 i = 0u; i < HV_TBT_T6050_MAX_PORTS; i++) {
-            if (tbt_ports[i].ready && tbt_ports[i].bars_direct)
-                tbt_set_bars_direct(&tbt_ports[i], false);
+        if (p->bars_direct) {
+            if (tbt_set_bars_direct(p, false)) {
+                transitioned = true;
+                matched = p;
+            }
+        } else if (!matched && p->fenced_ticks != 0ULL &&
+                   (now - p->fenced_ticks) <= drain_ticks &&
+                   p->fenced_serrors < TBT_SERROR_MAX_DRAIN) {
+            matched = p;
         }
     }
 
-    u64 now = mrs(CNTPCT_EL0);
-    u64 freq = mrs(CNTFRQ_EL0);
-    u64 two_sec = freq ? (freq * 2ULL) : 48000000ULL;
-    if (win_start_ticks == 0ULL || (now - win_start_ticks) >= two_sec) {
-        win_start_ticks = now;
-        win_count = 0u;
-    }
-    if (win_count >= 256u) {
-        printf("HV: T6050 TBT: SError storm (%u in 2s); refusing to absorb\n", win_count);
+    if (!matched)
         return false;
+
+    if (have_l2c) {
+        msr(SYS_IMP_APL_L2C_ERR_STS, l2c_sts);
+        sysop("dsb sy");
+        sysop("isb");
     }
 
-    win_count++;
+    matched->fenced_serrors++;
     total_absorbed++;
 
     if (total_absorbed <= 8u || (total_absorbed & 15u) == 0u) {
-        printf("HV: T6050 TBT: absorbed guest PCIe UR/hot-unplug SError #%u on cpu%d "
-               "(ELR=0x%lx up_mask=0x%x)\n",
-               total_absorbed, smp_id(), elr, up_mask);
+        printf("HV: T6050 TBT%u: absorbed %s guest PCIe UR SError #%u on cpu%d "
+               "(ELR=0x%lx ESR=0x%lx up_mask=0x%x)\n",
+               matched->cfg->index, transitioned ? "transition" : "drain", total_absorbed,
+               smp_id(), ctx->elr, ctx->esr, up_mask);
     }
     return true;
 }

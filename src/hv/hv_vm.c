@@ -1772,7 +1772,9 @@ bool hv_emulate_store_pa(struct exc_info *ctx, u32 insn, u64 far, u64 pa, u64 *b
 static bool hv_tbt_decode_ea_vaddr(const struct exc_info *ctx, u32 insn, u64 *vaddr_out)
 {
     u64 rn = (insn >> 5) & 0x1fu;
-    u64 base = (rn == 31u) ? ctx->sp[0] : ctx->regs[rn];
+    u64 mode = FIELD_GET(SPSR_M, ctx->spsr);
+    bool use_sp_el1 = (mode == SPSR_M_EL1H || mode == SPSR_M_EL1H_NV);
+    u64 base = (rn == 31u) ? (use_sp_el1 ? ctx->sp[1] : ctx->sp[0]) : ctx->regs[rn];
     u64 size = insn >> 30;
 
     if ((insn & 0x3f000000u) == 0x39000000u) {
@@ -1853,9 +1855,9 @@ bool hv_handle_dabort_ipa(struct exc_info *ctx, u64 ipa_override)
         if (ipa_override != ~0ULL) {
             ea_ipa = ipa_override;
         } else if (esr & ESR_ISS_DABORT_FnV) {
-            if (hv_tbt_t6050_is_bar_ipa(far)) {
-                ea_ipa = far;
-            } else if (elr_pa && hv_tbt_decode_ea_vaddr(ctx, insn, &vaddr)) {
+            /* FAR_EL2 is architecturally UNKNOWN when FnV == 1: always decode the
+             * faulting instruction at ELR instead of consulting FAR_EL2. */
+            if (elr_pa && hv_tbt_decode_ea_vaddr(ctx, insn, &vaddr)) {
                 u64 dec_par = 0;
                 u64 dec_ipa = hv_translate(vaddr, true, is_write, &dec_par);
                 if (!(dec_par & PAR_F))

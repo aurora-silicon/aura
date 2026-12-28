@@ -220,3 +220,52 @@ def test_j714s_unified_display_and_gpu_dcp_aliases():
     pairs = {(int(a), int(b)) for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", m.group(1))}
     for pair in ((968, 2800), (969, 2804), (975, 1046)):
         assert pair in pairs, pair
+
+
+def test_t6050_el2_fault_and_quarantine_guards():
+    hv_c = (REPO / "src/hv/windows/hv.c").read_text()
+    # Standalone Mu boot must quarantine and abort when N1 prepare returns -2.
+    n1_pos = hv_c.index("int n1_rc = hv_windows_n1_prepare(")
+    n1_block = hv_c[n1_pos:n1_pos + 900]
+    assert "n1_rc == -2" in n1_block
+    assert "hv_windows_quarantine();" in n1_block
+    assert "return -1;" in n1_block
+    # /arm-io/sgx mapping must guard against u64 overflow.
+    assert "rbase + rsize < rbase" in hv_c
+
+    # hv_exc_serr must try T6050 TBT absorption before standalone fatal reset.
+    hv_exc = (REPO / "src/hv/windows/hv_exc.c").read_text()
+    serr_fn = hv_exc[hv_exc.index("void hv_exc_serr(struct exc_info *ctx)"):]
+    assert serr_fn.index("hv_tbt_t6050_try_absorb_serror(ctx)") < serr_fn.index(
+        "if (hv_standalone_mu_active()"
+    )
+
+    # hv_vm.c: never trust FAR_EL2 when FnV == 1, and pick SP_EL1 on EL1h.
+    hv_vm = (REPO / "src/hv/hv_vm.c").read_text()
+    dec_fn = hv_vm[hv_vm.index("static bool hv_tbt_decode_ea_vaddr("):]
+    dec_fn = dec_fn[:dec_fn.index("\nbool hv_handle_dabort_ipa(")]
+    assert "SPSR_M_EL1H" in dec_fn and "ctx->sp[1]" in dec_fn and "ctx->sp[0]" in dec_fn
+    fnv_block = hv_vm[hv_vm.index("else if (esr & ESR_ISS_DABORT_FnV)"):]
+    fnv_block = fnv_block[:fnv_block.index("else if (!(par & PAR_F))")]
+    assert "hv_tbt_t6050_is_bar_ipa(far)" not in fnv_block
+
+    # MMIO write paths must use GUARD_SKIP (never GUARD_MARK).
+    audio_c = (REPO / "src/hv/windows/hv_audio_j813.c").read_text()
+    sw_fn = audio_c[audio_c.index("static bool safe_write32("):]
+    sw_fn = sw_fn[:sw_fn.index("\nstatic inline u64")]
+    assert "GUARD_SKIP | GUARD_SILENT" in sw_fn and "GUARD_MARK" not in sw_fn
+
+    sdxc_c = (REPO / "src/hv/windows/hv_sdxc_t6050.c").read_text()
+    assert "#define SDXC_DART_MAX_TABLES 4096u" in sdxc_c
+    serr_tbt = sdxc_c[sdxc_c.index("bool hv_tbt_t6050_try_absorb_serror("):]
+    serr_tbt = serr_tbt[:serr_tbt.index("\nvoid hv_tbt_t6050_teardown(")]
+    assert "ESR_ISS_SERROR_IDS" in serr_tbt
+    assert "ESR_ISS_SERROR_AET_UC" in serr_tbt
+    assert "ESR_ISS_SERROR_DFSC_ASYNC" in serr_tbt
+    assert "L2C_ERR_STS_ACCESS_FAULT" in serr_tbt
+    assert "SPSR_M" in serr_tbt
+
+    # payload.c NVMe quiesce stays scoped to T6050.
+    payload_c = (REPO / "src/payload.c").read_text()
+    assert "if (chip_id == T8142 || chip_id == T6050)" not in payload_c
+    assert "if (chip_id == T6050)" in payload_c

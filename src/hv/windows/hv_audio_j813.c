@@ -122,7 +122,7 @@ static bool safe_write32(u64 pa, u32 val)
 {
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
-    exc_guard = GUARD_MARK | GUARD_SILENT;
+    exc_guard = GUARD_SKIP | GUARD_SILENT;
     write32(pa, val);
     sysop("dsb sy");
     sysop("isb");

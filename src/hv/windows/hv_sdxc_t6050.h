@@ -5,6 +5,8 @@
 
 #include "types.h"
 
+struct exc_info;
+
 #define HV_SDXC_T6050_ECAM_BASE 0x0000000F90000000UL
 #define HV_SDXC_T6050_ECAM_SIZE 0x00100000UL /* 1 MiB synthetic bus-0 ECAM */
 
@@ -41,7 +43,7 @@ bool hv_tbt_t6050_ready(void);
 u32 hv_tbt_t6050_ready_mask(void);
 bool hv_tbt_t6050_is_bar_ipa(u64 ipa);
 void hv_tbt_t6050_on_bar_fault(u64 ipa);
-bool hv_tbt_t6050_try_absorb_serror(u64 esr, u64 elr);
+bool hv_tbt_t6050_try_absorb_serror(const struct exc_info *ctx);
 void hv_tbt_t6050_teardown(void);
 
 void hv_t6050_pcie_msi_set_mask(u32 guest_spi, bool mask);

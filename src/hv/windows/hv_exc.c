@@ -3110,7 +3110,7 @@ void hv_exc_sync(struct exc_info *ctx)
             hv_native_aic_trace_context(HV_NATIVE_AIC_TRACE_BRK, ctx);
         // VM code can forward a nested SError exception here
         if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR) {
-            if (hv_tbt_t6050_try_absorb_serror(ctx->esr, ctx->elr)) {
+            if (hv_tbt_t6050_try_absorb_serror(ctx)) {
                 hv_exc_exit(ctx);
                 hv_wdt_breadcrumb('s');
                 return;
@@ -3615,6 +3615,11 @@ void hv_exc_serr(struct exc_info *ctx)
     hv_get_context(ctx);
     hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
     hv_exc_entry();
+    if (hv_tbt_t6050_try_absorb_serror(ctx)) {
+        hv_exc_exit(ctx);
+        hv_wdt_breadcrumb('e');
+        return;
+    }
     iodev_console_must_deliver(2000);
     printf("HV: fatal: guest SError on cpu %d: ELR=0x%lx ESR=0x%lx FAR=0x%lx (host tick cpu %d, "
            "boot cpu %d)\n",
@@ -3650,11 +3655,6 @@ void hv_exc_serr(struct exc_info *ctx)
                sts, adr, inf);
         iodev_console_flush();
         hv_safe_reset("unrecoverable standalone guest SError");
-    }
-    if (hv_tbt_t6050_try_absorb_serror(ctx->esr, ctx->elr)) {
-        hv_exc_exit(ctx);
-        hv_wdt_breadcrumb('e');
-        return;
     }
     hv_exc_proxy(ctx, START_EXCEPTION_LOWER, EXC_SERROR, NULL);
     hv_exc_exit(ctx);
