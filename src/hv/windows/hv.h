@@ -391,6 +391,9 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_CSM_CTL_OP_SET_TSO      1ULL
 #define HV_CSM_CTL_OP_PREPARE      2ULL
 #define HV_CSM_CTL_OP_ENUM_CPUS    3ULL
+#define HV_CSM_CTL_OP_POWER        4ULL
+#define HV_CSM_CTL_OP_POWER_CLOSE  5ULL
+#define HV_CSM_CTL_CAP_POWER       BIT(4)
 #define HV_CSM_CTL_CAP_TSO_SUP     BIT(0)
 #define HV_CSM_CTL_CAP_TSO_ACTIVE  BIT(1)
 #define HV_CSM_CTL_CAP_NV2_ARMED   BIT(2)
@@ -417,6 +420,12 @@ void hv_rtc_guest_entered(void);
 u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);
+#ifdef AURA_CSM_SMC
+bool hv_csm_power_available(void);
+bool hv_csm_power_prepared(void);
+void hv_csm_power_read(u64 *out);
+void hv_csm_power_close(void);
+#endif
 bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
 
 #define HV_TICK_RATE              5000

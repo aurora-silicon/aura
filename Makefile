@@ -104,6 +104,12 @@ CFG += PACK_LOGS
 endif
 ifeq ($(WINDOWS),1)
 CFG += AURA_WINDOWS
+ifeq ($(CSM_SMC),1)
+CFG += AURA_CSM_SMC
+ifeq ($(CSM_BOOST),1)
+CFG += AURA_CSM_BOOST
+endif
+endif
 endif
 ifeq ($(RELEASE),1)
 CFG += RELEASE
@@ -389,6 +395,9 @@ HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	hv_logstrip.o windows_gpu_fw.o \
 	mtp_scm.o mtp_dart_t8152.o mtp_bringup.o hv_mtp_t8152.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
+ifeq ($(CSM_SMC),1)
+HV_OBJECTS += hv/windows/hv_csm_smc.o
+endif
 endif
 
 KBOOT_OBJECTS := \
