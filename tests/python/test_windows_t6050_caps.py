@@ -269,3 +269,16 @@ def test_t6050_el2_fault_and_quarantine_guards():
     payload_c = (REPO / "src/payload.c").read_text()
     assert "if (chip_id == T8142 || chip_id == T6050)" not in payload_c
     assert "if (chip_id == T6050)" in payload_c
+
+    # t6050_n1_port_train() must use GUARD_SKIP (not GUARD_MARK) and dart_acquire() must CTC_FLUSH + flush all SIDs.
+    n1_c = (REPO / "src/hv/windows/t6050_n1.c").read_text()
+    train_fn = n1_c[n1_c.index("static int t6050_n1_port_train("):]
+    train_fn = train_fn[:train_fn.index("\nstatic int t6050_n1_endpoints_clean(")]
+    assert "GUARD_SKIP | GUARD_SILENT" in train_fn and "GUARD_MARK" not in train_fn
+    dart_acq = n1_c[n1_c.index("static int t6050_n1_dart_acquire("):]
+    dart_acq = dart_acq[:dart_acq.index("\nstatic int t6050_n1_assign_control(")]
+    assert "p2 & BIT(4)" in dart_acq and "T6050_N1_DART + 0x600" in dart_acq
+    assert "for (unsigned sid = 0; sid < sids; sid++)" in dart_acq
+
+    # sdxc_setup_dart() failure path must disarm port 1.
+    assert "sdxc_disarm_port1();" in sdxc_c

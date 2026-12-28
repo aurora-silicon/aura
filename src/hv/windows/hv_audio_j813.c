@@ -389,14 +389,16 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h, u32 amp_count)
             u32 id = 0, resolved = 0;
             for (u32 i = 0; i < 2U; i++) {
                 struct adt_gpio_pin pin;
-                if (adt_gpio_function_pin(adt, spk, strap_props[i], &pin) == 0) {
-                    u32 cfg = read32(pin.reg);
+                u32 cfg = 0, val = 0;
+                if (adt_gpio_function_pin(adt, spk, strap_props[i], &pin) == 0 &&
+                    safe_read32(pin.reg, &cfg)) {
                     u32 in = (cfg & ~(ADT_GPIO_PIN_MODE | ADT_GPIO_PIN_PERIPH)) |
                              FIELD_PREP(ADT_GPIO_PIN_MODE, ADT_GPIO_PIN_MODE_IN) |
                              ADT_GPIO_PIN_INPUT_EN;
-                    if (in != cfg)
-                        write32(pin.reg, in);
-                    u32 val = read32(pin.reg);
+                    if (in != cfg && !safe_write32(pin.reg, in))
+                        continue;
+                    if (!safe_read32(pin.reg, &val))
+                        continue;
                     u32 level = !!(val & ADT_GPIO_PIN_DATA) ^ !pin.active_high;
                     id |= level << i;
                     resolved++;

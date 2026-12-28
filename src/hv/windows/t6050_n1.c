@@ -478,7 +478,8 @@ static int t6050_n1_port_train(bool *port_ready)
     enum exc_guard_t saved = exc_guard;
     int before = exc_count;
     int ret = -1;
-    exc_guard = GUARD_MARK | GUARD_SILENT;
+    /* Mixed MMIO reads and writes: use GUARD_SKIP so faulting stores never clobber Rt. */
+    exc_guard = GUARD_SKIP | GUARD_SILENT;
 
     /* Stage B: port-local reset table */
     for (size_t i = 0; i < ARRAY_SIZE(port_reset); i++)
@@ -657,9 +658,10 @@ static int t6050_n1_dart_clean(void)
 
 static int t6050_n1_dart_acquire(bool allow_stale_ttbr)
 {
-    u32 p1, p3, p4, protect;
-    if (t6050_read(T6050_N1_DART, 4, &p1) || t6050_read(T6050_N1_DART + 8, 4, &p3) ||
-        t6050_read(T6050_N1_DART + 12, 4, &p4) || t6050_read(T6050_N1_DART + 0x200, 4, &protect))
+    u32 p1, p2, p3, p4, protect;
+    if (t6050_read(T6050_N1_DART, 4, &p1) || t6050_read(T6050_N1_DART + 4, 4, &p2) ||
+        t6050_read(T6050_N1_DART + 8, 4, &p3) || t6050_read(T6050_N1_DART + 12, 4, &p4) ||
+        t6050_read(T6050_N1_DART + 0x200, 4, &protect))
         return -1;
     u32 ver = p3 & 0xffffU;
     u32 sids = p4 & 0x1ffU;
@@ -698,12 +700,20 @@ static int t6050_n1_dart_acquire(bool allow_stale_ttbr)
     if (t6050_checked(T6050_N1_DART + 0x104, 4, 0, ~0U))
         return -1;
 
-    /* T8110 TLB flush */
-    u32 flush_cmd = 0x100U | (ver >= 0x202U ? 0x8000U : 0U);
-    if (t6050_poll(T6050_N1_DART + 0x80, 0x80000000U, 0, 100000) ||
-        t6050_write(T6050_N1_DART + 0x80, 4, flush_cmd) ||
-        t6050_poll(T6050_N1_DART + 0x80, 0x80000000U, 0, 100000))
-        return -1;
+    /* T8110 v2 CTC flush (if supported) + per-SID TLB invalidation across all cleared SIDs */
+    if (p2 & BIT(4)) {
+        if (t6050_write(T6050_N1_DART + 0x600, 4, 1U) ||
+            t6050_poll(T6050_N1_DART + 0x600, 1U, 0, 100000))
+            return -1;
+    }
+    u32 flush_base = 0x100U | (ver >= 0x202U ? 0x8000U : 0U);
+    for (unsigned sid = 0; sid < sids; sid++) {
+        u32 flush_cmd = flush_base | (sid & 0xffU);
+        if (t6050_poll(T6050_N1_DART + 0x80, 0x80000000U, 0, 100000) ||
+            t6050_write(T6050_N1_DART + 0x80, 4, flush_cmd) ||
+            t6050_poll(T6050_N1_DART + 0x80, 0x80000000U, 0, 100000))
+            return -1;
+    }
 
     for (unsigned sid = 0; sid < sids; sid++) {
         u32 tcr, ttbr;

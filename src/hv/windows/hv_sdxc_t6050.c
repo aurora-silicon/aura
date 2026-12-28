@@ -743,6 +743,33 @@ static bool sdxc_ecam_hook(struct exc_info *ctx, u64 addr, u64 *val, bool write,
     return true;
 }
 
+static void sdxc_disarm_port1(void)
+{
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_SKIP | GUARD_SILENT;
+    if (sdxc_ep_ecam)
+        write16(sdxc_ep_ecam + 0x04, 0x0000u);
+    if (sdxc_rc_ecam)
+        write16(sdxc_rc_ecam + 0x04, 0x0000u);
+    if (sdxc_port_base) {
+        write32(sdxc_port_base + PORT_MSICFG, 0x100u);
+        write32(sdxc_port_base + PORT_MSIADDR, 0u);
+        write32(sdxc_port_base + PORT_RID2SID, 0u);
+    }
+    sysop("dsb sy");
+    exc_guard = saved;
+
+    if (sdxc_perst_pad) {
+        u32 pad = 0;
+        if (sdxc_guarded_read32(sdxc_perst_pad, &pad) == 0 && !(pad & GPIO_PERST_LOCK)) {
+            exc_guard = GUARD_SKIP | GUARD_SILENT;
+            write32(sdxc_perst_pad, (pad & ~GPIO_PERST_MASK) | GPIO_PERST_LOW);
+            sysop("dsb sy");
+            exc_guard = saved;
+        }
+    }
+}
+
 int hv_sdxc_t6050_prepare(u64 guest_ram_base, u64 guest_ram_size)
 {
     if (chip_id != T6050 || board_id != T6050_BOARD_J714S)
@@ -777,7 +804,8 @@ int hv_sdxc_t6050_prepare(u64 guest_ram_base, u64 guest_ram_size)
     }
 
     if (sdxc_setup_dart(ram_base, ram_end) < 0) {
-        printf("HV: T6050 SDXC: dart-apcie1 setup failed; leaving disabled\n");
+        printf("HV: T6050 SDXC: dart-apcie1 setup failed; disarming port 1 and leaving disabled\n");
+        sdxc_disarm_port1();
         return 0;
     }
 
