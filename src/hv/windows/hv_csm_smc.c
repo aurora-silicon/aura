@@ -111,6 +111,14 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     u32 max[2] = {0};
     if (boost.disabled)
         return false;
+    /* The SMC can reclaim both fans during a sustained boost. In system
+     * mode it rejects manual-mode writes. Relinquish ownership, preserve
+     * the observed system status and never try to override that decision. */
+    if (boost.owned == 3 && mode0 == 3 && mode1 == 3) {
+        boost = (typeof(boost)){.disabled = true};
+        printf("HV: CSM fan boost ended by SMC, both fans in system mode\n");
+        return false;
+    }
     if (failed || !hot || (flags & 0x3c0) != 0x3c0) {
         if (boost.owned || boost.unlocked)
             goto abort;
