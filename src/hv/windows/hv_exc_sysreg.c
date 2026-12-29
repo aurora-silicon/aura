@@ -1122,20 +1122,6 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         }
         if (step == NTASI_STEP_IOUNIT_ENTER) {
             __atomic_store_n(&native_aic_iounit_entered, true, __ATOMIC_RELEASE);
-            if (cpu < MAX_CPUS && native_aic_ready_deferred_step35[cpu] &&
-                !hv_native_aic_windows_ready()) {
-                /*
-                 * On S4 / Fast Startup resume, AicHal already has
-                 * Context->Initialized == TRUE, so InitializeLocalUnit (step 35)
-                 * emitted CONTROLLER_READY (deferred below) and InitializeIoUnit
-                 * (step 23) returns early via NtasiReplayCarrierLineStates()
-                 * without calling CONTROLLER_READY again. Complete handoff here
-                 * on the BSP before carrier lines are replayed and before any
-                 * AP starts, eliminating concurrent trap-all release.
-                 */
-                native_aic_ready_deferred_step35[cpu] = false;
-                hv_native_aic_windows_controller_ready("S4 IoUnit resume");
-            }
         }
         printf("HV: ntasi-step: %ld (CPU %d, phase active=%d ready=%d)\n",
                ctx->regs[2], smp_id(), hv_native_aic_windows_active(),
@@ -1157,15 +1143,20 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             native_aic_local_unit_ready[cpu] &&
             native_aic_last_progress[cpu] == NTASI_STEP_LOCAL_UNIT_READY) {
             /*
-             * The v5 AIC3 HAL emits this same leaf at two readiness boundaries.
-             * At step 35 Windows still calls ICC_IAR1_EL1; moving the timer to
-             * native EVENT here creates a permanent spurious-IAR interrupt
-             * loop. Record that this CPU already reported readiness so that
-             * step 23 (IOUNIT_ENTER) can complete S4 resume handoff directly on
-             * the BSP before line replay / AP bring-up; cold boot never issues
-             * CONTROLLER_READY at step 35 and hands off after InitializeIoUnit.
+             * Both the deployed v5 AIC3 HAL (on cold boot and S4 resume) and
+             * current AicHal (on S4 resume, where Context->Initialized is
+             * already TRUE) emit CONTROLLER_READY at step 35 before
+             * InitializeIoUnit runs. At step 35 Windows still calls
+             * ICC_IAR1_EL1; moving the timer to native EVENT here creates a
+             * permanent spurious-IAR interrupt loop. Record the deferred
+             * readiness here: on cold boot InitializeIoUnit completes its
+             * MASK_SET sweep and emits CONFIG enable / CONTROLLER_READY before
+             * returning; on S4 resume InitializeIoUnit returns early without
+             * another CONTROLLER_READY, and hv_native_aic_complete_deferred_s4_handoff()
+             * completes handoff on the BSP right before the first PSCI CPU_ON
+             * (or first post-IoUnit EVENT read on a 1-CPU boot).
              */
-            native_aic_ready_deferred_step35[cpu] = true;
+            __atomic_store_n(&native_aic_ready_deferred_step35[cpu], true, __ATOMIC_RELEASE);
             ctx->regs[0] = HV_TIMER_REFLECT_READY_ACCEPTED;
             return true;
         }

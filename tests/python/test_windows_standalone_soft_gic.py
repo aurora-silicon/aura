@@ -95,10 +95,18 @@ def test_standalone_enables_soft_gic_trapall_and_preserves_invariants():
     exc_c = no_comments((WIN / "hv_exc.c").read_text())
     exc_irq = extract_c_fn(exc_c, "void hv_exc_irq(struct exc_info *ctx)")
     assert "bool trapall_was_owned = hv_t8152_gic_owned();" in exc_irq
-    assert exc_irq.index("bool trapall_was_owned = hv_t8152_gic_owned();") < exc_irq.index("aic_ack()")
+    assert "bool gic_cpuif_was_active = trapall_was_owned || hv_gic_cpuif_active();" in exc_irq
+    assert exc_irq.index("bool trapall_was_owned = hv_t8152_gic_owned();") < exc_irq.index(
+        "if (hv_native_aic_active() && !gic_cpuif_was_active)"
+    )
+    assert exc_irq.index("if (hv_native_aic_active() && !gic_cpuif_was_active)") < exc_irq.index("aic_ack()")
+    assert "if ((!hv_native_aic_active() || gic_cpuif_was_active) && hv_timer_swirq_is_reserved(irq))" in exc_irq
     assert "if (trapall_was_owned || hv_t8152_gic_owned())" in exc_irq
     assert "!hv_t8152_gic_set_pending_checked(guest_irq)" in exc_irq
     assert "hv_t8152_gic_mask_and_record_hw_irq(irq);" in exc_irq
+    tmr_init = extract_c_fn(exc_c, "void hv_timer_reflect_init(void)")
+    assert "native_aic_ready_deferred_step35" in tmr_init
+    assert "native_aic_iounit_entered" in tmr_init
 
     gic_c = no_comments((WIN / "hv_exc_gic.c").read_text())
     clear_fn = extract_c_fn(gic_c, "void hv_t8152_gic_clear_masked_hw_irq(u32 irq)")
@@ -108,16 +116,30 @@ def test_standalone_enables_soft_gic_trapall_and_preserves_invariants():
     claim_fn = extract_c_fn(gic_c, "void hv_t8152_gic_claim(const char *why)")
     assert "memset(t8152_gic_el1_reset_pending, 0, sizeof(t8152_gic_el1_reset_pending));" in claim_fn
 
+    hv_h = (REPO / "src/hv/hv.h").read_text()
+    assert re.search(
+        r"#ifdef AURA_WINDOWS\s*(?:/\*.*?\*/\s*)?int hv_pt_restore_hooked_hw_page\(u64 ipa, hv_hook_t \*expected_hook\);\s*#endif",
+        hv_h,
+        flags=re.S,
+    )
     vm_c = no_comments((REPO / "src/hv/hv_vm.c").read_text())
     restore_fn = extract_c_fn(vm_c, "int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook)")
     assert "hv_pt_get_l3" not in restore_fn
     assert "hv_pt_restore_hooked_hw_page(page, handle_native_aic_transition)" in aic_c
 
     sysreg_c = no_comments((WIN / "hv_exc_sysreg.c").read_text())
-    assert "NTASI_STEP_IOUNIT_ENTER" in sysreg_c
-    assert "native_aic_iounit_entered" in sysreg_c
-    assert "native_aic_ready_deferred_step35" in sysreg_c
-    assert 'hv_native_aic_windows_controller_ready("S4 IoUnit resume")' in sysreg_c
+    aura_call = extract_c_fn(sysreg_c, "bool hv_handle_aura_call(struct exc_info *ctx)")
+    assert "NTASI_STEP_IOUNIT_ENTER" in aura_call
+    assert "native_aic_iounit_entered" in aura_call
+    assert "native_aic_ready_deferred_step35" in aura_call
+    assert "S4 IoUnit resume" not in aura_call
+    assert "hv_native_aic_complete_deferred_s4_handoff" in aic_c
+    psci_c = no_comments((WIN / "hv_psci.c").read_text())
+    psci_smc = extract_c_fn(psci_c, "bool hv_handle_psci_smc(struct exc_info *ctx)")
+    assert 'hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume");' in psci_smc
+    assert psci_smc.index('hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume");') < psci_smc.index(
+        "hv_psci_turn_on_cpu(a1, a2, a3);"
+    )
     assert "native_aic_iounit_entered" in aic_c
     assert "native_aic_ready_deferred_step35" in aic_c
 
@@ -1189,6 +1211,26 @@ int main(void)
     assert(hv_pt_restore_hooked_hw_page(ipa + 0x104ULL, hook_expected) == 0);
     assert(l3[i3] == hw_leaf && mock_tlbi_count == 1);
 
+    /* 3-level (vaddr_bits == 36, M1/T8103): hv_Ltop is L2 directly (no L1 walk). */
+    vaddr_bits = 36;
+    hv_Ltop = l2;
+    mock_tlbi_count = 0;
+    const u64 ipa36 = 0x023b110000ULL; /* < 64 GiB (BIT(36)) */
+    u64 i2_36 = (ipa36 >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS);
+    u64 i3_36 = (ipa36 >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+    memset(l2, 0, ENTRIES_PER_L2_TABLE * sizeof(u64));
+    memset(l3, 0, ENTRIES_PER_L3_TABLE * sizeof(u64));
+    assert(hv_pt_restore_hooked_hw_page(BIT(36), hook_expected) == -1);
+    assert(hv_pt_restore_hooked_hw_page(ipa36, hook_expected) == 0);
+    assert(l2[i2_36] == 0 && mock_tlbi_count == 0);
+
+    l2[i2_36] = (u64)l3 | FIELD_PREP(PTE_TYPE, PTE_TABLE) | PTE_VALID;
+    u64 hw_leaf36 = ipa36 | PTE_ATTRIBUTES | FIELD_PREP(PTE_TYPE, PTE_PAGE) | PTE_VALID;
+    l3[i3_36] = (u64)l4 | FIELD_PREP(PTE_TYPE, PTE_TABLE);
+    fill_valid_l4(l4, ipa36, hook_expected);
+    assert(hv_pt_restore_hooked_hw_page(ipa36 + 0x208ULL, hook_expected) == 0);
+    assert(l3[i3_36] == hw_leaf36 && mock_tlbi_count == 1);
+
     free(l4);
     free(l3);
     free(l2);
@@ -1208,3 +1250,341 @@ int main(void)
     )
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert "PASS pt_restore_hooked_hw_page" in out
+
+
+def test_exc_irq_toctou_and_s4_vs_cold_handoff_compiled(tmp_path):
+    exc_c = (WIN / "hv_exc.c").read_text()
+    sysreg_c = (WIN / "hv_exc_sysreg.c").read_text()
+    aic_c = (WIN / "hv_aic.c").read_text()
+
+    fn_exc_irq = extract_c_fn(exc_c, "void hv_exc_irq(struct exc_info *ctx)")
+    fn_aura_call = extract_c_fn(sysreg_c, "bool hv_handle_aura_call(struct exc_info *ctx)")
+    fn_s4_done = extract_c_fn(aic_c, "bool hv_native_aic_complete_deferred_s4_handoff(const char *source)")
+
+    harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef unsigned long u64;
+
+#define BIT(x) (1UL << (x))
+#define GENMASK(h, l) (((~0UL) - (1UL << (l)) + 1UL) & (~0UL >> (63 - (h))))
+#define FIELD_GET(mask, reg) (((u64)(reg) & (mask)) >> __builtin_ctzl(mask))
+#define MAX_CPUS 4
+
+#define AIC_EVENT_DIE  GENMASK(31, 24)
+#define AIC_EVENT_TYPE GENMASK(23, 16)
+#define AIC_EVENT_NUM  GENMASK(15, 0)
+#define AIC_EVENT_TYPE_HW 1
+
+#define HV_FB_SHADOW_CTL_MAGIC                 0x4155524146425300UL
+#define HV_SLEEP_CTL_MAGIC                     0x41555241534c5000UL
+#define HV_SLEEP_CTL_ENTER_IDLE                1
+#define HV_USB_PROXY_CTL_MAGIC                 0x4155524155534200UL
+#define HV_STANDBY_CTL_MAGIC                   0x4155524153544200UL
+#define HV_STANDBY_CTL_SOC_SMC_BUFFER          1
+#define HV_STANDBY_CTL_SOC_MTP_AP_POWER        2
+#define HV_STANDBY_CTL_SOC_WAKE_RECORD         3
+#define HV_DEEP_WFI_MAGIC                      0x4155524157464900UL
+#define HV_DEEP_WFI_ENTER                      1
+#define HV_NV2_CTL_MAGIC                       0x415552414e563200UL
+#define HV_NV2_CTL_OP_QUERY                    1
+#define HV_NV2_CTL_OP_DISARM                   2
+#define HV_NV2_CTL_ACK                         0
+#define HV_CSM_CTL_MAGIC                       0x4155524143534d00UL
+#define HV_CSM_CTL_OP_QUERY                    1
+#define HV_CSM_CTL_OP_SET_TSO                  2
+#define HV_CSM_CTL_OP_PREPARE                  3
+#define HV_CSM_CTL_OP_ENUM_CPUS                4
+#define HV_CSM_CTL_ACK                         0
+#define HV_SYSREG_ASSIST_CALL_MAGIC            0x4155524153595300UL
+#define HV_EL2_WFI                             1
+#define HCR_VI                                 BIT(7)
+#define HCR_VF                                 BIT(6)
+#define ISR_EL1                                1
+#define HV_TIMER_REFLECT_CALL_MAGIC            0x4e54414943UL
+#define HV_TIMER_REFLECT_CALL_REPOST_P         0x100
+#define HV_TIMER_REFLECT_CALL_REPOST_V         0x101
+#define HV_TIMER_REFLECT_CALL_CONTROLLER_READY 0x102
+#define HV_TIMER_REFLECT_CALL_PROGRESS         0x103
+#define HV_TIMER_REFLECT_READY_ACCEPTED        0
+#define HV_TIMER_REFLECT_READY_ALREADY         1
+#define HV_TIMER_REFLECT_READY_IGNORED         2
+#define NTASI_STEP_IOUNIT_ENTER                23
+#define NTASI_STEP_LOCAL_UNIT_READY            35
+#define HV_NATIVE_AIC_TRACE_EVENT_RESERVED     1
+#define HV_NATIVE_AIC_TRACE_CARRIER_DEFER      2
+
+struct exc_info {{ u64 regs[32]; }};
+typedef struct {{
+    u32 vintid;
+    u8 priority;
+    bool active;
+    bool pending;
+    bool hw_status;
+    u32 hw_irq;
+}} virq_t;
+
+struct hv_soc_caps {{ const char *name; bool supports_deep_wfi_cap; }};
+static struct hv_soc_caps mock_caps = {{ .name = "T6030", .supports_deep_wfi_cap = false }};
+static const struct hv_soc_caps *hv_soc_caps_get(void) {{ return &mock_caps; }}
+struct cpu_features_mock {{ bool apple_sysregs_unlocked; }};
+static struct cpu_features_mock mock_cpu_features = {{ .apple_sysregs_unlocked = true }};
+static struct cpu_features_mock *cpu_features = &mock_cpu_features;
+struct aic {{ u32 max_irq; }};
+static struct aic mock_aic = {{ .max_irq = 1920 }};
+static struct aic *aic = &mock_aic;
+
+static u32 cur_cpu;
+static int smp_id(void) {{ return (int)cur_cpu; }}
+
+/* Shared state for hv_exc_irq() TOCTOU test */
+static bool mock_native_aic_active = true;
+static bool mock_windows_active = true;
+static bool mock_windows_ready;
+static bool mock_t8152_owned;
+static bool mock_soft_gic_cpuif;
+static bool mock_nv2_in_vm;
+static bool mock_carrier_irq_active[MAX_CPUS];
+static bool mock_carrier_stack_ready[MAX_CPUS];
+static bool mock_carrier_stack_defer_logged[MAX_CPUS];
+static int mock_irq_queue[MAX_CPUS];
+static bool gic_cpuif_aic_logged[MAX_CPUS];
+static bool native_irq_rearm_deferred[MAX_CPUS];
+static u32 native_irq_entry_epoch[MAX_CPUS];
+static u32 native_irq_rearm_entry_epoch[MAX_CPUS];
+static u32 native_irq_rearm_start_time[MAX_CPUS];
+static u32 native_irq_bounce_count[MAX_CPUS];
+static u64 hv_rendezvous_pending;
+#define PERCPU(f) (mock_##f[cur_cpu])
+#define HCR_EL2 0
+#define HV_GUEST_DIAG_INC(f) ((void)0)
+static u64 mrs(int r) {{ (void)r; return 0; }}
+static void hv_native_aic_exception_entry(void) {{}}
+static void hv_wdt_breadcrumb(char c) {{ (void)c; }}
+static void hv_el2_cause(int c) {{ (void)c; }}
+static bool hv_rendezvous_requested(void) {{ return false; }}
+static void hv_rendezvous_quiesce(void) {{}}
+static void hv_windows_update_carrier_readiness(struct exc_info *c) {{ (void)c; }}
+static bool hv_native_aic_active(void) {{ return mock_native_aic_active; }}
+static bool hv_native_aic_windows_active(void) {{ return mock_windows_active; }}
+static bool hv_native_aic_windows_ready(void) {{ return mock_windows_ready; }}
+static bool hv_t8152_gic_owned(void) {{ return mock_t8152_owned; }}
+static bool hv_gic_cpuif_active(void) {{ return mock_t8152_owned; }}
+static bool hv_soft_gic_cpuif(void) {{ return mock_soft_gic_cpuif; }}
+static bool hv_nv2_cpu_in_vm(void) {{ return mock_nv2_in_vm; }}
+static bool hv_nv2_handle_child_maint_irq(void) {{ return false; }}
+static void hv_nv2_child_exit_async(struct exc_info *c, int k) {{ (void)c; (void)k; }}
+static void hv_update_fiq(struct exc_info *c) {{ (void)c; }}
+static void hv_native_aic_doorbell_sync(void) {{}}
+static u32 mock_enter_cpu_calls;
+static void hv_native_aic_enter_cpu(void) {{ mock_enter_cpu_calls++; }}
+static u32 hv_guest_ipi_clock_now(void) {{ return 0; }}
+static void hv_arm_tick(bool b) {{ (void)b; }}
+static bool hv_timer_swirq_is_reserved(u32 irq) {{ return irq == 1872; }}
+static void hv_native_aic_trace_record(int e, u32 a, u64 b) {{ (void)e; (void)a; (void)b; }}
+static u32 hv_aic_alias_to_published(u32 irq) {{ return irq + 32; }}
+static bool hv_vgic3_spi_enabled(u32 g) {{ (void)g; return false; }}
+static u64 hv_vgic3_spi_route(u32 g) {{ (void)g; return 0; }}
+static u8 hv_vgic3_get_priority(u32 g) {{ (void)g; return 0; }}
+static void hv_gic_cpuif_set_pending(u32 g) {{ (void)g; }}
+static void virq_queue_push(int *q, const virq_t *v) {{ (void)q; (void)v; }}
+static bool hv_t8152_gic_set_pending_checked(u32 g) {{ (void)g; return false; }}
+
+static u32 mock_raw_mask_calls;
+static u32 mock_record_mask_calls;
+static u32 mock_last_recorded_irq;
+static u32 mock_sw_clear_calls;
+static u32 mock_ack_event;
+static bool mock_release_during_ack;
+
+static void aic_set_mask(u32 irq, bool m) {{ (void)irq; if (m) mock_raw_mask_calls++; }}
+static void aic_set_sw(u32 irq, bool s) {{ (void)irq; if (!s) mock_sw_clear_calls++; }}
+static void hv_t8152_gic_mask_and_record_hw_irq(u32 irq)
+{{
+    mock_record_mask_calls++;
+    mock_last_recorded_irq = irq;
+}}
+static u32 aic_ack(void)
+{{
+    /* Simulate another CPU finishing hv_t8152_gic_release() + windows_aic_enabled=true
+     * + hv_t8152_gic_release_post_publish() AFTER the line-3145 gate and BEFORE aic_ack(). */
+    if (mock_release_during_ack) {{
+        mock_t8152_owned = false;
+        mock_windows_ready = true;
+    }}
+    return mock_ack_event;
+}}
+
+{fn_exc_irq}
+
+/* Shared state for hv_handle_aura_call() + hv_native_aic_complete_deferred_s4_handoff() */
+static u32 native_aic_last_progress[MAX_CPUS];
+static bool native_aic_local_unit_ready[MAX_CPUS];
+static bool native_aic_ready_deferred_step35[MAX_CPUS];
+static bool native_aic_iounit_entered;
+static bool t8142_sysreg_assist_logged;
+static u32 mock_ready_calls;
+static char mock_last_ready_source[64];
+
+static u64 hv_fb_shadow_ctl(u64 a) {{ return a; }}
+static u64 hv_sleep_ctl(u64 a) {{ return a; }}
+static u64 usb_proxy_ctl_request(u64 a) {{ return a; }}
+static u64 hv_standby_ctl(u64 a) {{ return a; }}
+static u64 hv_s2r_soc_smc_buffer(u64 a) {{ return a; }}
+static u64 hv_windows_mtp_ap_power(u64 a) {{ return a; }}
+static u64 hv_s2r_soc_wake_raw(void) {{ return 0; }}
+static void hv_deep_wfi_guest(void) {{}}
+static u64 hv_nv2_query_caps(void) {{ return 0; }}
+static bool hv_nv2_cpu_disarm(void) {{ return false; }}
+static u64 hv_csm_query_caps(u64 *c, u64 *x) {{ *c = 1; *x = 0; return 0; }}
+static bool hv_csm_set_tso(bool e, u64 *c) {{ (void)e; *c = 0; return false; }}
+static bool hv_csm_prepare(u64 a, u64 *c) {{ (void)a; *c = 0; return false; }}
+static bool hv_psci_get_cpu_info(unsigned int i, u64 *m, u64 *t) {{ (void)i; *m = 0; *t = 0; return false; }}
+static bool hv_absent_pmuv3(void) {{ return false; }}
+static const char *hv_absent_pmu_chip(void) {{ return "T6030"; }}
+static bool hv_handle_t8142_sysreg_assist(u32 a, u64 b, u64 *o) {{ (void)a; (void)b; *o = 0; return false; }}
+static void hv_timer_reflect_guest_rearm(bool p, bool d, u64 c, bool r) {{ (void)p; (void)d; (void)c; (void)r; }}
+static u64 hv_timer_reflect_guest_repost(bool p) {{ (void)p; return 0; }}
+static bool hv_native_aic_windows_controller_ready(const char *source)
+{{
+    if (mock_windows_ready)
+        return false;
+    mock_windows_ready = true;
+    mock_ready_calls++;
+    strncpy(mock_last_ready_source, source, sizeof(mock_last_ready_source) - 1);
+    mock_last_ready_source[sizeof(mock_last_ready_source) - 1] = '\\0';
+    return true;
+}}
+
+{fn_aura_call}
+{fn_s4_done}
+
+static void reset_handoff_state(void)
+{{
+    cur_cpu = 0;
+    mock_windows_ready = false;
+    mock_ready_calls = 0;
+    mock_last_ready_source[0] = '\\0';
+    memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
+    memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
+    memset(native_aic_ready_deferred_step35, 0, sizeof(native_aic_ready_deferred_step35));
+    native_aic_iounit_entered = false;
+}}
+
+static u64 send_progress(u32 step)
+{{
+    struct exc_info ctx = {{0}};
+    ctx.regs[0] = HV_TIMER_REFLECT_CALL_MAGIC;
+    ctx.regs[1] = HV_TIMER_REFLECT_CALL_PROGRESS;
+    ctx.regs[2] = step;
+    assert(hv_handle_aura_call(&ctx));
+    return ctx.regs[0];
+}}
+
+static u64 send_controller_ready(void)
+{{
+    struct exc_info ctx = {{0}};
+    ctx.regs[0] = HV_TIMER_REFLECT_CALL_MAGIC;
+    ctx.regs[1] = HV_TIMER_REFLECT_CALL_CONTROLLER_READY;
+    assert(hv_handle_aura_call(&ctx));
+    return ctx.regs[0];
+}}
+
+int main(void)
+{{
+    /* 1. hv_exc_irq() TOCTOU race: AP samples trapall_was_owned == true before
+     * line 3145, another CPU completes release before aic_ack(), and hv_exc_irq()
+     * MUST route the acknowledged HW IRQ through hv_t8152_gic_mask_and_record_hw_irq()
+     * rather than falling through to raw aic_set_mask() and stranding it. */
+    struct exc_info ctx = {{0}};
+    cur_cpu = 1;
+    mock_native_aic_active = true;
+    mock_windows_ready = false;
+    mock_t8152_owned = true;
+    mock_release_during_ack = true;
+    mock_ack_event = ((u32)AIC_EVENT_TYPE_HW << 16) | 77u;
+    mock_raw_mask_calls = 0;
+    mock_record_mask_calls = 0;
+    mock_last_recorded_irq = 0;
+    mock_enter_cpu_calls = 0;
+
+    hv_exc_irq(&ctx);
+    assert(mock_enter_cpu_calls == 0);
+    assert(mock_raw_mask_calls == 0);
+    assert(mock_record_mask_calls == 1 && mock_last_recorded_irq == 77u);
+
+    /* Reserved SWIRQ check uses gic_cpuif_was_active consistently when racing too. */
+    mock_t8152_owned = true;
+    mock_windows_ready = false;
+    mock_release_during_ack = true;
+    mock_ack_event = ((u32)AIC_EVENT_TYPE_HW << 16) | 1872u;
+    mock_raw_mask_calls = 0;
+    mock_sw_clear_calls = 0;
+    hv_exc_irq(&ctx);
+    assert(mock_raw_mask_calls == 1 && mock_sw_clear_calls == 1);
+
+    /* 2. Cold boot with v5 AIC3 HAL: step 35 + CONTROLLER_READY is deferred,
+     * step 23 (IOUNIT_ENTER) MUST NOT prematurely hand off before InitializeIoUnit's
+     * MASK_SET loop, and post-IoUnit CONTROLLER_READY completes handoff cleanly. */
+    reset_handoff_state();
+    send_progress(NTASI_STEP_LOCAL_UNIT_READY);
+    assert(send_controller_ready() == HV_TIMER_REFLECT_READY_ACCEPTED);
+    assert(!mock_windows_ready && mock_ready_calls == 0);
+    assert(native_aic_ready_deferred_step35[0]);
+
+    send_progress(NTASI_STEP_IOUNIT_ENTER);
+    assert(native_aic_iounit_entered);
+    /* Must still be unready here so MASK_SET hooks stay armed for IoUnit's loop! */
+    assert(!mock_windows_ready && mock_ready_calls == 0);
+
+    assert(send_controller_ready() == HV_TIMER_REFLECT_READY_ACCEPTED);
+    assert(mock_windows_ready && mock_ready_calls == 1);
+    assert(strcmp(mock_last_ready_source, "HAL extension SMC") == 0);
+    /* Subsequent PSCI CPU_ON hook is a no-op once cold boot handed off. */
+    assert(!hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume"));
+    assert(mock_ready_calls == 1);
+
+    /* 3. S4 / Fast Startup resume: step 35 + CONTROLLER_READY deferred, step 23
+     * returns early without another CONTROLLER_READY, and PSCI CPU_ON completes
+     * handoff on the BSP before any AP starts. */
+    reset_handoff_state();
+    send_progress(NTASI_STEP_LOCAL_UNIT_READY);
+    assert(send_controller_ready() == HV_TIMER_REFLECT_READY_ACCEPTED);
+    send_progress(NTASI_STEP_IOUNIT_ENTER);
+    assert(!mock_windows_ready && mock_ready_calls == 0);
+    assert(hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume"));
+    assert(mock_windows_ready && mock_ready_calls == 1);
+    assert(strcmp(mock_last_ready_source, "S4 IoUnit resume") == 0);
+    assert(!native_aic_ready_deferred_step35[0]);
+    assert(!hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume"));
+
+    /* 4. Delayed cold boot: PSCI CPU_ON before IOUNIT_ENTER MUST NOT hand off. */
+    reset_handoff_state();
+    send_progress(NTASI_STEP_LOCAL_UNIT_READY);
+    assert(send_controller_ready() == HV_TIMER_REFLECT_READY_ACCEPTED);
+    assert(!hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume"));
+    assert(!mock_windows_ready && mock_ready_calls == 0);
+
+    puts("PASS exc_irq_toctou_and_s4_vs_cold_handoff");
+    return 0;
+}}
+"""
+    src = tmp_path / "exc_irq_s4_handoff_host.c"
+    exe = tmp_path / "exc_irq_s4_handoff_host"
+    src.write_text(harness)
+    subprocess.run(
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+         str(src), "-o", str(exe)],
+        check=True,
+    )
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    assert "PASS exc_irq_toctou_and_s4_vs_cold_handoff" in out

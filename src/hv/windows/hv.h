@@ -508,6 +508,7 @@ void hv_native_aic_enter_cpu(void);
  * that actually performed the transition.
  */
 bool hv_native_aic_windows_controller_ready(const char *source);
+bool hv_native_aic_complete_deferred_s4_handoff(const char *source);
 void hv_native_aic_delivery_report(void);
 
 /*

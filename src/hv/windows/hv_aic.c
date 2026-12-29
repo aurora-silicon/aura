@@ -361,6 +361,12 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
     if (!write && width == 2 && addr == aic->base + aic->regs.event) {
         u64 raw_event = *val;
 
+        /* Single-CPU S4 resume backstop: if InitializeIoUnit returned early
+         * without calling CONTROLLER_READY again and no PSCI CPU_ON ran,
+         * complete the deferred step-35 handoff before serving the first
+         * post-IoUnit AIC EVENT read. */
+        hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume (EVENT)");
+
         if (hv_native_aic_event_read(raw_event, val))
             return true;
     }
@@ -492,6 +498,32 @@ bool hv_native_aic_windows_controller_ready(const char *source)
     hv_native_aic_unhook_mask_set();
     printf("HV: windows-native-aic: Windows controller ready (%s) on CPU %d\n", source, smp_id());
     return true;
+}
+
+/*
+ * Complete a step-35-deferred CONTROLLER_READY handoff once InitializeIoUnit
+ * has actually returned on S4 / Fast Startup resume. On cold boot (including
+ * v5 AIC3 HAL, which emits CONTROLLER_READY at step 35 as well as at the end
+ * of InitializeIoUnit), InitializeIoUnit runs its MASK_SET sweep and calls
+ * CONTROLLER_READY / CONFIG enable before returning, so windows_aic_enabled is
+ * already true by the time PSCI CPU_ON or post-IoUnit EVENT reads execute.
+ * On S4 resume, Context->Initialized is already TRUE, so InitializeIoUnit
+ * returns early via NtasiReplayCarrierLineStates() without another
+ * CONTROLLER_READY; completing handoff right before PSCI CPU_ON retires
+ * trap-all on the BSP before any AP starts while never short-circuiting cold
+ * boot's MASK_SET observation window.
+ */
+bool hv_native_aic_complete_deferred_s4_handoff(const char *source)
+{
+    u32 cpu = smp_id();
+
+    if (cpu >= MAX_CPUS || hv_native_aic_windows_ready() ||
+        !__atomic_load_n(&native_aic_iounit_entered, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&native_aic_ready_deferred_step35[cpu], __ATOMIC_ACQUIRE))
+        return false;
+
+    __atomic_store_n(&native_aic_ready_deferred_step35[cpu], false, __ATOMIC_RELEASE);
+    return hv_native_aic_windows_controller_ready(source);
 }
 
 void hv_native_aic_transition_init(void)

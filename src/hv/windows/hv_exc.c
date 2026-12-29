@@ -618,6 +618,7 @@ void hv_timer_reflect_init(void)
     memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
     memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
     memset(native_aic_ready_deferred_step35, 0, sizeof(native_aic_ready_deferred_step35));
+    __atomic_store_n(&native_aic_iounit_entered, false, __ATOMIC_RELEASE);
     memset(carrier_active, 0, sizeof(carrier_active));
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         PERCPU_N(cpu, ipi_queued) = 0;
@@ -3147,7 +3148,9 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif_active() is false until the guest enables Group 1, so Mu,
      * which does drive the AIC itself, keeps the native path unchanged.
      */
-    if (hv_native_aic_active() && !hv_gic_cpuif_active()) {
+    bool trapall_was_owned = hv_t8152_gic_owned();
+    bool gic_cpuif_was_active = trapall_was_owned || hv_gic_cpuif_active();
+    if (hv_native_aic_active() && !gic_cpuif_was_active) {
         if (hv_native_aic_windows_ready() && PERCPU(carrier_irq_active)) {
             /*
              * The carrier IAR has already been returned to EL1.  Preserve the
@@ -3194,7 +3197,6 @@ void hv_exc_irq(struct exc_info *ctx)
     //      trapping, we must not silently do nothing here -- see the fail-closed
     //      fallback replacing the old AIC-IRQ-to-vGIC-injection tail, below.
     //
-    bool trapall_was_owned = hv_t8152_gic_owned();
     u32 reason = aic_ack();
     u32 die = FIELD_GET(AIC_EVENT_DIE, reason);
     u32 raw_irq = FIELD_GET(AIC_EVENT_NUM, reason);
@@ -3210,7 +3212,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * AIC EOI path that can clear the SW-pending bit, so the same event would
      * be acknowledged and injected forever.
      */
-    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && hv_timer_swirq_is_reserved(irq)) {
+    if ((!hv_native_aic_active() || gic_cpuif_was_active) && hv_timer_swirq_is_reserved(irq)) {
         aic_set_mask(irq, true);
         aic_set_sw(irq, false);
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);
