@@ -660,7 +660,7 @@ ftpm_p256_ecdh(const uint8_t priv_bytes[32],
 }
 
 /* NIST P-256 ECDSA verification over 32-byte digest and raw (r, s). */
-static __attribute__((noinline, unused)) int
+static __attribute__((unused)) int
 ftpm_p256_ecdsa_verify(const uint8_t pub_x[32], const uint8_t pub_y[32],
 		       const uint8_t msg_hash[32],
 		       const uint8_t r_be[32], const uint8_t s_be[32])

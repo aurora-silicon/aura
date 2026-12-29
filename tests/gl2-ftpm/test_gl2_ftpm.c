@@ -1098,8 +1098,17 @@ int main(int argc, char **argv)
 		uint8_t saved_ext[FTPM_HIB_EXT_LEN];
 		struct gl2_ftpm_obj expect_obj0;
 		struct gl2_ftpm_persist expect_p0;
+		const uint8_t uuid_a[16] = {
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+		};
+		const uint8_t uuid_b[16] = {
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x02,
+		};
 
 		memset(st->hib_key, 0x73, sizeof(st->hib_key));
+		memcpy(st->os_uuid, uuid_a, sizeof(uuid_a));
 		st->objects[0].kind = FTPM_KIND_SEALED;
 		st->objects[0].secret_len = 16;
 		memset(st->objects[0].secret, 0x42, 16);
@@ -1114,15 +1123,29 @@ int main(int argc, char **argv)
 		st->sessions[0].pcr_gen = ro->pcr_gen;
 		memset(st->sessions[0].digest, 0xAB, 32);
 
-		ftpm_hib_state_crypt(st, false);
+		assert(ftpm_hib_state_crypt(st, false));
 		memcpy(saved_ext, st->scratch_resp, FTPM_HIB_EXT_LEN);
 
-		/* Simulate resuming boot with fresh empty objects/persist and changed PCRs */
+		/* Resuming under a different os_uuid MUST fail and NEVER overwrite os_uuid or state */
 		memset(st->objects, 0, sizeof(st->objects));
 		memset(st->persist, 0, sizeof(st->persist));
+		st->objects[0].kind = FTPM_KIND_HMAC;
+		st->persist[0].handle = 0x81000002U;
+		memcpy(st->os_uuid, uuid_b, sizeof(uuid_b));
+		memcpy(st->scratch_resp, saved_ext, FTPM_HIB_EXT_LEN);
+		assert(!ftpm_hib_state_crypt(st, true));
+		assert(memcmp(st->os_uuid, uuid_b, sizeof(uuid_b)) == 0);
+		assert(st->objects[0].kind == FTPM_KIND_HMAC);
+		assert(st->persist[0].handle == 0x81000002U);
+
+		/* Simulate resuming boot of the same OS install with fresh empty objects/persist */
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
+		memcpy(st->os_uuid, uuid_a, sizeof(uuid_a));
 		ro->pcr_gen += 5U;
 		memcpy(st->scratch_resp, saved_ext, FTPM_HIB_EXT_LEN);
-		ftpm_hib_state_crypt(st, true);
+		assert(ftpm_hib_state_crypt(st, true));
+		assert(memcmp(st->os_uuid, uuid_a, sizeof(uuid_a)) == 0);
 
 		for (size_t i = 0; i < GL2_FTPM_MAX_SESSIONS; i++) {
 			assert(st->sessions[i].type == 0);

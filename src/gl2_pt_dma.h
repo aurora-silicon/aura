@@ -102,7 +102,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_dma_dart_cmpxchg_entry(struct gl2_pt_state *pt, 
 				      uint64_t expected_old_pte, uint64_t new_pte,
 				      uint64_t level_and_flags,
 				      uint64_t *actual_old_out);
-GL2_UNITY_LOCAL int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_HELPER int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 				    uint64_t table_pa, uint64_t start_and_count,
 				    uint64_t first_pte, uint64_t pa_step,
 				    uint64_t mode_and_flags,

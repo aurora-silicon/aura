@@ -859,6 +859,7 @@ struct gl2_pt_hib_state {
 	uint32_t mon_hib_ttbr1_ready;
 	uint32_t parked_cpu_mask;
 	uint32_t pad;
+	uint8_t os_uuid[16];
 	struct gl2_pt_hib_sha_state sha;
 	/*
 	 * Suspend-only and restore-only scratch buffers live in STATE (never
@@ -868,6 +869,7 @@ struct gl2_pt_hib_state {
 		struct {
 			uint64_t snap_pages[GL2_PT_HIB_MAX_SNAP_PAGES];
 			uint8_t snap_sha[32];
+			uint8_t begin_os_uuid[16];
 			struct gl2_pt_hib_header build_hdr;
 		} s;
 		struct {
@@ -1079,7 +1081,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_switch_user_root(struct gl2_pt_state *pt, uint32
 				uint64_t granule_cfg,
 				uint64_t *caller_ttbr0_slot,
 				uint64_t *caller_tcr_slot);
-GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_HELPER int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t table_pa, uint64_t start_and_count,
 			   uint64_t arg0, uint64_t arg1,
 			   uint64_t level_and_mode, uint64_t *aux_out);
@@ -1188,13 +1190,13 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_i
 					 uint64_t req_pa, uint64_t flags,
 					 const void *ext_buf, uint32_t ext_len,
 					 uint64_t *snap_bytes_out);
-GL2_UNITY_LOCAL int64_t gl2_pt_hib_hash(struct gl2_pt_state *pt, uint32_t cpu_id,
-					uint64_t desc_pa, uint64_t count,
-					uint64_t *total_pages_out);
-GL2_UNITY_LOCAL int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t cpu_id,
-					    uint64_t hdr_pa, uint64_t flags,
-					    const uint8_t hib_key[32],
-					    const uint8_t nonce[16]);
+GL2_UNITY_HELPER int64_t gl2_pt_hib_hash(struct gl2_pt_state *pt, uint32_t cpu_id,
+					 uint64_t desc_pa, uint64_t count,
+					 uint64_t *total_pages_out);
+GL2_UNITY_HELPER int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t cpu_id,
+					     uint64_t hdr_pa, uint64_t flags,
+					     const uint8_t hib_key[32],
+					     const uint8_t nonce[16]);
 GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu_id,
 					   uint64_t req_pa, uint64_t flags,
 					   const uint8_t hib_key[32],

@@ -644,6 +644,71 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
 	return faulted ? 0ULL : (hmac_pa & ~(u64)0x3fffULL);
 }
 
+static bool gl2_ftpm_parse_uuid_prop(const void *prop, int len, u8 out[16])
+{
+	if (!prop)
+		return false;
+	if (len == 16) {
+		u8 nz = 0;
+
+		memcpy(out, prop, 16);
+		for (int i = 0; i < 16; i++)
+			nz |= out[i];
+		return nz != 0;
+	}
+	const char *text = (const char *)prop;
+
+	if (len < 36 || (len > 36 && text[36] != '\0'))
+		return false;
+	u8 tmp[16];
+	u8 nz = 0;
+
+	for (size_t i = 0, j = 0; i < 36;) {
+		if (i < 24 && ((0x00842100U >> i) & 1U)) {
+			if (text[i++] != '-')
+				return false;
+			continue;
+		}
+		int hi = -1, lo = -1;
+
+		for (int nib = 0; nib < 2; nib++) {
+			char c = text[i++];
+			int v = ((u8)(c - '0') <= 9U) ? (c - '0') :
+				(((u8)((c | 0x20) - 'a') <= 5U) ?
+				 (int)((u8)((c | 0x20) - 'a') + 10U) : -1);
+
+			if (nib == 0)
+				hi = v;
+			else
+				lo = v;
+		}
+		if (hi < 0 || lo < 0)
+			return false;
+		tmp[j] = (u8)((hi << 4) | lo);
+		nz |= tmp[j++];
+	}
+	if (!nz)
+		return false;
+	memcpy(out, tmp, 16);
+	return true;
+}
+
+static void gl2_ftpm_resolve_fdt_os_uuid(const void *fdt, u8 out[16])
+{
+	int chosen = fdt ? fdt_path_offset(fdt, "/chosen") : -1;
+	int ulen = 0;
+	const void *prop;
+
+	memset(out, 0, 16);
+	if (chosen < 0)
+		return;
+	prop = fdt_getprop(fdt, chosen, "apfs-preboot-uuid", &ulen);
+	if (gl2_ftpm_parse_uuid_prop(prop, ulen, out))
+		return;
+	prop = fdt_getprop(fdt, chosen, "boot-uuid", &ulen);
+	(void)gl2_ftpm_parse_uuid_prop(prop, ulen, out);
+}
+
 static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			       struct gl2_ftpm_ro_view *ro,
 			       const u8 entropy[32],
@@ -694,8 +759,13 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	 */
 	if (eff_mode == GL2_PT_MODE_FULL &&
 	    (st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED)) {
+		u8 hib_in[19 + 16];
+
+		memcpy(hib_in, "HIB-PERSIST-FULL-v2", 19);
+		memcpy(hib_in + 19, st->os_uuid, 16);
 		ftpm_hmac_sha256(st->hw_root_key, "SK-PERSIST-FULL-v2", 18, st->sk);
-		ftpm_hmac_sha256(st->hw_root_key, "HIB-PERSIST-FULL-v2", 19, st->hib_key);
+		ftpm_hmac_sha256(st->hw_root_key, hib_in, sizeof(hib_in), st->hib_key);
+		p256_wipe(hib_in, sizeof(hib_in));
 	} else {
 		p256_wipe(st->hw_root_key, sizeof(st->hw_root_key));
 		p256_wipe(st->hib_key, sizeof(st->hib_key));
@@ -2861,6 +2931,33 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	}
 
 	/*
+	 * Resolve the bound OS identity UUID before deriving st->hib_key so
+	 * UID1-backed hibernation keys are domain-separated per OS install.
+	 */
+	u8 os_uuid[16] = { 0 };
+#ifdef ESP_STAGE2
+	const u8 *nv_raw = NULL;
+	size_t nv_len = 0U;
+	const struct sep_stage2_gl2_info *sinfo =
+		sep_csr_stage2_gl2_info(&nv_raw, &nv_len);
+
+	if (sinfo && sinfo->has_os_uuid)
+		memcpy(os_uuid, sinfo->os_uuid, sizeof(os_uuid));
+	else
+		gl2_ftpm_resolve_fdt_os_uuid(fdt, os_uuid);
+#else
+	gl2_ftpm_resolve_fdt_os_uuid(fdt, os_uuid);
+#endif
+	memcpy(st->os_uuid, os_uuid, sizeof(st->os_uuid));
+#ifdef GL2_PTMON
+	if (use_ptmon) {
+		struct gl2_pt_state *pt =
+			(struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
+		memcpy(pt->hib.os_uuid, st->os_uuid, sizeof(pt->hib.os_uuid));
+	}
+#endif
+
+	/*
 	 * Always disable hardware UID1 before OS handoff, and derive durable
 	 * UID1-backed keys strictly when full GL2 isolation is active.
 	 */
@@ -2882,21 +2979,6 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 
 #ifdef ESP_STAGE2
 	{
-		const u8 *nv_raw = NULL;
-		size_t nv_len = 0U;
-		const struct sep_stage2_gl2_info *sinfo =
-			sep_csr_stage2_gl2_info(&nv_raw, &nv_len);
-		u8 os_uuid[16] = { 0 };
-
-		if (sinfo && sinfo->has_os_uuid) {
-			memcpy(os_uuid, sinfo->os_uuid, sizeof(os_uuid));
-		} else {
-			int ulen = 0;
-			const char *ustr = fdt_getprop(fdt, fdt_path_offset(fdt, "/chosen"),
-						       "apfs-preboot-uuid", &ulen);
-			if (ustr)
-				(void)sep_xarm_parse_uuid(ustr, ulen, os_uuid);
-		}
 		int nv_rc = gl2_ftpm_nv_try_load(st, eff_mode,
 						 sinfo ? sinfo->xart_kind1_rev : 0ULL,
 						 os_uuid,
@@ -2915,6 +2997,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 				(struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
 			pt->nv_seq_floor = st->nv_seq;
 			pt->sep_rev_floor = st->sep_rev_floor;
+			memcpy(pt->hib.os_uuid, st->os_uuid, sizeof(pt->hib.os_uuid));
 		}
 #endif
 	}

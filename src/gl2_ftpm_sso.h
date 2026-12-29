@@ -930,7 +930,7 @@ static uint32_t ftpm_creation(struct gl2_ftpm_state *st, const struct gl2_ftpm_o
 			       input, sizeof(input));
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_create_object(struct gl2_ftpm_state *st, struct gl2_ftpm_obj *obj,
 		   const struct gl2_ftpm_obj *parent, struct ftpm_reader r,
 		   struct ftpm_auth_req *auth, uint32_t cc, uint8_t *resp)
@@ -1160,7 +1160,7 @@ err_val:
 	return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_hmac(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	       uint32_t handle, struct ftpm_reader r, uint8_t *resp)
 {
@@ -1400,7 +1400,7 @@ err:
 	return ftpm_tpm2_err(resp, erc);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_hash(struct gl2_ftpm_state *st, struct ftpm_reader r, uint8_t *resp)
 {
 	uint16_t dlen;
@@ -1543,7 +1543,7 @@ ftpm_policy_extend(struct gl2_ftpm_session *sess, uint32_t cc,
 	ftpm_sha256_final(&ctx, sess->digest);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_policy(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	    uint32_t cc, uint32_t h, struct ftpm_reader r, uint8_t *resp)
 {
@@ -1665,7 +1665,7 @@ err:
 	return ftpm_tpm2_err(resp, erc);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_unseal(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		 uint32_t handle, struct ftpm_reader r, uint8_t *resp)
 {
@@ -1752,7 +1752,7 @@ ftpm_context_load(struct gl2_ftpm_state *st, const uint8_t *ctx, uint32_t len, u
 	return ftpm_reply_nosess(resp, 14);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_evict_control(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 			uint32_t auth_h, uint32_t obj_h,
 			struct ftpm_reader r, uint8_t *resp)

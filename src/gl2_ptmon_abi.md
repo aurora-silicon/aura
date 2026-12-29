@@ -2251,10 +2251,11 @@ table (`mon_hib_ttbr1`) are both ready. Without `GL2_FTPM_HW_FLAG_UID1_LOCKED`,
   (`1..128`, cap `35` `GL2_PT_CAP_HIB_SNAP_MAX_PAGES`) as unlocked
   `GL2_PT_FRAME_ORDINARY` frames so they cannot be retyped while owned by the
   snapshot, RLE-encodes the frame table and mediated DMA state plus encrypted
-  fTPM state into `snap_pages[]`, counts expected monitor-tracked RAM frames,
-  and freezes page-table/frame-table/DMA state until all tracked frames are
-  hashed (permitting only CPU 0's single temporary read-only non-executable
-  kernel L3 fixmap copy slot).
+  `os_uuid`-bound fTPM state into `snap_pages[]`, counts expected monitor-tracked
+  RAM frames, and freezes page-table/frame-table/DMA state until
+  `GL2_PT_OP_HIBERNATE_FINALIZE` completes (permitting only CPU 0's single
+  temporary read-only non-executable kernel L3 fixmap copy slot while
+  `HIBERNATE_HASH` is active).
 * `GL2_PT_OP_HIBERNATE_HASH` (`0x0153`, `x1 = hash_desc_pa, x2 = count -> x1 = total_pages`):
   CPU 0 only, serialized under `st->lock`. Streams ascending-PA `(orig_pa, data_pa)`
   batches (`<= 2048`). For monitor-tracked RAM frames, verifies `data_pa`
@@ -2262,10 +2263,12 @@ table (`mon_hib_ttbr1`) are both ready. Without `GL2_FTPM_HW_FLAG_UID1_LOCKED`,
   `orig_pa` directly.
 * `GL2_PT_OP_HIBERNATE_FINALIZE` (`0x0154`, `x1 = hib_hdr_pa, x2 = 0`):
   CPU 0 only, serialized under `st->lock`. Verifies all expected tracked frames
-  were hashed, builds and HMAC-SHA256-tags `struct gl2_pt_hib_header` inside
-  monitor-private `STATE` under the mode-separated `hib_key`, copies the
-  completed header to an unlocked `GL2_PT_FRAME_ORDINARY` frame at `hib_hdr_pa`,
-  and unpins `snap_pages[]`.
+  were hashed and `reenter_va` resolves to an instruction-aligned executable
+  kernel mapping in the frozen T0 snapshot, builds and HMAC-SHA256-tags
+  `struct gl2_pt_hib_header` inside monitor-private `STATE` under the
+  mode- and `os_uuid`-bound `hib_key`, copies the completed header to an
+  unlocked `GL2_PT_FRAME_ORDINARY` frame at `hib_hdr_pa`, and resets/unpins
+  `snap_pages[]` (aborting and unpinning on any failure).
 * `GL2_PT_OP_HIBERNATE_PARK` (`0x0156`, `x1 = 0`):
   Secondary CPUs (`cpu_id > 0`) only. Switches the calling secondary CPU onto
   `mon_hib_ttbr1`, unpins user/Stage-2 roots, sets its bit in

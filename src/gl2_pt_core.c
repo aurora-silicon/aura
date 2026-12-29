@@ -83,8 +83,13 @@ GL2_PT_NOINLINE void gl2_pt_clean_inval_poc(const void *addr, size_t len)
 #endif
 }
 
-GL2_PT_NOINLINE void gl2_pt_sync_exec_pou(const struct gl2_pt_state *pt,
-					  const void *addr, size_t len)
+#ifdef GL2_PTMON_UNITY
+static
+#else
+GL2_PT_NOINLINE
+#endif
+void gl2_pt_sync_exec_pou(const struct gl2_pt_state *pt,
+			  const void *addr, size_t len)
 {
 #ifdef GL2_PT_HOST
 	if (pt && pt->host_ops && pt->host_ops->sync_icache)
@@ -2820,7 +2825,7 @@ GL2_UNITY_HELPER int gl2_pt_hib_refreeze_monitor_window(struct gl2_pt_state *pt,
 GL2_UNITY_HELPER bool gl2_pt_hib_va_is_kernel_exec(const struct gl2_pt_state *pt,
 						   uint64_t root_pa, uint64_t va)
 {
-	return pt && root_pa == pt->kernel_root_pa &&
+	return pt && (va & 3ULL) == 0ULL && root_pa == pt->kernel_root_pa &&
 	       gl2_pt_verify_kernel_exec_va(pt, va) == GL2_PT_OK;
 }
 
@@ -2873,7 +2878,8 @@ static void gl2_pt_hib_note_xchg(struct gl2_pt_state *pt, uint32_t cpu_id,
 				 uint32_t index, uint64_t old_pte,
 				 uint64_t new_pte)
 {
-	if (cpu_id == 0U && table_type == GL2_PT_FRAME_PT && level == 3U &&
+	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) == 1U &&
+	    cpu_id == 0U && table_type == GL2_PT_FRAME_PT && level == 3U &&
 	    root_kind == GL2_PT_ROOT_KERNEL) {
 		bool new_ro_nx = false;
 
@@ -4254,10 +4260,8 @@ gl2_pt_xchg_common(struct gl2_pt_state *pt, uint32_t cpu_id,
 		}
 		gl2_pt_unlock_pt_frame(pt, pfn);
 		cpu->held_lock_count = 0;
-#ifndef GL2_PTMON_UNITY
 		if (!is_cmpxchg && __atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
 			gl2_pt_hib_on_mutation(pt);
-#endif
 		if (old_pte_out)
 			*old_pte_out = old_pte;
 		return GL2_PT_OK;
@@ -4309,7 +4313,8 @@ gl2_pt_xchg_common(struct gl2_pt_state *pt, uint32_t cpu_id,
 }
 
 #ifdef GL2_PTMON_UNITY
-static inline int64_t gl2_pt_xchg_entry_wrap(struct gl2_pt_state *pt, uint32_t cpu_id,
+static inline __attribute__((always_inline)) int64_t
+gl2_pt_xchg_entry_wrap(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t table_pa, uint64_t index,
 			  uint64_t new_pte, uint64_t expected_level,
 			  uint64_t *old_pte_out)
@@ -4780,7 +4785,7 @@ static inline int64_t gl2_pt_unlock_one_pt_ret(struct gl2_pt_state *pt,
 	return rc;
 }
 
-GL2_UNITY_LOCAL int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_UNITY_HELPER int64_t gl2_pt_write_range(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t table_pa, uint64_t start_and_count,
 			   uint64_t arg0, uint64_t arg1,
 			   uint64_t level_and_mode, uint64_t *aux_out)

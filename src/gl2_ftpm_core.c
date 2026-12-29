@@ -575,7 +575,7 @@ static GL2_VCAVE(13) int ftpm_tpm2_err(uint8_t *resp, uint32_t rc)
 	return 10;
 }
 
-static __attribute__((noinline)) int ftpm_tpm2_selftest(uint8_t *resp)
+static int ftpm_tpm2_selftest(uint8_t *resp)
 {
 	/* FIPS 180-4 SHA-256("abc") known-answer test */
 	static const uint8_t abc[3] = { 'a', 'b', 'c' };
@@ -617,7 +617,7 @@ static const uint8_t ftpm_pcr_sel_hdr[10] = {
 	0, 0, 0, 1, 0, TPM2_ALG_SHA256, 3, 0xFF, 0xFF, 0xFF,
 };
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		 uint32_t cmd_len, uint8_t *resp)
 {
@@ -821,7 +821,7 @@ ftpm_tpm2_getcap(struct gl2_ftpm_state *st, const uint8_t *cmd,
 	return ftpm_reply_nosess(resp, pos);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_read_public(struct gl2_ftpm_state *st, const uint8_t *cmd,
 		      uint32_t cmd_len, uint8_t *resp)
 {
@@ -845,7 +845,7 @@ ftpm_tpm2_read_public(struct gl2_ftpm_state *st, const uint8_t *cmd,
 	return ftpm_reply_nosess(resp, pos);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_pcr_read(struct gl2_ftpm_state *st,
 		   struct gl2_ftpm_ro_view *ro,
 		   const uint8_t *cmd, uint32_t cmd_len,
@@ -1004,7 +1004,7 @@ err:
 	return ftpm_tpm2_err(resp, erc);
 }
 
-static __attribute__((noinline)) int
+static int
 ftpm_tpm2_get_random(struct gl2_ftpm_state *st, uint16_t tag,
 				const uint8_t *cmd, uint32_t cmd_len,
 				uint8_t *resp)
@@ -1586,29 +1586,45 @@ int64_t gl2_ftpm_preos_dispatch(uintptr_t base, uint64_t op, uint64_t arg0)
  * sessions[] are scrubbed on restore because resuming boots have fresh PCRs.
  */
 #define FTPM_HIB_RAW_OFF offsetof(struct gl2_ftpm_state, objects)
+#define FTPM_HIB_BODY_LEN \
+	(offsetof(struct gl2_ftpm_state, os_uuid) - FTPM_HIB_RAW_OFF)
 #define FTPM_HIB_RAW_LEN \
 	(offsetof(struct gl2_ftpm_state, hw_root_flags) - FTPM_HIB_RAW_OFF)
 #define FTPM_HIB_EXT_LEN (16U + (uint32_t)FTPM_HIB_RAW_LEN)
+_Static_assert(FTPM_HIB_RAW_LEN == FTPM_HIB_BODY_LEN + 16U,
+	       "os_uuid must immediately follow encrypted fTPM body");
 _Static_assert(FTPM_HIB_EXT_LEN <= GL2_FTPM_MAX_TPM_BUF,
 	       "fTPM hibernation blob must fit private scratch buffer");
 
-static __attribute__((noinline, unused)) void
+static __attribute__((noinline, unused)) bool
 ftpm_hib_state_crypt(struct gl2_ftpm_state *st, bool restore)
 {
-	uint8_t label[24] = { 'G', 'L', '2', 'H', 'F', 'T', 'P', 'M' };
+	uint8_t label[40];
 	uint8_t key[32];
 	uint8_t *ext = st->scratch_resp;
 	uint8_t *state = (uint8_t *)st + FTPM_HIB_RAW_OFF;
+	bool ok = true;
 
 	if (!restore)
 		ftpm_drbg_bytes(st, ext, 16);
+	ftpm_memcpy(label, "GL2HFTPM", 8);
 	ftpm_memcpy(label + 8, ext, 16);
+	ftpm_memcpy(label + 24, st->os_uuid, 16);
 	ftpm_hmac_sha256(st->hib_key, label, sizeof(label), key);
-	ftpm_xor_stream(key, restore ? (ext + 16) : state,
-			restore ? state : (ext + 16), (uint32_t)FTPM_HIB_RAW_LEN);
-	if (restore)
-		ftpm_zero(st->sessions, sizeof(st->sessions));
+	if (restore) {
+		ftpm_xor_stream(key, ext + 16, ext + 16, (uint32_t)FTPM_HIB_RAW_LEN);
+		ok = ftpm_ct_eq(ext + 16 + FTPM_HIB_BODY_LEN, st->os_uuid, 16) != 0;
+		if (ok) {
+			ftpm_memcpy(state, ext + 16, FTPM_HIB_BODY_LEN);
+			ftpm_zero(st->sessions, sizeof(st->sessions));
+		}
+		ftpm_zero(ext + 16, FTPM_HIB_RAW_LEN);
+	} else {
+		ftpm_xor_stream(key, state, ext + 16, (uint32_t)FTPM_HIB_RAW_LEN);
+	}
+	ftpm_zero(label, sizeof(label));
 	ftpm_zero(key, sizeof(key));
+	return ok;
 }
 #endif
 
@@ -1887,7 +1903,8 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 			res.rc = GL2_PT_ERR_PERM;
 			goto out_record;
 		}
-		if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
+		if (op != GL2_PT_OP_WRITE_ENTRY && op != GL2_PT_OP_XCHG_ENTRY &&
+		    __atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 0U)
 			gl2_pt_hib_on_mutation(pt);
 	}
 	{
@@ -2018,8 +2035,9 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		ftpm_spin_lock(&st->lock, ftpm_cpu_token());
 		pt->nv_seq_floor = st->nv_seq;
 		pt->sep_rev_floor = st->sep_rev_floor;
+		ftpm_memcpy(pt->hib.os_uuid, st->os_uuid, sizeof(st->os_uuid));
 		if (op == GL2_PT_OP_HIBERNATE_BEGIN) {
-			ftpm_hib_state_crypt(st, false);
+			(void)ftpm_hib_state_crypt(st, false);
 			res.rc = gl2_pt_hib_begin(pt, cpu_id, arg0, arg1,
 						  st->scratch_resp, FTPM_HIB_EXT_LEN,
 						  &res.val);
@@ -2027,17 +2045,12 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 		} else if (op == GL2_PT_OP_HIBERNATE_HASH) {
 			res.rc = gl2_pt_hib_hash(pt, cpu_id, arg0, arg1, &res.val);
 		} else if (op == GL2_PT_OP_HIBERNATE_FINALIZE) {
-			if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) == 0U ||
-			    arg1 != 0ULL) {
-				res.rc = GL2_PT_ERR_INVAL;
-			} else {
-				uint8_t nonce[16];
+			uint8_t nonce[16];
 
-				ftpm_drbg_bytes(st, nonce, sizeof(nonce));
-				res.rc = gl2_pt_hib_finalize(pt, cpu_id, arg0, arg1,
-							     st->hib_key, nonce);
-				ftpm_zero(nonce, sizeof(nonce));
-			}
+			ftpm_drbg_bytes(st, nonce, sizeof(nonce));
+			res.rc = gl2_pt_hib_finalize(pt, cpu_id, arg0, arg1,
+						     st->hib_key, nonce);
+			ftpm_zero(nonce, sizeof(nonce));
 		} else {
 			uint32_t ext_len = 0U;
 			uint64_t boot_nv_seq = st->nv_seq;
@@ -2048,7 +2061,7 @@ static struct gl2_dispatch_ret gl2_pt_dispatch_service(uintptr_t base,
 						    FTPM_HIB_EXT_LEN, &ext_len);
 			if (res.rc == GL2_PT_OK) {
 				if (ext_len == FTPM_HIB_EXT_LEN)
-					ftpm_hib_state_crypt(st, true);
+					(void)ftpm_hib_state_crypt(st, true);
 				if (boot_nv_seq > st->nv_seq)
 					st->nv_seq = boot_nv_seq;
 				if (boot_sep_rev > st->sep_rev_floor)
