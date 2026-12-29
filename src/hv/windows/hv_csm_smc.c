@@ -29,7 +29,8 @@ static const u32 max_keys[2] = {0x46304d78u, 0x46314d78u};    /* F0Mx, F1Mx */
 static const u32 min_keys[2] = {0x46304d6eu, 0x46314d6eu};    /* F0Mn, F1Mn */
 static struct {
     bool disabled, unlocked, saw_auto, spinup, stopped, cold, unconfirmed;
-    u8 owned;
+    u8 owned, reclaimed;
+    u32 maximum[2];
     u32 poll;
     u64 relock_deadline;
     u64 unlock_deadline, spin_deadline, cool_deadline, ramp_deadline;
@@ -48,21 +49,54 @@ static bool width_ok(u32 key, u8 expected)
     return command_ok(smc_key_size(controller, key, &size)) && size == expected;
 }
 
-/* System mode before the first automatic sample can still be a pending
- * unlock. After acquisition it means the SMC has taken control back. */
-static bool smc_reclaimed(u32 left, u32 right)
+/* During unlock either fan can reach automatic mode first. Once both
+ * have switched, remember each return to system mode for the entire
+ * session. Ftst is shared and cannot be written after either takeover. */
+static void observe_modes(u32 left, u32 right)
 {
-    return (boost.owned || boost.saw_auto) && left == 3 && right == 3;
+    if (boost.unlocked && !left && !right)
+        boost.saw_auto = true;
+    if (!boost.owned && !boost.saw_auto)
+        return;
+
+    u8 reclaimed = (left == 3 ? BIT(0) : 0) | (right == 3 ? BIT(1) : 0);
+    if (reclaimed && !boost.reclaimed) {
+        boost.disabled = true;
+        if (reclaimed == 3)
+            printf("HV: CSM fan boost ended by SMC, both fans in system mode\n");
+        else
+            printf("HV: CSM fan boost ended by SMC, partial takeover\n");
+    }
+    boost.reclaimed |= reclaimed;
 }
 
-static void relinquish_fans(void)
+static bool live_modes(u8 mode[2])
 {
-    boost.disabled = true;
-    boost.owned = 0;
-    /* If we opened Ftst, verify its relock without issuing any writes. */
-    if (boost.unlocked)
-        boost.relock_deadline = timeout_calculate(6000000);
-    printf("HV: CSM fan boost ended by SMC, both fans in system mode\n");
+    for (u32 i = 0; i < 2; i++) {
+        if (failed || !width_ok(mode_keys[i], 1) ||
+            !command_ok(smc_read_key(controller, mode_keys[i], &mode[i], 1)) ||
+            (mode[i] != 0 && mode[i] != 1 && mode[i] != 3))
+            return false;
+    }
+    observe_modes(mode[0], mode[1]);
+    return true;
+}
+
+/* The telemetry sample can be stale by the time we finish reading the
+ * tachometers and limits. Check the pair immediately before each write.
+ * Mode writes can be acknowledged before the new mode is visible. */
+static bool can_acquire(bool system)
+{
+    u8 test = 0xff, mode[2];
+    if (failed || !width_ok(FAN_TEST, 1) ||
+        !command_ok(smc_read_key(controller, FAN_TEST, &test, 1)) || test != boost.unlocked ||
+        !live_modes(mode) || boost.reclaimed)
+        return false;
+    for (u32 i = 0; i < 2; i++) {
+        if (mode[i] != (system ? 3 : 0) && !(mode[i] == 1 && (boost.owned & BIT(i))))
+            return false;
+    }
+    return true;
 }
 
 /* J516c can acknowledge a relock before Ftst clears. During a guest
@@ -75,27 +109,22 @@ static void release_fans(bool closing)
             return;
         if (!controller || failed)
             goto unconfirmed;
-        /* Ownership may have changed since the last guest sample. */
-        if (boost.owned || boost.saw_auto) {
-            u8 left = 0xff, right = 0xff;
-            if (!command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
-                !command_ok(smc_read_key(controller, mode_keys[1], &right, 1)))
-                goto unconfirmed;
-            if (smc_reclaimed(left, right)) {
-                relinquish_fans();
-                if (!boost.unlocked)
-                    return;
-                goto verify;
-            }
-        }
+        u8 mode[2];
         for (u32 i = 0; i < 2; i++) {
-            if (!(boost.owned & BIT(i)))
+            if (!(boost.owned & BIT(i)) || (boost.reclaimed & BIT(i)))
                 continue;
-            if (failed || !command_ok(smc_write_u8(controller, mode_keys[i], 0)))
+            if (!live_modes(mode))
+                goto unconfirmed;
+            if (!(boost.reclaimed & BIT(i)) &&
+                !command_ok(smc_write_u8(controller, mode_keys[i], 0)))
                 boost.disabled = true;
         }
-        if (boost.unlocked && (failed || !command_ok(smc_write_u8(controller, FAN_TEST, 0))))
-            goto unconfirmed;
+        if (boost.unlocked && !boost.reclaimed) {
+            if (failed || !width_ok(FAN_TEST, 1) || !live_modes(mode))
+                goto unconfirmed;
+            if (!boost.reclaimed && !command_ok(smc_write_u8(controller, FAN_TEST, 0)))
+                goto unconfirmed;
+        }
         if (failed)
             goto unconfirmed;
         boost.relock_deadline = timeout_calculate(6000000);
@@ -104,12 +133,13 @@ static void release_fans(bool closing)
         boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     }
 
-verify:
     while (controller && !failed) {
         u8 left = 0xff, right = 0xff, test = boost.unlocked ? 0xff : 0;
-        if (!command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
+        if (!width_ok(mode_keys[0], 1) || !width_ok(mode_keys[1], 1) ||
+            !command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
             !command_ok(smc_read_key(controller, mode_keys[1], &right, 1)) ||
-            (boost.unlocked && !command_ok(smc_read_key(controller, FAN_TEST, &test, 1))))
+            (boost.unlocked &&
+             (!width_ok(FAN_TEST, 1) || !command_ok(smc_read_key(controller, FAN_TEST, &test, 1)))))
             break;
         if (!test && (left == 0 || left == 3) && (right == 0 || right == 3)) {
             boost.relock_deadline = 0;
@@ -161,16 +191,14 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     }
     if (boost.disabled)
         return false;
-    /* The SMC can reclaim both fans during a sustained boost or after
-     * switching to automatic mode. In system mode it rejects manual-mode
-     * writes. Relinquish ownership, preserve the observed system status
-     * and never try to override that decision. */
-    if (smc_reclaimed(mode0, mode1)) {
-        relinquish_fans();
+    observe_modes(mode0, mode1);
+    if (boost.reclaimed) {
         release_fans(false);
         return false;
     }
-    if (failed || !hot || (flags & 0x3c0) != 0x3c0) {
+    if (failed || !hot || (flags & 0x3c0) != 0x3c0 || !width_ok(0x464e756du, 1) || /* FNum */
+        !width_ok(0x46304163u, 4) || !width_ok(0x46314163u, 4) ||                  /* F0Ac, F1Ac */
+        !width_ok(mode_keys[0], 1) || !width_ok(mode_keys[1], 1)) {
         boost.spinup = true;
         boost.stopped = false;
         if (boost.owned || boost.unlocked)
@@ -189,7 +217,8 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
             u32 target = 0;
             u32 rpm = (u16)(data >> (32 + 16 * i));
             u32 limit = (u16)(limits >> (16 * i));
-            if (!read_float(i ? "F1Tg" : "F0Tg", 1, &target))
+            if (!fan_limits(i, &max[i]) || max[i] != boost.maximum[i] || limit < 4000 ||
+                limit > 8000 || !read_float(i ? "F1Tg" : "F0Tg", 1, &target))
                 goto abort;
             if (rpm * 10 < limit * 8 || target + 1 < limit || target > limit + 1) {
                 if (timeout_expired(boost.ramp_deadline)) {
@@ -240,7 +269,6 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         u8 test = 0;
         if (!command_ok(smc_read_key(controller, FAN_TEST, &test, 1)) || test != 1)
             goto abort;
-        boost.saw_auto = true;
         /* Switching to automatic mode and accelerating the rotors are
          * separate operations. Neither wait may restart on a later poll. */
         if (boost.cold && !boost.spin_deadline) {
@@ -280,13 +308,9 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     }
     if (!fan_limits(0, &max[0]) || !fan_limits(1, &max[1]))
         goto abort;
-    if (!boost.unlocked) {
-        u8 test = 0xff;
-        if (!width_ok(FAN_TEST, 1) || !command_ok(smc_read_key(controller, FAN_TEST, &test, 1)) ||
-            test)
-            goto abort;
-    }
     if (mode0 == 3) {
+        if (!can_acquire(true))
+            goto abort;
         boost.unlocked = true;
         boost.unlock_deadline = timeout_calculate(10000000);
         if (!command_ok(smc_write_u8(controller, FAN_TEST, 1)))
@@ -297,8 +321,11 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     }
 
     for (u32 i = 0; i < 2; i++) {
+        if (!can_acquire(false))
+            goto abort;
+        boost.maximum[i] = max[i];
         boost.owned |= BIT(i); /* include an uncertain write in rollback */
-        if (!command_ok(smc_write_u8(controller, mode_keys[i], 1)) ||
+        if (!command_ok(smc_write_u8(controller, mode_keys[i], 1)) || !can_acquire(false) ||
             !command_ok(smc_write_u32(controller, target_keys[i], max[i])))
             goto abort;
     }

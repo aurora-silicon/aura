@@ -104,6 +104,7 @@ static struct {
     smc_dev_t dev;
     bool active;
     bool fail_init;
+    bool reclaim_on_tach;
     u32 init_calls;
     u32 shutdown_calls;
     u32 read_calls;
@@ -252,6 +253,11 @@ static int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
     assert(smc == &mock.dev && mock.active);
     mock.read_calls++;
     maybe_apply_delayed_relock();
+    if (mock.reclaim_on_tach && key == fourcc("F0Ac")) {
+        mock.reclaim_on_tach = false;
+        set_key("F0Md", 1, 3);
+        set_key("F1Md", 1, 3);
+    }
     struct mock_key *mk = find_key(key);
     if (!mk)
         return 132;
@@ -731,6 +737,83 @@ static void test_smc_takeover_never_overridden(void)
     }
 }
 
+static void test_live_control_guards(void)
+{
+    u64 out[3];
+    const char *keys[] = {"FNum", "F0Ac", "F1Ac", "F0Md", "F1Md", "F0Mx", "F1Mx"};
+    for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
+        reset_env();
+        set_float("TVD0", 76.0f);
+        find_key(fourcc(keys[i]))->width = 2;
+        if (i == 0)
+            set_key("FNum", 2, 258);
+        poll_step(2000000ULL, out);
+        poll_step(2000000ULL, out);
+        hv_csm_power_close();
+        assert(mock.nwrites == 0);
+    }
+    /* Both a hot acquisition and a cold cancellation see 0/0 change to
+     * system mode after reading the modes but before acting on them. */
+    for (unsigned int i = 0; i < 2; i++) {
+        reset_env();
+        set_float("TVD0", 76.0f);
+        set_float("F0Ac", 1500.0f);
+        set_float("F1Ac", 1500.0f);
+        poll_step(2000000ULL, out);
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        set_key("Ftst", 1, 1);
+        if (i)
+            set_float("TVD0", 69.0f);
+        mock.reclaim_on_tach = true;
+        poll_step(2000000ULL, out);
+        set_key("Ftst", 1, 0);
+        hv_csm_power_close();
+        assert(mock.nwrites == 1);
+        assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+    }
+    /* Partial takeover: roll back only the fan we still control.
+     * Neither the reclaimed mode nor the shared Ftst may be written. */
+    for (unsigned int i = 0; i < 4; i++) {
+        reset_env();
+        set_float("TVD0", 76.0f);
+        set_float("F0Ac", 1500.0f);
+        set_float("F1Ac", 1500.0f);
+        poll_step(2000000ULL, out);
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        set_key("Ftst", 1, 1);
+        poll_step(2000000ULL, out);
+        assert(mock.nwrites == 5);
+        set_key("F0Md", 1, (i & 1) ? 1 : 3);
+        set_key("F1Md", 1, (i & 1) ? 3 : 1);
+        if (i < 2)
+            poll_step(2000000ULL, out);
+        hv_csm_power_close();
+        assert(mock.nwrites == 6 && mock.writes[5].val == 0);
+        assert(mock.writes[5].key == fourcc((i & 1) ? "F0Md" : "F1Md"));
+        assert(count_substr(log_buf, "HV: CSM fan release unconfirmed\n") == 1);
+    }
+
+    reset_env();
+    set_float("TVD0", 76.0f);
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    set_float("F0Ac", 1500.0f);
+    set_float("F1Ac", 5500.0f);
+    poll_step(2000000ULL, out);
+    set_key("F0Md", 1, 1);
+    set_key("F1Md", 1, 1);
+    set_float("F0Mx", 1000.0f);
+    set_float("F0Tg", 1000.0f);
+    set_float("F1Tg", 6050.0f);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 0 && mock.nwrites == 6);
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    hv_csm_power_close();
+}
+
 static void test_preexisting_overrides_and_nonzero_targets(void)
 {
     u64 out[3];
@@ -926,10 +1009,11 @@ int main(void)
     test_cold_wake_boost_cooldown_and_second_episode();
     test_wake_cancel_and_close_pending_relock();
     test_smc_takeover_never_overridden();
+    test_live_control_guards();
     test_preexisting_overrides_and_nonzero_targets();
     test_edge_case_regressions();
     test_deadlines_and_transport_timeout();
-    printf("{\"mode\":\"boost\",\"scenarios\":8,\"result\":\"passed\"}\n");
+    printf("{\"mode\":\"boost\",\"scenarios\":9,\"result\":\"passed\"}\n");
 #else
     printf("{\"mode\":\"readonly\",\"scenarios\":2,\"result\":\"passed\"}\n");
 #endif
