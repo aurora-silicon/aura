@@ -32,6 +32,19 @@ REASONS = {
     "j616c-no-vram": "no dcp segment is /vram",
     "j773s-dcpext-only": "display subsystem enabled for the external processors",
     "j773s-dcpext-only-repeat": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27-26b131": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27-dcpext1-only": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27-repeat": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27-wrong-uuid": "ADT image uuid is not",
+    "j773s-dcpext-only-27-mixed-uuid": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-wrong-os": "no qualified OS firmware for apple,t6041-dcp: nothing done",
+}
+
+STAGE1_REASONS = {
+    "j773s-dcpext-only": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27": "display subsystem enabled for the external processors",
+    "j773s-dcpext-only-27-stage1-refuse-26b131": "ADT image uuid is not",
 }
 
 
@@ -39,6 +52,15 @@ REASONS = {
 def host_headless(tmp_path_factory):
     return build_host(
         tmp_path_factory.mktemp("t6041-headless"),
+        host_source="t6041_headless_display_host.c",
+        defines=("ESP_STAGE2",),
+    )
+
+
+@pytest.fixture(scope="module")
+def host_headless_stage1(tmp_path_factory):
+    return build_host(
+        tmp_path_factory.mktemp("t6041-headless-stage1"),
         host_source="t6041_headless_display_host.c",
     )
 
@@ -48,5 +70,14 @@ def test_t6041_headless_display_handoff(host_headless, scenario):
     result = run(host_headless, scenario)
     assert result.returncode == 0, result.stdout + result.stderr
     assert REASONS[scenario] in result.stdout, result.stdout
+    assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
+    assert "FAIL" not in result.stdout, result.stdout
+
+
+@pytest.mark.parametrize("scenario", list(STAGE1_REASONS))
+def test_t6041_headless_stage1_display_handoff(host_headless_stage1, scenario):
+    result = run(host_headless_stage1, scenario)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert STAGE1_REASONS[scenario] in result.stdout, result.stdout
     assert result.stdout.rstrip().endswith(f"{scenario}: pass"), result.stdout
     assert "FAIL" not in result.stdout, result.stdout
