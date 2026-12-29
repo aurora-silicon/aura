@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from host_compiler import host_cc
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -231,7 +233,7 @@ int main(void)
     file = tmp_path / 'boost.c'
     file.write_text(program)
     binary = tmp_path / 'boost'
-    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+    subprocess.run([*host_cc(), '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-missing-field-initializers', '-I', str(ROOT / 'src'), str(file), '-o',
                     str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
@@ -307,7 +309,7 @@ int main(void)
     file = tmp_path / 'request.c'
     file.write_text(program)
     binary = tmp_path / 'request'
-    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-I',
+    subprocess.run([*host_cc(), '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-I',
                     str(ROOT / 'src'), str(file), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
@@ -384,7 +386,7 @@ int main(void)
     file = tmp_path / 'fixup.c'
     file.write_text(program)
     binary = tmp_path / 'fixup'
-    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+    subprocess.run([*host_cc(), '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                     '-Wno-missing-field-initializers', '-I', str(ROOT / 'src'), str(file), '-o',
                     str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
@@ -522,7 +524,7 @@ int main(void)
         ('stage1', ['-DUSE_FB', '-DSTAGE1', '-DEXPECTED_BOOST=false']),
     ):
         binary = tmp_path / f'main-{label}'
-        subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+        subprocess.run([*host_cc(), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-function', '-Wno-unused-variable', *flags, '-x', 'c', '-',
                         '-o', str(binary)], input=harness, text=True, check=True)
         subprocess.run([str(binary)], check=True)
@@ -559,10 +561,17 @@ def test_payload_run_boost_lifecycle_and_error_paths(tmp_path):
     (inc / 'adt.h').write_text('#include "types.h"\nextern void *adt;\nconst void *adt_getprop(void *a, int n, const char *k, u32 *l);\n')
     (inc / 'boot_options.h').write_text('\n')
     (inc / 'boot_storage.h').write_text(
-        'struct kernel_header;\n'
+        '#include <stdbool.h>\nstruct kernel_header;\n'
         'int boot_storage_load(const char *spec, struct kernel_header **k, void **fdt);\n'
+        'int boot_storage_load_direct(const char *spec, struct kernel_header **k, void **fdt,\n'
+        '                             bool *used_esp_dtb, const char **cmdline_out);\n'
         'void boot_storage_log_checkpoint(const char *tag);\n'
         'void boot_storage_clear_esp_log(void);\n'
+        'void boot_storage_log_payload_rejection(const char *uuid);\n'
+    )
+    (inc / 'bringup_t8152.h').write_text(
+        'void t8152_usb_reset_early(const void *fdt);\n'
+        'void t8152_usb_reset_early_wait(void);\n'
     )
     (inc / 'chainload.h').write_text(
         '#include <stddef.h>\nextern struct vector_args next_stage;\n'
@@ -582,6 +591,7 @@ def test_payload_run_boost_lifecycle_and_error_paths(tmp_path):
         'struct kernel_header { u32 code0, code1; u64 text_offset, image_size, flags, res2, res3, res4; u32 magic, res5; };\n'
         'void kboot_set_initrd(void *start, size_t size);\n'
         'int kboot_set_chosen(const char *name, const char *val);\n'
+        'size_t kboot_chosen_free(void);\n'
         'void kboot_delete_chosen(const char *name);\n'
         'void kboot_set_config_lost(void);\n'
         'void kboot_request_hibernate_layout(bool on);\n'
@@ -592,6 +602,7 @@ def test_payload_run_boost_lifecycle_and_error_paths(tmp_path):
     (inc / 'nvme.h').write_text(
         '#include <stdbool.h>\nextern bool nvme_keep_running_for_linux;\n'
         'bool nvme_set_sart_var(const char *val);\nbool nvme_post_m4_passed_off(void);\n'
+        'bool nvme_keep_for_kboot(bool keep);\n'
         'bool nvme_init(void);\nbool nvme_shutdown(void);\n'
     )
     (inc / 'payload.h').write_text('#include <stdbool.h>\nint payload_run(void);\nint payload_boot_storage(const char *spec);\nbool debugusb_proxy_window(void);\n')
@@ -609,6 +620,7 @@ def test_payload_run_boost_lifecycle_and_error_paths(tmp_path):
         '#include <stdbool.h>\n#define MAX_CPUS 4\nextern int boot_cpu_idx;\n'
         'int smp_start_secondaries(void);\nbool smp_is_alive(int cpu);\n'
         'int smp_call_sync0(int cpu, void (*fn)(void));\n'
+        'int smp_call_all_sync0(void *fn, int *errors);\n'
     )
     (inc / 'stage1_config.h').write_text('\n')
     (inc / 'libfdt').mkdir()
@@ -645,7 +657,7 @@ int boot_cpu_idx;
 static bool boosted, cpufreq_inited;
 static int secboot_rc, boot_storage_rc;
 static int secboot_seen_boost, boot_storage_seen_boost, proxy_seen_boost;
-static int kboot_prepare_after_init, kboot_boot_after_init, measure_after_init;
+static int kboot_prepare_after_init, kboot_boot_after_init;
 static struct kernel_header fake_kernel = {.image_size = 64};
 static struct fdt_header fake_fdt = {.magic = 0xedfe0dd0};
 
@@ -662,11 +674,7 @@ u8 *secboot_payload_next(u8 *p) { return p; }
 enum secboot_verdict secboot_payload_verdict(const void *p, size_t len) { (void)p; (void)len; return SECBOOT_MEASURED; }
 void secboot_note_chosen(const char *line) { (void)line; }
 void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v)
-{
-    (void)c; (void)d; (void)s; (void)v;
-    if (cpufreq_inited)
-        measure_after_init++;
-}
+{ (void)c; (void)d; (void)s; (void)v; }
 bool debugusb_proxy_window(void) { proxy_seen_boost = boosted ? 1 : -1; return false; }
 int boot_storage_load(const char *spec, struct kernel_header **k, void **fdt)
 {
@@ -680,6 +688,13 @@ int boot_storage_load(const char *spec, struct kernel_header **k, void **fdt)
 }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 void boot_storage_clear_esp_log(void) {}
+void boot_storage_log_payload_rejection(const char *uuid) { (void)uuid; }
+int boot_storage_load_direct(const char *spec, struct kernel_header **k, void **fdt,
+                             bool *used_esp_dtb, const char **cmdline_out)
+{
+    (void)spec; (void)k; (void)fdt; (void)used_esp_dtb; (void)cmdline_out;
+    return -1;
+}
 int chainload_load(const char *s, char **v, size_t *vc, size_t cap) { (void)s; (void)v; (void)vc; (void)cap; return -1; }
 bool display_set_afk_live(const char *v) { (void)v; return true; }
 int display_configure(const char *c) { (void)c; return 0; }
@@ -689,22 +704,27 @@ int firmware_os_components(void) { return 2; }
 void *heapblock_alloc_aligned(size_t s, size_t a) { (void)s; (void)a; return NULL; }
 void kboot_set_initrd(void *s, size_t sz) { (void)s; (void)sz; }
 int kboot_set_chosen(const char *n, const char *v) { (void)n; (void)v; return 0; }
+size_t kboot_chosen_free(void) { return 16; }
 void kboot_delete_chosen(const char *n) { (void)n; }
 void kboot_set_config_lost(void) {}
 void kboot_request_hibernate_layout(bool on) { (void)on; }
 void kboot_request_hibernate_resume_boot(bool on) { (void)on; }
 int kboot_prepare_dt(void *fdt) { (void)fdt; assert(cpufreq_inited && !boosted); kboot_prepare_after_init++; return 0; }
 int kboot_boot(void *k) { (void)k; assert(cpufreq_inited && !boosted); kboot_boot_after_init++; return 0; }
+void t8152_usb_reset_early(const void *fdt) { (void)fdt; }
+void t8152_usb_reset_early_wait(void) {}
 int mitigations_perform(void) { return 0; }
 void mitigations_configure(const char *v) { (void)v; }
 bool nvme_set_sart_var(const char *v) { (void)v; return false; }
 bool nvme_post_m4_passed_off(void) { return false; }
+bool nvme_keep_for_kboot(bool keep) { (void)keep; return false; }
 bool nvme_init(void) { return true; }
 bool nvme_shutdown(void) { return true; }
 int payload_profile_rank_fw(const void *f, bool a, bool b) { (void)f; (void)a; (void)b; return 1; }
 int smp_start_secondaries(void) { return 0; }
 bool smp_is_alive(int c) { (void)c; return false; }
 int smp_call_sync0(int c, void (*fn)(void)) { (void)c; (void)fn; return 0; }
+int smp_call_all_sync0(void *fn, int *errors) { (void)fn; (void)errors; return 0; }
 int fdt_check_header(const void *f) { (void)f; return 0; }
 uint32_t fdt_totalsize(const void *f) { (void)f; return 64; }
 int fdt_node_check_compatible(const void *f, int o, const char *c) { (void)f; (void)o; (void)c; return 0; }
@@ -739,7 +759,7 @@ int main(void)
 }
 ''')
     binary = tmp_path / 'payload-boost-lifecycle'
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+    subprocess.run([*host_cc(), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-Wno-unused-function', f'-I{inc}', str(src_dir / 'payload.c'),
                     str(driver), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
