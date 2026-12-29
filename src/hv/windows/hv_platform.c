@@ -105,6 +105,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .name = "T6030",
         .guest_owns_ans = true,
         .lower_tick_when_fb_paused = true,
+        .quiesce_guest_vtimer = true,
         .supports_nv2 = true,
         .supports_cpufreq_hvc = true,
         .standalone_cpufreq_init = true,

@@ -431,6 +431,9 @@ bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
 #define HV_TICK_RATE              5000
 #define HV_WINDOWS_IDLE_TICK_RATE 100
 
+u64 hv_windows_active_tick_rate(void);
+bool hv_vuart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa);
+
 struct boot_args;
 bool hv_fb_init(struct boot_args *gba);
 bool hv_fb_shadow_active(void);

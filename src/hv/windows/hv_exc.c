@@ -2772,6 +2772,22 @@ void hv_exc_sync(struct exc_info *ctx)
         }
     }
 
+    /*
+     * Lock-free fast path for polled UART0 (vUART) accesses when no secondary
+     * CDC host or framed capture is attached: bypass hv_get_context() and bhl.
+     */
+    if (!hv_rendezvous_requested() && !hv_nv2_cpu_in_vm()) {
+        u64 esr = hv_get_esr();
+        if (FIELD_GET(ESR_EC, esr) == ESR_EC_DABORT_LOWER) {
+            u64 ipa = ((mrs(HPFAR_EL2) & GENMASK(43, 4)) << 8) | (hv_get_far() & 0xfffULL);
+            if (hv_vuart_try_fast_access(ctx, esr, ipa)) {
+                hv_set_elr(hv_get_elr() + sizeof(u32));
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+        }
+    }
+
     hv_get_context(ctx);
     hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
 
