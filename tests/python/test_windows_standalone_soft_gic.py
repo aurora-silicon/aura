@@ -78,6 +78,7 @@ def test_standalone_enables_soft_gic_trapall_and_preserves_invariants():
     assert "void hv_windows_disable_soft_gic_trapall(void)" in hv_c
     assert "void hv_windows_disable_soft_gic_trapall(void);" in (WIN / "hv.h").read_text()
     assert "void hv_t8152_gic_release(void);" in (WIN / "hv.h").read_text()
+    assert "void hv_t8152_gic_release_post_publish(void);" in (WIN / "hv.h").read_text()
 
     aic_c = no_comments((WIN / "hv_aic.c").read_text())
     assert "if (!hv_windows_soft_gic_trapall_enabled())" in aic_c
@@ -85,8 +86,40 @@ def test_standalone_enables_soft_gic_trapall_and_preserves_invariants():
     assert "soft_gic_trapall" in ready
     assert "hv_windows_nested_el2_enabled()" in ready
     assert "hv_t8152_gic_release();" in ready
+    assert "hv_t8152_gic_release_post_publish();" in ready
     assert ready.index("hv_t8152_gic_owned()") < ready.index("windows_aic_enabled, true")
     assert ready.index("hv_t8152_gic_release();") < ready.index("windows_aic_enabled, true")
+    assert ready.index("windows_aic_enabled, true") < ready.index("hv_t8152_gic_release_post_publish();")
+    assert ready.index("hv_timer_reflect_enable();") < ready.index("hv_t8152_gic_release_post_publish();")
+
+    exc_c = no_comments((WIN / "hv_exc.c").read_text())
+    exc_irq = extract_c_fn(exc_c, "void hv_exc_irq(struct exc_info *ctx)")
+    assert "bool trapall_was_owned = hv_t8152_gic_owned();" in exc_irq
+    assert exc_irq.index("bool trapall_was_owned = hv_t8152_gic_owned();") < exc_irq.index("aic_ack()")
+    assert "if (trapall_was_owned || hv_t8152_gic_owned())" in exc_irq
+    assert "!hv_t8152_gic_set_pending_checked(guest_irq)" in exc_irq
+    assert "hv_t8152_gic_mask_and_record_hw_irq(irq);" in exc_irq
+
+    gic_c = no_comments((WIN / "hv_exc_gic.c").read_text())
+    clear_fn = extract_c_fn(gic_c, "void hv_t8152_gic_clear_masked_hw_irq(u32 irq)")
+    assert "__ATOMIC_ACQUIRE" in clear_fn and "__ATOMIC_RELAXED" not in clear_fn
+    reset_fn = extract_c_fn(gic_c, "void hv_t8152_gic_reset_for_el1(void)")
+    assert "HCR_IMO | HCR_VI | HCR_VF" in reset_fn
+    claim_fn = extract_c_fn(gic_c, "void hv_t8152_gic_claim(const char *why)")
+    assert "memset(t8152_gic_el1_reset_pending, 0, sizeof(t8152_gic_el1_reset_pending));" in claim_fn
+
+    vm_c = no_comments((REPO / "src/hv/hv_vm.c").read_text())
+    restore_fn = extract_c_fn(vm_c, "int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook)")
+    assert "hv_pt_get_l3" not in restore_fn
+    assert "hv_pt_restore_hooked_hw_page(page, handle_native_aic_transition)" in aic_c
+
+    sysreg_c = no_comments((WIN / "hv_exc_sysreg.c").read_text())
+    assert "NTASI_STEP_IOUNIT_ENTER" in sysreg_c
+    assert "native_aic_iounit_entered" in sysreg_c
+    assert "native_aic_ready_deferred_step35" in sysreg_c
+    assert 'hv_native_aic_windows_controller_ready("S4 IoUnit resume")' in sysreg_c
+    assert "native_aic_iounit_entered" in aic_c
+    assert "native_aic_ready_deferred_step35" in aic_c
 
     alias_c = no_comments((WIN / "hv_aic_alias.c").read_text())
     table_fn = extract_c_fn(alias_c, "static const struct hv_aic_alias *hv_aic_alias_table(u32 *count)")
@@ -174,13 +207,22 @@ def test_dual_mode_winpe_and_aichal_handoff_compiled_e2e(tmp_path):
     fn_t8152_owned = extract_c_fn(gic_c, "bool hv_t8152_gic_owned(void)")
     fn_route_cpu = extract_c_fn(gic_c, "static void hv_t8152_gic_route_cpu(void)")
     fn_reset_el1 = extract_c_fn(gic_c, "void hv_t8152_gic_reset_for_el1(void)")
+    fn_drain_reset = extract_c_fn(gic_c, "void hv_t8152_gic_drain_el1_reset(void)")
+    fn_record_masked = extract_c_fn(gic_c, "void hv_t8152_gic_record_masked_hw_irq(u32 irq)")
+    fn_clear_masked = extract_c_fn(gic_c, "void hv_t8152_gic_clear_masked_hw_irq(u32 irq)")
+    fn_take_masked = extract_c_fn(gic_c, "static bool hv_t8152_gic_take_masked_hw_irq(u32 irq)")
+    fn_mask_and_record = extract_c_fn(gic_c, "void hv_t8152_gic_mask_and_record_hw_irq(u32 irq)")
     fn_claim = extract_c_fn(gic_c, "void hv_t8152_gic_claim(const char *why)")
     fn_release = extract_c_fn(gic_c, "void hv_t8152_gic_release(void)")
+    fn_release_post = extract_c_fn(gic_c, "void hv_t8152_gic_release_post_publish(void)")
     fn_enter_cpu_gic = extract_c_fn(gic_c, "bool hv_t8152_gic_enter_cpu(bool os_phase)")
+    fn_set_pending_checked = extract_c_fn(gic_c, "bool hv_t8152_gic_set_pending_checked(u32 intid)")
     fn_carrier = extract_c_fn(gic_c, "bool hv_handle_native_aic_carrier_cpuif(")
 
     fn_apply_hcr = extract_c_fn(aic_c, "void hv_native_aic_apply_hcr_route(enum hv_native_aic_hcr_route route)")
     fn_enter_cpu_aic = extract_c_fn(aic_c, "void hv_native_aic_enter_cpu(void)")
+    fn_observe_mask_set = extract_c_fn(aic_c, "static void hv_native_aic_observe_mask_set(u64 addr, u32 mask)")
+    fn_unhook_mask_set = extract_c_fn(aic_c, "static void hv_native_aic_unhook_mask_set(void)")
     fn_ctrl_ready = extract_c_fn(aic_c, "bool hv_native_aic_windows_controller_ready(const char *source)")
 
     stubs = tmp_path / "stubs"
@@ -364,6 +406,29 @@ static struct gicv3_cpuif t8152_cpuif[MAX_CPUS];
 static struct hv_t8152_cpuif_aux t8152_cpuif_aux[MAX_CPUS];
 static bool t8152_gic_claimed;
 static bool t8152_gic_owned;
+static bool t8152_gic_el1_reset_pending[MAX_CPUS];
+#define HV_T8152_MASKED_HW_IRQ_MAX   4096u
+#define HV_T8152_MASKED_HW_IRQ_WORDS (HV_T8152_MASKED_HW_IRQ_MAX / 32u)
+static u32 t8152_masked_hw_irqs[HV_T8152_MASKED_HW_IRQ_WORDS];
+static bool t8152_masked_hw_irqs_drained;
+static bool hv_started_cpus[MAX_CPUS];
+static u32 mock_kicked_mask;
+static bool mock_kick_saw_windows_ready;
+static bool mock_unmask_saw_windows_ready;
+
+struct aic_regs {{
+    u64 event;
+    u64 mask_set;
+}};
+struct aic {{
+    u64 base;
+    u32 nr_die;
+    u32 max_irq;
+    u32 intmaskset_stride;
+    struct aic_regs regs;
+}};
+static struct aic mock_aic_inst;
+static struct aic *aic = &mock_aic_inst;
 
 #define HV_T8152_ICH_HCR_TRAPALL 0x1c01
 #define HV_T8152_ICH_VMCR_VENG1  BIT(1)
@@ -372,11 +437,54 @@ static bool native_aic_active;
 static bool windows_aic_phase;
 static bool windows_aic_enabled;
 static bool windows_ready_claimed;
+static bool mask_set_hooks_installed;
 
+static u32 mock_mask_calls;
 static u32 mock_unmask_calls;
 static u32 mock_last_unmasked_phys;
+static u32 mock_unmasked_irqs[16];
+static u32 mock_unmasked_count;
+static bool mock_mask_saw_bit_already_set;
 static u32 mock_retire_sgis_calls;
 static u32 mock_timer_reflect_enable_calls;
+struct exc_info;
+typedef bool (hv_hook_t)(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
+
+static u64 mock_restored_pages[16];
+static u32 mock_restored_page_count;
+static hv_hook_t *mock_restored_hooks[16];
+static bool mock_drop_owned_on_raise;
+static u32 mock_sync_vi_calls;
+static bool mock_spi_enabled_override;
+static bool mock_spi_enabled_val;
+
+static void hv_kick_cpu(int cpu)
+{{
+    if (!__atomic_load_n(&windows_aic_enabled, __ATOMIC_ACQUIRE) ||
+        mock_timer_reflect_enable_calls == 0)
+        mock_kick_saw_windows_ready = false;
+    mock_kicked_mask |= (1u << cpu);
+}}
+
+static int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook)
+{{
+    assert(mock_restored_page_count < ARRAY_SIZE(mock_restored_pages));
+    mock_restored_pages[mock_restored_page_count] = ipa & ~0x3fffULL;
+    mock_restored_hooks[mock_restored_page_count] = expected_hook;
+    mock_restored_page_count++;
+    return 0;
+}}
+
+static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                         int width)
+{{
+    (void)ctx;
+    (void)addr;
+    (void)val;
+    (void)write;
+    (void)width;
+    return true;
+}}
 
 static u32 hv_vgic3_num_lrs(void) {{ return 4; }}
 static void hv_vgic3_write_lr(u32 lr, u64 v) {{ (void)lr; (void)v; }}
@@ -384,12 +492,38 @@ static u16 hv_vgic3_num_cpus(void) {{ return MAX_CPUS; }}
 static int hv_vgic3_cpu_for_frame(u16 frame) {{ return (int)frame; }}
 static bool hv_aic_alias_is_owned(u32 published) {{ return published == 996u; }}
 static u32 hv_aic_alias_to_physical(u32 published) {{ return published == 996u ? 2366u : published; }}
-static bool hv_vgic3_spi_enabled(u32 intid) {{ return intid == 996u; }}
+static bool hv_vgic3_spi_enabled(u32 intid)
+{{
+    if (mock_spi_enabled_override)
+        return mock_spi_enabled_val;
+    return intid == 996u;
+}}
+static u64 hv_vgic3_spi_route(u32 intid) {{ (void)intid; return 0; }}
+static int hv_gic_spi_target_for_route(u64 route, u64 self) {{ (void)route; return (int)self; }}
+static void hv_gic_cpuif_sync_vi(void) {{ mock_sync_vi_calls++; }}
+static void hv_t8152_gic_raise(u64 cpu, u32 intid)
+{{
+    gicv3_cpuif_set_pending(&t8152_cpuif[cpu], intid);
+    if (mock_drop_owned_on_raise) {{
+        mock_drop_owned_on_raise = false;
+        __atomic_store_n(&t8152_gic_owned, false, __ATOMIC_SEQ_CST);
+    }}
+}}
 static void aic_set_mask(int irq, bool mask)
 {{
-    if (!mask) {{
+    if (mask) {{
+        mock_mask_calls++;
+        if ((u32)irq < HV_T8152_MASKED_HW_IRQ_MAX &&
+            (t8152_masked_hw_irqs[(u32)irq / 32u] & BIT((u32)irq % 32u)))
+            mock_mask_saw_bit_already_set = true;
+    }} else {{
+        if (!__atomic_load_n(&windows_aic_enabled, __ATOMIC_ACQUIRE) ||
+            mock_timer_reflect_enable_calls == 0)
+            mock_unmask_saw_windows_ready = false;
         mock_unmask_calls++;
         mock_last_unmasked_phys = (u32)irq;
+        if (mock_unmasked_count < ARRAY_SIZE(mock_unmasked_irqs))
+            mock_unmasked_irqs[mock_unmasked_count++] = (u32)irq;
     }}
 }}
 static void hv_carrier_retire_active_sgis(void) {{ mock_retire_sgis_calls++; }}
@@ -405,11 +539,20 @@ static bool hv_native_aic_windows_ready(void) {{ return __atomic_load_n(&windows
 {fn_t8152_owned}
 {fn_route_cpu}
 {fn_reset_el1}
+{fn_drain_reset}
+{fn_record_masked}
+{fn_clear_masked}
+{fn_take_masked}
+{fn_mask_and_record}
 {fn_claim}
 {fn_release}
+{fn_release_post}
 {fn_enter_cpu_gic}
+{fn_set_pending_checked}
 {fn_apply_hcr}
 {fn_enter_cpu_aic}
+{fn_observe_mask_set}
+{fn_unhook_mask_set}
 {fn_ctrl_ready}
 {fn_carrier}
 
@@ -429,14 +572,42 @@ static void reset_session(u32 chip, u32 board, u64 flags)
     memset(t8152_cpuif_aux, 0, sizeof(t8152_cpuif_aux));
     t8152_gic_claimed = false;
     t8152_gic_owned = false;
+    memset(t8152_gic_el1_reset_pending, 0, sizeof(t8152_gic_el1_reset_pending));
+    memset(t8152_masked_hw_irqs, 0, sizeof(t8152_masked_hw_irqs));
+    t8152_masked_hw_irqs_drained = false;
+    memset(hv_started_cpus, 0, sizeof(hv_started_cpus));
+    hv_started_cpus[0] = true;
+    mock_kicked_mask = 0;
+    mock_kick_saw_windows_ready = true;
+    mock_unmask_saw_windows_ready = true;
+    memset(&mock_aic_inst, 0, sizeof(mock_aic_inst));
+    mock_aic_inst.base = 0x23b100000ULL;
+    mock_aic_inst.nr_die = 1;
+    mock_aic_inst.max_irq = 2048;
+    mock_aic_inst.intmaskset_stride = 0x4000;
+    mock_aic_inst.regs.event = 0xc000;
+    mock_aic_inst.regs.mask_set = 0x12100;
+    aic = &mock_aic_inst;
     native_aic_active = true;
     windows_aic_phase = false;
     windows_aic_enabled = false;
     windows_ready_claimed = false;
+    mask_set_hooks_installed = false;
+    mock_mask_calls = 0;
     mock_unmask_calls = 0;
     mock_last_unmasked_phys = 0;
+    memset(mock_unmasked_irqs, 0, sizeof(mock_unmasked_irqs));
+    mock_unmasked_count = 0;
+    mock_mask_saw_bit_already_set = false;
     mock_retire_sgis_calls = 0;
     mock_timer_reflect_enable_calls = 0;
+    memset(mock_restored_pages, 0, sizeof(mock_restored_pages));
+    memset(mock_restored_hooks, 0, sizeof(mock_restored_hooks));
+    mock_restored_page_count = 0;
+    mock_drop_owned_on_raise = false;
+    mock_sync_vi_calls = 0;
+    mock_spi_enabled_override = false;
+    mock_spi_enabled_val = false;
 }}
 
 static u64 standalone_flags_for(u32 chip, u32 board)
@@ -508,20 +679,54 @@ int main(void)
     hv_native_aic_enter_cpu();
     assert(hv_t8152_gic_owned());
 
-    /* Simulate early-boot pending SGI, auto-masked owned SPI 996, and locked-sysreg timer_held. */
+    /* Simulate early-boot pending SGI, auto-masked owned SPI 996, physical AIC
+     * IRQs masked while !vgic3_spi_enabled (1420 left untouched for S4 resume;
+     * 1421 explicitly masked by guest AIC MASK_SET as in cold-boot
+     * InitializeIoUnit), and locked-sysreg timer_held on both an online AP
+     * (CPU 1) and an offline AP (CPU 2). */
+    mask_set_hooks_installed = true;
+    hv_started_cpus[1] = true;
+    hv_started_cpus[2] = false;
+    mock_ich_hcr[1] = HV_T8152_ICH_HCR_TRAPALL;
+    mock_hcr[1] = HCR_IMO | HCR_VI | HCR_FMO;
+    mock_ich_hcr[2] = HV_T8152_ICH_HCR_TRAPALL;
+    mock_hcr[2] = HCR_IMO | HCR_VI | HCR_FMO;
     gicv3_cpuif_set_pending(&t8152_cpuif[0], 3);
     gicv3_cpuif_set_pending(&t8152_cpuif[0], 996);
-    for (int i = 0; i < 2; i++) {{
+    hv_t8152_gic_mask_and_record_hw_irq(1420u);
+    hv_t8152_gic_mask_and_record_hw_irq(1421u);
+    assert(mock_mask_calls == 2 && !mock_mask_saw_bit_already_set);
+    /* Guest explicitly masks line 1421 via AIC MASK_SET -> cleared from auto-unmask set. */
+    hv_native_aic_observe_mask_set(mock_aic_inst.base + mock_aic_inst.regs.mask_set +
+                                   (1421u / 32u) * 4u,
+                                   (u32)BIT(1421u % 32u));
+    for (int i = 0; i < 3; i++) {{
         t8152_cpuif_aux[i].brought_up = true;
         t8152_cpuif_aux[i].stale_p = t8152_cpuif_aux[i].stale_v = true;
         t8152_cpuif_aux[i].stale_cval_p = t8152_cpuif_aux[i].stale_cval_v = 123;
     }}
-    t8152_cpuif_aux[1].timer_held[0] = true;
-    mock_cntp_ctl[1] = CNTx_CTL_IMASK;
     t8152_cpuif_aux[0].timer_held[1] = true;
     mock_cntv_ctl[0] = CNTx_CTL_IMASK;
+    for (int i = 1; i <= 2; i++) {{
+        t8152_cpuif_aux[i].timer_held[0] = true;
+        mock_cntp_ctl[i] = CNTx_CTL_IMASK;
+        t8152_cpuif_aux[i].timer_held[1] = true;
+        mock_cntv_ctl[i] = CNTx_CTL_IMASK;
+    }}
+
+    /* Blocker 3 check: calling hv_t8152_gic_reset_for_el1() while t8152_gic_owned
+     * is still true MUST NOT drop t8152_gic_el1_reset_pending[cpu] or ICH_HCR_EL2. */
+    cur_cpu = 1;
+    t8152_gic_el1_reset_pending[1] = true;
+    hv_t8152_gic_reset_for_el1();
+    assert(t8152_gic_el1_reset_pending[1] == true);
+    assert(mock_ich_hcr[1] == HV_T8152_ICH_HCR_TRAPALL);
+    t8152_cpuif_aux[1].timer_held[0] = true;
+    mock_cntp_ctl[1] = CNTx_CTL_IMASK;
     t8152_cpuif_aux[1].timer_held[1] = true;
     mock_cntv_ctl[1] = CNTx_CTL_IMASK;
+    t8152_gic_el1_reset_pending[1] = false;
+    cur_cpu = 0;
 
     /* AicHal signals controller ready -> cleanly releases trap-all to native AIC! */
     assert(hv_native_aic_windows_controller_ready("HAL extension SMC") == true);
@@ -536,23 +741,196 @@ int main(void)
         assert(!t8152_cpuif_aux[i].stale_p && !t8152_cpuif_aux[i].stale_v);
     }}
     assert(t8152_cpuif_aux[1].timer_held[0] && t8152_cpuif_aux[1].timer_held[1]);
+    assert(t8152_cpuif_aux[2].timer_held[0] && t8152_cpuif_aux[2].timer_held[1]);
     assert((pcpu_mock[0].ipi_pending & (HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER)) ==
            (HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER));
-    assert(mock_unmask_calls == 1 && mock_last_unmasked_phys == 2366u);
+    /* Blocker 1 ordering check: EVERY AP kick and EVERY physical IRQ unmask
+     * occurred strictly AFTER windows_aic_enabled == true and hv_timer_reflect_enable(). */
+    assert(mock_kick_saw_windows_ready);
+    assert(mock_unmask_saw_windows_ready);
+    /* Line 1420 (untouched) and aliased SPI 996->2366 unmasked; line 1421 (MASK_SET) stays masked. */
+    assert(mock_unmask_calls == 2 && mock_unmasked_count == 2);
+    assert((mock_unmasked_irqs[0] == 1420u && mock_unmasked_irqs[1] == 2366u) ||
+           (mock_unmasked_irqs[0] == 2366u && mock_unmasked_irqs[1] == 1420u));
     assert(mock_retire_sgis_calls == 1 && mock_timer_reflect_enable_calls == 1);
+    /* Online AP (CPU 1) was kicked; offline AP (CPU 2) was NOT kicked. */
+    assert(t8152_gic_el1_reset_pending[1] && (mock_kicked_mask & (1u << 1)) != 0);
+    assert(t8152_gic_el1_reset_pending[2] && (mock_kicked_mask & (1u << 2)) == 0);
+    /* Disjoint MASK_SET 16 KiB page (0x23b110000) was restored back to direct HW
+     * with handle_native_aic_transition verified as expected_hook. */
+    assert(!mask_set_hooks_installed && mock_restored_page_count == 1 &&
+           mock_restored_pages[0] == 0x23b110000ULL &&
+           mock_restored_hooks[0] == handle_native_aic_transition);
 
     /* Subsequent GICD/GICR write cannot re-claim over native AicHal. */
     hv_t8152_gic_claim("stray write");
     assert(!hv_t8152_gic_owned());
 
-    /* AP entering native AIC also clears its timer_held IMASK and drops ICH_HCR_EL2/IMO. */
+    /* Online AP (CPU 1) taking its release kick drains ICH_HCR_EL2/IMO/VI/timer_held immediately. */
     cur_cpu = 1;
-    mock_ich_hcr[1] = HV_T8152_ICH_HCR_TRAPALL;
-    mock_hcr[1] = HCR_IMO | HCR_FMO;
-    hv_native_aic_enter_cpu();
+    hv_t8152_gic_drain_el1_reset();
+    assert(!t8152_gic_el1_reset_pending[1]);
     assert(!t8152_cpuif_aux[1].timer_held[1] && (mock_cntv_ctl[1] & CNTx_CTL_IMASK) == 0);
     assert(!t8152_cpuif_aux[1].timer_held[0] && (mock_cntp_ctl[1] & CNTx_CTL_IMASK) == 0);
+    assert(mock_ich_hcr[1] == 0 && (mock_hcr[1] & (HCR_IMO | HCR_VI | HCR_VF)) == 0);
+
+    /* Offline AP (CPU 2) entering later via hv_native_aic_enter_cpu() clears its own IMASK/EL1 state. */
+    cur_cpu = 2;
+    hv_native_aic_enter_cpu();
+    assert(!t8152_gic_el1_reset_pending[2]);
+    assert(!t8152_cpuif_aux[2].timer_held[1] && (mock_cntv_ctl[2] & CNTx_CTL_IMASK) == 0);
+    assert(!t8152_cpuif_aux[2].timer_held[0] && (mock_cntp_ctl[2] & CNTx_CTL_IMASK) == 0);
+    assert(mock_ich_hcr[2] == 0 && (mock_hcr[2] & (HCR_IMO | HCR_VI | HCR_VF)) == 0);
+
+    /* Defense-in-depth nit: hv_t8152_gic_claim() clears stale el1_reset_pending bits. */
+    reset_session(T6040, 0x06, f);
+    t8152_gic_el1_reset_pending[1] = true;
+    t8152_gic_el1_reset_pending[2] = true;
+    windows_aic_phase = true;
+    hv_t8152_gic_claim("fresh boot");
+    assert(!t8152_gic_el1_reset_pending[1] && !t8152_gic_el1_reset_pending[2]);
+    hv_t8152_gic_release();
+    windows_aic_enabled = true;
+    hv_timer_reflect_enable();
+    hv_t8152_gic_release_post_publish();
+
+    /* Blocker 1A/1B SMP handoff race in hv_exc_irq() + hv_t8152_gic_set_pending_checked():
+     * Case 1: trapall_was_owned == true before aic_ack(), release flips owned=false
+     * before hv_exc_irq() checks !owned || !spi_enabled || !set_pending_checked ->
+     * hv_t8152_gic_mask_and_record_hw_irq() records/unmasks the already-acked line
+     * even when hv_vgic3_spi_enabled(guest_irq) is true. */
+    reset_session(T6030, 0x04, standalone_flags_for(T6030, 0x04));
+    windows_aic_phase = true;
+    hv_native_aic_enter_cpu();
+    assert(hv_t8152_gic_owned());
+    cur_cpu = 1;
+    bool trapall_was_owned = hv_t8152_gic_owned();
+    assert(trapall_was_owned);
+    /* Concurrent BSP release drains while AP 1 already ran aic_ack() for IRQ 2366 (guest 996). */
+    cur_cpu = 0;
+    assert(hv_native_aic_windows_controller_ready("HAL extension SMC"));
+    cur_cpu = 1;
+    assert(trapall_was_owned && !hv_t8152_gic_owned());
+    assert(hv_vgic3_spi_enabled(996u));
+    if (trapall_was_owned || hv_t8152_gic_owned()) {{
+        if (!hv_t8152_gic_owned() || !hv_vgic3_spi_enabled(996u) ||
+            !hv_t8152_gic_set_pending_checked(996u)) {{
+            hv_t8152_gic_mask_and_record_hw_irq(2366u);
+        }}
+    }}
+    assert(mock_unmask_calls == 1 && mock_last_unmasked_phys == 2366u);
+
+    /* Case 2: hv_t8152_gic_owned() flips false MID-CALL inside
+     * hv_t8152_gic_set_pending_checked(996u) right after hv_t8152_gic_raise()
+     * (before post-fence check). Must clear pending, return false, and let
+     * hv_exc_irq() record+unmask the line via hv_t8152_gic_mask_and_record_hw_irq(). */
+    reset_session(T6030, 0x04, standalone_flags_for(T6030, 0x04));
+    windows_aic_phase = true;
+    hv_native_aic_enter_cpu();
+    cur_cpu = 1;
+    mock_drop_owned_on_raise = true;
+    assert(hv_t8152_gic_owned() && hv_vgic3_spi_enabled(996u));
+    assert(hv_t8152_gic_set_pending_checked(996u) == false);
+    assert(!gicv3_cpuif_is_pending(&t8152_cpuif[1], 996u));
+    hv_t8152_gic_mask_and_record_hw_irq(2366u);
+    assert((t8152_masked_hw_irqs[2366u / 32u] & BIT(2366u % 32u)) != 0);
+    /* Post-publish drains and unmasks 2366 cleanly once windows_aic_enabled == true. */
+    cur_cpu = 0;
+    windows_aic_enabled = true;
+    hv_timer_reflect_enable();
+    hv_t8152_gic_release_post_publish();
+    assert(mock_unmask_calls == 1 && mock_last_unmasked_phys == 2366u);
+
+    /* Case 3: intid < 32 tail of hv_t8152_gic_set_pending_checked() also clears
+     * pending and returns false if owned flips mid-call. */
+    reset_session(T6030, 0x04, standalone_flags_for(T6030, 0x04));
+    windows_aic_phase = true;
+    hv_native_aic_enter_cpu();
+    cur_cpu = 0;
+    mock_drop_owned_on_raise = true;
+    assert(hv_t8152_gic_set_pending_checked(27u) == false);
+    assert(!gicv3_cpuif_is_pending(&t8152_cpuif[0], 27u));
+
+    /* Blocker 2A race check: AP finishing hv_t8152_gic_mask_and_record_hw_irq()
+     * AFTER post_publish drained immediately sees !owned && drained, claims its
+     * bit back, and unmasks the line so it cannot stay permanently masked. */
+    reset_session(T6040, 0x06, standalone_flags_for(T6040, 0x06));
+    windows_aic_phase = true;
+    hv_native_aic_enter_cpu();
+    assert(hv_native_aic_windows_controller_ready("HAL extension SMC"));
+    cur_cpu = 1;
+    u32 before_unmask = mock_unmask_calls;
+    hv_t8152_gic_mask_and_record_hw_irq(1500u);
+    assert(mock_unmask_calls == before_unmask + 1 && mock_last_unmasked_phys == 1500u);
+    assert((t8152_masked_hw_irqs[1500u / 32u] & BIT(1500u % 32u)) == 0);
+
+    /* Blocker 2A mid-window race check (between release() and post_publish()):
+     * AP must NOT unmask before windows_aic_enabled == true; post_publish()
+     * unmasks the recorded line once windows_aic_enabled == true. */
+    reset_session(T6040, 0x06, f);
+    windows_aic_phase = true;
+    hv_native_aic_enter_cpu();
+    assert(hv_t8152_gic_owned());
+    hv_t8152_gic_release();
+    assert(!hv_t8152_gic_owned() && !windows_aic_enabled && !t8152_masked_hw_irqs_drained);
+    cur_cpu = 1;
+    hv_t8152_gic_mask_and_record_hw_irq(1501u);
+    assert(mock_unmask_calls == 0);
+    assert((t8152_masked_hw_irqs[1501u / 32u] & BIT(1501u % 32u)) != 0);
+    cur_cpu = 0;
+    windows_aic_enabled = true;
+    hv_timer_reflect_enable();
+    hv_t8152_gic_release_post_publish();
+    assert(mock_unmask_saw_windows_ready);
+    assert(mock_unmask_calls == 1 && mock_last_unmasked_phys == 1501u);
+    assert((t8152_masked_hw_irqs[1501u / 32u] & BIT(1501u % 32u)) == 0);
+
+    /* Blocker 2B multi-die MASK_SET + overlapping CONFIG/EVENT page safety check:
+     * Small AIC2 (max_irq=1024, mask_set=0x3100 shares 16 KiB page 0x0 with CONFIG)
+     * must NOT restore page 0x0, while die 1 (0x3100 + 0x4000 = 0x7100) IS restored. */
+    reset_session(T6020, 0, standalone_flags_for(T6020, 0));
+    mock_aic_inst.base = 0x23b100000ULL;
+    mock_aic_inst.nr_die = 2;
+    mock_aic_inst.max_irq = 1024;
+    mock_aic_inst.intmaskset_stride = 0x4000;
+    mock_aic_inst.regs.event = 0xc000;
+    mock_aic_inst.regs.mask_set = 0x3100;
+    mask_set_hooks_installed = true;
+    hv_t8152_gic_record_masked_hw_irq(1024u + 65u); /* die 1, local 65 */
+    hv_t8152_gic_record_masked_hw_irq(1024u + 66u); /* die 1, local 66 */
+    hv_native_aic_observe_mask_set(mock_aic_inst.base + 0x3100 + 0x4000 + (65u / 32u) * 4u,
+                                   (u32)BIT(65u % 32u));
+    assert((t8152_masked_hw_irqs[(1024u + 65u) / 32u] & BIT((1024u + 65u) % 32u)) == 0);
+    assert((t8152_masked_hw_irqs[(1024u + 66u) / 32u] & BIT((1024u + 66u) % 32u)) != 0);
+    hv_native_aic_unhook_mask_set();
+    assert(!mask_set_hooks_installed);
+    assert(mock_restored_page_count == 1 && mock_restored_pages[0] == 0x23b104000ULL &&
+           mock_restored_hooks[0] == handle_native_aic_transition);
+
+    /* S4 resume handoff initiated from AP 1 after BSP (CPU 0) entered IoUnit
+     * (step 23) and started AP 1: AP 1 releases trap-all, kicks online BSP
+     * CPU 0 strictly after windows_aic_enabled == true, and BSP drains its own
+     * ICH_HCR_EL2 / HCR_IMO / timer_held IMASK cleanly. */
+    reset_session(T6030, 0x04, standalone_flags_for(T6030, 0x04));
+    windows_aic_phase = true;
+    cur_cpu = 0;
+    hv_native_aic_enter_cpu();
+    assert(hv_t8152_gic_owned());
+    t8152_cpuif_aux[0].timer_held[1] = true;
+    mock_cntv_ctl[0] = CNTx_CTL_IMASK;
+    hv_started_cpus[1] = true;
+    cur_cpu = 1;
+    hv_native_aic_enter_cpu();
+    assert(mock_ich_hcr[1] == HV_T8152_ICH_HCR_TRAPALL);
+    assert(hv_native_aic_windows_controller_ready("HAL extension SMC") == true);
+    assert(mock_kick_saw_windows_ready);
+    assert(t8152_gic_el1_reset_pending[0] && (mock_kicked_mask & (1u << 0)) != 0);
     assert(mock_ich_hcr[1] == 0 && (mock_hcr[1] & HCR_IMO) == 0);
+    cur_cpu = 0;
+    hv_t8152_gic_drain_el1_reset();
+    assert(!t8152_gic_el1_reset_pending[0]);
+    assert(!t8152_cpuif_aux[0].timer_held[1] && (mock_cntv_ctl[0] & CNTx_CTL_IMASK) == 0);
+    assert(mock_ich_hcr[0] == 0 && (mock_hcr[0] & HCR_IMO) == 0);
 
     /* --- Scenario C1: T8152 (soft_gic_trapall) STILL refuses native AIC handoff --- */
     f = standalone_flags_for(T8152, 0);
@@ -606,3 +984,227 @@ int main(void)
     )
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert "PASS standalone_soft_gic_dual_mode" in out
+
+
+# ---- 3. Compiled C unit test for hv_pt_restore_hooked_hw_page() -------------------------------
+
+def test_pt_restore_hooked_hw_page_compiled(tmp_path):
+    vm_c = (REPO / "src/hv/hv_vm.c").read_text()
+    fn_restore = extract_c_fn(vm_c, "int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook)")
+
+    harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define BIT(x) (1ULL << (x))
+#define MASK(x) (BIT(x) - 1ULL)
+#define GENMASK(h, l) (((~0ULL) - (1ULL << (l)) + 1ULL) & (~0ULL >> (63 - (h))))
+#define FIELD_PREP(mask, val) (((u64)(val) << __builtin_ctzll(mask)) & (mask))
+#define FIELD_GET(mask, reg)  (((u64)(reg) & (mask)) >> __builtin_ctzll(mask))
+
+#define PTE_ACCESS            BIT(10)
+#define PTE_SH_NS             (0b11ULL << 8)
+#define PTE_S2AP_RW           (0b11ULL << 6)
+#define PTE_MEMATTR_UNCHANGED (0b1111ULL << 2)
+#define PTE_ATTRIBUTES        (PTE_ACCESS | PTE_SH_NS | PTE_S2AP_RW | PTE_MEMATTR_UNCHANGED)
+
+#define PTE_VALID BIT(0)
+#define PTE_TYPE  BIT(1)
+#define PTE_BLOCK 0
+#define PTE_TABLE 1
+#define PTE_PAGE  1
+
+#define VADDR_L4_INDEX_BITS 12
+#define VADDR_L3_INDEX_BITS 11
+#define VADDR_L2_INDEX_BITS 11
+#define VADDR_L1_INDEX_BITS 8
+
+#define VADDR_L4_OFFSET_BITS 2
+#define VADDR_L3_OFFSET_BITS 14
+#define VADDR_L2_OFFSET_BITS 25
+#define VADDR_L1_OFFSET_BITS 36
+
+#define PTE_TARGET_MASK     GENMASK(49, VADDR_L3_OFFSET_BITS)
+#define PTE_TARGET_MASK_L4  GENMASK(49, VADDR_L4_OFFSET_BITS)
+
+#define ENTRIES_PER_L1_TABLE BIT(VADDR_L1_INDEX_BITS)
+#define ENTRIES_PER_L2_TABLE BIT(VADDR_L2_INDEX_BITS)
+#define ENTRIES_PER_L3_TABLE BIT(VADDR_L3_INDEX_BITS)
+#define ENTRIES_PER_L4_TABLE BIT(VADDR_L4_INDEX_BITS)
+
+#define SPTE_TRACE_READ    BIT(63)
+#define SPTE_TRACE_WRITE   BIT(62)
+#define SPTE_TRACE_UNBUF   BIT(61)
+#define SPTE_TYPE          GENMASK(52, 50)
+#define SPTE_MAP           0
+#define SPTE_HOOK          1
+#define SPTE_PROXY_HOOK_R  2
+
+#define IS_HW(pte) ((pte) && ((pte) & PTE_VALID))
+#define IS_SW(pte) ((pte) && !((pte) & PTE_VALID))
+#define L1_IS_TABLE(pte) ((pte) && FIELD_GET(PTE_TYPE, pte) == PTE_TABLE)
+#define L2_IS_TABLE(pte) ((pte) && FIELD_GET(PTE_TYPE, pte) == PTE_TABLE)
+#define L3_IS_TABLE(pte) (IS_SW(pte) && FIELD_GET(PTE_TYPE, pte) == PTE_TABLE)
+
+struct exc_info;
+typedef bool (hv_hook_t)(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width);
+
+static u64 vaddr_bits = 40;
+static u64 *hv_Ltop;
+static u32 mock_tlbi_count;
+static void sysop(const char *op)
+{{
+    if (strcmp(op, "tlbi vmalls12e1is") == 0)
+        mock_tlbi_count++;
+}}
+
+static bool hook_expected(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{{
+    (void)ctx; (void)addr; (void)val; (void)write; (void)width;
+    return true;
+}}
+
+static bool hook_other(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
+{{
+    (void)ctx; (void)addr; (void)val; (void)write; (void)width;
+    return false;
+}}
+
+{fn_restore}
+
+static void *alloc_pt(size_t entries)
+{{
+    void *p = NULL;
+    assert(posix_memalign(&p, 0x4000, entries * sizeof(u64)) == 0);
+    memset(p, 0, entries * sizeof(u64));
+    return p;
+}}
+
+static void fill_valid_l4(u64 *l4, u64 ipa, hv_hook_t *hook)
+{{
+    for (u64 i = 0; i < ENTRIES_PER_L4_TABLE; i++) {{
+        if (i >= 64 && i < 128) {{
+            l4[i] = ((u64)hook & PTE_TARGET_MASK_L4) |
+                    FIELD_PREP(SPTE_TYPE, SPTE_HOOK) |
+                    FIELD_PREP(PTE_TYPE, PTE_PAGE);
+        }} else {{
+            l4[i] = (ipa + (i << VADDR_L4_OFFSET_BITS)) |
+                    FIELD_PREP(SPTE_TYPE, SPTE_MAP) |
+                    FIELD_PREP(PTE_TYPE, PTE_PAGE);
+        }}
+    }}
+}}
+
+int main(void)
+{{
+    u64 *l1 = alloc_pt(ENTRIES_PER_L1_TABLE);
+    u64 *l2 = alloc_pt(ENTRIES_PER_L2_TABLE);
+    u64 *l3 = alloc_pt(ENTRIES_PER_L3_TABLE);
+    u64 *l4 = alloc_pt(ENTRIES_PER_L4_TABLE);
+    hv_Ltop = l1;
+
+    const u64 ipa = 0x23b110000ULL;
+    u64 i1 = ipa >> VADDR_L1_OFFSET_BITS;
+    u64 i2 = (ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS);
+    u64 i3 = (ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+
+    /* Reject out-of-range IPA and NULL expected_hook. */
+    assert(hv_pt_restore_hooked_hw_page(BIT(vaddr_bits), hook_expected) == -1);
+    assert(hv_pt_restore_hooked_hw_page(ipa, NULL) == -1);
+
+    /* Read-only walk: unmapped L1 returns 0 without allocating/mutating L1. */
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == 0);
+    assert(l1[i1] == 0 && mock_tlbi_count == 0);
+
+    /* Read-only walk: L2 block (not table) returns 0 without mutating L2. */
+    l1[i1] = (u64)l2 | FIELD_PREP(PTE_TYPE, PTE_TABLE) | PTE_VALID;
+    u64 l2_block = (ipa & ~MASK(VADDR_L2_OFFSET_BITS)) | PTE_ATTRIBUTES |
+                   FIELD_PREP(PTE_TYPE, PTE_BLOCK) | PTE_VALID;
+    l2[i2] = l2_block;
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == 0);
+    assert(l2[i2] == l2_block && mock_tlbi_count == 0);
+
+    /* Read-only walk: L3 already HW leaf returns 0 without touching l3[i3]. */
+    l2[i2] = (u64)l3 | FIELD_PREP(PTE_TYPE, PTE_TABLE) | PTE_VALID;
+    u64 hw_leaf = ipa | PTE_ATTRIBUTES | FIELD_PREP(PTE_TYPE, PTE_PAGE) | PTE_VALID;
+    l3[i3] = hw_leaf;
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == 0);
+    assert(l3[i3] == hw_leaf && mock_tlbi_count == 0);
+
+    /* Wire L4 table into L3[i3]. */
+    u64 l3_table = (u64)l4 | FIELD_PREP(PTE_TYPE, PTE_TABLE);
+    l3[i3] = l3_table;
+
+    /* Reject unrelated hook in L4. */
+    fill_valid_l4(l4, ipa, hook_expected);
+    l4[70] = ((u64)hook_other & PTE_TARGET_MASK_L4) |
+             FIELD_PREP(SPTE_TYPE, SPTE_HOOK) | FIELD_PREP(PTE_TYPE, PTE_PAGE);
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == -1);
+    assert(l3[i3] == l3_table && mock_tlbi_count == 0);
+
+    /* Reject non-identity SPTE_MAP target in L4. */
+    fill_valid_l4(l4, ipa, hook_expected);
+    l4[5] = (ipa + 0x4000ULL + (5ULL << VADDR_L4_OFFSET_BITS)) |
+            FIELD_PREP(SPTE_TYPE, SPTE_MAP) | FIELD_PREP(PTE_TYPE, PTE_PAGE);
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == -1);
+    assert(l3[i3] == l3_table);
+
+    /* Reject trace flags in L4. */
+    fill_valid_l4(l4, ipa, hook_expected);
+    l4[10] |= SPTE_TRACE_WRITE;
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == -1);
+    assert(l3[i3] == l3_table);
+
+    /* Reject zero / unmapped slot in L4. */
+    fill_valid_l4(l4, ipa, hook_expected);
+    l4[0] = 0;
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == -1);
+    assert(l3[i3] == l3_table);
+
+    /* Reject proxy hook SPTE type in L4. */
+    fill_valid_l4(l4, ipa, hook_expected);
+    l4[80] = ((u64)hook_expected & PTE_TARGET_MASK_L4) |
+             FIELD_PREP(SPTE_TYPE, SPTE_PROXY_HOOK_R) | FIELD_PREP(PTE_TYPE, PTE_PAGE);
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == -1);
+    assert(l3[i3] == l3_table);
+
+    /* Reject non-PTE_PAGE entry in L4. */
+    fill_valid_l4(l4, ipa, hook_expected);
+    l4[12] &= ~PTE_TYPE;
+    assert(hv_pt_restore_hooked_hw_page(ipa, hook_expected) == -1);
+    assert(l3[i3] == l3_table);
+
+    /* Valid L4 (only identity SPTE_MAP + expected_hook SPTE_HOOK) restores HW leaf! */
+    fill_valid_l4(l4, ipa, hook_expected);
+    assert(hv_pt_restore_hooked_hw_page(ipa + 0x104ULL, hook_expected) == 0);
+    assert(l3[i3] == hw_leaf && mock_tlbi_count == 1);
+
+    free(l4);
+    free(l3);
+    free(l2);
+    free(l1);
+    puts("PASS pt_restore_hooked_hw_page");
+    return 0;
+}}
+"""
+    src = tmp_path / "pt_restore_host.c"
+    exe = tmp_path / "pt_restore_host"
+    src.write_text(harness)
+    subprocess.run(
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+         str(src), "-o", str(exe)],
+        check=True,
+    )
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    assert "PASS pt_restore_hooked_hw_page" in out

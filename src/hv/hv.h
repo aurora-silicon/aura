@@ -74,6 +74,8 @@ struct hv_pt_hw_info {
 };
 bool hv_pt_lookup_hw(u64 ipa, struct hv_pt_hw_info *out);
 int hv_pt_set_writable(u64 ipa, bool writable);
+/* Restore a 16 KiB hv_map_hw() identity MMIO page whose sole L4 hooks match expected_hook. */
+int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook);
 u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
 u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);
 u64 hv_pt_walk(u64 addr);

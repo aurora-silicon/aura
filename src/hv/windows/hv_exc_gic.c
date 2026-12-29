@@ -66,7 +66,58 @@ int hv_t8152_first_set(const u32 *map)
 
 static bool t8152_gic_claimed;
 static bool t8152_gic_owned;
+static bool t8152_gic_el1_reset_pending[MAX_CPUS];
 static bool t8152_mu_icc_logged[MAX_CPUS];
+#define HV_T8152_MASKED_HW_IRQ_MAX   4096u
+#define HV_T8152_MASKED_HW_IRQ_WORDS (HV_T8152_MASKED_HW_IRQ_MAX / 32u)
+static u32 t8152_masked_hw_irqs[HV_T8152_MASKED_HW_IRQ_WORDS];
+static bool t8152_masked_hw_irqs_drained;
+
+void hv_t8152_gic_record_masked_hw_irq(u32 irq)
+{
+    if (irq < HV_T8152_MASKED_HW_IRQ_MAX)
+        __atomic_fetch_or(&t8152_masked_hw_irqs[irq / 32u], BIT(irq % 32u), __ATOMIC_SEQ_CST);
+}
+
+void hv_t8152_gic_clear_masked_hw_irq(u32 irq)
+{
+    if (irq >= HV_T8152_MASKED_HW_IRQ_MAX)
+        return;
+    u32 mask = BIT(irq % 32u);
+    if (__atomic_load_n(&t8152_masked_hw_irqs[irq / 32u], __ATOMIC_ACQUIRE) & mask)
+        __atomic_fetch_and(&t8152_masked_hw_irqs[irq / 32u], ~mask, __ATOMIC_SEQ_CST);
+}
+
+static bool hv_t8152_gic_take_masked_hw_irq(u32 irq)
+{
+    if (irq >= HV_T8152_MASKED_HW_IRQ_MAX)
+        return false;
+    u32 mask = BIT(irq % 32u);
+    return (__atomic_fetch_and(&t8152_masked_hw_irqs[irq / 32u], ~mask, __ATOMIC_SEQ_CST) & mask) !=
+           0;
+}
+
+/*
+ * Mask an unenabled physical AIC line during trap-all mode and record it for
+ * unmasking on AicHal handoff (needed on S4 resume where connected drivers do
+ * not re-run IoConnectInterruptEx).
+ *
+ * Mask first, then record with SEQ_CST ordering, then re-check whether handoff
+ * has already drained t8152_masked_hw_irqs[]: if release finished draining
+ * before our record landed, atomically claim the bit back and unmask the line
+ * so it cannot be left permanently masked.
+ */
+void hv_t8152_gic_mask_and_record_hw_irq(u32 irq)
+{
+    aic_set_mask(irq, true);
+    if (irq >= HV_T8152_MASKED_HW_IRQ_MAX)
+        return;
+    hv_t8152_gic_record_masked_hw_irq(irq);
+    if (!hv_t8152_gic_owned() &&
+        __atomic_load_n(&t8152_masked_hw_irqs_drained, __ATOMIC_SEQ_CST) &&
+        hv_t8152_gic_take_masked_hw_irq(irq))
+        aic_set_mask(irq, false);
+}
 
 #define HV_T8152_ICH_HCR_TRAPALL 0x1c01 /* ICH_HCR_EL2 En | TC | TALL0 | TALL1 (IHI 0069) */
 #define HV_T8152_ICH_VMCR_VENG1  BIT(1)
@@ -138,11 +189,23 @@ void hv_t8152_gic_reset_for_el1(void)
     if (!hv_t8152_gic_owned()) {
         msr(ICH_HCR_EL2, 0);
         u64 hcr = mrs(HCR_EL2);
-        u64 want = hcr & ~(HCR_IMO | HCR_VF);
+        u64 want = hcr & ~(HCR_IMO | HCR_VI | HCR_VF);
         if (want != hcr)
             hv_write_hcr(want);
         sysop("isb");
+        if (cpu < MAX_CPUS)
+            __atomic_store_n(&t8152_gic_el1_reset_pending[cpu], false, __ATOMIC_RELEASE);
     }
+}
+
+void hv_t8152_gic_drain_el1_reset(void)
+{
+    u64 cpu = smp_id();
+
+    if (cpu >= MAX_CPUS ||
+        !__atomic_load_n(&t8152_gic_el1_reset_pending[cpu], __ATOMIC_ACQUIRE))
+        return;
+    hv_t8152_gic_reset_for_el1();
 }
 
 /*
@@ -247,6 +310,9 @@ void hv_t8152_gic_claim(const char *why)
     for (u32 cpu = 0; cpu < MAX_CPUS; cpu++)
         gicv3_cpuif_reset(&t8152_cpuif[cpu]);
     memset(t8152_cpuif_aux, 0, sizeof(t8152_cpuif_aux));
+    memset(t8152_gic_el1_reset_pending, 0, sizeof(t8152_gic_el1_reset_pending));
+    memset(t8152_masked_hw_irqs, 0, sizeof(t8152_masked_hw_irqs));
+    __atomic_store_n(&t8152_masked_hw_irqs_drained, false, __ATOMIC_RELEASE);
     __atomic_store_n(&t8152_gic_owned, true, __ATOMIC_RELEASE);
     hv_t8152_gic_route_cpu();
     printf("HV: T8152: guest OS owns the emulated GICv3 (%s) on CPU %d; ICC_* trapped "
@@ -259,13 +325,20 @@ void hv_t8152_gic_claim(const char *why)
  * native AicHal (standalone winmu= on M1-M4 Pro/Max/A18 Pro when installed
  * Windows loads HalExtAppleInterruptController.dll).  Only called when
  * !soft_gic_trapall && !hv_windows_nested_el2_enabled().
+ *
+ * Pre-publish phase (before windows_aic_enabled = true): retire trap-all
+ * ownership, migrate pending SGIs, fold pending/active owned SPIs into
+ * t8152_masked_hw_irqs[], wipe t8152_cpuif, and reset the calling CPU.
+ * Remote AP kicks and physical AIC unmasks are deferred to
+ * hv_t8152_gic_release_post_publish() so no woken AP or newly-unmasked IRQ
+ * can observe t8152_gic_owned == false && windows_aic_enabled == false.
  */
 void hv_t8152_gic_release(void)
 {
     u16 nframes = hv_vgic3_num_cpus();
 
     hv_windows_disable_soft_gic_trapall();
-    __atomic_store_n(&t8152_gic_owned, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&t8152_gic_owned, false, __ATOMIC_SEQ_CST);
     __atomic_store_n(&t8152_gic_claimed, false, __ATOMIC_RELEASE);
 
     for (u16 frame = 0; frame < nframes; frame++) {
@@ -276,13 +349,13 @@ void hv_t8152_gic_release(void)
             PERCPU_N(cpu, ipi_pending) |= HV_GUEST_IPI_DELIVERABLE | HV_GUEST_IPI_QUEUED_CARRIER;
         }
         for (u32 word = 1; word < GICV3_CPUIF_WORDS; word++) {
-            u32 bits = __atomic_load_n(&t8152_cpuif[cpu].pending[word], __ATOMIC_ACQUIRE) |
+            u32 bits = __atomic_load_n(&t8152_cpuif[cpu].pending[word], __ATOMIC_SEQ_CST) |
                        __atomic_load_n(&t8152_cpuif[cpu].active[word], __ATOMIC_ACQUIRE);
             while (bits) {
                 u32 intid = word * 32u + (u32)__builtin_ctz(bits);
                 bits &= bits - 1;
                 if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
-                    aic_set_mask(hv_aic_alias_to_physical(intid), false);
+                    hv_t8152_gic_record_masked_hw_irq(hv_aic_alias_to_physical(intid));
             }
         }
     }
@@ -297,6 +370,43 @@ void hv_t8152_gic_release(void)
         aux->stale_cval_p = aux->stale_cval_v = 0;
     }
     hv_t8152_gic_reset_for_el1();
+}
+
+/*
+ * Post-publish phase of cooperative trap-all release, called from
+ * hv_native_aic_windows_controller_ready() AFTER windows_aic_enabled = true
+ * and hv_timer_reflect_enable().  Now online APs waking from hv_kick_cpu()
+ * and physical AIC lines unmasked below always enter the Windows-ready
+ * native-AIC path rather than the pre-ready startup-carrier branch.
+ */
+void hv_t8152_gic_release_post_publish(void)
+{
+    u32 self = (u32)smp_id();
+
+    for (u32 cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == self)
+            continue;
+        __atomic_store_n(&t8152_gic_el1_reset_pending[cpu], true, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&hv_started_cpus[cpu], __ATOMIC_ACQUIRE))
+            hv_kick_cpu(cpu);
+    }
+
+    /* Publish drained before exchanging the bitmap so any concurrent AP in
+     * hv_t8152_gic_mask_and_record_hw_irq() whose record lands after our
+     * exchange observes drained == true (SEQ_CST Dekker pair) and unmasks. */
+    __atomic_store_n(&t8152_masked_hw_irqs_drained, true, __ATOMIC_SEQ_CST);
+
+    /* Unmask physical AIC IRQs that fired and were auto-masked while the guest
+     * was in the pre-AicHal trap-all window (and were not explicitly masked by
+     * guest AIC MASK_SET writes, e.g. AicHal InitializeIoUnit on cold boot). */
+    for (u32 word = 0; word < HV_T8152_MASKED_HW_IRQ_WORDS; word++) {
+        u32 bits = __atomic_exchange_n(&t8152_masked_hw_irqs[word], 0u, __ATOMIC_SEQ_CST);
+        while (bits) {
+            u32 irq = word * 32u + (u32)__builtin_ctz(bits);
+            bits &= bits - 1;
+            aic_set_mask(irq, false);
+        }
+    }
 }
 
 bool hv_t8152_gic_enter_cpu(bool os_phase)
@@ -467,19 +577,23 @@ static int hv_gic_spi_target_for_route(u64 route, u64 self)
     return hv_gic_spi_route_match(route, self, mpidr, candidates);
 }
 
-static void hv_t8152_gic_set_pending(u32 intid)
+bool hv_t8152_gic_set_pending_checked(u32 intid)
 {
     u64 self = smp_id();
 
     if (!hv_t8152_gic_owned() || self >= MAX_CPUS)
-        return;
+        return false;
     if (intid >= 32) {
         u64 route = hv_vgic3_spi_route(intid);
         int target = hv_gic_spi_target_for_route(route, self);
         for (int tries = 0; tries < 2; tries++) {
             hv_t8152_gic_raise((u64)target, intid);
-            /* Dekker pair with GICD_ICENABLER / GICD_IROUTER SEQ_CST updates. */
+            /* Dekker pair with GICD_ICENABLER / GICD_IROUTER / release SEQ_CST updates. */
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&t8152_gic_owned, __ATOMIC_SEQ_CST)) {
+                gicv3_cpuif_clear_pending(&t8152_cpuif[target], intid);
+                return false;
+            }
             if (!hv_vgic3_spi_enabled(intid)) {
                 gicv3_cpuif_clear_pending(&t8152_cpuif[target], intid);
                 if (hv_aic_alias_is_owned(intid))
@@ -488,7 +602,7 @@ static void hv_t8152_gic_set_pending(u32 intid)
                     hv_gic_cpuif_sync_vi();
                 else
                     hv_kick_cpu(target);
-                return;
+                return true;
             }
             u64 route2 = hv_vgic3_spi_route(intid);
             if (route2 == route)
@@ -501,17 +615,28 @@ static void hv_t8152_gic_set_pending(u32 intid)
             if ((u64)target != self)
                 hv_kick_cpu(target);
             if (!taken)
-                return;
+                return true;
             target = next;
         }
         if ((u64)target != self)
             hv_kick_cpu(target);
         else
             hv_gic_cpuif_sync_vi();
-        return;
+        return true;
     }
     hv_t8152_gic_raise(self, intid);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&t8152_gic_owned, __ATOMIC_SEQ_CST)) {
+        gicv3_cpuif_clear_pending(&t8152_cpuif[self], intid);
+        return false;
+    }
     hv_gic_cpuif_sync_vi();
+    return true;
+}
+
+static void hv_t8152_gic_set_pending(u32 intid)
+{
+    (void)hv_t8152_gic_set_pending_checked(intid);
 }
 
 /*

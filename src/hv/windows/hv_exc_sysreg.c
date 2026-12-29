@@ -1120,6 +1120,23 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             if (step == NTASI_STEP_LOCAL_UNIT_READY)
                 native_aic_local_unit_ready[cpu] = true;
         }
+        if (step == NTASI_STEP_IOUNIT_ENTER) {
+            __atomic_store_n(&native_aic_iounit_entered, true, __ATOMIC_RELEASE);
+            if (cpu < MAX_CPUS && native_aic_ready_deferred_step35[cpu] &&
+                !hv_native_aic_windows_ready()) {
+                /*
+                 * On S4 / Fast Startup resume, AicHal already has
+                 * Context->Initialized == TRUE, so InitializeLocalUnit (step 35)
+                 * emitted CONTROLLER_READY (deferred below) and InitializeIoUnit
+                 * (step 23) returns early via NtasiReplayCarrierLineStates()
+                 * without calling CONTROLLER_READY again. Complete handoff here
+                 * on the BSP before carrier lines are replayed and before any
+                 * AP starts, eliminating concurrent trap-all release.
+                 */
+                native_aic_ready_deferred_step35[cpu] = false;
+                hv_native_aic_windows_controller_ready("S4 IoUnit resume");
+            }
+        }
         printf("HV: ntasi-step: %ld (CPU %d, phase active=%d ready=%d)\n",
                ctx->regs[2], smp_id(), hv_native_aic_windows_active(),
                hv_native_aic_windows_ready());
@@ -1136,15 +1153,19 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
          * rather than silently accepted.
          */
         if (cpu < MAX_CPUS && !hv_native_aic_windows_ready() &&
+            !__atomic_load_n(&native_aic_iounit_entered, __ATOMIC_ACQUIRE) &&
             native_aic_local_unit_ready[cpu] &&
             native_aic_last_progress[cpu] == NTASI_STEP_LOCAL_UNIT_READY) {
             /*
              * The v5 AIC3 HAL emits this same leaf at two readiness boundaries.
              * At step 35 Windows still calls ICC_IAR1_EL1; moving the timer to
              * native EVENT here creates a permanent spurious-IAR interrupt
-             * loop. A later call, after step 23 (IOUNIT_ENTER), falls through
-             * and performs the real one-shot handoff.
+             * loop. Record that this CPU already reported readiness so that
+             * step 23 (IOUNIT_ENTER) can complete S4 resume handoff directly on
+             * the BSP before line replay / AP bring-up; cold boot never issues
+             * CONTROLLER_READY at step 35 and hands off after InitializeIoUnit.
              */
+            native_aic_ready_deferred_step35[cpu] = true;
             ctx->regs[0] = HV_TIMER_REFLECT_READY_ACCEPTED;
             return true;
         }
