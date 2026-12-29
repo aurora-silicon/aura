@@ -130,6 +130,7 @@ static void log_clear(void)
     log_buf[0] = '\0';
 }
 
+#ifdef AURA_CSM_BOOST
 static int csm_test_printf(const char *fmt, ...)
 {
     va_list ap;
@@ -142,6 +143,7 @@ static int csm_test_printf(const char *fmt, ...)
     }
     return n;
 }
+#endif
 
 static struct mock_key *find_key(u32 key)
 {
@@ -193,6 +195,7 @@ static void maybe_apply_delayed_relock(void)
     }
 }
 
+#ifdef AURA_CSM_BOOST
 static void mdelay(u32 ms)
 {
     now_us += (u64)ms * 1000ULL;
@@ -200,6 +203,7 @@ static void mdelay(u32 ms)
     mdelay_total_ms += ms;
     maybe_apply_delayed_relock();
 }
+#endif
 
 static smc_dev_t *smc_init_timed(u32 timeout_usec)
 {
@@ -228,6 +232,7 @@ static void smc_shutdown_timed(smc_dev_t *smc, u32 timeout_usec)
     mock.active = false;
 }
 
+#ifdef AURA_CSM_BOOST
 static int smc_key_size(smc_dev_t *smc, u32 key, u8 *size)
 {
     assert(smc == &mock.dev && mock.active);
@@ -240,6 +245,7 @@ static int smc_key_size(smc_dev_t *smc, u32 key, u8 *size)
     *size = mk->width;
     return 0;
 }
+#endif
 
 static int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
 {
@@ -256,6 +262,7 @@ static int smc_read_key(smc_dev_t *smc, u32 key, void *buf, u32 size)
     return 0;
 }
 
+#ifdef AURA_CSM_BOOST
 static int smc_write_u8(smc_dev_t *smc, u32 key, u8 value)
 {
     assert(smc == &mock.dev && mock.active);
@@ -287,6 +294,7 @@ static int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
         return mk->write_ret;
     return 0;
 }
+#endif
 
 #define printf csm_test_printf
 #include "../../src/hv/windows/hv_csm_smc.c"
@@ -338,6 +346,7 @@ static u32 fan_policy(const u64 out[3])
     return (u32)((out[0] >> 40) & 0xffu);
 }
 
+#ifdef AURA_CSM_BOOST
 static size_t count_substr(const char *hay, const char *needle)
 {
     size_t c = 0, nlen = strlen(needle);
@@ -348,6 +357,7 @@ static size_t count_substr(const char *hay, const char *needle)
     }
     return c;
 }
+#endif
 
 static void test_scope_gate(void)
 {
