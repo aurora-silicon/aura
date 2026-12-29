@@ -112,7 +112,22 @@ static void other_chip(void)
     ro_status = 0;
     place_low_windows(BASE - 0x100000);
 }
-static bool usable(void) { u64 b, s; return ctxr_exec_window(&b, &s); }
+/* ctxr_exec_max_kernel_span(), asked first, gives the size of the window decided on, and never "no
+ * limit" for an armed CTXR_D without one. */
+static bool usable(void)
+{
+    u64 b, s, span = 0;
+    if (window_checked)
+        return ctxr_exec_window(&b, &s);
+    bool armed = ctxr_range(CTXR_RANGE_D, &b, &s), fits = ctxr_exec_max_kernel_span(&span);
+    assert(!window_checked && !window_problem);
+    bool window = ctxr_exec_window(&b, &s);
+    if (armed)
+        assert(fits == window && (!fits || span == s));
+    else
+        assert(fits && span == UINT64_MAX && !window);
+    return window;
+}
 /* The boot stops, on the panel too, and says how to get out of it. */
 static bool refused(const char *why)
 {

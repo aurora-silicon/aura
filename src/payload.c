@@ -752,6 +752,29 @@ const char *payload_esp(void)
 }
 #endif
 
+#ifndef STAGE1
+/* Whether chosen lines a and b set the same name. */
+static bool chosen_same_name(const char *a, const char *b)
+{
+    size_t len = strchr(a, '=') + 1 - a;
+
+    return !strncmp(a, b, len);
+}
+
+bool payload_chosen_fits(size_t extra)
+{
+    size_t need = extra + 1 + enable_tso; /* bootargs, apple,tso */
+
+    for (size_t i = 0; i < chosen_cnt; i++) {
+        bool counted = chosen_same_name("chosen.bootargs=", chosen[i]);
+        for (size_t j = 0; j < i && !counted; j++)
+            counted = chosen_same_name(chosen[i], chosen[j]);
+        need += !counted;
+    }
+    return need <= kboot_chosen_free();
+}
+#endif
+
 int payload_run(void)
 {
 #ifndef STAGE1
@@ -948,8 +971,11 @@ int payload_run(void)
                 printf("Failed to kboot set %s\n", var + 7);
         }
         if (direct_boot_active && direct_boot_cmdline) {
-            if (kboot_set_chosen("bootargs", direct_boot_cmdline) < 0)
-                printf("Failed to kboot set bootargs\n");
+            /* payload_chosen_fits() saw room for it. Never start Linux without it. */
+            if (kboot_set_chosen("bootargs", direct_boot_cmdline) < 0) {
+                printf("Failed to kboot set bootargs, refusing payload handoff\n");
+                goto boot_failed;
+            }
         }
 
         if (config_lost)

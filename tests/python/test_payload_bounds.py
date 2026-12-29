@@ -100,6 +100,7 @@ void kboot_request_hibernate_layout(bool on);
 void kboot_request_hibernate_resume_boot(bool on);
 void kboot_delete_chosen(const char *name);
 int kboot_set_chosen(const char *name, const char *value);
+size_t kboot_chosen_free(void);
 void kboot_set_config_lost(void);
 int kboot_prepare_dt(void *fdt);
 int kboot_boot(struct kernel_header *kernel);
@@ -281,6 +282,7 @@ void kboot_request_hibernate_layout(bool on) { (void)on; }
 void kboot_request_hibernate_resume_boot(bool on) { (void)on; }
 void kboot_delete_chosen(const char *n) { (void)n; }
 int kboot_set_chosen(const char *n, const char *v) { (void)n; (void)v; return 0; }
+size_t kboot_chosen_free(void) { return 16; }
 void kboot_set_config_lost(void) {}
 int kboot_prepare_dt(void *f) { (void)f; return 0; }
 int kboot_boot(struct kernel_header *k) { (void)k; return 0; }

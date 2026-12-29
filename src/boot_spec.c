@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
+#include <limits.h>
 #ifdef BOOT_SPEC_HOST
 #include <stdint.h>
 #include <stdio.h>
@@ -202,6 +203,8 @@ int boot_direct_sibling_path(const char *conf_path, const char *name, char *out,
     int n;
     if (slash) {
         size_t dir_len = (size_t)(slash - conf_path + 1);
+        if (dir_len > INT_MAX)
+            return -1;
         n = snprintf(out, out_len, "%.*s%s", (int)dir_len, conf_path, name);
     } else {
         n = snprintf(out, out_len, "%s", name);

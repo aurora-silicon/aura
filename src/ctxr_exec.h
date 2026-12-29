@@ -39,10 +39,11 @@ bool ctxr_exec_window_is_fixed(void);
 /* False on a confined machine with no window, or with a probe still pending, having said why. */
 bool ctxr_exec_os_may_start(void);
 /*
- * Stateless pre-check: maximum kernel span (text_offset + image_size) the armed CTXR_D window
- * can hold, or 0 if no CTXR_D window is armed/usable. Does not latch window_checked or probe
- * secondary CPUs, so callers may invoke it before smp_start_secondaries() and hibernate setup.
+ * Pre-check of the window ctxr_exec_window() will settle on, the fixed one when that was asked
+ * for: *span is the largest kernel (text_offset + image_size) it holds, or UINT64_MAX with CTXR_D
+ * not armed. False when CTXR_D is armed but has no usable window: no kernel may be placed. Latches
+ * nothing and asks no secondary, so callers may use it before smp_start_secondaries().
  */
-u64 ctxr_exec_max_kernel_span(bool fixed_wanted);
+bool ctxr_exec_max_kernel_span(u64 *span);
 
 #endif

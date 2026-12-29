@@ -26,10 +26,17 @@
 #define IMAGE_CAP   (512 * SZ_1M)
 #define IMAGE_ALIGN (2 * SZ_1M)
 
+/* Longest files direct_boot= reads. arm64 Linux takes a devicetree of at most 2 MiB. */
+#define DIRECT_DTB_MAX  (2 * SZ_1M)
+#define DIRECT_FILE_MAX (256 * SZ_1M)
+/* Heap kept back from those limits: the loader's NVMe buffers and malloc()'s own overhead. */
+#define DIRECT_HEAP_SLACK (4 * SZ_1M)
+
 #ifdef CHAINLOADING
 int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request, char *trial,
                     size_t trial_capacity);
 int rust_take_boot_trial(const char *uuid, char *buf, size_t capacity);
+int rust_load_file(const char *spec, size_t max_size, void **image, size_t *size);
 int rust_direct_prepare(const char *uuid, const char *skip_path, const char *once_path,
                         char *once_buf, size_t once_capacity);
 int rust_dump_esp_log(const char *uuid, const void *data, size_t len);
@@ -63,7 +70,22 @@ static int boot_ram_end(u64 *end)
     return 0;
 }
 
-static struct kernel_header *boot_prepare_image(const void *data, size_t file_size)
+/*
+ * Whether an image of this span may take heapblock space, which is never given back: asked before
+ * it is taken, so a refused image leaves the heap where it was for whatever boots instead.
+ */
+static bool boot_image_allowed(u64 span, u64 max_span)
+{
+    if (span > max_span) {
+        printf("boot: kernel span 0x%lx exceeds the CTXR exec window (0x%lx bytes)\n",
+               (unsigned long)span, (unsigned long)max_span);
+        return false;
+    }
+    return !secboot_refuses_unverified();
+}
+
+/* max_span: the most text_offset + image_size may come to, UINT64_MAX for no limit but RAM. */
+static struct kernel_header *boot_prepare_image(const void *data, size_t file_size, u64 max_span)
 {
     u64 ram_end, text_offset, image_size;
     if (boot_ram_end(&ram_end))
@@ -73,10 +95,10 @@ static struct kernel_header *boot_prepare_image(const void *data, size_t file_si
         file_size >= 18 && ((const u8 *)data)[0] == 0x1f && ((const u8 *)data)[1] == 0x8b;
     if (compressed) {
         printf("boot: inflating Image.gz (%lu bytes)\n", file_size);
-        u64 dest = (u64)heapblock_alloc_aligned(0, IMAGE_ALIGN);
+        u64 dest = ALIGN_UP(heapblock_high_water(), IMAGE_ALIGN);
         if (dest >= ram_end)
             return NULL;
-        u64 cap = min((u64)IMAGE_CAP, ram_end - dest);
+        u64 cap = min(min((u64)IMAGE_CAP, ram_end - dest), max_span);
         u32 expected_size;
         memcpy(&expected_size, (const u8 *)data + file_size - 4, sizeof(expected_size));
         if (!expected_size || expected_size > cap)
@@ -88,7 +110,8 @@ static struct kernel_header *boot_prepare_image(const void *data, size_t file_si
             boot_image_header((void *)dest, dest_len, &text_offset, &image_size))
             return NULL;
         u64 span = text_offset + image_size;
-        if (span > ram_end - dest || heapblock_alloc_aligned(span, IMAGE_ALIGN) != (void *)dest)
+        if (span > ram_end - dest || !boot_image_allowed(span, max_span) ||
+            heapblock_alloc_aligned(span, IMAGE_ALIGN) != (void *)dest)
             return NULL;
         memmove((void *)(dest + text_offset), (void *)dest, dest_len);
         memset((void *)(dest + text_offset + dest_len), 0, image_size - dest_len);
@@ -99,7 +122,7 @@ static struct kernel_header *boot_prepare_image(const void *data, size_t file_si
         return NULL;
     u64 span = text_offset + image_size;
     u64 dest = ALIGN_UP(heapblock_high_water(), IMAGE_ALIGN);
-    if (dest >= ram_end || span > ram_end - dest)
+    if (dest >= ram_end || span > ram_end - dest || !boot_image_allowed(span, max_span))
         return NULL;
     void *block = heapblock_alloc_aligned(span, IMAGE_ALIGN);
     memset(block, 0, span);
@@ -239,7 +262,7 @@ static int boot_storage_files(const char *uuid, const struct boot_spec *spec, bo
     if (initrd)
         secboot_measure("esp-initramfs", initrd, initrd_size, SECBOOT_UNSIGNED);
 
-    struct kernel_header *prepared = boot_prepare_image(files[0], sizes[0]);
+    struct kernel_header *prepared = boot_prepare_image(files[0], sizes[0], UINT64_MAX);
     if (!prepared) {
         printf("boot: kernel %s is not an arm64 Image or Image.gz that fits in RAM\n", names[0]);
         goto out;
@@ -316,16 +339,32 @@ static char esp_log_uuid[48];
 static bool esp_log_in_progress;
 static char direct_cmdline_buf[DIRECT_CMDLINE_MAX + 1];
 
-static int boot_direct_read_file(const char *uuid, const char *path, const char *what,
+/*
+ * max, or less when the heap has less room before the end of RAM. A failed malloc() panics, and
+ * direct_boot= has to fall back instead, so nothing larger than this is asked for.
+ */
+static size_t boot_direct_room(size_t max)
+{
+    u64 ram_end, used = heapblock_high_water();
+
+    if (boot_ram_end(&ram_end) || used >= ram_end || ram_end - used <= DIRECT_HEAP_SLACK)
+        return 0;
+    return min((u64)max, ram_end - used - DIRECT_HEAP_SLACK);
+}
+
+/* A file larger than max is refused by its directory entry, with nothing allocated for it. */
+static int boot_direct_read_file(const char *uuid, const char *path, const char *what, size_t max,
                                  char *file_spec, size_t cap, void **data, size_t *size)
 {
+    max = boot_direct_room(max);
     int len = snprintf(file_spec, cap, "%s;%s", uuid, path);
     if (len < 0 || (size_t)len >= cap) {
         printf("direct-boot: %s name %s is too long\n", what, path);
         return -1;
     }
-    if (rust_load_image(file_spec, data, size, NULL, NULL, 0) || !*data) {
-        printf("direct-boot: could not read %s %s\n", what, path);
+    if (rust_load_file(file_spec, max, data, size) || !*data) {
+        printf("direct-boot: could not read %s %s (at most %lu bytes)\n", what, path,
+               (unsigned long)max);
         return -1;
     }
     if (!*size) {
@@ -340,9 +379,10 @@ static int boot_direct_read_file(const char *uuid, const char *path, const char 
 /*
  * Load, validate, and commit one direct.conf descriptor from the ESP partition uuid.
  * Transactional: on any failure, *kernel, *fdt, initrd, chosen, and secboot measurements are left
- * untouched so the caller can fall back cleanly to the embedded payload.
+ * untouched so the caller can fall back cleanly to the embedded payload. trial: a direct-once
+ * config, whose two chosen lines need room beside its bootargs.
  */
-static int boot_direct_load_conf(const char *uuid, const char *conf_path,
+static int boot_direct_load_conf(const char *uuid, const char *conf_path, bool trial,
                                  struct kernel_header **kernel, void **fdt, bool *used_esp_dtb,
                                  const char **cmdline_out)
 {
@@ -357,23 +397,25 @@ static int boot_direct_load_conf(const char *uuid, const char *conf_path,
     size_t initrd_sizes[BOOT_INITRD_MAX] = {0};
     void *initrd = NULL;
     size_t initrd_size = 0;
+    size_t initrd_total = 0;
     void *kern_file = NULL;
     size_t kern_size = 0;
     struct boot_direct_conf conf;
     char why[BOOT_SPEC_WHY_MAX];
+    u64 max_span;
     int ret = -1;
 
     memset(&conf, 0, sizeof(conf));
     if (!file_spec)
         return -1;
-
-    if (boot_direct_read_file(uuid, conf_path, "config", file_spec, cap, &conf_raw, &conf_size))
-        goto out;
-    if (conf_size > DIRECT_CONF_MAX) {
-        printf("direct-boot: %s exceeds %d bytes (%lu bytes)\n", conf_path, DIRECT_CONF_MAX,
-               (unsigned long)conf_size);
+    if (!ctxr_exec_max_kernel_span(&max_span)) {
+        printf("direct-boot: the armed CTXR range has no usable exec window for a kernel\n");
         goto out;
     }
+
+    if (boot_direct_read_file(uuid, conf_path, "config", DIRECT_CONF_MAX, file_spec, cap, &conf_raw,
+                              &conf_size))
+        goto out;
     conf_buf = malloc(conf_size + 1);
     if (!conf_buf)
         goto out;
@@ -386,6 +428,11 @@ static int boot_direct_load_conf(const char *uuid, const char *conf_path,
         printf("direct-boot: %s refused: %s\n", conf_path, why);
         goto out;
     }
+    /* Linux must not start without its command line: check while nothing has changed. */
+    if (conf.cmdline && !payload_chosen_fits(trial ? 2 : 0)) {
+        printf("direct-boot: no room in chosen for the bootargs of %s\n", conf_path);
+        goto out;
+    }
 
     if (!conf.dtb) {
         if (!*fdt) {
@@ -394,7 +441,8 @@ static int boot_direct_load_conf(const char *uuid, const char *conf_path,
             goto out;
         }
     } else {
-        if (boot_direct_read_file(uuid, conf.dtb, "dtb", file_spec, cap, &dtb_file, &dtb_size))
+        if (boot_direct_read_file(uuid, conf.dtb, "dtb", DIRECT_DTB_MAX, file_spec, cap, &dtb_file,
+                                  &dtb_size))
             goto out;
         if (boot_check_dtb(dtb_file, dtb_size) || fdt_path_offset(dtb_file, "/chosen") < 0) {
             printf("direct-boot: dtb %s is not a valid devicetree for this machine's target-type\n",
@@ -404,39 +452,40 @@ static int boot_direct_load_conf(const char *uuid, const char *conf_path,
     }
 
     for (size_t i = 0; i < conf.initrds; i++) {
-        if (boot_direct_read_file(uuid, conf.initrd[i], "initramfs", file_spec, cap,
-                                  &initrd_files[i], &initrd_sizes[i]))
+        if (boot_direct_read_file(uuid, conf.initrd[i], "initramfs", DIRECT_FILE_MAX, file_spec,
+                                  cap, &initrd_files[i], &initrd_sizes[i]))
             goto out;
         const char *bad = boot_initrd_check(initrd_files[i], initrd_sizes[i]);
         if (bad) {
             printf("direct-boot: initramfs %s is %s\n", conf.initrd[i], bad);
             goto out;
         }
+        initrd_total += initrd_sizes[i] + 3;
+    }
+    if (conf.initrds > 1 && initrd_total > boot_direct_room(initrd_total)) {
+        printf("direct-boot: no room to join the %lu initramfs pieces\n",
+               (unsigned long)conf.initrds);
+        goto out;
     }
     if (conf.initrds &&
         boot_storage_join_initrd(initrd_files, initrd_sizes, conf.initrds, &initrd, &initrd_size))
         goto out;
 
-    if (boot_direct_read_file(uuid, conf.kernel, "kernel", file_spec, cap, &kern_file, &kern_size))
+    /* An Image is never larger than its span, so a file over max_span is not even read. */
+    if (boot_direct_read_file(uuid, conf.kernel, "kernel", min((u64)DIRECT_FILE_MAX, max_span),
+                              file_spec, cap, &kern_file, &kern_size))
         goto out;
 
-    struct kernel_header *prepared = boot_prepare_image(kern_file, kern_size);
+    struct kernel_header *prepared = boot_prepare_image(kern_file, kern_size, max_span);
     if (!prepared) {
-        printf("direct-boot: kernel %s is not an arm64 Image or Image.gz that fits in RAM\n",
-               conf.kernel);
+        printf("direct-boot: kernel %s is not an arm64 Image or Image.gz that fits\n", conf.kernel);
         goto out;
     }
 
-    u64 max_span = ctxr_exec_max_kernel_span(kboot_hibernate_layout_requested());
-    if (max_span && (prepared->text_offset > max_span ||
-                     prepared->image_size > max_span - prepared->text_offset)) {
-        printf("direct-boot: kernel %s (0x%lx bytes) exceeds CTXR exec window (0x%lx bytes)\n",
-               conf.kernel, (unsigned long)(prepared->text_offset + prepared->image_size),
-               (unsigned long)max_span);
-        goto out;
-    }
-
-    /* Commit point: all files are validated and prepared; double-check secboot before mutating. */
+    /*
+     * Commit point: all files are validated and prepared. boot_prepare_image() has asked secboot
+     * already, so this records the unsigned boot and does not refuse it.
+     */
     if (!secboot_allow_unverified("an ESP direct_boot= kernel"))
         goto out;
 
@@ -665,7 +714,8 @@ int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, vo
 
     if (trial_conf && trial_conf[0]) {
         printf("direct-boot: direct-once: booting %s once\n", trial_conf);
-        if (!boot_direct_load_conf(uuid, trial_conf, kernel, fdt, used_esp_dtb, cmdline_out)) {
+        if (!boot_direct_load_conf(uuid, trial_conf, true, kernel, fdt, used_esp_dtb,
+                                   cmdline_out)) {
             if (kboot_set_chosen("aurora,trial", trial_conf) < 0)
                 printf("direct-boot: could not record the trial in chosen\n");
             if (kboot_set_chosen("asahi,efi-system-partition", uuid) < 0)
@@ -684,7 +734,7 @@ int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, vo
         printf("direct-boot: direct-once %s failed; falling back to %s\n", trial_conf, conf_path);
     }
 
-    if (boot_direct_load_conf(uuid, conf_path, kernel, fdt, used_esp_dtb, cmdline_out))
+    if (boot_direct_load_conf(uuid, conf_path, false, kernel, fdt, used_esp_dtb, cmdline_out))
         goto fail;
 
     if (strlen(uuid) < sizeof(esp_log_uuid))

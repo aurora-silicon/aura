@@ -3,8 +3,11 @@
 cmdline override ordering, NVMe handoff, and enforcing secboot isolation."""
 
 from pathlib import Path
+import os
 import subprocess
 import sys
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -86,6 +89,7 @@ void kboot_request_hibernate_layout(bool on);
 void kboot_request_hibernate_resume_boot(bool on);
 void kboot_delete_chosen(const char *name);
 int kboot_set_chosen(const char *name, const char *value);
+size_t kboot_chosen_free(void);
 void kboot_set_config_lost(void);
 int kboot_prepare_dt(void *fdt);
 int kboot_boot(struct kernel_header *kernel);
@@ -111,6 +115,7 @@ bool nvme_shutdown(void);
 bool payload_logo(void **custom_128, void **custom_256);
 int payload_run(void);
 int payload_boot_storage(const char *spec);
+bool payload_chosen_fits(size_t extra);
 """,
     "payload_profile.h": """
 #pragma once
@@ -135,6 +140,7 @@ extern int boot_cpu_idx;
 int smp_start_secondaries(void);
 bool smp_is_alive(int cpu);
 int smp_call_sync0(int cpu, void (*fn)(void));
+int smp_call_all_sync0(void *fn, int *errors);
 """,
     "stage1_config.h": """
 #pragma once
@@ -201,6 +207,7 @@ HARNESS_C = r"""
 #include "kboot.h"
 #include "chainload.h"
 #include "secboot.h"
+#include "payload.h"
 
 void *adt = (void *)1;
 u32 chip_id = 0x6050;
@@ -236,6 +243,13 @@ static int nvme_shutdown_calls;
 static struct kernel_header *booted_kernel;
 static void *prepared_fdt;
 static char chosen_bootargs[256];
+/* kboot.c's table: names in the order they came */
+#define MAX_CHOSEN_PARAMS 16
+static char chosen_names[MAX_CHOSEN_PARAMS][64];
+static int chosen_used, chosen_failed;
+/* Let boot_storage.c's room check pass, so that setting bootargs fails instead. */
+static bool mock_skip_room_check;
+static int initrd_clears;
 static int measure_cnt;
 static char measure_comp[8][32];
 
@@ -259,6 +273,9 @@ int boot_storage_load_direct(const char *s, struct kernel_header **k, void **f,
     strncpy(seen_direct_spec, s, sizeof(seen_direct_spec) - 1);
     if (mock_direct_ret != 0)
         return -1;
+    /* As boot_direct_load_conf() */
+    if (mock_direct_cmdline && !payload_chosen_fits(0) && !mock_skip_room_check)
+        return -1;
     *k = &direct_kernel;
     if (mock_direct_esp_dtb) {
         *f = direct_dtb_blob;
@@ -281,16 +298,26 @@ void display_configure_second(const char *c) { (void)c; }
 bool display_set_afk_live(const char *v) { (void)v; return true; }
 int display_shutdown(int m) { (void)m; return 0; }
 enum fw_version firmware_os_components(void) { return V27_0; }
-void kboot_set_initrd(void *start, size_t size) { (void)start; (void)size; }
+void kboot_set_initrd(void *start, size_t size) { initrd_clears += !start && !size; }
 void kboot_request_hibernate_layout(bool on) { (void)on; }
 void kboot_request_hibernate_resume_boot(bool on) { (void)on; }
 void kboot_delete_chosen(const char *n) { (void)n; }
 int kboot_set_chosen(const char *n, const char *v)
 {
+    int i = 0;
+    while (i < chosen_used && strcmp(chosen_names[i], n))
+        i++;
+    if (i == MAX_CHOSEN_PARAMS) {
+        chosen_failed++;
+        return -1;
+    }
+    if (i == chosen_used)
+        strncpy(chosen_names[chosen_used++], n, sizeof(chosen_names[0]) - 1);
     if (!strcmp(n, "bootargs"))
         strncpy(chosen_bootargs, v, sizeof(chosen_bootargs) - 1);
-    return 0;
+    return i;
 }
+size_t kboot_chosen_free(void) { return MAX_CHOSEN_PARAMS - chosen_used; }
 void kboot_set_config_lost(void) {}
 int kboot_prepare_dt(void *f) { prepared_fdt = f; return 0; }
 int kboot_boot(struct kernel_header *k) { booted_kernel = k; return 0; }
@@ -320,6 +347,7 @@ void secboot_measure(const char *c, const void *d, size_t l, enum secboot_verdic
 int smp_start_secondaries(void) { return 0; }
 bool smp_is_alive(int cpu) { (void)cpu; return false; }
 int smp_call_sync0(int cpu, void (*fn)(void)) { (void)cpu; (void)fn; return 0; }
+int smp_call_all_sync0(void *fn, int *errors) { (void)fn; (void)errors; return 0; }
 const char *stage1_config_target(void) { return NULL; }
 const char *stage1_config_esp_uuid(void) { return NULL; }
 
@@ -362,6 +390,19 @@ static void write_embedded_payload(const char *extra_vars)
     hdr.image_size = 128;
     hdr.magic = 0x644d5241;
     memcpy(p, &hdr, sizeof(hdr));
+}
+
+#define DIRECT_LINE "direct_boot=11111111-2222-3333-4444-555555555555;/aurora/direct.conf\n"
+
+/* A payload with count chosen lines of different names, then more. */
+static void write_chosen_lines(int count, const char *more)
+{
+    static char lines[2048];
+    size_t len = 0;
+    for (int i = 0; i < count; i++)
+        len += snprintf(lines + len, sizeof(lines) - len, "chosen.aurora,line%d=1\n", i);
+    snprintf(lines + len, sizeof(lines) - len, "%s" DIRECT_LINE, more);
+    write_embedded_payload(lines);
 }
 
 int main(int argc, char **argv)
@@ -416,6 +457,45 @@ int main(int argc, char **argv)
         assert(prepared_fdt == _payload_start);
         assert(!nvme_keep_running_for_linux && nvme_shutdown_calls == 1);
         assert(measure_cnt == 2);
+    } else if (!strcmp(mode, "bootargs_no_room")) {
+        /* 16 lines fill kboot's table: U-Boot starts with all of them, and nothing was lost. */
+        write_chosen_lines(16, "");
+        mock_direct_ret = 0;
+        mock_direct_cmdline = "direct-cmdline-args";
+        mock_post_m4_live = true;
+        assert(payload_run() == 0);
+        assert(direct_calls == 1);
+        assert(booted_kernel != &direct_kernel && booted_kernel != NULL);
+        assert(prepared_fdt == _payload_start);
+        assert(chosen_used == 16 && !chosen_failed && !chosen_bootargs[0]);
+        assert(measure_cnt == 2 && !strcmp(measure_comp[1], "kernel"));
+    } else if (!strcmp(mode, "bootargs_last_slot")) {
+        /* bootargs takes the last slot. A name given twice, and its own line, need no other. */
+        write_chosen_lines(14, "chosen.aurora,line3=2\nchosen.bootargs=payload-default-args\n");
+        mock_direct_ret = 0;
+        mock_direct_cmdline = "direct-cmdline-args";
+        assert(payload_run() == 0);
+        assert(booted_kernel == &direct_kernel);
+        assert(chosen_used == 15 && !chosen_failed);
+        assert(!strcmp(chosen_bootargs, "direct-cmdline-args"));
+    } else if (!strcmp(mode, "bootargs_with_tso")) {
+        /* apple,tso is a 16th name beside 15 lines, and bootargs would be the 17th. */
+        write_chosen_lines(15, "tso=1\n");
+        mock_direct_ret = 0;
+        mock_direct_cmdline = "direct-cmdline-args";
+        mock_post_m4_live = true;
+        assert(payload_run() == 0);
+        assert(booted_kernel != &direct_kernel && booted_kernel != NULL);
+        assert(chosen_used == 16 && !chosen_failed && !chosen_bootargs[0]);
+    } else if (!strcmp(mode, "bootargs_fail_closed")) {
+        /* Should setting them fail all the same, Linux does not start without them. */
+        write_chosen_lines(16, "");
+        mock_direct_ret = 0;
+        mock_direct_cmdline = "direct-cmdline-args";
+        mock_skip_room_check = true;
+        assert(payload_run() == -1);
+        assert(!booted_kernel && !prepared_fdt && chosen_failed == 1);
+        assert(!measure_cnt && initrd_clears == 1 && nvme_shutdown_calls == 1);
     } else {
         return 2;
     }
@@ -467,7 +547,9 @@ def _build_payload_direct_bin(tmp_path):
 
 def test_payload_direct_boot_and_fallback(tmp_path):
     exe = _build_payload_direct_bin(tmp_path)
-    for mode in ("direct_embedded_dtb", "direct_esp_dtb", "fallback_post_m4", "fallback_m1_m3"):
+    for mode in ("direct_embedded_dtb", "direct_esp_dtb", "fallback_post_m4", "fallback_m1_m3",
+                 "bootargs_no_room", "bootargs_last_slot", "bootargs_with_tso",
+                 "bootargs_fail_closed"):
         res = subprocess.run([str(exe), mode], capture_output=True, text=True, check=False)
         assert res.returncode == 0, f"{mode} failed ({res.returncode}):\n{res.stderr}"
 
@@ -485,3 +567,32 @@ def test_stage1_excludes_direct_boot():
     cfg = payload[payload.index("static const char *const config_names[]"):]
     cfg = cfg[:cfg.index("};")]
     assert '#ifndef STAGE1\n    "direct_boot=",\n#endif' in cfg
+
+
+def test_kboot_chosen_free_counts_unused_entries():
+    kboot = (ROOT / "src" / "kboot.c").read_text()
+    body = kboot[kboot.index("size_t kboot_chosen_free(void)"):]
+    body = body[:body.index("\n}\n")]
+    # The same end-of-table test as kboot_set_chosen(), so the two agree on what fits.
+    assert "used < MAX_CHOSEN_PARAMS && chosen_params[used][0]" in body
+    assert "return MAX_CHOSEN_PARAMS - used;" in body
+
+
+def test_boot_storage_direct_loader():
+    """The loader itself (src/boot_storage.c, src/boot_spec.c) under ASan and UBSan."""
+    subprocess.run(["sh", str(ROOT / "tests" / "run-direct-boot.sh")], check=True)
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="the crate's host tests link on Linux only")
+def test_rust_direct_boot(tmp_path):
+    """The ESP side (rust/src/chainload.rs): file limits and the direct-skip and direct-once
+    markers, on a disk image."""
+    env = {k: v for k, v in os.environ.items() if k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+    # As the Makefile does: the crate uses unstable features.
+    env["RUSTC_BOOTSTRAP"] = "1"
+    out = subprocess.run(["cargo", "test", "--locked", "--lib", "--features", "direct_boot",
+                          "--manifest-path", str(ROOT / "rust" / "Cargo.toml"),
+                          "--target-dir", str(tmp_path)],
+                         env=env, stdout=subprocess.PIPE, text=True)
+    assert out.returncode == 0, out.stdout
+    assert "direct_once_is_spent_only_when_its_path_fits ... ok" in out.stdout

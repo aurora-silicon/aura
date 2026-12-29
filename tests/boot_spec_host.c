@@ -5,10 +5,12 @@
  * pieces join into one initrd with each piece on a 4-byte boundary.
  */
 #include <assert.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "boot_spec.h"
 
@@ -49,6 +51,37 @@ static void direct_refused(const char *text, const char *expect)
         fprintf(stderr, "direct.conf refused with \"%s\", expected \"%s\"\n", why, expect);
         assert(0);
     }
+}
+
+/*
+ * A directory of more than INT_MAX bytes, one block of 'a' mapped again and again: its length would
+ * be a negative "%.*s" precision, which prints all of it.
+ */
+static void test_sibling_path_directory_length(void)
+{
+    const size_t chunk = 1 << 24, chunks = ((size_t)INT_MAX + 1) / chunk + 1;
+    FILE *file = tmpfile();
+    char *fill = malloc(chunk);
+    assert(file && fill);
+    memset(fill, 'a', chunk);
+    assert(fwrite(fill, chunk, 1, file) == 1 && !fflush(file));
+    free(fill);
+    char *path = mmap(NULL, chunks * chunk, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(path != MAP_FAILED);
+    for (size_t i = 0; i < chunks; i++)
+        assert(mmap(path + i * chunk, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                    fileno(file), 0) != MAP_FAILED);
+    char out[16] = "untouched";
+    path[chunks * chunk - 1] = 0;
+    /* INT_MAX + 1 bytes with the slash, then INT_MAX: only out_len refuses that one. */
+    path[INT_MAX] = '/';
+    assert(boot_direct_sibling_path(path, "x", out, SIZE_MAX) == -1);
+    assert(!strcmp(out, "untouched"));
+    path[INT_MAX] = 'a';
+    path[INT_MAX - 1] = '/';
+    assert(boot_direct_sibling_path(path, "x", out, sizeof(out)) == -1);
+    munmap(path, chunks * chunk);
+    fclose(file);
 }
 
 static void test_direct_boot_spec_and_conf(void)
@@ -277,6 +310,7 @@ int main(void)
     assert(boot_initrd_layout(huge2, 2, offsets, &total) == -1);
 
     test_direct_boot_spec_and_conf();
+    test_sibling_path_directory_length();
 
     printf("PASS: boot= refusals name the field, several initramfs pieces join 4-byte aligned, "
            "direct.conf parser validated\n");
