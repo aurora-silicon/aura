@@ -108,8 +108,8 @@ int main(void)
                                    ""], ids=["esp-stage2", "no-display", "plain"])
 def test_t8152_port_resets_run_beside_kboot_prepare_dt(tmp_path, flags):
     payload = (REPO / "src/payload.c").read_text()
-    last = payload[payload.index("        /* T8152: hand the display controllers this stage"):
-                   payload.index("    } else if (kernel && !fdt) {")]
+    start = payload.index("        /* T8152: hand the display controllers this stage")
+    last = payload[start:payload.index("    } else {", start)]
     harness = flags + r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -136,6 +136,7 @@ static void boot_storage_clear_esp_log(void) {}
 static bool nvme_shutdown(void) { return true; }
 static int last_steps(void *kernel, void *fdt)
 {
+    bool storage_boot = boot_spec != NULL;
 #if 1
 ''' + last + r'''
 }

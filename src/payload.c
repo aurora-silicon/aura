@@ -79,6 +79,7 @@ static enum secboot_verdict kernel_verdict = SECBOOT_MEASURED;
 static enum secboot_verdict stream_verdict = SECBOOT_MEASURED;
 static unsigned int decompress_depth = 0;
 static char *boot_spec = NULL;
+static char *direct_boot_spec = NULL;
 #endif
 static char *chainload_spec = NULL;
 #ifdef SPTM_VIRT_ESP
@@ -342,10 +343,13 @@ static bool config_seen = false;
 static bool config_lost_passed = false;
 
 static const char *const config_names[] = {
-    "chosen.",    "chainload=",        "boot=",
-    "nvme.sart=", "display=",          "mitigations=",
-    "tso=",       "aura.config-lost=", "m1n1.config-lost=",
-    "hib=",       "dcp.afk-live=",
+    "chosen.",      "chainload=",        "boot=",
+    "nvme.sart=",   "display=",          "mitigations=",
+    "tso=",         "aura.config-lost=", "m1n1.config-lost=",
+    "hib=",         "dcp.afk-live=",
+#ifndef STAGE1
+    "direct_boot=",
+#endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
 #endif
@@ -450,6 +454,9 @@ static bool check_var(u8 **p, size_t size)
     } else if (IS_VAR("boot=")) {
         if (!boot_spec)
             boot_spec = val;
+    } else if (IS_VAR("direct_boot=")) {
+        if (!direct_boot_spec)
+            direct_boot_spec = val;
 #endif
 #ifdef SPTM_VIRT_ESP
     } else if (IS_VAR("macos=")) {
@@ -745,6 +752,29 @@ const char *payload_esp(void)
 }
 #endif
 
+#ifndef STAGE1
+/* Whether chosen lines a and b set the same name. */
+static bool chosen_same_name(const char *a, const char *b)
+{
+    size_t len = strchr(a, '=') + 1 - a;
+
+    return !strncmp(a, b, len);
+}
+
+bool payload_chosen_fits(size_t extra)
+{
+    size_t need = extra + 1 + enable_tso; /* bootargs, apple,tso */
+
+    for (size_t i = 0; i < chosen_cnt; i++) {
+        bool counted = chosen_same_name("chosen.bootargs=", chosen[i]);
+        for (size_t j = 0; j < i && !counted; j++)
+            counted = chosen_same_name(chosen[i], chosen[j]);
+        need += !counted;
+    }
+    return need <= kboot_chosen_free();
+}
+#endif
+
 int payload_run(void)
 {
 #ifndef STAGE1
@@ -853,7 +883,25 @@ int payload_run(void)
         }
     }
 
+    bool direct_boot_active = false;
+    bool direct_boot_esp_dtb = false;
+    const char *direct_boot_cmdline = NULL;
+#ifndef BRINGUP
+    if (!boot_spec && direct_boot_spec) {
+        cpufreq_payload_boost(true);
+        int ret = boot_storage_load_direct(direct_boot_spec, &kernel, &fdt, &direct_boot_esp_dtb,
+                                           &direct_boot_cmdline);
+        cpufreq_payload_boost(false);
+        if (!ret) {
+            direct_boot_active = true;
+        } else {
+            printf("Payload: direct_boot= skipped or failed; falling back to embedded payload\n");
+        }
+    }
+#endif
+
     if (kernel && fdt) {
+        bool storage_boot = boot_spec || direct_boot_active;
 #ifdef BRINGUP
         /*
          * A BRINGUP build skips MMU, MCC, AIC and SMP init: no carveouts are unmapped and no
@@ -866,16 +914,17 @@ int payload_run(void)
         goto boot_failed;
 #endif
         /*
-         * Linux adopts a running post-M4 ANS from boot=. The U-Boot we embed adopts a running
-         * post-M4 ANS too, and can't start one from off: if an earlier stage powered ANS off
-         * (nvme.sart=), start it here and hand it on running, as for boot=. Otherwise any other
-         * payload gets ANS as this stage found it, or powered off with the SART entries passed
-         * on if this stage used it.
+         * Linux adopts a running post-M4 ANS from boot= or direct_boot=. The U-Boot we embed
+         * adopts a running post-M4 ANS too, and can't start one from off: if an earlier stage
+         * powered ANS off (nvme.sart=), start it here and hand it on running, as for boot=.
+         * If direct_boot= started a post-M4 ANS and fell back to U-Boot, keep that live session
+         * running for U-Boot adoption instead of powering ANS off; on M1-M3/T8152 shut it down.
          */
-        bool nvme_started = !boot_spec && nvme_post_m4_passed_off();
+        bool nvme_started = !storage_boot && nvme_post_m4_passed_off();
         if (nvme_started && !nvme_init())
             goto boot_failed;
-        nvme_keep_running_for_linux = boot_spec || nvme_started;
+        bool nvme_keep_live = !storage_boot && !nvme_started && nvme_keep_for_kboot(true);
+        nvme_keep_running_for_linux = storage_boot || nvme_started || nvme_keep_live;
         if (!nvme_keep_running_for_linux && !nvme_shutdown())
             goto boot_failed;
         cpufreq_init();
@@ -921,12 +970,21 @@ int payload_run(void)
             if (kboot_set_chosen(var + 7, val + 1) < 0)
                 printf("Failed to kboot set %s\n", var + 7);
         }
+        if (direct_boot_active && direct_boot_cmdline) {
+            /* payload_chosen_fits() saw room for it. Never start Linux without it. */
+            if (kboot_set_chosen("bootargs", direct_boot_cmdline) < 0) {
+                printf("Failed to kboot set bootargs, refusing payload handoff\n");
+                goto boot_failed;
+            }
+        }
 
         if (config_lost)
             kboot_set_config_lost();
-        if (!boot_spec) {
+        if (!storage_boot) {
             secboot_measure("dtb", fdt, fdt_totalsize(fdt), fdt_verdict);
             secboot_measure("kernel", kernel, kernel_payload_size, kernel_verdict);
+        } else if (direct_boot_active && !direct_boot_esp_dtb) {
+            secboot_measure("dtb", fdt, fdt_totalsize(fdt), fdt_verdict);
         }
 #ifdef SPTM_VIRT
         /*
@@ -968,7 +1026,7 @@ int payload_run(void)
         /* A proxy may wake the port controllers next, and must not find one resetting. */
         t8152_usb_reset_early_wait();
 #endif
-        if (boot_spec)
+        if (storage_boot)
             kboot_set_initrd(NULL, 0);
         if (nvme_keep_running_for_linux) {
             nvme_keep_running_for_linux = false;
@@ -977,19 +1035,23 @@ int payload_run(void)
             nvme_shutdown();
         }
         return -1;
-    } else if (kernel && !fdt) {
-        printf("ERROR: Kernel found but no devicetree for %s available.\n", expect_compatible);
-    } else if (!kernel && fdt) {
-        printf("ERROR: Devicetree found but no kernel.\n");
+    } else {
+        if (kernel && !fdt) {
+            printf("ERROR: Kernel found but no devicetree for %s available.\n", expect_compatible);
+        } else if (!kernel && fdt) {
+            printf("ERROR: Devicetree found but no kernel.\n");
 #ifdef ESP_STAGE2
-        const char esp_prefix[] = "chosen.aurora,efi-system-partition=";
-        for (size_t i = 0; i < chosen_cnt; i++) {
-            if (!strncmp(chosen[i], esp_prefix, sizeof(esp_prefix) - 1)) {
-                boot_storage_log_payload_rejection(chosen[i] + sizeof(esp_prefix) - 1);
-                break;
+            const char esp_prefix[] = "chosen.aurora,efi-system-partition=";
+            for (size_t i = 0; i < chosen_cnt; i++) {
+                if (!strncmp(chosen[i], esp_prefix, sizeof(esp_prefix) - 1)) {
+                    boot_storage_log_payload_rejection(chosen[i] + sizeof(esp_prefix) - 1);
+                    break;
+                }
             }
-        }
 #endif
+        }
+        if (direct_boot_spec)
+            nvme_shutdown();
     }
 #endif
 
