@@ -59,11 +59,19 @@ def test_t6030_quiesces_vtimer_and_vuart_fast_path_respects_lock_discipline():
     for forbidden in (r"\busb_dwc3\w*", r"\biodev_\w*", r"\buart_\w*", r"\baic_\w*"):
         assert not re.search(forbidden, fast), forbidden
     assert "__atomic_load_n(&vuart_fast_discard, __ATOMIC_ACQUIRE)" in fast
+    assert "(FIELD_GET(ESR_ISS_DABORT_DFSC, esr) & 0x3c) != 0x04" in fast
+    assert "ESR_ISS_DABORT_EA" in fast
+
+    upd_irq = extract_c_fn(vu_c, "static void update_irq(void)")
+    # IRQ-driven guests must still re-assert AIC SW whenever want_irq is true.
+    assert "if (force_poll || want_irq || want_irq != vuart_irq_asserted)" in upd_irq
 
     exc_c = no_comments((WIN / "hv_exc.c").read_text())
     sync = extract_c_fn(exc_c, "void hv_exc_sync(struct exc_info *ctx)")
     assert "!hv_rendezvous_requested() && !hv_nv2_cpu_in_vm()" in sync
-    assert sync.index("hv_vuart_try_fast_access(ctx, esr, ipa)") < sync.index("hv_get_context(ctx);")
+    vu_idx = sync.index("hv_vuart_try_fast_access(ctx, esr, ipa)")
+    assert vu_idx < sync.index("hv_get_context(ctx);")
+    assert "hv_el2_cause(HV_EL2_SYNC);" in sync[vu_idx:vu_idx + 220]
 
     hv_c = no_comments((WIN / "hv.c").read_text())
     tick = extract_c_fn(hv_c, "void hv_tick(struct exc_info *ctx)")
@@ -73,6 +81,10 @@ def test_t6030_quiesces_vtimer_and_vuart_fast_path_respects_lock_discipline():
     fb_c = no_comments((WIN / "hv_fb_shadow.c").read_text())
     ctl = extract_c_fn(fb_c, "u64 hv_fb_shadow_ctl(u64 action)")
     assert "hv_windows_active_tick_rate()" in ctl
+    # Clearing hv_fb_tick_next_due must publish before clearing hv_fb_paused.
+    assert ctl.index("__atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE)") < ctl.index(
+        "__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELEASE)"
+    )
 
 
 def test_fast_boot_vuart_tick_and_fb_pacing_compiled(tmp_path):
@@ -107,9 +119,11 @@ typedef int64_t s64;
 #define ESR_ISS_DABORT_ISV   BIT(24)
 #define ESR_ISS_DABORT_SRT   GENMASK(20, 16)
 #define ESR_ISS_DABORT_FnV   BIT(10)
+#define ESR_ISS_DABORT_EA    BIT(9)
 #define ESR_ISS_DABORT_CM    BIT(8)
 #define ESR_ISS_DABORT_S1PTR BIT(7)
 #define ESR_ISS_DABORT_WnR   BIT(6)
+#define ESR_ISS_DABORT_DFSC  GENMASK(5, 0)
 #define UTRSTAT              0x010
 #define UTXH                 0x020
 #define UCON                 0x004
@@ -135,7 +149,7 @@ static bool hv_windows_serial_capture_enabled(void) {{ return mock_capture_enabl
 #define HV_TICK_RATE              5000
 #define HV_WFI_WAKE_RATE          250
 #define HV_WINDOWS_IDLE_TICK_RATE 100
-#define HV_WINDOWS_FB_SHADOW      BIT(3)
+#define HV_WINDOWS_FB_SHADOW      BIT(1)
 
 struct hv_soc_caps {{
     bool allows_no_fast_ipi;
@@ -193,28 +207,47 @@ int main(void)
     /* 1. vUART lock-free fast path tests */
     struct exc_info ctx;
     memset(&ctx, 0, sizeof(ctx));
-    u64 esr_rd_x3 = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 3);
-    u64 esr_wr_x0 = ESR_ISS_DABORT_ISV | ESR_ISS_DABORT_WnR;
+    u64 esr_s2_l3 = FIELD_PREP(ESR_ISS_DABORT_DFSC, 0x07);
+    u64 esr_rd_x3 = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 3) | esr_s2_l3;
+    u64 esr_wr_x0 = ESR_ISS_DABORT_ISV | ESR_ISS_DABORT_WnR | esr_s2_l3;
 
     /* Disabled when vuart_fast_discard == false */
     vuart_fast_discard = false;
     assert(!hv_vuart_try_fast_access(&ctx, esr_rd_x3, vuart_base_ipa + UTRSTAT));
     assert(!hv_vuart_try_fast_access(&ctx, esr_wr_x0, vuart_base_ipa + UTXH));
 
-    /* Enabled: UTRSTAT read returns TXBE|TXE, UTXH write succeeds */
+    /* Enabled: UTRSTAT read returns TXBE|TXE, UTXH write succeeds (all S2 translation levels 0x04..0x07) */
     vuart_fast_discard = true;
     assert(hv_vuart_try_fast_access(&ctx, esr_rd_x3, vuart_base_ipa + UTRSTAT));
     assert(ctx.regs[3] == (UTRSTAT_TXBE | UTRSTAT_TXE) && diag_rd == 1);
     assert(hv_vuart_try_fast_access(&ctx, esr_wr_x0, vuart_base_ipa + UTXH));
     assert(diag_wr == 1 && diag_tx == 1);
+    for (u64 lvl = 0x04; lvl <= 0x07; lvl++) {{
+        u64 esr_lvl = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 4) |
+                      FIELD_PREP(ESR_ISS_DABORT_DFSC, lvl);
+        ctx.regs[4] = 0;
+        assert(hv_vuart_try_fast_access(&ctx, esr_lvl, vuart_base_ipa + UTRSTAT));
+        assert(ctx.regs[4] == (UTRSTAT_TXBE | UTRSTAT_TXE));
+    }}
 
     /* XZR (srt == 31) read must not clobber regs[31] */
     ctx.regs[31] = 0xdeadbeefULL;
-    u64 esr_rd_xzr = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 31);
+    u64 esr_rd_xzr = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 31) | esr_s2_l3;
     assert(hv_vuart_try_fast_access(&ctx, esr_rd_xzr, vuart_base_ipa + UTRSTAT));
     assert(ctx.regs[31] == 0xdeadbeefULL);
 
-    /* Rejects capture enabled, non-vUART IPA, non-ISV, S1PTR, other registers */
+    /* Rejects non-translation faults (SEA DFSC=0x10, addr-size DFSC=0x00, perm DFSC=0x0f, EA=1),
+     * capture enabled, non-vUART IPA, non-ISV, S1PTR, FnV, other registers */
+    u64 esr_sea = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 3) |
+                  FIELD_PREP(ESR_ISS_DABORT_DFSC, 0x10);
+    assert(!hv_vuart_try_fast_access(&ctx, esr_sea, vuart_base_ipa + UTRSTAT));
+    assert(!hv_vuart_try_fast_access(&ctx, esr_sea | ESR_ISS_DABORT_WnR, vuart_base_ipa + UTXH));
+    assert(!hv_vuart_try_fast_access(&ctx, esr_rd_x3 | ESR_ISS_DABORT_EA, vuart_base_ipa + UTRSTAT));
+    assert(!hv_vuart_try_fast_access(&ctx, (esr_rd_x3 & ~ESR_ISS_DABORT_DFSC) | FIELD_PREP(ESR_ISS_DABORT_DFSC, 0x00),
+                                     vuart_base_ipa + UTRSTAT));
+    assert(!hv_vuart_try_fast_access(&ctx, (esr_rd_x3 & ~ESR_ISS_DABORT_DFSC) | FIELD_PREP(ESR_ISS_DABORT_DFSC, 0x0f),
+                                     vuart_base_ipa + UTRSTAT));
+    assert(!hv_vuart_try_fast_access(&ctx, esr_rd_x3 | ESR_ISS_DABORT_FnV, vuart_base_ipa + UTRSTAT));
     mock_capture_enabled = true;
     assert(!hv_vuart_try_fast_access(&ctx, esr_wr_x0, vuart_base_ipa + UTXH));
     mock_capture_enabled = false;

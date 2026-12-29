@@ -410,7 +410,7 @@ bool hv_fb_init(struct boot_args *gba)
         return false;
     }
     hv_fb_epoch = hv_host_counter();
-    hv_fb_tick_next_due = 0;
+    __atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE);
     if (hidden) {
         memset((void *)gba->video.base, 0, hidden * gba->video.stride);
         printf("HV: %lu rows beside the notch hidden from the guest\n", hidden);
@@ -464,13 +464,15 @@ u64 hv_fb_shadow_ctl(u64 action)
             }
         }
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
-        if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0) {
-            hv_fb_tick_next_due = 0;
-            if (caps->lower_tick_when_fb_paused) {
-                u64 rate = hv_windows_active_tick_rate();
-                __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / rate, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED) != 0) {
+            __atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE);
+            if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELEASE) != 0) {
+                if (caps->lower_tick_when_fb_paused) {
+                    u64 rate = hv_windows_active_tick_rate();
+                    __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / rate, __ATOMIC_RELEASE);
+                }
+                printf("HV: fb shadow conversion resumed\n");
             }
-            printf("HV: fb shadow conversion resumed\n");
         }
     } else if (action == HV_FB_SHADOW_CTL_QUERY_CAPS) {
         u64 out_caps = HV_AURA_CAP_VALID;
@@ -656,7 +658,7 @@ void hv_fb_report(void)
 
 bool hv_fb_shadow_active(void)
 {
-    return hv_fb_shadow != NULL && !__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
+    return hv_fb_shadow != NULL && !__atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE);
 }
 
 /*
@@ -696,7 +698,8 @@ void hv_fb_convert_tick(void)
     }
 
     u64 now = hv_host_counter();
-    if (hv_fb_tick_next_due && (s64)(now - hv_fb_tick_next_due) < 0)
+    u64 next_due = __atomic_load_n(&hv_fb_tick_next_due, __ATOMIC_ACQUIRE);
+    if (next_due && (s64)(now - next_due) < 0)
         return;
 
     u32 slice = hv_fb_source_cached ? HV_FB_SLICE_TICK_CACHED : HV_FB_SLICE_TICK;
@@ -711,7 +714,7 @@ void hv_fb_convert_tick(void)
     u64 slices_per_frame = (hv_fb_height + slice - 1) / slice;
     u64 fps_gap = (freq && slices_per_frame) ? freq / (HV_FB_TICK_FPS * slices_per_frame) : 0;
     u64 gap = duty_gap > fps_gap ? duty_gap : fps_gap;
-    hv_fb_tick_next_due = end + gap;
+    __atomic_store_n(&hv_fb_tick_next_due, end + gap, __ATOMIC_RELEASE);
 }
 
 extern u8 _binary_build_font_retina_bin_start[];

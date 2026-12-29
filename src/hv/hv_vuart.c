@@ -159,9 +159,9 @@ static void update_irq(void)
 
     if (vuart_irq) {
         bool want_irq = (utrstat & (UTRSTAT_TXTHRESH | UTRSTAT_RXTHRESH | UTRSTAT_RXTO)) != 0;
-        if (!vuart_hw_off && (force_poll || want_irq != vuart_irq_asserted))
+        if (!vuart_hw_off && (force_poll || want_irq || want_irq != vuart_irq_asserted))
             uart_clear_irqs();
-        if (force_poll || want_irq != vuart_irq_asserted) {
+        if (force_poll || want_irq || want_irq != vuart_irq_asserted) {
             aic_set_sw(vuart_irq, want_irq);
             vuart_irq_asserted = want_irq;
         }
@@ -310,8 +310,14 @@ bool hv_vuart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)
         return false;
     if ((ipa & ~0xfffULL) != vuart_base_ipa)
         return false;
+    /* Only intercept Stage-2 translation faults (DFSC 0x04..0x07) from our
+     * unmapped vUART hook page; reject external aborts (DFSC=0x10 / EA=1) and
+     * other non-translation faults where HPFAR_EL2 may be stale. */
+    if ((FIELD_GET(ESR_ISS_DABORT_DFSC, esr) & 0x3c) != 0x04)
+        return false;
     if (!(esr & ESR_ISS_DABORT_ISV) ||
-        (esr & (ESR_ISS_DABORT_S1PTR | ESR_ISS_DABORT_CM | ESR_ISS_DABORT_FnV)))
+        (esr & (ESR_ISS_DABORT_S1PTR | ESR_ISS_DABORT_CM | ESR_ISS_DABORT_EA |
+                ESR_ISS_DABORT_FnV)))
         return false;
     if (hv_windows_serial_capture_enabled())
         return false;

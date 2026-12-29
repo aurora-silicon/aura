@@ -2782,6 +2782,7 @@ void hv_exc_sync(struct exc_info *ctx)
             u64 ipa = ((mrs(HPFAR_EL2) & GENMASK(43, 4)) << 8) | (hv_get_far() & 0xfffULL);
             if (hv_vuart_try_fast_access(ctx, esr, ipa)) {
                 hv_set_elr(hv_get_elr() + sizeof(u32));
+                hv_el2_cause(HV_EL2_SYNC);
                 hv_wdt_breadcrumb('s');
                 return;
             }
