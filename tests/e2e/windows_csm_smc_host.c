@@ -740,6 +740,27 @@ static void test_smc_takeover_never_overridden(void)
 static void test_live_control_guards(void)
 {
     u64 out[3];
+    /* The first readback can still be automatic after an acknowledged
+     * manual write. A rejected rollback must survive that stale sample. */
+    for (unsigned int mask = 1; mask <= 3; mask++) {
+        reset_env();
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        set_float("F0Ac", 1500.0f);
+        set_float("F1Ac", 1500.0f);
+        set_float("TVD0", 76.0f);
+        poll_step(2000000ULL, out);
+        assert(mock.nwrites == 4);
+        if (mask & 1)
+            set_key_err("F0Md", 0, 132, 0);
+        if (mask & 2)
+            set_key_err("F1Md", 0, 132, 0);
+        hv_csm_power_close();
+        assert(mock.nwrites == 6);
+        assert(count_substr(log_buf, "HV: CSM fan release unconfirmed\n") == 1);
+        assert(!strstr(log_buf, "HV: CSM fan release verified"));
+    }
+
     const char *keys[] = {"FNum", "F0Ac", "F1Ac", "F0Md", "F1Md", "F0Mx", "F1Mx"};
     for (unsigned int i = 0; i < ARRAY_SIZE(keys); i++) {
         reset_env();

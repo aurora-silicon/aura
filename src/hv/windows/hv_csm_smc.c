@@ -109,6 +109,7 @@ static void release_fans(bool closing)
             return;
         if (!controller || failed)
             goto unconfirmed;
+        bool rejected = false;
         u8 mode[2];
         for (u32 i = 0; i < 2; i++) {
             if (!(boost.owned & BIT(i)) || (boost.reclaimed & BIT(i)))
@@ -117,7 +118,7 @@ static void release_fans(bool closing)
                 goto unconfirmed;
             if (!(boost.reclaimed & BIT(i)) &&
                 !command_ok(smc_write_u8(controller, mode_keys[i], 0)))
-                boost.disabled = true;
+                rejected = true;
         }
         if (boost.unlocked && !boost.reclaimed) {
             if (failed || !width_ok(FAN_TEST, 1) || !live_modes(mode))
@@ -125,7 +126,9 @@ static void release_fans(bool closing)
             if (!boost.reclaimed && !command_ok(smc_write_u8(controller, FAN_TEST, 0)))
                 goto unconfirmed;
         }
-        if (failed)
+        /* Finish the peer rollback on a key rejection, but never let a
+         * stale automatic sample override a failed release command. */
+        if (failed || rejected)
             goto unconfirmed;
         boost.relock_deadline = timeout_calculate(6000000);
         boost.unlock_deadline = boost.spin_deadline = 0;
