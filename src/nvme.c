@@ -258,6 +258,17 @@ static void nvme_log_entry_state(bool running)
            nvme_read64_lo_hi(nvmmu_base + NVMMU_IOSQ_BASE));
 }
 
+/* Empty, as a controller that was just enabled expects it. Never while ANS may write to it. */
+static void reset_queue(struct nvme_queue *q)
+{
+    memset(q->tcbs, 0, NVME_QUEUE_SIZE * sizeof(*q->tcbs));
+    memset(q->cmds, 0, NVME_QUEUE_SIZE * sizeof(*q->cmds));
+    memset(q->cqes, 0, NVME_QUEUE_SIZE * sizeof(*q->cqes));
+    q->cq_head = 0;
+    q->cq_phase = 1;
+    q->failed = false;
+}
+
 static bool alloc_queue(struct nvme_queue *q)
 {
     memset(q, 0, sizeof(*q));
@@ -274,11 +285,7 @@ static bool alloc_queue(struct nvme_queue *q)
     if (!q->cqes)
         goto free_cmds;
 
-    memset(q->tcbs, 0, NVME_QUEUE_SIZE * sizeof(*q->tcbs));
-    memset(q->cmds, 0, NVME_QUEUE_SIZE * sizeof(*q->cmds));
-    memset(q->cqes, 0, NVME_QUEUE_SIZE * sizeof(*q->cqes));
-    q->cq_head = 0;
-    q->cq_phase = 1;
+    reset_queue(q);
     return true;
 
 free_cmds:
@@ -509,7 +516,7 @@ static bool nvme_own_rtkit(void)
  *   PHYs independently of the APCIe GP ports, so Stage 2's PCIe init never resets the storage
  *   block under a live ANS (pcie_t6050_init() requires storage to be running and unchanged;
  *   apcie,t8142 skips generic pcie_init()). Handing the session on live avoids a Stage 1
- *   power-off and Stage 2 warm-start cycle; if an adopted controller ever fails to come ready,
+ *   power-off and Stage 2 warm-start cycle; if the setup of an adopted controller ever fails,
  *   nvme_init() still falls back once to power-cycling it through its storage gates.
  * - T6040/T6041 (M4 Pro/Max): a cold start of ANS after the generic power-off gets no RTKit HELLO
  *   (ASC CPU running, pmgr domains on), and an RTKit quiesce times out.
@@ -986,7 +993,8 @@ bool nvme_init(void)
     nvme_session_from_off = false;
     nvme_handed_on_live = false;
 
-    bool from_off = false, earlier = false, adopted = false, restarted = false, powered_on = false;
+    bool from_off = false, earlier = false, adopted = false, powered_on = false;
+    bool can_restart = false;
     int adt_path[8];
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
     if (node < 0) {
@@ -1111,6 +1119,8 @@ bool nvme_init(void)
                   read32(nvme_base + NVME_BOOT_STATUS) == NVME_BOOT_STATUS_OK &&
                   !(read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS);
         from_off = !running || (earlier && !adopted);
+        /* A failed controller setup gets one start from off, where ANS starts again from off. */
+        can_restart = earlier && nvme_ans_storage_gated();
         if (from_off && !earlier && !nvme_sart_saved_cnt) {
             printf("nvme: ANS is off and no earlier stage passed its SART entries\n");
             goto out_asc;
@@ -1170,6 +1180,8 @@ setup_controller:
     /* setup admin queue */
     if (!nvme_ctrl_disable()) {
         printf("nvme: timeout while waiting for CSTS.RDY to clear\n");
+        if (can_restart)
+            goto restart_from_off;
         goto out_shutdown;
     }
     /*
@@ -1196,21 +1208,15 @@ setup_controller:
     write32(nvme_qreg(NVME_AQA), ((NVME_QUEUE_SIZE - 1) << 16) | (NVME_QUEUE_SIZE - 1));
     bool ready = nvme_ctrl_enable();
 #ifdef NVME_TEST_ADOPT_RESTART
-    ready = ready && !(earlier && !restarted);
+    ready = ready && !earlier;
 #endif
     if (!ready) {
         printf("nvme: timeout while waiting for CSTS.RDY to be set: CC=0x%x CSTS=0x%x "
                "BOOT_STATUS=0x%x\n",
                read32(nvme_base + NVME_CC), read32(nvme_base + NVME_CSTS),
                read32(nvme_base + NVME_BOOT_STATUS));
-        if (earlier && !restarted && nvme_ans_storage_gated()) {
-            restarted = true;
-            if (!nvme_ans_power_off() || !nvme_ans_power_on())
-                goto out_preserve;
-            earlier = adopted = false;
-            from_off = true;
-            goto setup_controller;
-        }
+        if (can_restart)
+            goto restart_from_off;
         goto out_disable_ctrl;
     }
 
@@ -1225,6 +1231,8 @@ setup_controller:
     cmd.cdw11 = NVME_QUEUE_CONTIGUOUS;
     if (!nvme_exec_command(&adminq, &cmd, NULL)) {
         printf("nvme: create cq command failed\n");
+        if (can_restart)
+            goto restart_from_off;
         goto out_disable_ctrl;
     }
 
@@ -1237,6 +1245,8 @@ setup_controller:
     cmd.cdw11 |= 1 << 16; // cq id for this sq
     if (!nvme_exec_command(&adminq, &cmd, NULL)) {
         printf("nvme: create sq command failed\n");
+        if (can_restart)
+            goto restart_from_off;
         goto out_delete_cq;
     }
 
@@ -1252,6 +1262,23 @@ setup_controller:
     nvme_initialized = true;
     printf("nvme: initialized at 0x%lx\n", nvme_base);
     return true;
+
+restart_from_off:
+    /*
+     * With its gates off ANS reaches no memory, so the queues of a command it never answered can
+     * be used again. They are cleared first: a completion the old session left would pass for the
+     * first one of the new. If ANS doesn't go off, nothing is reused.
+     */
+    printf("nvme: setting up the running ANS session failed; starting ANS from off\n");
+    if (!nvme_ans_power_off())
+        goto out_preserve;
+    reset_queue(&adminq);
+    reset_queue(&ioq);
+    if (!nvme_ans_power_on())
+        goto out_preserve;
+    can_restart = earlier = adopted = false;
+    from_off = true;
+    goto setup_controller;
 
 out_delete_cq:
     memset(&cmd, 0, sizeof(cmd));

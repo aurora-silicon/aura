@@ -19,6 +19,8 @@ def test_adopted_queue_lifetime(tmp_path):
             "static ", "static __attribute__((unused)) ", 1))
     # The queue register helpers, which place the registers for the secure layout too.
     qregs = source[source.index("static u64 nvme_qreg(u32 reg)"):source.index("static void nvme_log_entry_state")]
+    # What a queue looks like to a controller that was just enabled.
+    reset_queue = source[source.index("/* Empty, as a controller that was just enabled"):source.index("static bool alloc_queue(")]
     # The post-M4 power off and power on around a stage's use of ANS.
     power = source[source.index("/* The ADT describes a post-M4 ANS"):source.index("/* A write or flush, timed:")]
     # nvme_init(), with the handshake with an ANS running from iBoot just before it.
@@ -64,7 +66,7 @@ static u32 chip_id = T8140;
 static void *adt;
 static u64 get_ticks(void) { return 0; }
 static u64 ticks_to_msecs(u64 ticks) { return ticks; }
-''' + declarations + r'''
+''' + declarations + reset_queue + r'''
 static int failure, queue_frees, asc_frees, publications, commands;
 static int shutdown_fault, disable_calls, shutdown_calls, cleared_ioq;
 static void *allocations[12];
@@ -73,9 +75,10 @@ static int asc, rtkit, sart, resets, boots;
 static bool started;
 static bool alloc_queue(struct nvme_queue *q)
 {
-    q->tcbs = allocations[allocated++] = calloc(1, sizeof(*q->tcbs));
-    q->cmds = allocations[allocated++] = calloc(1, sizeof(*q->cmds));
-    q->cqes = allocations[allocated++] = calloc(1, sizeof(*q->cqes));
+    q->tcbs = allocations[allocated++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->tcbs));
+    q->cmds = allocations[allocated++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->cmds));
+    q->cqes = allocations[allocated++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->cqes));
+    reset_queue(q);
     return true;
 }
 static void free_queue(struct nvme_queue *q) { queue_frees++; }

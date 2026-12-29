@@ -5,7 +5,9 @@ Covers storage-gated post-M4 SoCs (T6050, T8142) alongside T6040, T8132, T8140, 
 (nvme-secure-reg-layout):
 - Stage 1 -> Stage 2 -> U-Boot (embedded payload: Stage 2 skips nvme_init(), reserves live SART)
 - Stage 1 -> Stage 2 (boot=) -> Linux (Stage 2 adopts live, keeps running for Linux)
-- Stage 1 -> Stage 2 adopted controller enable failure -> single storage-gate recovery cycle
+- Stage 1 -> Stage 2 adopted controller setup failure (disable, enable, CREATE_CQ, CREATE_SQ) ->
+  single storage-gate recovery cycle; a second failure, a failed power off and T6040 (no start
+  from off) keep the queues and need a reboot
 - Older Stage 1 (nvme.sart=, ANS off) -> Stage 2: single pcie_ans_power_on() and
   nvme_session_from_off guard on stage-to-stage handoff vs U-Boot/Linux keep-running
 - Stage 1 aura-proxy window timeout -> same-stage live re-adoption
@@ -33,6 +35,8 @@ def _extract_nvme(source: str) -> tuple[str, str]:
             decl, decl.replace("static ", "static __attribute__((unused)) ", 1))
     qregs = source[source.index("static u64 nvme_qreg(u32 reg)"):source.index(
         "static void nvme_log_entry_state")]
+    qregs += source[source.index("/* Empty, as a controller that was just enabled"):source.index(
+        "static bool alloc_queue(")]
     power = source[source.index("/* The ADT describes a post-M4 ANS"):source.index(
         "/* A write or flush, timed:")]
     init = source[source.index("/* Nothing at all arrives in ANS's mailbox"):source.index(
@@ -107,7 +111,17 @@ static struct sart_entry hw_sart[4];
 static int hw_sart_cnt = 2;
 
 /* Per-test counters and fault injection. */
-static bool inject_enable_fail_once;
+enum setup_step { STEP_NONE, STEP_DISABLE, STEP_ENABLE, STEP_CREATE_CQ, STEP_CREATE_SQ, STEP_CNT };
+static enum setup_step fail_step;
+static int fail_times;
+static bool fail_with_status, fail_power_off;
+static bool step_fails(enum setup_step step)
+{
+    if (fail_step != step || !fail_times)
+        return false;
+    fail_times--;
+    return true;
+}
 static int boots, warm_boots, power_offs, power_ons, suspends, ctrl_shutdowns, quiesces,
     queue_frees, ioq_clears, delete_sq_cmds, delete_cq_cmds;
 static int asc_obj, rtkit_obj, sart_obj;
@@ -130,7 +144,9 @@ static void hw_reset(u32 chip)
     hw_sart_cnt = 2;
     hw_sart[0] = (struct sart_entry){.index = 0, .flags = 0xff, .paddr = 0x801000000ULL, .size = 0x40000};
     hw_sart[1] = (struct sart_entry){.index = 1, .flags = 0xff, .paddr = 0x801040000ULL, .size = 0x10000};
-    inject_enable_fail_once = false;
+    fail_step = STEP_NONE;
+    fail_times = 0;
+    fail_with_status = fail_power_off = false;
     boots = warm_boots = power_offs = power_ons = suspends = ctrl_shutdowns = quiesces = 0;
     queue_frees = ioq_clears = delete_sq_cmds = delete_cq_cmds = 0;
 }
@@ -294,6 +310,8 @@ static int pmgr_reset_held(int die, const char *name) { (void)die; (void)name; r
 static int pcie_ans_power_off(void)
 {
     power_offs++;
+    if (fail_power_off)
+        return -1;
     hw_ans_powered = false;
     hw_cpu_running = false;
     hw_cc = 0;
@@ -331,6 +349,7 @@ static bool alloc_queue(struct nvme_queue *q)
     q->tcbs = allocs[alloc_cnt++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->tcbs));
     q->cmds = allocs[alloc_cnt++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->cmds));
     q->cqes = allocs[alloc_cnt++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->cqes));
+    reset_queue(q);
     return true;
 }
 static void free_queue(struct nvme_queue *q) { (void)q; queue_frees++; }
@@ -388,16 +407,16 @@ static void write64_lo_hi(u64 addr, u64 value)
 static bool nvme_ctrl_disable(void)
 {
     hw_cc &= ~NVME_CC_EN;
+    if (step_fails(STEP_DISABLE))
+        return false;
     hw_csts &= ~NVME_CSTS_RDY;
     return true;
 }
 static bool nvme_ctrl_enable(void)
 {
     hw_cc |= NVME_CC_EN;
-    if (inject_enable_fail_once) {
-        inject_enable_fail_once = false;
+    if (step_fails(STEP_ENABLE))
         return false;
-    }
     hw_csts |= NVME_CSTS_RDY;
     return true;
 }
@@ -413,14 +432,35 @@ static bool nvme_ctrl_suspend(void)
 }
 static bool nvme_exec_command(struct nvme_queue *q, struct nvme_command *cmd, u64 *result)
 {
-    (void)q;
     (void)result;
+    if (q->failed)
+        return false;
+    if (cmd->opcode == NVME_ADMIN_CMD_CREATE_CQ) {
+        /* The controller was just enabled: it completes into entry 0 with phase 1. */
+        assert(q == &adminq && !q->cq_head && q->cq_phase == 1);
+        for (int i = 0; i < NVME_QUEUE_SIZE; i++)
+            assert(!q->cqes[i].status && !q->cmds[i].opcode);
+    }
+    if ((cmd->opcode == NVME_ADMIN_CMD_CREATE_CQ && step_fails(STEP_CREATE_CQ)) ||
+        (cmd->opcode == NVME_ADMIN_CMD_CREATE_SQ && step_fails(STEP_CREATE_SQ))) {
+        /* Rejected with a status, or never answered: that queue takes no more commands. */
+        q->cmds[0] = *cmd;
+        if (fail_with_status)
+            q->cqes[q->cq_head++].status = 2 << 1 | q->cq_phase;
+        else
+            q->failed = true;
+        return false;
+    }
+    if (cmd->opcode == NVME_ADMIN_CMD_CREATE_CQ)
+        q->cqes[q->cq_head++].status = q->cq_phase;
     if (cmd->opcode == NVME_ADMIN_CMD_DELETE_SQ)
         delete_sq_cmds++;
     else if (cmd->opcode == NVME_ADMIN_CMD_DELETE_CQ)
         delete_cq_cmds++;
     return true;
 }
+
+bool nvme_io_failed(void) { return nvme_reboot_required || ioq.failed || adminq.failed; }
 
 @FUNCS@
 
@@ -526,8 +566,8 @@ static void test_stage1_stage2_boot_linux(u32 chip)
     free_all_allocs();
 }
 
-/* 3. Stage 2 adopted controller enable stalls -> single storage-gate recovery cycle. */
-static void test_adopted_recovery_and_from_off_guard(u32 chip)
+/* 3. Stage 2's setup of an adopted controller fails -> single storage-gate recovery cycle. */
+static void test_adopted_recovery_and_from_off_guard(u32 chip, enum setup_step step, bool status)
 {
     for (int to_linux = 0; to_linux < 2; to_linux++) {
         hw_reset(chip);
@@ -537,14 +577,21 @@ static void test_adopted_recovery_and_from_off_guard(u32 chip)
         assert(nvme_init());
         assert(nvme_shutdown());
 
-        /* Stage 2 adopts, but nvme_ctrl_enable() fails once -> recovery cycles off & warm-boots. */
+        /* Stage 2 adopts, but one step of its setup fails once -> cycles off & warm-boots. */
         enter_next_stage(NULL);
-        inject_enable_fail_once = true;
+        fail_step = step;
+        fail_times = 1;
+        fail_with_status = status;
         assert(nvme_init());
+        assert(!fail_times && nvme_initialized && !nvme_reboot_required);
         assert(power_offs == 1 && power_ons == 1 && warm_boots == 1);
-        assert(chip == T6050 ? (suspends == 1 && ctrl_shutdowns == 0)
-                             : (suspends == 0 && ctrl_shutdowns == 1));
-        assert(nvme_session_from_off);
+        /* A controller that is still enabled is shut down before the power off. */
+        int stops = step != STEP_DISABLE;
+        assert(suspends == (chip == T6050 ? stops : 0));
+        assert(ctrl_shutdowns == (chip == T6050 ? 0 : stops));
+        assert(nvme_session_from_off && !nvme_io_failed());
+        assert(queue_frees == 0 && delete_cq_cmds == 1);
+        assert(hw_ioq_cmds == (u64)ioq.cmds && hw_ioq_cqes == (u64)ioq.cqes);
 
         if (to_linux) {
             /* Linux / U-Boot handoff still leaves the recovered session running. */
@@ -570,6 +617,31 @@ static void test_adopted_recovery_and_from_off_guard(u32 chip)
             assert(nvme_shutdown());
             assert(power_offs == 3 && !hw_ans_powered);
         }
+        free_all_allocs();
+    }
+}
+
+/* 3b. A setup failure that can't be recovered keeps the queues and refuses a handoff. */
+static void test_adopted_setup_failure_preserved(u32 chip, enum setup_step step)
+{
+    /* 0: the restarted session fails too; 1: ANS doesn't power off; 2: T6040, never cycled. */
+    for (int kind = 0; kind < 3; kind++) {
+        hw_reset(kind == 2 ? T6040 : chip);
+        enter_next_stage(NULL);
+        assert(nvme_init());
+        assert(nvme_shutdown());
+
+        enter_next_stage(NULL);
+        fail_step = step;
+        fail_times = kind == 0 ? 2 : 1;
+        fail_power_off = kind == 1;
+        assert(!nvme_init());
+        assert(!fail_times && !nvme_initialized && nvme_reboot_required && nvme_io_failed());
+        assert(power_offs == (kind == 2 ? 0 : 1) && power_ons == (kind == 0));
+        assert(warm_boots == (kind == 0) && queue_frees == 0);
+        /* Nothing is tried again, and no other stage gets this one's queues. */
+        assert(!nvme_init() && !nvme_shutdown());
+        assert(power_offs == (kind == 2 ? 0 : 1) && queue_frees == 0);
         free_all_allocs();
     }
 }
@@ -673,7 +745,12 @@ int main(void)
     for (size_t i = 0; i < ARRAY_SIZE(storage_gated); i++) {
         test_stage1_stage2_uboot(storage_gated[i]);
         test_stage1_stage2_boot_linux(storage_gated[i]);
-        test_adopted_recovery_and_from_off_guard(storage_gated[i]);
+        for (enum setup_step step = STEP_DISABLE; step < STEP_CNT; step++) {
+            test_adopted_recovery_and_from_off_guard(storage_gated[i], step, false);
+            if (step >= STEP_CREATE_CQ)
+                test_adopted_recovery_and_from_off_guard(storage_gated[i], step, true);
+            test_adopted_setup_failure_preserved(storage_gated[i], step);
+        }
         test_older_stage1_passed_off(storage_gated[i]);
         test_stage1_aura_proxy_reinit(storage_gated[i]);
         test_quiesce_overrides_live_handoff(storage_gated[i]);
