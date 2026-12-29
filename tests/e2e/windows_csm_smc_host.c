@@ -668,7 +668,12 @@ static void test_smc_takeover_never_overridden(void)
     set_key("F0Md", 1, 3);
     set_key("F1Md", 1, 3);
     poll_step(2000000ULL, out); /* SMC reclaimed 3/3 during spinup */
+    assert(fan_policy(out) == 0); /* our Ftst is still active */
+    assert(mdelay_calls == 0 && mock.nwrites == 1);
+    set_key("Ftst", 1, 0);
+    poll_step(2000000ULL, out);
     assert(fan_policy(out) == 1);
+    assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
     assert(mock.nwrites == 1);
     assert(strstr(log_buf, "HV: CSM fan boost ended by SMC, both fans in system mode\n") != NULL);
     hv_csm_power_close();
@@ -691,11 +696,39 @@ static void test_smc_takeover_never_overridden(void)
     set_key("F0Md", 1, 3);
     set_key("F1Md", 1, 3);
     poll_step(2000000ULL, out); /* SMC reclaims 3/3 */
-    assert(fan_policy(out) == 1);
+    assert(fan_policy(out) == 0);
+    poll_step(7000000ULL, out);
+    assert(fan_policy(out) == 0);
+    assert(count_substr(log_buf, "HV: CSM fan release unconfirmed\n") == 1);
     assert(mock.nwrites == 1);
     assert(strstr(log_buf, "HV: CSM fan boost ended by SMC, both fans in system mode\n") != NULL);
     hv_csm_power_close();
     assert(mock.nwrites == 1);
+
+    /* Takeover between the last sample and close. Do not write either
+     * mode or Ftst, including when a final mode read fails. */
+    for (unsigned int i = 0; i < 3; i++) {
+        reset_env();
+        set_float("TVD0", 76.0f);
+        set_float("F0Ac", 1500.0f);
+        set_float("F1Ac", 1500.0f);
+        poll_step(2000000ULL, out);
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        set_key("Ftst", 1, 1);
+        poll_step(2000000ULL, out);
+        assert(mock.nwrites == 5);
+        set_key("F0Md", 1, 3);
+        set_key("F1Md", 1, 3);
+        if (i == 0)
+            set_key("Ftst", 1, 0);
+        if (i == 2)
+            set_key_err("F1Md", -1, 0, 0);
+        hv_csm_power_close();
+        assert(mock.nwrites == 5);
+        assert(count_substr(log_buf, "HV: CSM fan release verified\n") == (i == 0));
+        assert(count_substr(log_buf, "HV: CSM fan release unconfirmed\n") == (i != 0));
+    }
 }
 
 static void test_preexisting_overrides_and_nonzero_targets(void)
@@ -735,6 +768,24 @@ static void test_preexisting_overrides_and_nonzero_targets(void)
     assert(strstr(log_buf, "HV: CSM fan boost disarmed") != NULL);
     hv_csm_power_close();
     assert(mock.nwrites == 0);
+
+    /* Automatic mode alone does not prove that Ftst is free. */
+    for (unsigned int i = 0; i < 3; i++) {
+        reset_env();
+        set_float("TVD0", 76.0f);
+        set_float("F0Ac", 1500.0f);
+        set_float("F1Ac", 1500.0f);
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        set_key("Ftst", i == 2 ? 4 : 1, i == 0);
+        if (i == 1)
+            set_key_err("Ftst", 132, 0, 0);
+        poll_step(2000000ULL, out);
+        set_key("Ftst", 1, 0);
+        poll_step(2000000ULL, out);
+        hv_csm_power_close();
+        assert(mock.nwrites == 0);
+    }
 }
 
 static void test_edge_case_regressions(void)

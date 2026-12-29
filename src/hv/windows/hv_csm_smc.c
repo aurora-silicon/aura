@@ -48,6 +48,23 @@ static bool width_ok(u32 key, u8 expected)
     return command_ok(smc_key_size(controller, key, &size)) && size == expected;
 }
 
+/* System mode before the first automatic sample can still be a pending
+ * unlock. After acquisition it means the SMC has taken control back. */
+static bool smc_reclaimed(u32 left, u32 right)
+{
+    return (boost.owned || boost.saw_auto) && left == 3 && right == 3;
+}
+
+static void relinquish_fans(void)
+{
+    boost.disabled = true;
+    boost.owned = 0;
+    /* If we opened Ftst, verify its relock without issuing any writes. */
+    if (boost.unlocked)
+        boost.relock_deadline = timeout_calculate(6000000);
+    printf("HV: CSM fan boost ended by SMC, both fans in system mode\n");
+}
+
 /* J516c can acknowledge a relock before Ftst clears. During a guest
  * session poll once per power sample. Only terminal close can wait here.
  * No command is repeated, even on a transport failure. */
@@ -58,6 +75,19 @@ static void release_fans(bool closing)
             return;
         if (!controller || failed)
             goto unconfirmed;
+        /* Ownership may have changed since the last guest sample. */
+        if (boost.owned || boost.saw_auto) {
+            u8 left = 0xff, right = 0xff;
+            if (!command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
+                !command_ok(smc_read_key(controller, mode_keys[1], &right, 1)))
+                goto unconfirmed;
+            if (smc_reclaimed(left, right)) {
+                relinquish_fans();
+                if (!boost.unlocked)
+                    return;
+                goto verify;
+            }
+        }
         for (u32 i = 0; i < 2; i++) {
             if (!(boost.owned & BIT(i)))
                 continue;
@@ -74,6 +104,7 @@ static void release_fans(bool closing)
         boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     }
 
+verify:
     while (controller && !failed) {
         u8 left = 0xff, right = 0xff, test = boost.unlocked ? 0xff : 0;
         if (!command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
@@ -134,9 +165,9 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
      * switching to automatic mode. In system mode it rejects manual-mode
      * writes. Relinquish ownership, preserve the observed system status
      * and never try to override that decision. */
-    if ((boost.owned == 3 || boost.saw_auto) && mode0 == 3 && mode1 == 3) {
-        boost = (typeof(boost)){.disabled = true};
-        printf("HV: CSM fan boost ended by SMC, both fans in system mode\n");
+    if (smc_reclaimed(mode0, mode1)) {
+        relinquish_fans();
+        release_fans(false);
         return false;
     }
     if (failed || !hot || (flags & 0x3c0) != 0x3c0) {
@@ -249,11 +280,13 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     }
     if (!fan_limits(0, &max[0]) || !fan_limits(1, &max[1]))
         goto abort;
-    if (mode0 == 3) {
+    if (!boost.unlocked) {
         u8 test = 0xff;
         if (!width_ok(FAN_TEST, 1) || !command_ok(smc_read_key(controller, FAN_TEST, &test, 1)) ||
             test)
             goto abort;
+    }
+    if (mode0 == 3) {
         boost.unlocked = true;
         boost.unlock_deadline = timeout_calculate(10000000);
         if (!command_ok(smc_write_u8(controller, FAN_TEST, 1)))
