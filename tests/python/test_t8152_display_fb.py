@@ -16,7 +16,8 @@ Host models:
   mapped on both DARTs of the current DCP.
 - dcp_init() hands out a fresh DCP per call; the first one already maps the
   boot framebuffer (found by dart_search), later ones do not.
-- display_shutdown(), fb_reinit() and the ADT identity are recorded leaves.
+- display_shutdown(), fb_reinit() and the ADT identity are recorded leaves. fb_reinit() also
+  requires a framebuffer allocated here to be mapped non-cacheable already.
 """
 from pathlib import Path
 import os
@@ -322,7 +323,21 @@ static u64 timeout_calculate(u32 usec) { return current_tick + usec; }
 static void mdelay(unsigned ms) { (void)ms; }
 static u64 get_ticks(void) { return current_tick; }
 static u64 ticks_to_msecs(u64 t) { return t; }
-static void mmu_map_framebuffer(u64 a, u64 s) { (void)a; (void)s; }
+static struct { u64 pa, size; } nc_maps[8];
+static int nc_map_count;
+static void mmu_map_framebuffer(u64 a, u64 s)
+{
+    assert(nc_map_count < 8);
+    nc_maps[nc_map_count].pa = a;
+    nc_maps[nc_map_count++].size = s;
+}
+static bool nc_mapped(u64 pa, u64 size)
+{
+    for (int i = 0; i < nc_map_count; i++)
+        if (nc_maps[i].pa <= pa && pa + size <= nc_maps[i].pa + nc_maps[i].size)
+            return true;
+    return false;
+}
 static bool display_inherited_live_heap(u64 *start) { (void)start; return false; }
 static bool display_mirroring_vram;
 static dart_dev_t *dart_init_adt(const char *p, int i, int d, bool k)
@@ -371,7 +386,12 @@ static bool adt_is_compatible(void *a, int n, const char *c)
         return adt_dptx_phy_t8152;
     return false;
 }
-static void fb_reinit(void) { fb_reinits++; }
+static void fb_reinit(void)
+{
+    const struct boot_video *v = &cur_boot_args.video;
+    assert(v->base == vram_pa || nc_mapped(v->base, v->stride * v->height));
+    fb_reinits++;
+}
 static u64 top_of_memory_alloc(size_t s)
 {
     allocations++;
@@ -553,7 +573,11 @@ static void second_display_failure_restores_first(void)
     /* A retry reuses the framebuffer allocated for the failed attempt. */
     u64 second_fb = display_other.video.base;
     assert(second_fb);
+    /* It was cleared through the caches: mapped non-cacheable, once, for the largest mode. */
+    assert(nc_mapped(second_fb, 3840 * 2160 * 4));
+    int maps = nc_map_count;
     assert(display_configure_second("max") == 1);
+    assert(nc_map_count == maps);
     assert(allocations == 1 && display_second_video.base == second_fb);
     assert(display_second_video.width == 1920 && scanout_dcp == &dcps[2]);
     assert(dcp == first && fb_dva == first_dva && fb_size == first_size);

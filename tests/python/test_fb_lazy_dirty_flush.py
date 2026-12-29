@@ -4,6 +4,7 @@
 import gzip
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from host_compiler import host_cc
@@ -48,6 +49,8 @@ typedef int64_t s64;
 #pragma once
 #include <stdlib.h>
 void *memalign(size_t align, size_t size);
+void *test_malloc(size_t size);
+#define malloc(size) test_malloc(size)
 ''',
     "iodev.h": r'''
 #pragma once
@@ -129,11 +132,12 @@ extern struct boot_args cur_boot_args;
 #define max(a, b)        (((a) > (b)) ? (a) : (b))
 
 #define printf(...) ((void)0)
-#define sysop(op)   ((void)(op))
+#define sysop(op)   test_sysop(op)
 
 extern u32 chip_id;
 extern u64 relocated_from;
 
+void test_sysop(const char *op);
 void memcpy128(void *dst, void *src, size_t size);
 void memcpy32(void *dst, void *src, size_t size);
 void memset64(void *dst, u64 value, size_t size);
@@ -198,8 +202,104 @@ static size_t rewind_count;
 static u32 *hw_fb;
 static size_t hw_fb_bytes;
 
+/* Mapping changes, cache maintenance and barriers, in the order they were made. */
+enum ev_type { EV_UNMAP, EV_MAP_NORMAL, EV_MAP_NC, EV_IVAC, EV_CIVAC, EV_DSB };
+
+struct event {
+    enum ev_type type;
+    u64 addr;
+    size_t size;
+};
+
+static struct event events[256];
+static size_t event_count;
+
+static void record(enum ev_type type, u64 addr, size_t size)
+{
+    assert(event_count < sizeof(events) / sizeof(events[0]));
+    events[event_count++] = (struct event){type, addr, size};
+}
+
+/*
+ * Dirty cache lines over the framebuffer, tracked per 16K page: hw_fb is what the CPU sees and
+ * dram what memory holds until the page is cleaned. Invalidating a dirty page loses its contents.
+ */
+#define PAGE 0x4000u
+static u8 dram[4096 * PAGE];
+static bool page_dirty[4096];
+
+static void make_fb_dirty(void)
+{
+    assert(hw_fb_bytes <= sizeof(dram));
+    memset(dram, 0x5a, hw_fb_bytes);
+    for (size_t i = 0; i < hw_fb_bytes / PAGE; i++)
+        page_dirty[i] = true;
+}
+
+static bool range_dirty(const void *addr, size_t size)
+{
+    uintptr_t p = (uintptr_t)addr, base = (uintptr_t)hw_fb;
+    if (!hw_fb || !size || p < base || p >= base + hw_fb_bytes)
+        return false;
+    for (size_t i = (p - base) / PAGE; i <= (p - base + size - 1) / PAGE; i++)
+        if (page_dirty[i])
+            return true;
+    return false;
+}
+
+static void cache_op(enum ev_type type, void *addr, size_t size)
+{
+    size_t off = (uintptr_t)addr - (uintptr_t)hw_fb;
+
+    record(type, (u64)(uintptr_t)addr, size);
+    assert(off % PAGE == 0 && size % PAGE == 0 && off + size <= hw_fb_bytes);
+    for (; size; off += PAGE, size -= PAGE) {
+        if (page_dirty[off / PAGE] && type == EV_IVAC)
+            memcpy((u8 *)hw_fb + off, dram + off, PAGE);
+        page_dirty[off / PAGE] = false;
+    }
+}
+
+/*
+ * Every switch to a cacheable mapping waits for the non-cacheable writes first, and every switch
+ * to a non-cacheable one is followed by maintenance of the same range and a barrier: before the
+ * switch, a speculative read could bring the lines back.
+ */
+static void check_transitions(void)
+{
+    assert(event_count);
+    for (size_t i = 0; i < event_count; i++) {
+        const struct event *e = &events[i];
+        if (e->type == EV_MAP_NORMAL) {
+            assert(i >= 2 && e[-1].type == EV_UNMAP && e[-2].type == EV_DSB);
+            assert(e[-1].addr == e->addr && e[-1].size == e->size);
+        }
+        if (e->type == EV_MAP_NORMAL || e->type == EV_MAP_NC) {
+            assert(i + 2 < event_count);
+            assert(e[1].type == EV_IVAC || e[1].type == EV_CIVAC);
+            assert(e[1].addr == e->addr && e[1].size == e->size);
+            assert(e[2].type == EV_DSB);
+        }
+    }
+}
+
+/* Allocations of this size fail; 0 for none. */
+static size_t fail_malloc_size;
+
+void *test_malloc(size_t size)
+{
+    return size == fail_malloc_size ? NULL : malloc(size);
+}
+
+void test_sysop(const char *op)
+{
+    assert(!strcmp(op, "dsb sy"));
+    record(EV_DSB, 0, 0);
+}
+
 static void reset_telemetry(void)
 {
+    event_count = 0;
     mmu_op_count = 0;
     flush_op_count = 0;
     full_fb_update_count = 0;
@@ -227,6 +327,7 @@ void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attribute_index, u64 perm
     (void)perms;
     assert((from & 0x3fffULL) == 0);
     assert((size & 0x3fffULL) == 0);
+    record(attribute_index == MAIR_IDX_NORMAL ? EV_MAP_NORMAL : EV_MAP_NC, from, size);
     if (mmu_op_count < sizeof(mmu_ops) / sizeof(mmu_ops[0])) {
         mmu_ops[mmu_op_count++] = (struct mmu_op){
             .is_add = true,
@@ -241,6 +342,7 @@ void mmu_rm_mapping(u64 from, size_t size)
 {
     assert((from & 0x3fffULL) == 0);
     assert((size & 0x3fffULL) == 0);
+    record(EV_UNMAP, from, size);
     if (mmu_op_count < sizeof(mmu_ops) / sizeof(mmu_ops[0])) {
         mmu_ops[mmu_op_count++] = (struct mmu_op){
             .is_add = false,
@@ -253,14 +355,14 @@ void mmu_rm_mapping(u64 from, size_t size)
 
 void dc_ivac_range(void *addr, size_t length)
 {
-    (void)addr;
+    cache_op(EV_IVAC, addr, length);
     dc_ivac_count++;
     dc_ivac_total_bytes += length;
 }
 
 void dc_civac_range(void *addr, size_t length)
 {
-    (void)addr;
+    cache_op(EV_CIVAC, addr, length);
     dc_civac_count++;
     dc_civac_total_bytes += length;
 }
@@ -310,6 +412,7 @@ void memcpy32(void *dst, void *src, size_t size)
 void memset64(void *dst, u64 value, size_t size)
 {
     size &= ~(size_t)7;
+    assert(!range_dirty(dst, size)); /* a later eviction would overwrite this */
     u64 *p = dst;
     for (size_t i = 0; i < size / 8; i++)
         p[i] = value;
@@ -318,6 +421,7 @@ void memset64(void *dst, u64 value, size_t size)
 void memset32(void *dst, u32 value, size_t size)
 {
     size &= ~(size_t)3;
+    assert(!range_dirty(dst, size)); /* a later eviction would overwrite this */
     u32 *p = dst;
     for (size_t i = 0; i < size / 4; i++)
         p[i] = value;
@@ -348,6 +452,7 @@ static void setup_video(u32 width, u32 height, u32 depth)
     hw_fb = memalign(0x4000, hw_fb_bytes);
     assert(hw_fb != NULL);
     memset(hw_fb, 0, hw_fb_bytes);
+    memset(page_dirty, 0, sizeof(page_dirty));
 
     cur_boot_args.video.base = (u64)(uintptr_t)hw_fb;
     cur_boot_args.video.display = 1;
@@ -418,8 +523,7 @@ static void test_silent_boot_path(void)
     assert(hw_fb[(ly + 10) * W + 20] == sentinel);
     assert(hw_fb[(ly + 10) * W + (W - 20)] == sentinel);
 
-    /* Cacheable mapping and dc_ivac_range must cover ONLY the logo rows, not full FB. */
-    assert(dc_civac_count == 0);
+    /* The cacheable mapping must cover ONLY the logo rows, not full FB. */
     size_t full_map = ALIGN_UP(fb.size, 0x4000);
     size_t expected_logo_map =
         ALIGN_UP((size_t)(ly + LH) * W * 4, 0x4000) - ALIGN_DOWN((size_t)ly * W * 4, 0x4000);
@@ -438,8 +542,12 @@ static void test_silent_boot_path(void)
     }
     assert(normal_maps == 1);
     assert(nc_maps == 1);
-    assert(dc_ivac_count == 2);
-    assert(dc_ivac_total_bytes == 2 * expected_logo_map);
+    /* One pass over the logo rows before they are read, one over the framebuffer once it is
+     * mapped non-cacheable, and no more. */
+    check_transitions();
+    assert(dc_ivac_count == 0 && dc_ivac_total_bytes == 0);
+    assert(dc_civac_count == 2);
+    assert(dc_civac_total_bytes == expected_logo_map + full_map);
 
     /* Display logo: writes directly to hw_fb inside logo rect, no shadow alloc, 0 memcpy128. */
     fb_display_logo();
@@ -706,6 +814,7 @@ static void test_direct_ops_and_portrait(void)
             unblit_nc++;
     }
     assert(unblit_normal == 1 && unblit_nc == 1);
+    check_transitions();
 
     /* fb_improve_logo operates on orig_logo even while fb.ptr == NULL. */
     fb_improve_logo();
@@ -721,7 +830,8 @@ static void test_direct_ops_and_portrait(void)
     assert(fb.ptr == NULL);
     assert(rewind_count == 1);
     assert(hw_fb[0] == 0); /* fb_reinit calls fb_init(true) */
-    /* fb_reinit() has orig_logo already saved: must clean+invalidate full FB before NC map. */
+    /* fb_reinit() has orig_logo already saved: only the full clean+invalidate, after the NC map. */
+    check_transitions();
     assert(dc_civac_count == 1);
     assert(dc_civac_total_bytes == ALIGN_UP((size_t)640 * 480 * 4, 0x4000));
     assert(mmu_op_count >= 1);
@@ -794,7 +904,166 @@ static void test_direct_ops_and_portrait(void)
     fb_shutdown(true);
 }
 
+/*
+ * A framebuffer that display.c cleared or drew through the caches: every way into fb_init() must
+ * write the dirty lines back, never drop them, before it reads or draws.
+ */
+static void test_dirty_framebuffer_is_cleaned(void)
+{
+    const u32 W = 640, H = 480, LW = 128, LH = 128;
+    const size_t logo_at = (size_t)((H - LH) / 2) * W + (W - LW) / 2;
+
+    /* First fb_init(): the original logo is read from the dirty lines, not from stale memory. */
+    setup_video(W, H, 32);
+    seed_orig_logo(W, H, LW, LH);
+    u32 orig = hw_fb[logo_at];
+    hw_fb[300 * W + 5] = 0x00abcdefU;
+    make_fb_dirty();
+    reset_telemetry();
+    fb_init(false);
+    check_transitions();
+    assert(!range_dirty(hw_fb, hw_fb_bytes));
+    assert(hw_fb[logo_at] == orig && hw_fb[300 * W + 5] == 0x00abcdefU);
+    fb_display_logo();
+    assert(hw_fb[logo_at] != orig);
+    fb_shutdown(true);
+    assert(hw_fb[logo_at] == orig);
+
+    /* fb_shutdown(true) freed the original logo, so this reads it again, from another one. */
+    setup_video(W, H, 32);
+    make_fb_dirty();
+    reset_telemetry();
+    fb_init(true);
+    check_transitions();
+    assert(!range_dirty(hw_fb, hw_fb_bytes));
+
+    /* fb_reinit() onto the second display's framebuffer, with the original logo kept. */
+    setup_video(W, H, 32);
+    make_fb_dirty();
+    reset_telemetry();
+    fb_reinit();
+    check_transitions();
+    assert(dc_civac_count == 1 && dc_ivac_count == 0);
+    assert(!range_dirty(hw_fb, hw_fb_bytes));
+    fb_shutdown(true);
+
+    /* A framebuffer too small for the logo, and no memory to keep the logo in. */
+    setup_video(64, 64, 32);
+    make_fb_dirty();
+    reset_telemetry();
+    fb_init(false);
+    check_transitions();
+    assert(!range_dirty(hw_fb, hw_fb_bytes));
+    fb_shutdown(true);
+
+    setup_video(W, H, 32);
+    make_fb_dirty();
+    fail_malloc_size = LW * LH * 4;
+    reset_telemetry();
+    fb_init(false);
+    fail_malloc_size = 0;
+    check_transitions();
+    assert(!range_dirty(hw_fb, hw_fb_bytes));
+    fb_shutdown(true);
+}
+
+/* Without memory for the shadow the console stays silent, drawing still works, and the console
+ * starts with the first write that finds the memory. */
+static void test_shadow_alloc_failure(void)
+{
+    const u32 W = 640, H = 480;
+    const size_t glyph_at = (size_t)(2 * 16) * W + 4 * 8;
+
+    setup_video(W, H, 32);
+    fb_init(false);
+    fb_display_logo();
+    u32 logo_px = hw_fb[(H / 2) * W + W / 2];
+    assert(logo_px);
+
+    fail_malloc_size = fb.size;
+    reset_telemetry();
+    fb_set_active(true);
+    assert(!fb.ptr && kick_count == 1);
+    assert(fb_console_write("lost\n", 5) == 0);
+    fb_console_scroll(1);
+    fb_console_reserve_lines(3);
+    assert(!fb.ptr && !flush_op_count && !event_count);
+    assert(hw_fb[glyph_at] == 0 && hw_fb[(H / 2) * W + W / 2] == logo_px);
+    fb_fill(600, 400, 8, 8, (rgb_t){1, 2, 3});
+    assert(hw_fb[400 * W + 600] == 0x00010203U);
+
+    fail_malloc_size = 0;
+    assert(fb_console_write("hello\n", 6) == 6);
+    assert(fb.ptr && hw_fb[glyph_at] != 0);
+    check_transitions();
+    assert(hw_fb[400 * W + 600] == 0x00010203U && hw_fb[(H / 2) * W + W / 2] == logo_px);
+    fb_shutdown(true);
+
+    /* Never recovers: the shutdown has nothing to clear. */
+    setup_video(W, H, 32);
+    fb_init(false);
+    fail_malloc_size = fb.size;
+    fb_set_active(true);
+    assert(fb_console_write("lost\n", 5) == 0);
+    fb_shutdown(true);
+    fail_malloc_size = 0;
+}
+
+/* On a portrait panel the logo lies in the console: once fb_clear() has wiped it, the first
+ * console clear must not leave a block of the clear color where it was. */
+static void test_portrait_clear_wipes_logo_area(void)
+{
+    const u32 W = 512, H = 768;
+    const u32 color = 0x00223344U;
+
+    for (int shadow = 0; shadow < 2; shadow++) {
+        setup_video(W, H, 32);
+        fb_init(false);
+        fb_display_logo();
+        assert(hw_fb[(H / 2) * W + W / 2] != 0);
+        if (shadow) {
+            fb_set_active(true);
+            assert(fb.ptr);
+        }
+        fb_clear((rgb_t){0x22, 0x33, 0x44});
+        assert(hw_fb[(H / 2) * W + W / 2] == color);
+        fb_set_active(true);
+        for (size_t i = 0; i < (size_t)W * H; i++)
+            assert(hw_fb[i] == 0);
+        fb_shutdown(true);
+    }
+}
+
 #ifdef ESP_STAGE2
+/*
+ * fb_reinit() in an ESP Stage 2 vectored in place, onto another framebuffer: display.c hands it
+ * over clean, so there is no cacheable mapping and no cache maintenance.
+ */
+static void test_esp_stage2_in_place_reinit(void)
+{
+    const u32 W = 640, H = 480;
+
+    relocated_from = 0;
+    for (int active = 0; active < 2; active++) {
+        setup_video(W, H, 32);
+        fb_init(false);
+        fb_display_logo();
+        if (active)
+            fb_set_active(true);
+
+        setup_video(W, H, 32);
+        hw_fb[H * W - 1] = 0x00123456U;
+        reset_telemetry();
+        fb_reinit();
+        assert(fb.hwptr == hw_fb && !!fb.ptr == !!active);
+        assert(event_count == 1 && events[0].type == EV_MAP_NC);
+        assert(events[0].addr == (u64)(uintptr_t)hw_fb && events[0].size == hw_fb_bytes);
+        assert(hw_fb[H * W - 1] == 0 && hw_fb[(H / 2) * W + W / 2] != 0);
+        fb_shutdown(true);
+    }
+    relocated_from = 0x900000000ULL;
+}
+
 /*
  * Verify the exact T6050 SError guard: when relocated_from == 0 in ESP_STAGE2,
  * NEVER map MAIR_IDX_NORMAL or call dc_ivac_range (neither in fb_init nor fb_ensure_shadow).
@@ -818,7 +1087,7 @@ static void test_esp_stage2_relocated_guard(void)
 
     for (size_t i = 0; i < mmu_op_count; i++)
         assert(!(mmu_ops[i].is_add && mmu_ops[i].attr == MAIR_IDX_NORMAL));
-    assert(dc_ivac_count == 0);
+    assert(dc_ivac_count == 0 && dc_civac_count == 0);
     assert(hw_fb[ly * W + lx] == orig_corner);
 
     /* With relocated_from != 0, cached read IS used (for logo rows only on silent init). */
@@ -830,7 +1099,8 @@ static void test_esp_stage2_relocated_guard(void)
         if (mmu_ops[i].is_add && mmu_ops[i].attr == MAIR_IDX_NORMAL)
             normal_maps++;
     assert(normal_maps == 1);
-    assert(dc_ivac_count == 2);
+    check_transitions();
+    assert(dc_civac_count == 2);
     fb_shutdown(true);
 }
 #endif
@@ -843,7 +1113,11 @@ int main(void)
     test_lazy_initial_clear_preserves_logo();
     test_restore_orig_logo();
     test_direct_ops_and_portrait();
+    test_dirty_framebuffer_is_cleaned();
+    test_shadow_alloc_failure();
+    test_portrait_clear_wipes_logo_area();
 #ifdef ESP_STAGE2
+    test_esp_stage2_in_place_reinit();
     test_esp_stage2_relocated_guard();
 #endif
     free(hw_fb);
@@ -923,3 +1197,48 @@ def test_fb_lazy_dirty_flush_stage1(tmp_path):
 
 def test_fb_lazy_dirty_flush_esp_stage2(tmp_path):
     _build_and_run(tmp_path, ["-DESP_STAGE2"], "esp_stage2")
+
+
+MAP_FRAMEBUFFER = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef unsigned long u64;
+#define MAIR_IDX_NORMAL_NC 1
+#define PERM_RW_EL0        3
+#define printf(...)        ((void)0)
+#define sysop(op)          strcat(calls, op ";")
+static char calls[64];
+static void check(u64 addr, size_t size) { assert(addr == 0x9000000000UL && size == 0x8000); }
+static void dc_civac_range(void *addr, size_t size)
+{
+    check((u64)addr, size);
+    strcat(calls, "civac;");
+}
+static void mmu_add_mapping(u64 from, u64 to, size_t size, u8 attr, u64 perms)
+{
+    assert(from == to && attr == MAIR_IDX_NORMAL_NC && perms == PERM_RW_EL0);
+    check(from, size);
+    strcat(calls, "map;");
+}
+"""
+
+
+def test_map_framebuffer_cleans_after_the_remap(tmp_path):
+    """display.c hands over framebuffers with mmu_map_framebuffer(): remap, clean, barrier."""
+    memory = (ROOT / "src/memory.c").read_text()
+    func = re.search(r"^void mmu_map_framebuffer\(.*?^}\n", memory, re.M | re.S).group(0)
+    source = tmp_path / "map_framebuffer.c"
+    source.write_text(MAP_FRAMEBUFFER + func + """
+int main(void)
+{
+    mmu_map_framebuffer(0x9000000000UL, 0x8000);
+    assert(!strcmp(calls, "map;civac;dsb sy;"));
+    return 0;
+}
+""")
+    binary = tmp_path / "map_framebuffer"
+    subprocess.run([*host_cc(), *ASAN_CFLAGS, str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

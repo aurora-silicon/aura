@@ -1200,6 +1200,9 @@ int display_configure_second(const char *config)
         if (!display_other.video.base) {
             u64 pa = top_of_memory_alloc(size);
             memset((void *)pa, 0, size);
+            /* Clean the zeros out of the caches, as display_configure() does: fb_init() leaves
+             * that out in a stage 2 vectored in place. */
+            mmu_map_framebuffer(pa, size);
             display_other.video = (struct boot_video){
                 .base = pa, .stride = 3840 * 4, .width = 3840, .height = 2160, .depth = 32};
         }

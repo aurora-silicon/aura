@@ -192,15 +192,18 @@ static void fb_ensure_shadow(void)
         return;
 
     if (fb_allow_cached_read()) {
+        /* Earlier non-cacheable writes must reach memory before the cacheable reads. */
+        sysop("dsb sy");
         mmu_rm_mapping(fb_base, fb_map_size);
         mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL, PERM_RW);
         dc_ivac_range(fb.hwptr, fb_map_size);
         sysop("dsb sy");
         memcpy(shadow, fb.hwptr, fb.size);
-        dc_ivac_range(fb.hwptr, fb_map_size);
-        sysop("dsb sy");
         mmu_rm_mapping(fb_base, fb_map_size);
         mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+        /* Only now can no speculative read bring the lines back. */
+        dc_ivac_range(fb.hwptr, fb_map_size);
+        sysop("dsb sy");
     } else {
         memcpy(shadow, fb.hwptr, fb.size);
     }
@@ -332,6 +335,11 @@ static void fb_unblit_from(const u32 *src, u32 x, u32 y, u32 w, u32 h, void *dat
     }
 }
 
+/*
+ * Read from the hardware framebuffer, through a cacheable mapping of just these rows where that is
+ * allowed. Without remap_nc the rows are left unmapped, with clean lines still in the caches: the
+ * caller maps them non-cacheable and then cleans and invalidates them.
+ */
 static void fb_unblit_hw(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, bool remap_nc)
 {
     if (!w || !h || y >= fb.height)
@@ -348,16 +356,22 @@ static void fb_unblit_hw(u32 x, u32 y, u32 w, u32 h, void *data, u32 stride, boo
     size_t map_size = off_end - off_start;
 
     if (fb_allow_cached_read() && map_size) {
+        /* Earlier non-cacheable writes must reach memory before the cacheable reads. */
+        sysop("dsb sy");
         mmu_rm_mapping(map_addr, map_size);
         mmu_add_mapping(map_addr, map_addr, map_size, MAIR_IDX_NORMAL, PERM_RW);
-        dc_ivac_range((void *)map_addr, map_size);
+        /* Clean too: before fb_init() maps it non-cacheable, display.c may have cleared the
+         * framebuffer through the caches. */
+        dc_civac_range((void *)map_addr, map_size);
         sysop("dsb sy");
         fb_unblit_from(fb.hwptr, x, y, w, rows, data, stride);
-        dc_ivac_range((void *)map_addr, map_size);
-        sysop("dsb sy");
         mmu_rm_mapping(map_addr, map_size);
-        if (remap_nc)
+        if (remap_nc) {
             mmu_add_mapping(map_addr, map_addr, map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+            /* Only now can no speculative read bring the lines back. */
+            dc_ivac_range((void *)map_addr, map_size);
+            sysop("dsb sy");
+        }
     } else {
         fb_unblit_from(fb.hwptr, x, y, w, rows, data, stride);
     }
@@ -431,6 +445,8 @@ void fb_clear(rgb_t color)
     } else {
         fb_hw_fill32(c);
     }
+    /* The logo is gone too: a later console clear must not leave its area out. */
+    console.logo_displayed = false;
     if (c == 0) {
         console.cleared = true;
         console.dirty = false;
@@ -774,18 +790,22 @@ void fb_init(bool clear)
     if (save_orig && cached)
         fb_unblit_hw(lx, ly, orig_logo.width, orig_logo.height, orig_logo.ptr, orig_logo.width,
                      false);
-    else if (!save_orig && cached && fb_map_size) {
-        /*
-         * fb_reinit() can land on a freshly cleared framebuffer that is still mapped cacheable
-         * (e.g. display_configure_second()). Clean and invalidate any dirty cache lines before
-         * switching the range to non-cacheable so later evictions cannot overwrite the logo.
-         */
-        dc_civac_range(fb.hwptr, fb_map_size);
-        sysop("dsb sy");
-    }
 
-    if (fb_map_size)
+    if (fb_map_size) {
         mmu_add_mapping(fb_base, fb_base, fb_map_size, MAIR_IDX_NORMAL_NC, PERM_RW);
+        /*
+         * The range may have been mapped cacheable until now, with dirty lines where display.c
+         * cleared it: write them back so a later eviction cannot overwrite what is drawn below.
+         * After the remap, so that no speculative read can bring a line back.
+         *
+         * An ESP stage 2 vectored in place reads nothing through the caches here, and
+         * mmu_map_framebuffer() has cleaned the framebuffers display.c allocates.
+         */
+        if (cached) {
+            dc_civac_range(fb.hwptr, fb_map_size);
+            sysop("dsb sy");
+        }
+    }
 
     if (save_orig && !cached)
         fb_unblit_from(fb.hwptr, lx, ly, orig_logo.width, orig_logo.height, orig_logo.ptr,
