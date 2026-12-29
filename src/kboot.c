@@ -413,7 +413,7 @@ static int dt_set_fb(void)
  * over; one that does not leaves it on the boot framebuffer. Any other T6031 board (the J514C)
  * and every T6034 board get the display switch only, and the GPU from kboot_gpu.c on 27.2;
  * an owner's chosen.aurora,t6031-gpu= or chosen.aurora,t6034-gpu= line decides there too. T6034
- * external displays get no handoff.
+ * external displays on 27.2 are handed off as on T6031 (dt_reserve_dcpext_firmware()).
  */
 struct m3_default_board {
     const char *soc;
@@ -7067,7 +7067,13 @@ static bool dt_t6031_dcpext_armed(const char *alias)
 static int dt_reserve_dcpext_firmware(bool enable)
 {
     bool is_t8122 = chip_id == T8122 && !fdt_node_check_compatible(dt, 0, "apple,t8122");
-    bool is_t6031 = chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031");
+    /*
+     * T6034 (14-core M3 Max: J514M, J516M) on 27.2 runs the T6031's DCP image on every display
+     * processor (the 26B123 manifest gives them one), and its device tree describes them with the
+     * T6031 compatibles. Its external processors take the T6031 27.2 firmware-ready handoff.
+     */
+    bool is_t6031 = (chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031")) ||
+                    t6034_tree(dt);
     if (!enable && !is_t8122 && !is_t6031)
         return 0;
     /* reserve asc for all  */
@@ -7111,6 +7117,16 @@ static int dt_reserve_dcpext_firmware(bool enable)
                 continue;
             }
             dcpext_node = fdt_path_offset(dt, dcpext_alias);
+            /*
+             * T6031 family: already taken by the T6030-protocol (dcpext6) handoff, which T6034
+             * also has. Never reserve it twice.
+             */
+            if (is_t6031 &&
+                fdt_getprop(dt, dcpext_node, "apple,t6030-dcpext-memory-ready", NULL)) {
+                printf("FDT: '%s' already handed off by the dcpext6 protocol; skipped\n",
+                       dcpext_alias);
+                continue;
+            }
             int len = 0;
             const char *status = fdt_getprop(dt, dcpext_node, "status", &len);
             if (!status || len != sizeof("disabled") || strcmp(status, "disabled") ||
@@ -10794,7 +10810,7 @@ static int dt_set_display(void)
         if (adt_dcpext_only())
             dt_reserve_dcpext_only();
         else if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-                 !fdt_node_check_compatible(dt, 0, "apple,t6031"))
+                 !fdt_node_check_compatible(dt, 0, "apple,t6031") || t6034_tree(dt))
             dt_reserve_dcpext_firmware(false);
         return ret;
     } else if (!fdt_node_check_compatible(dt, 0, "apple,t6040")) {

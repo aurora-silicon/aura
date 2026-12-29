@@ -170,6 +170,12 @@ def test_optional_external_enable_failure_keeps_later_controllers(tmp_path):
 static unsigned char blob[8192];
 static void *dt = blob, *adt;
 static unsigned chip_id = 0x8112;
+#define T6034 0x6034
+/* kboot_t6031.c's t6034_tree(), as built into aura. */
+static bool t6034_tree(const void *tree)
+{
+    return chip_id == T6034 && !fdt_node_check_compatible(tree, 0, "apple,t6034");
+}
 static int reservations, versions, inject;
 static int adt_path_offset(void *tree, const char *name)
 {
