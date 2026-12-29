@@ -96,6 +96,7 @@ static int display_init_t8152(void) { return 0; }
 static int display_init_t8103_dp(bool mirror_existing) { (void)mirror_existing; return 0; }
 static const void *display_inherited_live_rtkit_state(const char **alias) { (void)alias; return NULL; }
 static void fb_clear_direct(void) {}
+static const void *display_hdmi_route_config(void) { return NULL; }
 static bool firmware_sfw_in_range(enum fw_version lo, enum fw_version hi) { (void)lo; (void)hi; return false; }
 
 %(panel)s

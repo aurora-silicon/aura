@@ -1423,15 +1423,25 @@ int display_init(void)
 
     int node = adt_path_offset(adt, disp_path);
     if (node < 0) {
+#ifdef ESP_STAGE2
+        if (display_hdmi_route_config()) {
+            display_is_external = true;
+            printf("display: Display is external (no %s)\n", disp_path);
+        } else {
+            printf("%s node not found!\n", disp_path);
+            return -1;
+        }
+#else
         printf("%s node not found!\n", disp_path);
         return -1;
+#endif
+    } else {
+        display_is_external = adt_getprop(adt, node, "external", NULL);
+        if (display_is_external)
+            printf("display: Display is external\n");
+        else
+            printf("display: Display is internal\n");
     }
-
-    display_is_external = adt_getprop(adt, node, "external", NULL);
-    if (display_is_external)
-        printf("display: Display is external\n");
-    else
-        printf("display: Display is internal\n");
 
     if (display_inherited_live_heap(NULL)) {
         printf("display: preserving live display from the previous stage (%ldx%ld)\n",
@@ -1451,7 +1461,8 @@ int display_init(void)
      * the display block; the shipped Stage 1 keeps its J575c-only selection, so its framebuffer
      * setup on other boards is unchanged. */
 #ifdef ESP_STAGE2
-    bool t604x_no_panel = display_is_external && adt_is_compatible(adt, node, "disp0,t604x");
+    bool t604x_no_panel =
+        node >= 0 && display_is_external && adt_is_compatible(adt, node, "disp0,t604x");
 #else
     bool t604x_no_panel = chip_id == T6041 && adt_is_compatible(adt, 0, "J575cAP");
 #endif

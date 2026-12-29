@@ -123,7 +123,7 @@ int display_route_hdmi(struct display_route *route)
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
     int node, phy = -1, phys = 0;
 
-    if (arm_io < 0 || disp0 < 0 || !adt_getprop(adt, disp0, "external", NULL))
+    if (arm_io < 0 || (disp0 >= 0 && !adt_getprop(adt, disp0, "external", NULL)))
         return DISPLAY_ROUTE_NONE;
 
     node = arm_io;
