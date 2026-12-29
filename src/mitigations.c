@@ -2,6 +2,7 @@
 
 #include "mitigations.h"
 #include "cpu_regs.h"
+#include "memory.h"
 #include "midr.h"
 #include "smp.h"
 #include "string.h"
@@ -65,45 +66,64 @@ void mitigations_configure(const char *config)
     } while (end != NULL);
 }
 
-static void apply_mitigations(void)
+static u64 apply_mitigations(void)
 {
     uint64_t midr = mrs(MIDR_EL1);
     u32 part = FIELD_GET(MIDR_PART, midr);
+    u64 status = 0;
 
     for (unsigned i = 0; i < ARRAY_SIZE(mitigations); i++) {
-        struct mitigation *p = &mitigations[i];
-        u32 *ppart = p->cpus;
+        const struct mitigation *p = &mitigations[i];
+        const u32 *ppart = p->cpus;
         while (*ppart != (u32)-1) {
             if (*ppart++ == part) {
-                if (p->mitigate) {
-                    if (!p->vulnerable) {
-                        p->mitigated = true;
-                    }
-                    p->mitigated = p->mitigated && p->apply_patch();
-                }
-                p->vulnerable = true;
+                status |= BIT(i);
+                if (p->mitigate && !p->apply_patch())
+                    status |= BIT(32 + i);
             }
         }
     }
+    return status;
 }
 
 int mitigations_perform(void)
 {
+    _Static_assert(ARRAY_SIZE(mitigations) <= 32, "mitigations status bitmask");
+    u64 results[MAX_CPUS];
+    int errs[MAX_CPUS];
     bool failed = false;
-    apply_mitigations();
+
+    /* MMU-off secondaries read mitigations[].mitigate from DRAM. */
+    dc_cvac_range(mitigations, sizeof(mitigations));
+    sysop("dsb sy");
+
+    int ret = smp_call_all_sync0_timed(apply_mitigations, true, SMP_SETUP_JOIN_MS, results, errs);
+
+    u64 combined = (boot_cpu_idx >= 0 && boot_cpu_idx < MAX_CPUS) ? results[boot_cpu_idx] : 0;
     for (int i = 0; i < MAX_CPUS; i++) {
-        if (i == boot_cpu_idx)
+        if (i == boot_cpu_idx || !smp_is_alive(i))
             continue;
-        if (smp_is_alive(i)) {
-            int ret = smp_call_sync0(i, apply_mitigations);
-            if (ret) {
-                printf("Mitigations: CPU %d initialization failed\n", i);
-                if (ret == SMP_TIMEOUT)
-                    return ret;
-                failed = true;
-            }
+        if (errs[i]) {
+            printf("Mitigations: CPU %d initialization failed\n", i);
+            failed = true;
+        } else {
+            combined |= results[i];
         }
     }
+
+    for (unsigned i = 0; i < ARRAY_SIZE(mitigations); i++) {
+        struct mitigation *p = &mitigations[i];
+        if (combined & BIT(i)) {
+            if (!p->vulnerable)
+                p->mitigated = p->mitigate;
+            if (p->mitigate && (combined & BIT(32 + i)))
+                p->mitigated = false;
+            p->vulnerable = true;
+        }
+    }
+
+    if (ret == SMP_TIMEOUT)
+        return SMP_TIMEOUT;
 
     printf("\nCPU vulnerability status:\n");
     for (unsigned i = 0; i < ARRAY_SIZE(mitigations); i++) {

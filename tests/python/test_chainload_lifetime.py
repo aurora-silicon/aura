@@ -21,7 +21,8 @@ static char image[16];
 static int load_error, copy_error, freed, copied, loads, windows, recoveries, inits, trial_copy_error;
 static int shutdowns, log_handoffs;
 static bool shutdown_ok, request, host, stage1_chained, recovery, recovery_host, marker, in_trial,
-    trial_room = true;
+    trial_room = true, boosted;
+static void cpufreq_payload_boost(bool enable) { boosted = enable; }
 static int trials_started, trial_loads;
 #define CMDLINE_LENGTH_RV3 1024
 static struct { struct { char cmdline[CMDLINE_LENGTH_RV3]; } rv3; } cur_boot_args;
@@ -48,6 +49,7 @@ static bool nvme_shutdown(void) { shutdowns++; return shutdown_ok; }
 static int rust_load_image(const char *spec, void **data, size_t *size, bool *proxy_request,
                            char *trial, size_t trial_capacity)
 {
+    assert(boosted);
     loads++;
     if (fail_first_io && loads == 1) {
         /* the marker was taken (or not) when its write timed out; nothing more can be read */
@@ -79,6 +81,7 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
 }
 static int chainload_image(void *data, size_t size, char **vars, size_t count)
 {
+    assert(boosted);
     assert(data == image && size == sizeof(image) && freed == loads - 1 - failed_loads);
     assert(count == 1 && vars[0] == sart_var);
     copied++;
@@ -115,11 +118,13 @@ static int chip_id;
 static int secboot_check_chainload(void *data, size_t *size, char **vars, size_t *var_cnt,
                                    size_t var_capacity)
 {
+    assert(boosted);
     return 0;
 }
 /* A recovery window opens before NVMe is touched; a host that takes it supplies the next stage. */
 static bool stage1_recovery_window(void)
 {
+    assert(!boosted);
     if (!recovery)
         return false;
     assert(!inits);
@@ -130,6 +135,7 @@ static bool stage1_recovery_window(void)
 }
 static bool stage1_proxy_request_window(void)
 {
+    assert(!boosted);
     windows++;
     if (host)
         next_stage.entry = (void *)2;
@@ -146,6 +152,7 @@ int main(void)
         copy_error = failure == 2 ? -1 : 0;
         shutdown_ok = failure != 3;
         assert(chainload_load("test", vars, &count, 1) == (failure ? -1 : 0));
+        assert(!boosted);
         assert(freed == (failure != 1));
         assert(copied == (failure != 1));
         assert(log_handoffs == 0);
@@ -161,6 +168,7 @@ int main(void)
     char *vars[1];
     size_t count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(windows == 1 && loads == 2 && freed == 2 && copied == 1 && log_handoffs == 0 &&
            next_stage.entry == (void *)1);
     /* A host takes the window: nothing is chainloaded and its next stage stands. */
@@ -169,6 +177,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(windows == 1 && loads == 1 && freed == 1 && copied == 0 && next_stage.entry == (void *)2);
     /* After a failed boot, no host: the recovery window ends and the Stage 2 boots as normal. */
     request = host = false;
@@ -178,6 +187,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(recoveries == 1 && inits == 1 && loads == 1 && copied == 1 && next_stage.entry == (void *)1);
     /* A host takes the recovery window: NVMe is never started and the host's next stage stands. */
     recovery_host = true;
@@ -185,6 +195,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(recoveries == 1 && inits == 0 && loads == 0 && copied == 0 && next_stage.entry == (void *)3);
     recovery = recovery_host = false;
 
@@ -249,6 +260,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == -1);
+    assert(!boosted);
     assert(inits == 1 && loads == 1 && !copied && !next_stage.entry);
     fail_first_io = io_failed = false;
     return 0;
@@ -263,7 +275,7 @@ int main(void)
     subprocess.run([str(binary)], check=True)
 
 
-@pytest.mark.parametrize("mode", ["stage1", "stage1_debugusb", "esp_stage2"])
+@pytest.mark.parametrize("mode", ["stage1", "stage1_debugusb", "sptm_virt", "sptm_virt_debugusb", "esp_stage2"])
 def test_chainload_nvme_sart_slot_priority(tmp_path, mode):
     """nvme.sart= takes its reserved slot before optional Stage 1 vars (host-window, stage1-log)."""
     source = (Path(__file__).resolve().parents[2] / "src/chainload.c").read_text()
@@ -299,6 +311,21 @@ static bool sart_live, sart_fallback_on_reinit, window_offered;
 static char *seen_vars[VAR_CAPACITY];
 static size_t seen_cnt;
 
+/* Only builds without STAGE1 raise the CPU for a load: every return must leave it lowered. */
+static bool boosted;
+#ifndef STAGE1
+static int boosts;
+static void cpufreq_payload_boost(bool enable)
+{
+    assert(enable != boosted);
+    boosted = enable;
+    boosts += enable;
+}
+#define BOOSTED true
+#else
+#define BOOSTED false
+#endif
+
 static bool aura_trial_enabled(void) { return false; }
 static void boot_options_set_trial(bool trial) { (void)trial; }
 static bool chainload_start_trial(char **vars, size_t *var_cnt, size_t var_capacity) { return false; }
@@ -312,10 +339,17 @@ static bool nvme_init(void)
     return true;
 }
 static char *nvme_sart_var(void) { return sart_live ? NULL : sart_var; }
-static bool nvme_shutdown(void) { shutdowns++; return true; }
+/* The restart after a failed I/O keeps the CPU raised for the second load; every exit lowers it. */
+static bool nvme_shutdown(void)
+{
+    assert(!boosted || io_failed);
+    shutdowns++;
+    return true;
+}
 static int rust_load_image(const char *spec, void **data, size_t *size, bool *proxy_request,
                            char *trial, size_t trial_capacity)
 {
+    assert(boosted == BOOSTED);
     loads++;
     if (fail_first_io && loads == 1) {
         io_failed = true;
@@ -330,6 +364,7 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
 }
 static int chainload_image(void *data, size_t size, char **vars, size_t count)
 {
+    assert(boosted == BOOSTED);
     assert(data == image && size == sizeof(image) && freed == loads - 1 - failed_loads);
     assert(count <= VAR_CAPACITY);
     seen_cnt = count;
@@ -362,6 +397,7 @@ static void boot_options_set_console(bool on) { (void)on; }
 static bool stage1_recovery_window(void) { return false; }
 static bool stage1_proxy_request_window(void)
 {
+    assert(!boosted);
     windows++;
     return false;
 }
@@ -386,6 +422,10 @@ static void reset_state(void)
     sart_live = sart_fallback_on_reinit = window_offered = false;
     seen_cnt = 0;
     next_stage.entry = NULL;
+    boosted = false;
+#ifndef STAGE1
+    boosts = 0;
+#endif
 }
 
 static size_t fill_chosen(char **vars, size_t n_chosen, bool with_config_lost)
@@ -413,6 +453,7 @@ int main(void)
     count = fill_chosen(vars, MAX_CHOSEN_VARS, true);
     assert(count == 17);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
     assert(count == 18 && seen_cnt == 18);
     assert(seen_vars[16] == config_lost_var && seen_vars[17] == sart_var);
     assert(log_handoffs == 0 && copied == 1 && freed == 1 && next_stage.entry == (void *)1);
@@ -425,6 +466,7 @@ int main(void)
     sart_live = true;
     count = fill_chosen(vars, MAX_CHOSEN_VARS, true);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
 #ifdef ESP_STAGE2
     assert(count == 17 && seen_cnt == 17 && log_handoffs == 0);
 #else
@@ -439,6 +481,7 @@ int main(void)
     reset_state();
     count = fill_chosen(vars, MAX_CHOSEN_VARS, false);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
 #ifdef ESP_STAGE2
     assert(count == 17 && seen_cnt == 17 && seen_vars[16] == sart_var && log_handoffs == 0);
 #else
@@ -451,6 +494,7 @@ int main(void)
     window_offered = true;
     count = fill_chosen(vars, MAX_CHOSEN_VARS, false);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
     assert(count == 18 && seen_cnt == 18);
     assert(seen_vars[16] == sart_var && !strcmp(seen_vars[17], "aura.host-window=done"));
     assert(log_handoffs == 0);
@@ -469,6 +513,7 @@ int main(void)
     window_offered = true;
     count = fill_chosen(vars, MAX_CHOSEN_VARS, true);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
     assert(inits == 2 && windows == 1 && loads == 2 && freed == 2 && copied == 1);
     assert(count == 18 && seen_cnt == 18 && seen_vars[17] == sart_var && log_handoffs == 0);
 #endif
@@ -483,6 +528,7 @@ int main(void)
     fail_first_io = true;
     count = fill_chosen(vars, MAX_CHOSEN_VARS, true);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
     assert(inits == 2 && loads == 2 && failed_loads == 1 && freed == 1 && copied == 1);
     assert(count == 18 && seen_cnt == 18 && seen_vars[17] == sart_var && log_handoffs == 0);
 
@@ -498,6 +544,11 @@ int main(void)
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == -1);
     assert(loads == 1 && freed == 1 && copied == 0 && shutdowns == 1 && log_handoffs == 0);
     assert(next_stage.entry == NULL);
+    /* This exit is inside the raised window: raised once for the load, and put back. */
+    assert(!boosted);
+#ifndef STAGE1
+    assert(boosts == 1);
+#endif
 
     /*
      * 7. Already completely full (18-of-18) with nvme.sart= already present: deduplicated.
@@ -507,6 +558,7 @@ int main(void)
     vars[count++] = sart_var;
     assert(count == VAR_CAPACITY);
     assert(chainload_load("test", vars, &count, VAR_CAPACITY) == 0);
+    assert(!boosted);
     assert(count == VAR_CAPACITY && seen_cnt == VAR_CAPACITY && seen_vars[17] == sart_var);
     assert(copied == 1 && freed == 1 && log_handoffs == 0);
 
@@ -516,7 +568,9 @@ int main(void)
 '''
     binary = tmp_path / f"chainload-sart-priority-{mode}"
     cmd = ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
-    if mode == "stage1_debugusb":
+    if mode.startswith("stage1"):
+        cmd.append("-DSTAGE1")
+    if mode.endswith("debugusb"):
         cmd.append("-DDEBUGUSB_PROXY")
     elif mode == "esp_stage2":
         cmd.append("-DESP_STAGE2")

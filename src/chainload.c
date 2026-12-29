@@ -5,6 +5,9 @@
 #include "chainload.h"
 #include "adt.h"
 #include "boot_options.h"
+#ifndef STAGE1
+#include "cpufreq.h"
+#endif
 #include "display.h"
 #include "dockchannel_uart.h"
 #include "heapblock.h"
@@ -636,6 +639,9 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
         return -1;
     }
 
+#ifndef STAGE1
+    cpufreq_payload_boost(true);
+#endif
     bool proxy_request = false;
     /* Only the first aura stage of a boot takes a trial: later ones already run in it. */
     bool may_trial = !aura_trial_enabled();
@@ -662,6 +668,9 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
      */
     if (ret == 0 && proxy_request && !stage1_chained) {
         rust_free_image(image, size);
+#ifndef STAGE1
+        cpufreq_payload_boost(false);
+#endif
         if (!nvme_shutdown()) {
             next_stage.entry = NULL;
             return -1;
@@ -672,6 +681,9 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
             printf("chainload: NVME init failed\n");
             return -1;
         }
+#ifndef STAGE1
+        cpufreq_payload_boost(true);
+#endif
         /* The trial, if any, is spent already: the image it named is read again directly. */
         ret = rust_load_image(spec, &image, &size, NULL, may_trial ? trial_path : NULL,
                               sizeof(trial_path));
@@ -694,6 +706,9 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
                 if (*var_cnt >= var_capacity) {
                     printf("chainload: no room for nvme.sart\n");
                     rust_free_image(image, size);
+#ifndef STAGE1
+                    cpufreq_payload_boost(false);
+#endif
                     nvme_shutdown();
                     next_stage.entry = NULL;
                     return -1;
@@ -774,6 +789,9 @@ int chainload_load(const char *spec, char **vars, size_t *var_cnt, size_t var_ca
             rust_free_image(image, size);
         }
     }
+#ifndef STAGE1
+    cpufreq_payload_boost(false);
+#endif
     if (!nvme_shutdown()) {
         next_stage.entry = NULL;
         return -1;
