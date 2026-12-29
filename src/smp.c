@@ -1995,6 +1995,8 @@ int smp_call_all_sync0_timed(void *func, bool run_on_boot, u32 timeout_ms, u64 *
             } else if (state[cpu] == 2) {
                 err = -1;
             } else {
+                /* The call may have completed just now: read its results only after seeing that. */
+                sysop("dmb ld");
                 if (retvals)
                     retvals[cpu] = target->retval;
                 err = 0;
@@ -2033,42 +2035,59 @@ int smp_park_for_kernel(void)
         struct spin_table *target = &spin_table[cpu];
         memset(slot, 0, sizeof(*slot));
         dc_civac_range(slot, sizeof(*slot));
-        /* The callback deliberately never returns; wait for its MMU-off ACK below. */
         target->args[0] = (u64)slot;
         target->args[1] = 0;
         target->args[2] = 0;
         target->args[3] = 0;
-        sysop("dmb sy");
-        target->target = (u64)smp_kernel_park;
         parked |= BIT(cpu);
     }
 
     if (parked) {
+        /*
+         * One barrier for every core: finish cleaning the zeroed slots, and publish the arguments,
+         * before any core can start and write its slot with the MMU off.
+         */
+        sysop("dsb sy");
+        for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+            /* The callback deliberately never returns; wait for its MMU-off ACK below. */
+            if (parked & BIT(cpu))
+                spin_table[cpu].target = (u64)smp_kernel_park;
+        }
         sysop("dsb sy");
         sysop("sev");
 
         u64 deadline = timeout_calculate(3000000);
         u64 pending = parked;
         do {
+            /* Drop our cached copies and wait for that once per pass, not once per core. */
             for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-                if (!(pending & BIT(cpu)))
-                    continue;
-                struct kernel_park_slot *slot = &kernel_park[cpu];
-                dc_civac_range(slot, sizeof(*slot));
-                if (slot->ready)
+                if (pending & BIT(cpu))
+                    dc_civac_range(&kernel_park[cpu], sizeof(kernel_park[cpu]));
+            }
+            sysop("dsb sy");
+            for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+                if ((pending & BIT(cpu)) && kernel_park[cpu].ready)
                     pending &= ~BIT(cpu);
             }
             if (!pending)
                 break;
         } while (!timeout_expired(deadline));
 
+        for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+            if (parked & BIT(cpu))
+                dc_civac_range(&kernel_park[cpu], sizeof(kernel_park[cpu]));
+        }
+        sysop("dsb sy");
+
         bool failed = false;
         for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
             if (!(parked & BIT(cpu)))
                 continue;
             struct kernel_park_slot *slot = &kernel_park[cpu];
-            dc_civac_range(slot, sizeof(*slot));
-            if (slot->ready != 1 || (slot->sctlr & 0x1005)) {
+            u64 ready = slot->ready;
+            /* A core can report at the deadline: read sctlr only after seeing ready. */
+            sysop("dmb ld");
+            if (ready != 1 || (slot->sctlr & 0x1005)) {
                 failed = true;
                 continue;
             }

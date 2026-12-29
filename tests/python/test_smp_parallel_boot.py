@@ -31,10 +31,13 @@ typedef uint8_t u8;
 #define SMP_SETUP_JOIN_MS 5000
 static int sev_count, ipi_count;
 static u64 ipi_mask;
-#define sysop(op) do { if (!strcmp(op, "sev")) on_sev(); } while (0)
+#define sysop(op) do { if (!strcmp(op, "sev")) on_sev(); else on_barrier(op); } while (0)
 ''' + table + r'''
 static struct spin_table spin_table[MAX_CPUS];
 static int boot_cpu_idx = 0;
+/* This CPU completes after the last poll; its result needs a barrier after target reads 0. */
+static int race_cpu = -1;
+static u64 race_after;
 static bool wfe_mode = true, coherent = true;
 static u64 ticks, complete_at[MAX_CPUS], fake_retvals[MAX_CPUS];
 static int boot_calls;
@@ -42,6 +45,18 @@ static bool boot_saw_all_queued;
 static u64 expected_fanout_mask;
 
 static bool mmu_coherent(void) { return coherent; }
+
+static void on_barrier(const char *op)
+{
+    if (race_cpu < 0 || ticks < race_after)
+        return;
+    if (spin_table[race_cpu].target) {
+        assert(!strcmp(op, "dmb sy"));
+        spin_table[race_cpu].target = 0;
+    } else {
+        spin_table[race_cpu].retval = fake_retvals[race_cpu];
+    }
+}
 
 static void on_sev(void)
 {
@@ -106,6 +121,7 @@ static void setup_alive(int count)
     coherent = true;
     boot_saw_all_queued = false;
     expected_fanout_mask = 0;
+    race_cpu = -1;
     for (int i = 0; i < MAX_CPUS; i++) {
         complete_at[i] = 1000;
         fake_retvals[i] = 0x2000ULL + (u64)i;
@@ -198,6 +214,15 @@ int main(void)
     assert(smp_call_all_sync0_timed(val_cb, true, SMP_SETUP_JOIN_MS, retvals, errors) == 0);
     assert(sev_count == 0 && ipi_count == 0 && boot_calls == 1 && retvals[0] == 0x1000ULL);
 
+    /* 9. Completion between the last poll and the final check returns the result, not stale data. */
+    setup_alive(4);
+    complete_at[2] = UINT64_MAX;
+    spin_table[2].retval = 0xdeadULL;
+    race_cpu = 2;
+    race_after = 2500; /* started = 500, so the 2000 ms window closes at 2500 */
+    assert(smp_call_all_sync0_timed(val_cb, false, 2000, retvals, errors) == 0);
+    assert(errors[2] == 0 && retvals[2] == 0x2002ULL && !smp_has_pending_calls());
+
     return 0;
 }
 '''
@@ -272,7 +297,7 @@ static struct { bool apple_sysregs_unlocked, unsafe_wfi, fast_ipi; } feat, *cpu_
 static u64 rvbars[MAX_CPUS], hw_mpidrs[MAX_CPUS], kicked_mask;
 static u64 current_mpidr;
 static int stuck_cpu = -1, udelay_calls, seq_kicks_before_wait;
-static bool in_secondary, t8142_ro_check;
+static bool in_secondary;
 static struct smp_reset_stack saved_t8142_stacks[MAX_CPUS];
 
 static bool has_el3(void) { return el3_mode; }
@@ -375,7 +400,6 @@ static void reset_common(void)
     udelay_calls = seq_kicks_before_wait = 0;
     stuck_cpu = -1;
     el3_mode = false;
-    t8142_ro_check = false;
     feat.apple_sysregs_unlocked = false;
     feat.unsafe_wfi = true;
     feat.fast_ipi = true;
@@ -514,35 +538,95 @@ static struct kernel_park_slot kernel_park[MAX_CPUS];
 static int chip_id = T8152, sev_count, fail_park_cpu = -1, bad_sctlr_cpu = -1;
 static u64 polls;
 static bool coherent = true;
+/*
+ * A parking core writes memory with its MMU off. kernel_park[] is the boot core's cached view, which
+ * follows memory only once a DSB completes an earlier DC CIVAC.
+ */
+static struct { u64 ready, sctlr; } memory[MAX_CPUS];
+static u64 cleaning;
+static int dsb_count, clean_count, late_cpu = -1;
+static u64 targets(void)
+{
+    u64 mask = 0;
+    for (int i = 0; i < MAX_CPUS; i++)
+        if (spin_table[i].target)
+            mask |= BIT(i);
+    return mask;
+}
+static void core_parks(int i)
+{
+    memory[i].ready = 1;
+    memory[i].sctlr = (i == bad_sctlr_cpu) ? 0x5 : 0;
+}
 void smp_kernel_park(void) {}
 static bool mmu_coherent(void) { return coherent; }
 static bool smp_is_alive(int cpu) { return cpu >= 0 && cpu < MAX_CPUS && spin_table[cpu].flag; }
 static u64 smp_get_mpidr(int cpu) { return spin_table[cpu].mpidr; }
 static u64 mrs(int reg) { (void)reg; return 0x80000000ULL; }
-static void dc_civac_range(void *p, size_t n) { (void)p; (void)n; }
+static void dc_civac_range(void *p, size_t n)
+{
+    size_t i = (size_t)((struct kernel_park_slot *)p - kernel_park);
+    assert(i < MAX_CPUS && n == sizeof(kernel_park[0]));
+    cleaning |= BIT(i);
+    clean_count++;
+    if (!sev_count) {
+        /* The slot is zeroed first, and no core may be started until every slot is clean. */
+        assert(!kernel_park[i].ready && !kernel_park[i].sctlr && !targets());
+        memory[i].ready = memory[i].sctlr = 0;
+    }
+}
+static void on_barrier(const char *op)
+{
+    bool dsb = !strcmp(op, "dsb sy");
+    if (dsb) {
+        dsb_count++;
+        if (dsb_count == 1)
+            assert(cleaning == 0xffeULL && !targets());
+    }
+    for (int i = 0; i < MAX_CPUS; i++) {
+        /* sctlr may be read ahead of ready unless a barrier separates them. */
+        if (kernel_park[i].ready)
+            kernel_park[i].sctlr = memory[i].sctlr;
+        if (dsb && (cleaning & BIT(i)))
+            kernel_park[i].ready = memory[i].ready;
+    }
+    if (dsb)
+        cleaning = 0;
+}
 static u64 timeout_calculate(u64 us) { (void)us; polls = 0; return 5; }
-static bool timeout_expired(u64 d) { return ++polls >= d; }
+static bool timeout_expired(u64 d)
+{
+    bool expired = ++polls >= d;
+    if (expired && late_cpu >= 0)
+        core_parks(late_cpu);
+    return expired;
+}
 static void on_sev(void)
 {
     sev_count++;
+    /* One DSB to finish cleaning and one to publish, however many cores there are. */
+    assert(dsb_count == 2 && clean_count == MAX_CPUS - 1 && !cleaning);
     /* All 11 secondaries must be queued before the single SEV! */
     for (int i = 1; i < MAX_CPUS; i++) {
         assert(spin_table[i].target == (u64)smp_kernel_park);
         assert(spin_table[i].args[0] == (u64)&kernel_park[i]);
-        if (i != fail_park_cpu) {
-            kernel_park[i].ready = 1;
-            kernel_park[i].sctlr = (i == bad_sctlr_cpu) ? 0x5 : 0;
-        }
+        if (i != fail_park_cpu && i != late_cpu)
+            core_parks(i);
     }
 }
-#define sysop(op) do { if (!strcmp(op, "sev")) on_sev(); } while (0)
+#define sysop(op) do { if (!strcmp(op, "sev")) on_sev(); else on_barrier(op); } while (0)
 ''' + pending + "\n" + park + r'''
 static void setup(void)
 {
     memset(spin_table, 0, sizeof(spin_table));
-    memset(kernel_park, 0, sizeof(kernel_park));
-    sev_count = 0;
-    fail_park_cpu = bad_sctlr_cpu = -1;
+    /* Left over from an earlier use: a slot that is not zeroed and cleaned looks parked. */
+    for (int i = 0; i < MAX_CPUS; i++) {
+        kernel_park[i].ready = memory[i].ready = 1;
+        kernel_park[i].sctlr = memory[i].sctlr = 0;
+    }
+    cleaning = 0;
+    sev_count = dsb_count = clean_count = 0;
+    fail_park_cpu = bad_sctlr_cpu = late_cpu = -1;
     coherent = true;
     for (int i = 0; i < MAX_CPUS; i++) {
         spin_table[i].flag = 1;
@@ -555,6 +639,8 @@ int main(void)
     setup();
     assert(smp_park_for_kernel() == 0);
     assert(sev_count == 1 && !smp_has_pending_calls());
+    /* Setup, publish, one poll pass, final check, exit: no per-core DSB. */
+    assert(dsb_count == 5 && clean_count == 3 * (MAX_CPUS - 1));
 
     /* 2. A core that fails to park returns -1 and keeps target non-zero. */
     setup();
@@ -562,6 +648,8 @@ int main(void)
     assert(smp_park_for_kernel() == -1);
     assert(sev_count == 1 && spin_table[7].target == (u64)smp_kernel_park);
     assert(spin_table[1].target == 0 && smp_has_pending_calls());
+    /* Later passes clean only the core still missing: 5 polls, one DSB each. */
+    assert(dsb_count == 2 + 5 + 1 && clean_count == 3 * (MAX_CPUS - 1) + 4);
 
     /* 3. A core reporting MMU/cache still enabled in sctlr fails closed. */
     setup();
@@ -573,6 +661,15 @@ int main(void)
     setup();
     coherent = false;
     assert(smp_park_for_kernel() == -1 && sev_count == 0 && !smp_has_pending_calls());
+
+    /* 5. A core that parks after the last poll is accepted, but only with its real sctlr. */
+    setup();
+    late_cpu = 9;
+    assert(smp_park_for_kernel() == 0 && !smp_has_pending_calls());
+    setup();
+    late_cpu = bad_sctlr_cpu = 9;
+    assert(smp_park_for_kernel() == -1);
+    assert(spin_table[9].target == (u64)smp_kernel_park && spin_table[1].target == 0);
 
     return 0;
 }
