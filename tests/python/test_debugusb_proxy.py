@@ -415,6 +415,7 @@ static int secboot_check_chainload(void *data, size_t *size, char **vars, size_t
 }
 static bool stage1_proxy_request_window(void) { return false; }
 static bool stage1_window_offered(void) { return offered; }
+static void cpufreq_payload_boost(bool enable) { (void)enable; }
 ''' + source + r'''
 int main(void)
 {
