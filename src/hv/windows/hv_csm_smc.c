@@ -22,15 +22,17 @@ bool hv_csm_power_available(void)
 /* Never take over a manual fan or accept a guest-supplied target. Only the
  * exact, validated F<n>Mx float may be sent. A failed transition disarms
  * boost until a fresh session, with best-effort rollback of both controls. */
-#define FAN_TEST 0x46747374u /* Ftst */
+#define FAN_TEST 0x46747374u                                  /* Ftst */
 static const u32 mode_keys[2] = {0x46304d64u, 0x46314d64u};   /* F0Md, F1Md */
 static const u32 target_keys[2] = {0x46305467u, 0x46315467u}; /* F0Tg, F1Tg */
 static const u32 max_keys[2] = {0x46304d78u, 0x46314d78u};    /* F0Mx, F1Mx */
 static const u32 min_keys[2] = {0x46304d6eu, 0x46314d6eu};    /* F0Mn, F1Mn */
 static struct {
-    bool disabled, unlocked;
+    bool disabled, unlocked, saw_auto, spinup, stopped, cold, unconfirmed;
     u8 owned;
-    u64 unlock_deadline, cool_deadline, ramp_deadline;
+    u32 poll;
+    u64 relock_deadline;
+    u64 unlock_deadline, spin_deadline, cool_deadline, ramp_deadline;
 } boost;
 
 static bool command_ok(int ret)
@@ -46,62 +48,74 @@ static bool width_ok(u32 key, u8 expected)
     return command_ok(smc_key_size(controller, key, &size)) && size == expected;
 }
 
-static bool release_fans(void)
+/* J516c can acknowledge a relock before Ftst clears. During a guest
+ * session poll once per power sample. Only terminal close can wait here.
+ * No command is repeated, even on a transport failure. */
+static void release_fans(bool closing)
 {
-    bool ok = true;
-    if (!boost.owned && !boost.unlocked)
-        return true;
-
-    for (u32 i = 0; i < 2; i++) {
-        if (!(boost.owned & BIT(i)))
-            continue;
-        if (command_ok(smc_write_u8(controller, mode_keys[i], 0)))
-            boost.owned &= ~BIT(i);
-        else
-            ok = false;
-    }
-    if (boost.unlocked) {
-        if (command_ok(smc_write_u8(controller, FAN_TEST, 0)))
-            boost.unlocked = false;
-        else
-            ok = false;
-    }
-    boost.cool_deadline = 0;
-    /* J516c acknowledges the writes before the mode registers change.
-     * Bound the confirmation window and never retry a timed-out command. */
-    u64 until = timeout_calculate(500000);
-    bool confirmed = false;
-    while (ok && !failed && !timeout_expired(until)) {
-        u8 left = 0xff, right = 0xff;
-        if (!command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
-            !command_ok(smc_read_key(controller, mode_keys[1], &right, 1)))
-            break;
-        if ((left == 0 || left == 3) && (right == 0 || right == 3)) {
-            confirmed = true;
-            break;
+    if (!boost.relock_deadline) {
+        if (!boost.owned && !boost.unlocked)
+            return;
+        if (!controller || failed)
+            goto unconfirmed;
+        for (u32 i = 0; i < 2; i++) {
+            if (!(boost.owned & BIT(i)))
+                continue;
+            if (failed || !command_ok(smc_write_u8(controller, mode_keys[i], 0)))
+                boost.disabled = true;
         }
-        mdelay(10);
+        if (boost.unlocked && (failed || !command_ok(smc_write_u8(controller, FAN_TEST, 0))))
+            goto unconfirmed;
+        if (failed)
+            goto unconfirmed;
+        boost.relock_deadline = timeout_calculate(6000000);
+        boost.unlock_deadline = boost.spin_deadline = 0;
+        boost.cool_deadline = boost.ramp_deadline = 0;
+        boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     }
-    ok = ok && confirmed;
-    printf("HV: CSM fan release %s\n", ok ? "verified" : "unconfirmed");
-    if (!ok)
-        boost.disabled = true;
-    return ok;
+
+    while (controller && !failed) {
+        u8 left = 0xff, right = 0xff, test = boost.unlocked ? 0xff : 0;
+        if (!command_ok(smc_read_key(controller, mode_keys[0], &left, 1)) ||
+            !command_ok(smc_read_key(controller, mode_keys[1], &right, 1)) ||
+            (boost.unlocked && !command_ok(smc_read_key(controller, FAN_TEST, &test, 1))))
+            break;
+        if (!test && (left == 0 || left == 3) && (right == 0 || right == 3)) {
+            boost.relock_deadline = 0;
+            boost.owned = 0;
+            boost.unlocked = false;
+            printf("HV: CSM fan release verified\n");
+            return;
+        }
+        if (timeout_expired(boost.relock_deadline))
+            break;
+        if (!closing)
+            return;
+        mdelay(20);
+    }
+
+unconfirmed:
+    boost.disabled = true;
+    boost.unconfirmed = true;
+    boost.relock_deadline = boost.unlock_deadline = boost.spin_deadline = 0;
+    boost.cool_deadline = boost.ramp_deadline = 0;
+    boost.owned = 0;
+    boost.unlocked = boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
+    printf("HV: CSM fan release unconfirmed\n");
 }
 
-static bool fan_limits(u32 i, u32 actual, u32 *max)
+static bool fan_limits(u32 i, u32 *max)
 {
     u32 min = 0;
-    if (!width_ok(mode_keys[i], 1) || !width_ok(target_keys[i], 4) ||
-        !width_ok(max_keys[i], 4) || !width_ok(min_keys[i], 4) ||
-        !command_ok(smc_read_key(controller, min_keys[i], &min, 4)) ||
+    if (!width_ok(mode_keys[i], 1) || !width_ok(target_keys[i], 4) || !width_ok(max_keys[i], 4) ||
+        !width_ok(min_keys[i], 4) || !command_ok(smc_read_key(controller, min_keys[i], &min, 4)) ||
         !command_ok(smc_read_key(controller, max_keys[i], max, 4)))
         return false;
 
     /* Positive IEEE-754 encodings are ordered. J516c bounds are deliberately
      * narrower than the generic 0..20000 RPM telemetry range. */
-    return min >= 0x43fa0000 && min < *max && *max >= 0x457a0000 && *max <= 0x45fa0000 &&
-           actual > 0 && actual <= 8000; /* 500 <= min < max, 4000 <= max <= 8000 */
+    /* 500 <= min < max, 4000 <= max <= 8000 */
+    return min >= 0x43fa0000 && min < *max && *max >= 0x457a0000 && *max <= 0x45fa0000;
 }
 
 static bool read_float(const char name[5], u32 scale, u32 *value);
@@ -109,17 +123,25 @@ static bool read_float(const char name[5], u32 scale, u32 *value);
 static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 limits)
 {
     u32 max[2] = {0};
+    boost.poll++;
+    if (boost.relock_deadline) {
+        release_fans(false);
+        return false;
+    }
     if (boost.disabled)
         return false;
-    /* The SMC can reclaim both fans during a sustained boost. In system
-     * mode it rejects manual-mode writes. Relinquish ownership, preserve
-     * the observed system status and never try to override that decision. */
-    if (boost.owned == 3 && mode0 == 3 && mode1 == 3) {
+    /* The SMC can reclaim both fans during a sustained boost or after
+     * switching to automatic mode. In system mode it rejects manual-mode
+     * writes. Relinquish ownership, preserve the observed system status
+     * and never try to override that decision. */
+    if ((boost.owned == 3 || boost.saw_auto) && mode0 == 3 && mode1 == 3) {
         boost = (typeof(boost)){.disabled = true};
         printf("HV: CSM fan boost ended by SMC, both fans in system mode\n");
         return false;
     }
     if (failed || !hot || (flags & 0x3c0) != 0x3c0) {
+        boost.spinup = true;
+        boost.stopped = false;
         if (boost.owned || boost.unlocked)
             goto abort;
         return false;
@@ -140,8 +162,8 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
                 goto abort;
             if (rpm * 10 < limit * 8 || target + 1 < limit || target > limit + 1) {
                 if (timeout_expired(boost.ramp_deadline)) {
-                    printf("HV: CSM fan %u missed target (actual %u, target %u, max %u)\n",
-                           i, rpm, target, limit);
+                    printf("HV: CSM fan %u missed target (actual %u, target %u, max %u)\n", i, rpm,
+                           target, limit);
                     goto abort;
                 }
                 at_speed = false;
@@ -152,35 +174,94 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         else if (!boost.cool_deadline)
             boost.cool_deadline = timeout_calculate(20000000);
         else if (timeout_expired(boost.cool_deadline)) {
-            release_fans();
+            release_fans(false);
             return false;
         }
         return at_speed;
     }
-    if (hot < 750) {
-        if (boost.unlocked)
-            release_fans();
+    u32 rpm0 = (u16)(data >> 32), rpm1 = (u16)(data >> 48);
+    bool stopped = !rpm0 && !rpm1 && mode0 == 3 && mode1 == 3;
+    bool stable_stop = stopped && boost.stopped;
+    boost.stopped = stopped;
+    if (rpm0 < 1000 || rpm1 < 1000)
+        boost.spinup = true;
+    /* Start at the stopped-rotor guard threshold. Finish a pending wake
+     * across a small temperature dip, but cancel it after cooldown. */
+    if (hot < (boost.unlocked ? 700 : stable_stop ? 740 : 750)) {
+        if (boost.unlocked) {
+            if (boost.cold)
+                printf("HV: CSM wake cancel poll=%u hot=%u rpm=%u/%u\n", boost.poll, hot, rpm0,
+                       rpm1);
+            release_fans(false);
+        }
         return false;
     }
-    if (boost.unlocked && timeout_expired(boost.unlock_deadline))
+    if (rpm0 > 8000 || rpm1 > 8000 || (mode0 != 0 && mode0 != 3) || (mode1 != 0 && mode1 != 3))
         goto abort;
-    if (mode0 == 3 || mode1 == 3) {
-        if (!boost.unlocked) {
-            if (mode0 != 3 || mode1 != 3 || !width_ok(FAN_TEST, 1) ||
-                !fan_limits(0, (u16)(data >> 32), &max[0]) ||
-                !fan_limits(1, (u16)(data >> 48), &max[1]))
-                goto abort;
-            boost.unlocked = true;
-            boost.unlock_deadline = timeout_calculate(10000000);
-            if (!command_ok(smc_write_u8(controller, FAN_TEST, 1)))
-                goto abort;
+
+    if (boost.unlocked) {
+        if (timeout_expired(boost.spin_deadline ? boost.spin_deadline : boost.unlock_deadline))
+            goto abort;
+        if (!boost.saw_auto && (mode0 == 3 || mode1 == 3))
+            return false;
+        if (mode0 != mode1)
+            goto abort;
+        u8 test = 0;
+        if (!command_ok(smc_read_key(controller, FAN_TEST, &test, 1)) || test != 1)
+            goto abort;
+        boost.saw_auto = true;
+        /* Switching to automatic mode and accelerating the rotors are
+         * separate operations. Neither wait may restart on a later poll. */
+        if (boost.cold && !boost.spin_deadline) {
+            boost.spin_deadline = timeout_calculate(10000000);
+            boost.spinup = true;
+            printf("HV: CSM wake automatic poll=%u hot=%u rpm=%u/%u\n", boost.poll, hot, rpm0,
+                   rpm1);
         }
-        return false; /* sample again on the next poll, do not block the BSP */
+    } else if (mode0 != mode1) {
+        goto abort;
     }
 
-    if (mode0 != 0 || mode1 != 0 || !fan_limits(0, (u16)(data >> 32), &max[0]) ||
-        !fan_limits(1, (u16)(data >> 48), &max[1]))
+    if (!boost.unlocked && stable_stop) {
+        /* The J516c SMC starts both rotors itself after Ftst. Verify the
+         * two system-mode idle samples and zero targets before requesting
+         * this transition. No manual writes are allowed at zero speed. */
+        u32 target0 = ~0u, target1 = ~0u;
+        if (!width_ok(target_keys[0], 4) || !width_ok(target_keys[1], 4) ||
+            !command_ok(smc_read_key(controller, target_keys[0], &target0, 4)) ||
+            !command_ok(smc_read_key(controller, target_keys[1], &target1, 4)))
+            goto abort;
+        if (target0 || target1) {
+            boost.spinup = true;
+            return false;
+        }
+        boost.cold = true;
+    } else {
+        if (rpm0 < 1000 || rpm1 < 1000) {
+            boost.spinup = true;
+            return false;
+        }
+        if (boost.spinup) {
+            boost.spinup = false;
+            printf("HV: CSM fans spinning, deferring acquisition for one poll\n");
+            return false;
+        }
+    }
+    if (!fan_limits(0, &max[0]) || !fan_limits(1, &max[1]))
         goto abort;
+    if (mode0 == 3) {
+        u8 test = 0xff;
+        if (!width_ok(FAN_TEST, 1) || !command_ok(smc_read_key(controller, FAN_TEST, &test, 1)) ||
+            test)
+            goto abort;
+        boost.unlocked = true;
+        boost.unlock_deadline = timeout_calculate(10000000);
+        if (!command_ok(smc_write_u8(controller, FAN_TEST, 1)))
+            goto abort;
+        if (boost.cold)
+            printf("HV: CSM wake system poll=%u hot=%u rpm=0/0\n", boost.poll, hot);
+        return false;
+    }
 
     for (u32 i = 0; i < 2; i++) {
         boost.owned |= BIT(i); /* include an uncertain write in rollback */
@@ -188,13 +269,16 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
             !command_ok(smc_write_u32(controller, target_keys[i], max[i])))
             goto abort;
     }
+    if (boost.cold)
+        printf("HV: CSM wake manual poll=%u hot=%u rpm=%u/%u\n", boost.poll, hot, rpm0, rpm1);
+    boost.cold = false;
     boost.ramp_deadline = timeout_calculate(16000000);
     return false;
 
 abort:
     printf("HV: CSM fan boost disarmed (modes %u/%u, owned %u)\n", mode0, mode1, boost.owned);
     boost.disabled = true;
-    release_fans();
+    release_fans(false);
     return false;
 }
 #endif
@@ -204,7 +288,7 @@ void hv_csm_power_close(void)
     if (!hv_csm_power_available())
         return;
 #ifdef AURA_CSM_BOOST
-    release_fans();
+    release_fans(true);
     boost = (typeof(boost)){0};
 #endif
     smc_shutdown_timed(controller, 100000);
@@ -218,13 +302,16 @@ static bool read_sensor(const char name[5], u32 width, u32 *value)
     if (failed)
         return false;
     u32 key = ((u32)name[0] << 24) | ((u32)name[1] << 16) | ((u32)name[2] << 8) | name[3];
-    *value = 0;
-    int ret = smc_read_key(controller, key, value, width);
+    u32 raw = 0;
+    int ret = smc_read_key(controller, key, &raw, width);
     /* A missing key only invalidates its field. Stop on a transport failure
      * so a late response can never alias a reused four-bit message ID. */
     if (ret < 0)
         failed = true;
-    return ret == 0;
+    if (ret != 0)
+        return false;
+    *value = raw;
+    return true;
 }
 
 /* SMC flt is little-endian binary32. EL2 cannot use FP/SIMD registers. */
@@ -257,7 +344,7 @@ void hv_csm_power_read(u64 *out)
     u64 flags = 0, data = 0, limits = 0;
 
     out[0] = out[1] = out[2] = 0;
-    if (failed || (next_read && !timeout_expired(next_read)))
+    if (!hv_csm_power_available() || failed || (next_read && !timeout_expired(next_read)))
         return;
     next_read = timeout_calculate(1000000);
     if (!controller) {
@@ -274,13 +361,13 @@ void hv_csm_power_read(u64 *out)
     if (read_sensor("BUIC", 1, &v) && v <= 100)
         flags |= BIT(0) | ((u64)v << 16);
     if (read_sensor("CHIS", 4, &v))
-        flags |= BIT(1) | ((u64)!!v << 24);
+        flags |= BIT(1) | ((u64) !!v << 24);
     if (read_sensor("CHSC", 1, &v) && v <= 1)
         flags |= BIT(2) | ((u64)v << 32);
     /* APM DX reserves bit 15 for minutes and FFFF for unknown. Only use
      * a live SMC discharge estimate, never a guess based on percentage. */
-    if ((flags & (BIT(1) | BIT(24) | BIT(32))) == BIT(1) &&
-        read_sensor("B0TE", 2, &v) && v && v < 0x7fff)
+    if ((flags & (BIT(1) | BIT(24) | BIT(32))) == BIT(1) && read_sensor("B0TE", 2, &v) && v &&
+        v < 0x7fff)
         limits |= (u64)v << 32;
     if (read_sensor("B0AT", 2, &v) && v >= 2332 && v <= 3732) {
         flags |= BIT(5);
@@ -312,7 +399,7 @@ void hv_csm_power_read(u64 *out)
 #ifdef AURA_CSM_BOOST
     if (boost_step(hottest, mode0, mode1, data, flags, limits))
         flags = (flags & ~(0xffULL << 40)) | BIT(3) | BIT(41);
-    else if (boost.unlocked || boost.owned)
+    else if (boost.unlocked || boost.owned || boost.unconfirmed)
         flags &= ~(BIT(3) | BIT(40));
 #endif
     if (!failed) {
