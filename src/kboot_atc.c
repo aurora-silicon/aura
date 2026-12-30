@@ -214,6 +214,7 @@ static const struct adt_tunable_info atc_tunables_t8152_cio[] = {
     {"tunable_DPPLL_TOP_DFLT", "apple,tunable-common-b", 0xe00, 0x100, true},
     {"tunable_CIOPLL_TOP_DFLT", "apple,tunable-common-b", 0x1400, 0x100, true},
     {"tunable_CIO_SHIM_CIO", "apple,tunable-common-b", 0x1a00, 0x100, true},
+    {"tunable_ASDC_AUX_SHM_DFLT", "apple,tunable-common-b", 0x2300, 0x100, true},
     {"tunable_LN0_ARBITER_REGS_DFLT", "apple,tunable-lane0-cio", 0x8280, 0x100, true},
     {"tunable_LN0_RX_TOP_REGS_DFLT", "apple,tunable-lane0-cio", 0x8cf0, 0x100, true},
     {"tunable_LN0_RX_DFE_REGS_DFLT", "apple,tunable-lane0-cio", 0x77c0, 0x100, true},
