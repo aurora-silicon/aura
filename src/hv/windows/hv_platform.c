@@ -457,12 +457,17 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
     {
         /*
          * T6041 (M4 Max: J614c, J616c).
-         * Starts with architectural CNTP_EL0/PMUv3/ECV/GIC-CPUIF defaults (like M3);
-         * any M5-style timer/PMU/ECV/soft-GIC caps are deferred to first live boot.
+         * The CPU rules of T8132, for the same reasons (see its rows), checked on a J616c:
+         * PMCR_EL0 is UNDEF, CNTV_CTL is 7 with an expired CVAL when the guest is entered, and
+         * Windows without AicHal gets its device interrupts from the software CPU interface.
+         * CNTP/CNTV and ECV work natively there too, so those stay at the defaults (like M3).
          */
         .chip_id = T6041,
         .board_id = 0,
         .name = "T6041",
+        .quiesce_guest_vtimer = true,
+        .absent_pmuv3 = true,
+        .soft_gic_cpuif = true,
         .gic_timer_p_ppi = 17,
         .gic_timer_v_ppi = 18,
         .guest_owns_ans = true,
