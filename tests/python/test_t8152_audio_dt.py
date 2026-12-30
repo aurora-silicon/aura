@@ -44,6 +44,7 @@ static int dt_set_nvram(void) { return 0; }
 static int kboot_setup_atc(void *tree) { assert(tree == dt); return leaf("atc"); }
 static int dt_set_acio_tunables(void) { return leaf("acio"); }
 static int dt_set_pcie_tunables(void) { return leaf("pcie"); }
+static void dt_set_t8152_sleep_apcie(void) {}
 static void dt_copy_dart_tunables(const char *const *darts)
 {
     assert(darts[0] && !strcmp(darts[0], "dart-acio"));
