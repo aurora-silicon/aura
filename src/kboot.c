@@ -7049,8 +7049,7 @@ static bool dt_t6031_dcpext_armed(const char *alias)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt =
-        chosen < 0 ? NULL : fdt_getprop(dt, chosen, dt_t6031_dcpext_switch(), &len);
+    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, dt_t6031_dcpext_switch(), &len);
     int panel = fdt_path_offset(dt, "dcp");
 
     if (panel < 0 || !fdt_getprop(dt, panel, "apple,t6031-handoff", NULL))
@@ -7079,8 +7078,8 @@ static int dt_reserve_dcpext_firmware(bool enable)
      * processor (the 26B123 manifest gives them one), and its device tree describes them with the
      * T6031 compatibles. Its external processors take the T6031 27.2 firmware-ready handoff.
      */
-    bool is_t6031 = (chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031")) ||
-                    t6034_tree(dt);
+    bool is_t6031 =
+        (chip_id == T6031 && !fdt_node_check_compatible(dt, 0, "apple,t6031")) || t6034_tree(dt);
     if (!enable && !is_t8122 && !is_t6031)
         return 0;
     /* reserve asc for all  */
@@ -7116,8 +7115,7 @@ static int dt_reserve_dcpext_firmware(bool enable)
              * T6031 family: already taken by the T6030-protocol (dcpext6) handoff, which T6034
              * also has. Never reserve it twice, and do not report its gate closed.
              */
-            if (is_t6031 &&
-                fdt_getprop(dt, dcpext_node, "apple,t6030-dcpext-memory-ready", NULL)) {
+            if (is_t6031 && fdt_getprop(dt, dcpext_node, "apple,t6030-dcpext-memory-ready", NULL)) {
                 printf("FDT: '%s' already handed off by the dcpext6 protocol; skipped\n",
                        dcpext_alias);
                 continue;
