@@ -115,13 +115,17 @@ def test_standalone_enables_soft_gic_trapall_and_preserves_invariants():
     assert "HCR_IMO | HCR_VI | HCR_VF" in reset_fn
     claim_fn = extract_c_fn(gic_c, "void hv_t8152_gic_claim(const char *why)")
     assert "memset(t8152_gic_el1_reset_pending, 0, sizeof(t8152_gic_el1_reset_pending));" in claim_fn
+    rel_fn = extract_c_fn(gic_c, "void hv_t8152_gic_release(void)")
+    assert rel_fn.index("memset(t8152_cpuif, 0, sizeof(t8152_cpuif));") < rel_fn.index(
+        "hv_windows_disable_soft_gic_trapall();"
+    )
+    assert rel_fn.index("memset(t8152_cpuif, 0, sizeof(t8152_cpuif));") < rel_fn.index(
+        "__atomic_store_n(&t8152_gic_claimed, false, __ATOMIC_RELEASE);"
+    )
 
     hv_h = (REPO / "src/hv/hv.h").read_text()
-    assert re.search(
-        r"#ifdef AURA_WINDOWS\s*(?:/\*.*?\*/\s*)?int hv_pt_restore_hooked_hw_page\(u64 ipa, hv_hook_t \*expected_hook\);\s*#endif",
-        hv_h,
-        flags=re.S,
-    )
+    assert "hv_pt_restore_hooked_hw_page" not in hv_h
+    assert "int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook);" in (WIN / "hv.h").read_text()
     vm_c = no_comments((REPO / "src/hv/hv_vm.c").read_text())
     restore_fn = extract_c_fn(vm_c, "int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook)")
     assert "hv_pt_get_l3" not in restore_fn

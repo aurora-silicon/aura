@@ -337,9 +337,7 @@ void hv_t8152_gic_release(void)
 {
     u16 nframes = hv_vgic3_num_cpus();
 
-    hv_windows_disable_soft_gic_trapall();
     __atomic_store_n(&t8152_gic_owned, false, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&t8152_gic_claimed, false, __ATOMIC_RELEASE);
 
     for (u16 frame = 0; frame < nframes; frame++) {
         int cpu = hv_vgic3_cpu_for_frame(frame);
@@ -369,6 +367,9 @@ void hv_t8152_gic_release(void)
         aux->stale_p = aux->stale_v = false;
         aux->stale_cval_p = aux->stale_cval_v = 0;
     }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    hv_windows_disable_soft_gic_trapall();
+    __atomic_store_n(&t8152_gic_claimed, false, __ATOMIC_RELEASE);
     hv_t8152_gic_reset_for_el1();
 }
 
