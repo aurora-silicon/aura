@@ -258,7 +258,7 @@ int main(void)
     assert(!fdt_delprop(dt, other, "apple,adt-dvfs"));
     assert(!dt_set_pmp_device_dvfs());
     const u32 venc_dvfs[] = {0x51, 5}, venc_levels[] = {0x21, 5};
-    const u32 avd_dvfs[] = {0x52, 0}, avd_levels[] = {0x21, 4};
+    const u32 avd_dvfs[] = {0x52, 4}, avd_levels[] = {0x21, 4};
     const u32 jpg_dvfs[] = {0x54, 0}, jpg_levels[] = {0x21, 6};
     /* Only the named VMAX sources: the scaler's VMD2 and the codec's VNOM are ignored. */
     const u32 msr_dvfs[] = {0x4f, 0}, msr_levels[] = {0x21, 3};
