@@ -527,7 +527,7 @@ ftpm_put_2b(uint8_t *dst, const void *src, uint16_t len)
 	return 2U + len;
 }
 
-static __attribute__((noinline)) uint32_t
+static GL2_VCAVE(5) uint32_t
 ftpm_put_name(uint8_t *dst, const uint8_t *pub, size_t pub_len)
 {
 	ftpm_put_be16(dst, 34);
@@ -1067,7 +1067,7 @@ static int ftpm_load_child(struct gl2_ftpm_state *st, struct gl2_ftpm_obj *obj,
 	return ftpm_finish_sess_reply(st, resp, TPM2_CC_LOAD, 18, 54, auth, NULL);
 }
 
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_create_load(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		 uint32_t cc, uint32_t handle, struct ftpm_reader r, uint8_t *resp)
 {
@@ -1108,7 +1108,7 @@ ftpm_auth_obj(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 }
 
 /* Only unrestricted child keys can sign. There is no path to the AK. */
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_tpm2_sign(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	       uint32_t handle, struct ftpm_reader r, uint8_t *resp)
 {
@@ -1187,7 +1187,7 @@ ftpm_tpm2_hmac(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	return ftpm_finish_sess_reply(st, resp, TPM2_CC_HMAC, 14, 48, &auth, NULL);
 }
 
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_tpm2_ecdh_keygen(struct gl2_ftpm_state *st, uint32_t handle,
 		      struct ftpm_reader r, uint8_t *resp)
 {
@@ -1218,7 +1218,7 @@ ftpm_tpm2_ecdh_keygen(struct gl2_ftpm_state *st, uint32_t handle,
 	return ftpm_reply_nosess(resp, pos);
 }
 
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_tpm2_ecdh_zgen(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		    uint32_t handle, struct ftpm_reader r, uint8_t *resp)
 {
@@ -1256,7 +1256,7 @@ ftpm_tpm2_ecdh_zgen(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro
 	return ftpm_finish_sess_reply(st, resp, TPM2_CC_ECDH_ZGEN, 14, pos, &auth, NULL);
 }
 
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_tpm2_object_change_auth(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 			     uint32_t obj_h, uint32_t parent_h, struct ftpm_reader r,
 			     uint8_t *resp)
@@ -1308,7 +1308,7 @@ ftpm_tpm2_object_change_auth(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro
  * loaded signing key. Produces a domain-separated TPM2_ST_ATTEST_CERTIFY
  * (0x8017) TPMS_ATTEST structure signed with ECDSA-P256-SHA256.
  */
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_tpm2_certify(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		  uint32_t obj_h, uint32_t sign_h, struct ftpm_reader r,
 		  uint8_t *resp)
@@ -1428,7 +1428,7 @@ ftpm_tpm2_hash(struct gl2_ftpm_state *st, struct ftpm_reader r, uint8_t *resp)
 	return ftpm_reply_nosess(resp, pos);
 }
 
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_tpm2_verify_sig(struct gl2_ftpm_state *st, uint32_t handle,
 		     struct ftpm_reader r, uint8_t *resp)
 {
@@ -1716,7 +1716,7 @@ static int ftpm_context_save(struct gl2_ftpm_state *st, uint32_t h, uint8_t *res
 	return ftpm_reply_nosess(resp, 10 + FTPM_CTX_HEADER + size);
 }
 
-static __attribute__((noinline)) int
+static GL2_CLANG_SINGLE int
 ftpm_context_load(struct gl2_ftpm_state *st, const uint8_t *ctx, uint32_t len, uint8_t *resp)
 {
 	if (len < FTPM_CTX_HEADER || ftpm_get_be16(ctx + 16) != len - FTPM_CTX_HEADER)

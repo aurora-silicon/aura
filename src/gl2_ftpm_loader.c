@@ -484,7 +484,7 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 	pmgr_restore_modes(&saved_aes_pmgr);
 
 	u64 fp = 0;
-	bool ok = isolate_full && !faulted && aes_ok && locked;
+	bool ok = st && isolate_full && !faulted && aes_ok && locked;
 	if (ok) {
 		struct ftpm_sha256_ctx ctx;
 		u8 fp_digest[32];
@@ -506,7 +506,8 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 	printf("GL2-fTPM: hw-uid1 @0x%lx mode=%s fault=%d ready=0x%x irq=0x%x derr=0x%x ok=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
 	       (unsigned long)aes_pa, isolate_full ? "full" : "lock-only",
 	       faulted ? 1 : 0, readiness, irq, dart_err,
-	       ok ? 1 : 0, dis_before, dis_after, st->hw_root_flags, (unsigned long)fp);
+	       ok ? 1 : 0, dis_before, dis_after,
+	       st ? st->hw_root_flags : 0U, (unsigned long)fp);
 
 	return ok;
 }
@@ -622,7 +623,7 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
 	u32 flags = 0;
 	u64 fp = 0;
 
-	if (!faulted && (s1_ok || s0_ok)) {
+	if (st && !faulted && (s1_ok || s0_ok)) {
 		if (s1_ok && (!dis_reg_pa || (dis_after & (u32)dis_mask)))
 			flags |= GL2_FTPM_HW_FLAG_SLOT1_LOCKED;
 		if (s0_ok)
@@ -639,7 +640,7 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
 
 	printf("GL2-fTPM: hw-hmac @0x%lx fault=%d cap=0x%x s1=%d s0=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
 	       (unsigned long)hmac_pa, faulted ? 1 : 0, cap, s1_ok ? 1 : 0, s0_ok ? 1 : 0,
-	       dis_before, dis_after, st->hw_root_flags, (unsigned long)fp);
+	       dis_before, dis_after, st ? st->hw_root_flags : 0U, (unsigned long)fp);
 
 	return faulted ? 0ULL : (hmac_pa & ~(u64)0x3fffULL);
 }
@@ -759,13 +760,17 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	 */
 	if (eff_mode == GL2_PT_MODE_FULL &&
 	    (st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED)) {
-		u8 hib_in[19 + 16];
-
-		memcpy(hib_in, "HIB-PERSIST-FULL-v2", 19);
-		memcpy(hib_in + 19, st->os_uuid, 16);
 		ftpm_hmac_sha256(st->hw_root_key, "SK-PERSIST-FULL-v2", 18, st->sk);
-		ftpm_hmac_sha256(st->hw_root_key, hib_in, sizeof(hib_in), st->hib_key);
-		p256_wipe(hib_in, sizeof(hib_in));
+		if (gl2_ftpm_nv_uuid_nonzero(st->os_uuid)) {
+			u8 hib_in[19 + 16];
+
+			memcpy(hib_in, "HIB-PERSIST-FULL-v2", 19);
+			memcpy(hib_in + 19, st->os_uuid, 16);
+			ftpm_hmac_sha256(st->hw_root_key, hib_in, sizeof(hib_in), st->hib_key);
+			p256_wipe(hib_in, sizeof(hib_in));
+		} else {
+			p256_wipe(st->hib_key, sizeof(st->hib_key));
+		}
 	} else {
 		p256_wipe(st->hw_root_key, sizeof(st->hw_root_key));
 		p256_wipe(st->hib_key, sizeof(st->hib_key));
@@ -2697,20 +2702,26 @@ fail:
 }
 #endif /* GL2_PTMON */
 
+static void gl2_ftpm_abort_hw_lockout(bool hmac_done)
+{
+#ifdef ESP_STAGE2
+	sep_csr_stage2_wipe_nv_blob();
+#endif
+	if (!hmac_done)
+		(void)gl2_ftpm_probe_hw_hmac(NULL, NULL, NULL);
+	(void)gl2_ftpm_probe_hw_uid1(NULL, false);
+}
+
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 {
 	if (!cpu_supports_gl2_ftpm()) {
-#ifdef ESP_STAGE2
-		sep_csr_stage2_wipe_nv_blob();
-#endif
+		gl2_ftpm_abort_hw_lockout(false);
 		return 0;
 	}
 
 	size_t gz_size = (size_t)(gl2_ftpm_blob_end - gl2_ftpm_blob_start);
 	if (gz_size == 0 || gz_size > GL2_FTPM_CODE_SIZE) {
-#ifdef ESP_STAGE2
-		sep_csr_stage2_wipe_nv_blob();
-#endif
+		gl2_ftpm_abort_hw_lockout(false);
 		printf("GL2-fTPM: invalid compressed resident blob size %zu\n", gz_size);
 		return -1;
 	}
@@ -2721,9 +2732,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	u8 entropy[32];
 
 	if (gl2_ftpm_take_boot_entropy(fdt, entropy)) {
-#ifdef ESP_STAGE2
-		sep_csr_stage2_wipe_nv_blob();
-#endif
+		gl2_ftpm_abort_hw_lockout(false);
 		printf("GL2-fTPM: no usable /chosen/rng-seed to key the monitor from\n");
 		return -1;
 	}
@@ -2757,12 +2766,11 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 			memcpy(&magic, kp + 56, 4);
 			memcpy(&img_sz, kp + 16, 8);
 			if (magic == ARM64_IMAGE_MAGIC && kstart < phys + GL2_FTPM_TOTAL_SIZE &&
-			    kstart + img_sz > phys) {
+			    (img_sz == 0ULL || img_sz > UINT64_MAX - kstart ||
+			     kstart + img_sz > phys)) {
 				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
 				       kstart, img_sz, phys);
-#ifdef ESP_STAGE2
-				sep_csr_stage2_wipe_nv_blob();
-#endif
+				gl2_ftpm_abort_hw_lockout(false);
 				for (int i = 0; i < 32; i++)
 					((volatile u8 *)entropy)[i] = 0;
 				return -1;
@@ -2791,9 +2799,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	(void)hmac_mmio_pa;
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
-#ifdef ESP_STAGE2
-		sep_csr_stage2_wipe_nv_blob();
-#endif
+		gl2_ftpm_abort_hw_lockout(true);
 		p256_wipe(session_hmac, sizeof(session_hmac));
 		for (int i = 0; i < 32; i++)
 			((volatile u8 *)entropy)[i] = 0;
@@ -2917,14 +2923,12 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		if (tinf_gzip_uncompress(base + GL2_FTPM_CODE_OFF, &dec_size,
 					 gl2_ftpm_blob_start, &src_len) != TINF_OK ||
 		    dec_size == 0 || dec_size > GL2_FTPM_CODE_SIZE) {
-#ifdef ESP_STAGE2
-			sep_csr_stage2_wipe_nv_blob();
-#endif
+			gl2_ftpm_abort_hw_lockout(true);
 			p256_wipe(session_hmac, sizeof(session_hmac));
 			for (int i = 0; i < 32; i++)
 				((volatile u8 *)entropy)[i] = 0;
 			printf("GL2-fTPM: failed to decompress resident blob\n");
-			memset(st, 0, sizeof(*st));
+			p256_wipe(st, sizeof(*st));
 			return -1;
 		}
 		blob_size = dec_size;
@@ -2980,6 +2984,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 #ifdef ESP_STAGE2
 	{
 		int nv_rc = gl2_ftpm_nv_try_load(st, eff_mode,
+						 sinfo ? sinfo->xart_attached : false,
 						 sinfo ? sinfo->xart_kind1_rev : 0ULL,
 						 os_uuid,
 						 sinfo ? sinfo->xart_refused : false,

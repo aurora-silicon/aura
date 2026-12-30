@@ -134,8 +134,15 @@ int main(void)
 			assert(hr.rc == GL2_PT_ERR_OPNOTSUPP);
 		}
 
-		/* With GL2_FTPM_HW_FLAG_UID1_LOCKED set, VERSION advertises GL2_PT_FEAT_HIBERNATE and GL2_PT_FEAT_FTPM_NV */
-		st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED;
+		/* With UID1_LOCKED alone and all-zero os_uuid, VERSION still clears HIBERNATE and FTPM_NV */
+		st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED | GL2_FTPM_HW_FLAG_XART_READY;
+		vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+				       0, 0, 0, 0, 0, ctx);
+		assert(vr.rc > 0 &&
+		       (vr.val & (GL2_PT_FEAT_HIBERNATE | GL2_PT_FEAT_FTPM_NV)) == 0ULL);
+
+		/* With non-zero os_uuid + UID1_LOCKED + XART_READY, VERSION advertises both */
+		st->os_uuid[0] = 0x10U;
 		vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
 				       0, 0, 0, 0, 0, ctx);
 		assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_HIBERNATE) != 0ULL);
@@ -182,17 +189,37 @@ int main(void)
 			pt->nv_seq_floor = 0ULL;
 			pt->sep_rev_floor = 40ULL;
 
-			/* Gate checks: UID1 unlocked or REGS mode must refuse EXPORT_NV (-EOPNOTSUPP) */
+			/* Gate checks: UID1 unlocked, XART unready, all-zero os_uuid, or REGS mode must refuse EXPORT_NV (-EOPNOTSUPP) */
 			st->hw_root_flags = 0U;
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
-						 40ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
+						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
 			st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED;
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
+			vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+					       0, 0, 0, 0, 0, ctx);
+			assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_HIBERNATE) != 0ULL &&
+			       (vr.val & GL2_PT_FEAT_FTPM_NV) == 0ULL);
+			st->hw_root_flags = GL2_FTPM_HW_FLAG_UID1_LOCKED | GL2_FTPM_HW_FLAG_XART_READY;
+			{
+				uint8_t saved_u[16];
+				memcpy(saved_u, st->os_uuid, 16);
+				memset(st->os_uuid, 0, 16);
+				vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+						       0, 0, 0, 0, 0, ctx);
+				assert(vr.rc > 0 &&
+				       (vr.val & (GL2_PT_FEAT_HIBERNATE | GL2_PT_FEAT_FTPM_NV)) == 0ULL);
+				assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+							 41ULL, 0, 0, 0, 0, ctx).rc ==
+				       GL2_PT_ERR_OPNOTSUPP);
+				memcpy(st->os_uuid, saved_u, 16);
+			}
 			pt->mode = GL2_PT_MODE_REGS;
 			vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
 					       0, 0, 0, 0, 0, ctx);
 			assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_FTPM_NV) == 0ULL);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
-						 40ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
+						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_OPNOTSUPP);
 			pt->mode = GL2_PT_MODE_FULL;
 
 			/* Create primary SRK and persist to 0x81000000 and 0x81000003 */
@@ -223,9 +250,13 @@ int main(void)
 						 sizeof(evict_cmd), 0, 0, 0, 0, ctx).rc >= 19);
 			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
 
-			/* Anti-rollback on export: x1 < st->sep_rev_floor (39 < 40) rejected */
+			/* Anti-rollback on export: x1 <= st->sep_rev_floor (0, 39, and equal 40) rejected */
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 0ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 39ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 40ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(st->nv_seq == 0ULL);
 
 			/* Valid export at sep_xart_rev_floor = 42 */
@@ -244,27 +275,23 @@ int main(void)
 			assert(cap_seq.rc == 0 && cap_seq.val == 1ULL);
 			assert(cap_rev.rc == 0 && cap_rev.val == 42ULL);
 
-			/* Export at 41 < 42 now fails; UINT64_MAX fails; export at 45 succeeds (nv_seq == 2) */
+			/* Export at 41 < 42 or equal 42 fails; UINT64_MAX fails; export at 44 succeeds (nv_seq == 2) */
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 42ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 UINT64_MAX, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
-						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
-			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
+						 44ULL, 0, 0, 0, 0, ctx).rc == 0);
+			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 44ULL);
 
-			/* Active hibernation is immediately aborted by EXPORT_NV or EvictControl */
+			/* Active hibernation is immediately aborted by EXPORT_NV (even on refused equal floor) */
 			pt->hib.in_progress = 1U;
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
-						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
+						 44ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(pt->hib.in_progress == 0U);
-			st->nv_seq = 2ULL;
-			pt->nv_seq_floor = 2ULL;
-			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
-						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
-			st->nv_seq = 2ULL;
-			pt->nv_seq_floor = 2ULL;
-			/* Re-export with nv_seq == 2 at rev == 45 */
+			/* Advancing sep_xart_rev_floor to 45 succeeds and invalidates prior rev 44 blob */
 			st->nv_seq = 1ULL;
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
@@ -287,43 +314,53 @@ int main(void)
 			/* 1) Tampered HMAC tag */
 			struct gl2_ftpm_nv_blob bad = saved_blob;
 			bad.tag[0] ^= 0x01U;
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 45ULL, expect_uuid,
 						    false, &bad, sizeof(bad)) == -13);
 			assert(st->persist[0].used == 0U && st->nv_seq == 0ULL);
 
 			/* 2) Tampered ciphertext */
 			bad = saved_blob;
 			bad.ciphertext[17] ^= 0x80U;
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 45ULL, expect_uuid,
 						    false, &bad, sizeof(bad)) == -13);
 
-			/* 3) Wrong os_uuid */
-			uint8_t wrong_uuid[16];
+			/* 3) Wrong or all-zero os_uuid */
+			uint8_t wrong_uuid[16], zero_uuid[16] = { 0 };
 			memcpy(wrong_uuid, expect_uuid, 16);
 			wrong_uuid[15] ^= 0xffU;
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, wrong_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 45ULL, wrong_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == -13);
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 45ULL, zero_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -95);
+			assert((st->hw_root_flags & GL2_FTPM_HW_FLAG_XART_READY) == 0U);
 
 			/* 4) SEP xART live revision advanced past replayed NV blob (46 > 45) */
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 46ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 46ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == -13);
 
 			/* 4b) Forged/ahead NV blob revision above live xART (45 > 42) refused */
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 42ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 42ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == -13);
 
-			/* 5) SEP xART attach refused */
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+			/* 5) SEP xART unattached, live_rev == 0, or attach refused */
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, false, 45ULL, expect_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -13);
+			assert((st->hw_root_flags & GL2_FTPM_HW_FLAG_XART_READY) == 0U);
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 0ULL, expect_uuid,
+						    false, &saved_blob, sizeof(saved_blob)) == -13);
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 45ULL, expect_uuid,
 						    true, &saved_blob, sizeof(saved_blob)) == -13);
+			assert((st->hw_root_flags & GL2_FTPM_HW_FLAG_XART_READY) == 0U);
 
 			/* 6) Non-FULL mode or UID1 unlocked */
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_REGS, 45ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_REGS, true, 45ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == -95);
 
-			/* 7) Valid cold-boot decrypt & load (live_xart == 45 == blob 45) */
+			/* 7) Valid cold-boot decrypt & load (xart_attached && live_xart == 45 == blob 45) */
 			memset(st->objects, 0, sizeof(st->objects));
-			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, 45ULL, expect_uuid,
+			assert(gl2_ftpm_nv_try_load(st, GL2_PT_MODE_FULL, true, 45ULL, expect_uuid,
 						    false, &saved_blob, sizeof(saved_blob)) == 1);
+			assert((st->hw_root_flags & GL2_FTPM_HW_FLAG_XART_READY) != 0U);
 			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);
 			assert(st->persist[0].used == 1U && st->persist[0].handle == 0x81000000U);
 			assert(st->persist[1].used == 0U && st->persist[2].used == 0U);
@@ -489,6 +526,13 @@ int main(void)
 			breq->snap_pages[2] = U_PA(snap2_p);
 			breq->snap_pages[3] = U_PA(snap3_p);
 
+			/* 0) All-zero os_uuid refused across HIBERNATE_BEGIN and HIBERNATE_RESTORE */
+			memset(st->os_uuid, 0, 16);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_HIBERNATE_BEGIN,
+						 U_PA(req_p), 0, 0, 0, 0, hctx).rc ==
+			       GL2_PT_ERR_OPNOTSUPP);
+			memcpy(st->os_uuid, uuid_a, 16);
+
 			/* 1) Disallowed writable L3 mutation through gl2_ftpm_dispatch aborts */
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_HIBERNATE_BEGIN,
 						 U_PA(req_p), 0, 0, 0, 0, hctx).rc == GL2_PT_OK);
@@ -583,6 +627,41 @@ int main(void)
 			       GL2_PT_ERR_ACCES);
 			assert(memcmp(st->os_uuid, uuid_b, 16) == 0);
 			assert(((uint8_t *)U_VA(data_p))[0] == 0xEEU);
+
+			/* 3c) Corrupted fTPM extension body (valid snap_sha + header HMAC) rejected BEFORE Phase-2 RAM copy! */
+			memcpy(st->os_uuid, uuid_a, 16);
+			memcpy(st->hib_key, key_a, 32);
+			{
+				/* Flip 1 byte in trailing encrypted os_uuid inside snapshot page, update snap_sha + hdr.tag */
+				uint64_t last_pg_pa = hdr->snap_pages[hdr->snap_page_count - 1U];
+				uint8_t *snap_last = sim_ram + (last_pg_pa - ram_base);
+				size_t last_off = (size_t)((hdr->snap_bytes - 1ULL) & GL2_PT_PAGE_MASK);
+				struct ftpm_sha256_ctx sctx;
+				uint8_t subk[32];
+
+				snap_last[last_off] ^= 0x5AU;
+				ftpm_sha256_init(&sctx);
+				uint64_t rem = hdr->snap_bytes;
+				for (uint32_t si = 0; si < hdr->snap_page_count && rem > 0ULL; si++) {
+					size_t ch = rem > GL2_PT_PAGE_SIZE ? GL2_PT_PAGE_SIZE : (size_t)rem;
+					ftpm_sha256_update(&sctx, (const uint8_t *)(sim_ram + (hdr->snap_pages[si] - ram_base)), ch);
+					rem -= ch;
+				}
+				ftpm_sha256_final(&sctx, rreq->hdr.snap_sha);
+				ftpm_hmac_sha256(key_a, uuid_a, 16U, subk);
+				ftpm_hmac_sha256(subk, &rreq->hdr, offsetof(struct gl2_pt_hib_header, tag), rreq->hdr.tag);
+
+				st->persist[0].handle = 0x81000077U;
+				assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_HIBERNATE_RESTORE,
+							 U_PA(req_p), 0, 0, 0, 0, hctx).rc ==
+				       GL2_PT_ERR_ACCES);
+				/* Phase 2 did NOT commit: neither kernel RAM nor st->persist was overwritten! */
+				assert(((uint8_t *)U_VA(data_p))[0] == 0xEEU);
+				assert(st->persist[0].handle == 0x81000077U);
+
+				snap_last[last_off] ^= 0x5AU;
+				rreq->hdr = *hdr;
+			}
 
 			/* 4) Matching os_uuid succeeds and preserves st->os_uuid */
 			memcpy(st->os_uuid, uuid_a, 16);

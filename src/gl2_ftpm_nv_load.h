@@ -95,8 +95,18 @@ static inline bool gl2_ftpm_nv_slot_valid(const struct gl2_ftpm_persist *slot,
 	return true;
 }
 
+static inline bool gl2_ftpm_nv_uuid_nonzero(const uint8_t u[16])
+{
+	uint8_t acc = 0U;
+
+	for (size_t i = 0U; i < 16U; i++)
+		acc |= u[i];
+	return acc != 0U;
+}
+
 static inline int gl2_ftpm_nv_try_load(struct gl2_ftpm_state *st,
 				       uint32_t eff_mode,
+				       bool xart_attached,
 				       uint64_t live_xart_kind1_rev,
 				       const uint8_t os_uuid[16],
 				       bool sep_refused,
@@ -107,16 +117,25 @@ static inline int gl2_ftpm_nv_try_load(struct gl2_ftpm_state *st,
 		return -22;
 
 	st->nv_seq = 0ULL;
-	st->sep_rev_floor = live_xart_kind1_rev;
+	st->hw_root_flags &= ~GL2_FTPM_HW_FLAG_XART_READY;
 	for (size_t i = 0U; i < 16U; i++)
 		st->os_uuid[i] = os_uuid ? os_uuid[i] : 0U;
 
+	bool full_uid1 = (eff_mode == GL2_PT_MODE_FULL) &&
+			 ((st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED) != 0U);
+	bool uuid_ok = gl2_ftpm_nv_uuid_nonzero(st->os_uuid);
+	bool xart_ok = xart_attached && !sep_refused &&
+		       live_xart_kind1_rev != UINT64_MAX;
+
+	st->sep_rev_floor = xart_ok ? live_xart_kind1_rev : 0ULL;
+	if (full_uid1 && uuid_ok && xart_ok)
+		st->hw_root_flags |= GL2_FTPM_HW_FLAG_XART_READY;
+
 	if (!raw_blob || raw_len == 0U)
 		return 0;
-	if (eff_mode != GL2_PT_MODE_FULL ||
-	    !(st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED))
+	if (!full_uid1 || !uuid_ok)
 		return -95;
-	if (sep_refused)
+	if (!xart_ok || live_xart_kind1_rev == 0ULL)
 		return -13;
 	if (raw_len != GL2_FTPM_NV_BLOB_SIZE)
 		return -22;

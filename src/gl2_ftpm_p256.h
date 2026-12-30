@@ -159,8 +159,13 @@ p256_pt_cmov(struct p256_pt *dst, const struct p256_pt *src, uint64_t cond)
 	p256_cmov(&dst->z, &src->z, cond);
 }
 
-static inline uint64_t p256_sub_raw(uint64_t out[4], const uint64_t a[4],
-				    const uint64_t b[4])
+#ifdef GL2_PTMON_UNITY
+static __attribute__((noinline, unused)) uint64_t
+#else
+static inline uint64_t
+#endif
+p256_sub_raw(uint64_t out[4], const uint64_t a[4],
+	     const uint64_t b[4])
 {
 	uint64_t borrow = 0;
 
@@ -213,16 +218,24 @@ p256_mod_sub(struct p256_fe *out, const struct p256_fe *a,
 	*out = diff;
 }
 
+#ifdef __clang__
+#define P256_NOUNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define P256_NOUNROLL
+#endif
+
 /* Constant-time 4-limb Montgomery CIOS multiplication: a * b * R^-1 mod m. */
 static void p256_mont_mul(struct p256_fe *out, const struct p256_fe *a,
 			  const struct p256_fe *b, const struct p256_mod *mod)
 {
 	uint64_t t[5] = { 0, 0, 0, 0, 0 };
 
+	P256_NOUNROLL
 	for (int i = 0; i < 4; i++) {
 		uint64_t carry = 0;
 		uint64_t ai = a->v[i];
 
+		P256_NOUNROLL
 		for (int j = 0; j < 4; j++) {
 			unsigned __int128 prod =
 				(unsigned __int128)ai * b->v[j] + t[j] + carry;
@@ -238,6 +251,7 @@ static void p256_mont_mul(struct p256_fe *out, const struct p256_fe *a,
 			(unsigned __int128)u * mod->m[0] + t[0];
 		carry = (uint64_t)(p0 >> 64);
 
+		P256_NOUNROLL
 		for (int j = 1; j < 4; j++) {
 			unsigned __int128 prod =
 				(unsigned __int128)u * mod->m[j] + t[j] + carry;
@@ -548,6 +562,7 @@ static __attribute__((noinline, unused)) int ftpm_p256_ecdsa_sign(const uint8_t 
 		p256_copy32(w.seed_buf + 97, extra_entropy);
 		seed_len = 129;
 	}
+	P256_NOUNROLL
 	for (uint8_t tag = 0; tag < 2; tag++) {
 		p256_copy32(w.seed_buf, w.v_mac);
 		w.seed_buf[32] = tag;
@@ -660,7 +675,7 @@ ftpm_p256_ecdh(const uint8_t priv_bytes[32],
 }
 
 /* NIST P-256 ECDSA verification over 32-byte digest and raw (r, s). */
-static __attribute__((unused)) int
+static __attribute__((noinline, unused)) int
 ftpm_p256_ecdsa_verify(const uint8_t pub_x[32], const uint8_t pub_y[32],
 		       const uint8_t msg_hash[32],
 		       const uint8_t r_be[32], const uint8_t s_be[32])

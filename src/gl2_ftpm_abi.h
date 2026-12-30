@@ -186,6 +186,7 @@ struct gl2_ftpm_ro_view {
 #define GL2_FTPM_HW_FLAG_SLOT0_ACTIVE	(1U << 1)
 #define GL2_FTPM_HW_FLAG_HMAC_ISOLATED	(1U << 2)
 #define GL2_FTPM_HW_FLAG_UID1_LOCKED	(1U << 3)
+#define GL2_FTPM_HW_FLAG_XART_READY	(1U << 4)
 
 struct gl2_ftpm_obj {
 	uint8_t pub_len;

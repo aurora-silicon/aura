@@ -36,14 +36,28 @@ void *memset(void *dst, int c, size_t n);
 #define GL2_UNITY_LOCAL static __attribute__((noinline, unused))
 #define GL2_LEAN_LOCAL static __attribute__((noinline, unused)) GL2_LEAN_NOOUTLINE
 #define GL2_UNITY_HELPER static __attribute__((unused))
+#ifdef __clang__
+#define GL2_CLANG_HELPER static __attribute__((unused))
+#else
+#define GL2_CLANG_HELPER static __attribute__((noinline, unused))
+#endif
 #else
 #define GL2_UNITY_LOCAL
 #define GL2_LEAN_LOCAL GL2_LEAN_NOOUTLINE
 #define GL2_UNITY_HELPER
+#define GL2_CLANG_HELPER
+#endif
+
+#ifndef GL2_CLANG_SINGLE
+#ifdef __clang__
+#define GL2_CLANG_SINGLE inline __attribute__((always_inline))
+#else
+#define GL2_CLANG_SINGLE __attribute__((noinline))
+#endif
 #endif
 
 #ifndef GL2_VCAVE
-#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+#if defined(__clang__) && defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
 #define GL2_VCAVE(n) __attribute__((noinline, section(".text.vcave" #n)))
 #else
 #define GL2_VCAVE(n) __attribute__((noinline))
@@ -540,8 +554,13 @@ static inline bool gl2_usb_ps_active(uint32_t word)
 }
 
 /* Only PWRGATE on the direct domain guarantees loss of DART state. */
-static inline enum gl2_usb_power gl2_pt_usb_power(const uint32_t *words, uint32_t count,
-						  struct gl2_usb_pd policy, uint32_t *bad)
+#ifdef GL2_PTMON_UNITY
+static __attribute__((noinline, unused)) enum gl2_usb_power
+#else
+static inline enum gl2_usb_power
+#endif
+gl2_pt_usb_power(const uint32_t *words, uint32_t count,
+		 struct gl2_usb_pd policy, uint32_t *bad)
 {
 	bool gated = (words[0] & GL2_USB_PS_ACTUAL) == 0U;
 
@@ -1054,7 +1073,7 @@ GL2_UNITY_LOCAL int64_t gl2_pt_retype(struct gl2_pt_state *pt, uint32_t cpu_id,
 GL2_UNITY_HELPER int64_t gl2_pt_write_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t table_pa, uint64_t index,
 			   uint64_t new_pte, uint64_t expected_level);
-GL2_UNITY_LOCAL int64_t gl2_pt_write_batch(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_CLANG_HELPER int64_t gl2_pt_write_batch(struct gl2_pt_state *pt, uint32_t cpu_id,
 			   uint64_t batch_pa, uint64_t count,
 			   uint64_t flags, uint64_t *failed_idx_out);
 GL2_UNITY_LOCAL int64_t gl2_pt_xchg_entry(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -1145,7 +1164,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_set_guest_vbar(struct gl2_pt_state *pt, uint32_t
 			      uint64_t vbar_va, uint64_t slot, uint64_t flags);
 GL2_UNITY_HELPER int64_t gl2_pt_pre_adopt_write(struct gl2_pt_state *pt, uint32_t cpu_id,
 			       uint64_t tbl_pa, uint64_t idx, uint64_t pte);
-GL2_UNITY_LOCAL int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_CLANG_HELPER int64_t gl2_pt_patch_exec(struct gl2_pt_state *pt, uint32_t cpu_id,
 			  uint64_t target_va, uint64_t insn_or_buf_pa,
 			  uint64_t word_count, uint64_t flags,
 			  uint64_t *fail_idx_out);
@@ -1186,7 +1205,7 @@ GL2_UNITY_HELPER void gl2_pt_hib_on_mutation(struct gl2_pt_state *pt);
 GL2_UNITY_LOCAL int64_t gl2_pt_hib_park(struct gl2_pt_state *pt, uint32_t cpu_id,
 					uint64_t flags, uint64_t *caller_ctx,
 					uint64_t *ctx_arg_out);
-GL2_UNITY_LOCAL int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_id,
+GL2_CLANG_HELPER int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_id,
 					 uint64_t req_pa, uint64_t flags,
 					 const void *ext_buf, uint32_t ext_len,
 					 uint64_t *snap_bytes_out);
@@ -1209,9 +1228,14 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
  * leaf MMIO ranges without relying on libc memmove (shared by loader and blob).
  * Returns 0 on success or -1 on invalid range or capacity overflow.
  */
-static inline int gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
-					      uint32_t *cnt_io, uint32_t max_cnt,
-					      uint64_t pa_base, uint64_t size)
+#ifdef GL2_PTMON_UNITY
+static __attribute__((noinline, unused)) int
+#else
+static inline int
+#endif
+gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
+			    uint32_t *cnt_io, uint32_t max_cnt,
+			    uint64_t pa_base, uint64_t size)
 {
 	if (!arr || !cnt_io || size == 0ULL || pa_base > UINT64_MAX - (size - 1ULL))
 		return -1;
@@ -1281,12 +1305,14 @@ void gl2_hib_sha256_init(struct gl2_pt_hib_sha_state *ctx);
 void gl2_hib_sha256_update(struct gl2_pt_hib_sha_state *ctx, const void *data, size_t len);
 void gl2_hib_sha256_final(struct gl2_pt_hib_sha_state *ctx, uint8_t out[32]);
 void gl2_hib_hmac_sha256(const uint8_t key[32], const void *data, size_t len, uint8_t out[32]);
+GL2_UNITY_HELPER bool gl2_ftpm_hib_ext_verify(void *ext_buf, uint32_t ext_len);
 #if (defined(GL2_PTMON_BLOB) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)) || \
     defined(GL2_HIB_HOST_HW_SHA256)
 #define GL2_HIB_USE_HW_ASM 1
 void gl2_hib_sha256_hw_blocks(uint32_t state[8], const uint8_t *data,
 			      uint64_t blocks, const uint32_t k[64],
-			      uint64_t advance_stride);
+			      uint64_t advance_stride, void *simd_save);
+void gl2_hib_sha256_blocks(uint32_t h[8], const void *data, uint64_t blocks, uint64_t stride);
 void gl2_hib_copy_page_64(void *dst, const void *src);
 #endif
 

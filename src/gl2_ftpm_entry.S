@@ -222,22 +222,24 @@ gl2_ftpm_entry:
 	b	.Lgl2_entry_body
 
 /*
- * Hardware ARMv8 FEAT_SHA256 multi-block compressor (240 B, fits in 0x0104..0x0200).
+ * Hardware ARMv8 FEAT_SHA256 multi-block compressor (248 B, fits in 0x0104..0x0200).
  * void gl2_hib_sha256_hw_blocks(uint32_t state[8], const uint8_t *data,
  *                               uint64_t blocks, const uint32_t k[64],
- *                               uint64_t advance_stride)
- * Preserves q0..q9 on GL2 stack (160 B); pure integer/crypto SIMD (never touches FPSR/FPCR).
+ *                               uint64_t advance_stride, void *simd_save)
+ * Preserves q0..q9 in per-CPU simd_save (160 B + active flag at +168) so
+ * gl2_ftpm_abort_cleanup() can restore caller SIMD and scrub v0..v9 on abort.
  */
 .arch_extension sha2
 .globl gl2_hib_sha256_hw_blocks
+.globl gl2_hib_sha256_simd_restore
 gl2_hib_sha256_hw_blocks:
 	cbz	x2, 9f
-	sub	sp, sp, #160
-	stp	q0, q1, [sp, #0]
-	stp	q2, q3, [sp, #32]
-	stp	q4, q5, [sp, #64]
-	stp	q6, q7, [sp, #96]
-	stp	q8, q9, [sp, #128]
+	stp	q0, q1, [x5, #0]
+	stp	q2, q3, [x5, #32]
+	stp	q4, q5, [x5, #64]
+	stp	q6, q7, [x5, #96]
+	stp	q8, q9, [x5, #128]
+	str	x5, [x5, #168]
 	ld1	{v0.4s, v1.4s}, [x0]
 1:
 	ld1	{v4.16b, v5.16b, v6.16b, v7.16b}, [x1]
@@ -248,31 +250,31 @@ gl2_hib_sha256_hw_blocks:
 	rev32	v7.16b, v7.16b
 	mov	v2.16b, v0.16b
 	mov	v3.16b, v1.16b
-	mov	x5, x3
+	mov	x7, x3
 	mov	w6, #4
 2:
-	ld1	{v8.4s}, [x5], #16
+	ld1	{v8.4s}, [x7], #16
 	add	v8.4s, v8.4s, v4.4s
 	mov	v9.16b, v2.16b
 	sha256h	q2, q3, v8.4s
 	sha256h2 q3, q9, v8.4s
 	sha256su0 v4.4s, v5.4s
 	sha256su1 v4.4s, v6.4s, v7.4s
-	ld1	{v8.4s}, [x5], #16
+	ld1	{v8.4s}, [x7], #16
 	add	v8.4s, v8.4s, v5.4s
 	mov	v9.16b, v2.16b
 	sha256h	q2, q3, v8.4s
 	sha256h2 q3, q9, v8.4s
 	sha256su0 v5.4s, v6.4s
 	sha256su1 v5.4s, v7.4s, v4.4s
-	ld1	{v8.4s}, [x5], #16
+	ld1	{v8.4s}, [x7], #16
 	add	v8.4s, v8.4s, v6.4s
 	mov	v9.16b, v2.16b
 	sha256h	q2, q3, v8.4s
 	sha256h2 q3, q9, v8.4s
 	sha256su0 v6.4s, v7.4s
 	sha256su1 v6.4s, v4.4s, v5.4s
-	ld1	{v8.4s}, [x5], #16
+	ld1	{v8.4s}, [x7], #16
 	add	v8.4s, v8.4s, v7.4s
 	mov	v9.16b, v2.16b
 	sha256h	q2, q3, v8.4s
@@ -286,12 +288,16 @@ gl2_hib_sha256_hw_blocks:
 	subs	x2, x2, #1
 	b.ne	1b
 	st1	{v0.4s, v1.4s}, [x0]
-	ldp	q0, q1, [sp, #0]
-	ldp	q2, q3, [sp, #32]
-	ldp	q4, q5, [sp, #64]
-	ldp	q6, q7, [sp, #96]
-	ldp	q8, q9, [sp, #128]
-	add	sp, sp, #160
+	b	8f
+gl2_hib_sha256_simd_restore:
+	mov	x5, x0
+8:
+	ldp	q0, q1, [x5, #0]
+	ldp	q2, q3, [x5, #32]
+	ldp	q4, q5, [x5, #64]
+	ldp	q6, q7, [x5, #96]
+	ldp	q8, q9, [x5, #128]
+	str	xzr, [x5, #168]
 9:
 	ret
 .arch_extension nosha2
@@ -413,37 +419,7 @@ gl2_ptmon_reset_body:
 	msr	s3_6_c15_c10_4, xzr	/* ASPSR_GL1 = normal world (G=0) */
 
 	mov	x1, xzr
-	mov	x2, xzr
-	mov	x3, xzr
-	mov	x4, xzr
-	mov	x5, xzr
-	mov	x6, xzr
-	mov	x7, xzr
-	mov	x8, xzr
-	mov	x9, xzr
-	mov	x10, xzr
-	mov	x11, xzr
-	mov	x12, xzr
-	mov	x13, xzr
-	mov	x14, xzr
-	mov	x15, xzr
-	mov	x16, xzr
-	mov	x17, xzr
-	mov	x18, xzr
-	mov	x19, xzr
-	mov	x20, xzr
-	mov	x21, xzr
-	mov	x22, xzr
-	mov	x23, xzr
-	mov	x24, xzr
-	mov	x25, xzr
-	mov	x26, xzr
-	mov	x27, xzr
-	mov	x28, xzr
-	mov	x29, xzr
-	mov	x30, xzr
-	isb
-	GEXIT
+	b	.Labort_fatal_scrub_x2
 
 .Lreset_dead:
 	/* Record secondary/wake reset-entry failure into cpu_reset[slot] & RO_VIEW crash record */
@@ -558,6 +534,7 @@ gl2_ptmon_abort_fatal:
 	msr	s3_6_c15_c10_4, xzr	/* ASPSR_GL1 = normal world (G=0) */
 	mov	x0, x16			/* x0 = RO_VIEW VA of crash record */
 	mov	x1, x13			/* x1 = kernel panic_arg */
+.Labort_fatal_scrub_x2:
 	mov	x2, xzr
 	mov	x3, xzr
 	mov	x4, xzr
@@ -573,10 +550,7 @@ gl2_ptmon_abort_fatal:
 	mov	x14, xzr
 	mov	x15, xzr
 	mov	x16, xzr
-	mov	x17, xzr
-	mov	x18, xzr
-	isb
-	GEXIT
+	b	.Labort_fatal_tail
 
 .Labort_halt:
 	wfe
@@ -804,46 +778,31 @@ gl2_ptmon_return_epilogue:
 	mrs	x12, tcr_el1
 	eor	x15, x12, x27
 	bic	x15, x15, #0x80		/* non-EPD0 geometry difference */
-	tbnz	x27, #22, .Lmon_exit_a1_1
-
-	/* A1 == 0 exit */
+	tbnz	x27, #22, .Lmon_exit_slow
 	cmp	x12, x27
-	b.eq	.Lmon_exit_a1_0_fast
-	orr	x13, x12, #0x80
-	msr	tcr_el1, x13
-	isb
-	cbz	x15, .Lmon_exit_a1_0_no_tlbi
-	dsb	nsh
-	tlbi	alle2
-	dsb	nsh
-	isb
-.Lmon_exit_a1_0_no_tlbi:
-	msr	ttbr0_el1, x26
-	cmp	x13, x27
-	b.eq	.Lmon_ttbr0_restored	/* final isb before GEXIT synchronizes TTBR0 */
-	isb				/* ensure TTBR0 visible before clearing EPD0 */
-	msr	tcr_el1, x27
-	b	.Lmon_ttbr0_restored	/* final isb before GEXIT synchronizes TCR */
-.Lmon_exit_a1_0_fast:
+	b.ne	.Lmon_exit_slow
 	msr	ttbr0_el1, x26
 	b	.Lmon_ttbr0_restored	/* final isb before GEXIT synchronizes TTBR0 */
 
-.Lmon_exit_a1_1:
+.Lmon_exit_slow:
 	/*
-	 * A1 == 1 exit: set EPD0=1 so mon_ttbr0 cannot be walked under caller
-	 * ASID or caller TTBR0 under mon_asid, flush local TLB only if non-EPD0
-	 * geometry changed, restore TTBR1_EL1 (ASID) and TTBR0_EL1, then TCR.
+	 * BBM exit (A1 == 0 with TCR change, or A1 == 1): set EPD0=1 so
+	 * mon_ttbr0 cannot be walked under caller ASID or caller TTBR0 under
+	 * mon_asid, flush local TLB only if non-EPD0 geometry changed, restore
+	 * TTBR1_EL1 (when A1 == 1) and TTBR0_EL1, then restore caller TCR_EL1.
 	 */
 	orr	x13, x12, #0x80
 	msr	tcr_el1, x13
 	isb
-	cbz	x15, .Lmon_exit_a1_1_no_tlbi
+	cbz	x15, 1f
 	dsb	nsh
 	tlbi	alle2
 	dsb	nsh
 	isb
-.Lmon_exit_a1_1_no_tlbi:
+1:
+	tbz	x27, #22, 2f
 	msr	ttbr1_el1, x28
+2:
 	msr	ttbr0_el1, x26
 	cmp	x13, x27
 	b.eq	.Lmon_ttbr0_restored	/* final isb before GEXIT synchronizes TTBR1/0 */
@@ -1008,8 +967,14 @@ gl2_ftpm_vectors:
 	 * TTBR0/TCR/TTBR1) for operations that only touch upper-half monitor
 	 * memory and system registers (e.g. ENTER_GUEST_CTX(s2=0),
 	 * LEAVE_GUEST_CTX(!UNPIN_S2), SET_SCTLR, SET_HCR, SET_USER_PERM,
-	 * VERSION, GET_CAPS, fTPM).
+	 * VERSION, GET_CAPS, read-only fTPM). SUBMIT_TPM2 and EXPORT_NV may
+	 * abort an active hibernation snapshot and unpin snap_pages via
+	 * frame_table_va, so they switch to mon_ttbr0.
 	 */
+	cmp	x0, #GL2_FTPM_OP_SUBMIT_TPM2
+	b.eq	.Lmon_ttbr0_needed
+	cmp	x0, #GL2_FTPM_OP_EXPORT_NV
+	b.eq	.Lmon_ttbr0_needed
 	cmp	x0, #GL2_PT_OP_BASE
 	b.lo	.Lmon_ttbr0_not_needed
 	sub	x10, x0, #GL2_PT_OP_BASE
@@ -1059,54 +1024,38 @@ gl2_ftpm_vectors:
 	orr	x14, x14, x13
 	eor	x15, x14, x27
 	bic	x15, x15, #0x80		/* non-EPD0 geometry difference */
-	tbnz	x27, #22, .Lmon_enter_a1_1
-
-	/* A1 == 0: ASID is in TTBR0_EL1 (atomic BADDR+ASID switch) */
+	tbnz	x27, #22, .Lmon_enter_slow
 	cmp	x14, x27
-	b.eq	.Lmon_a1_0_fast
-	cbz	x15, .Lmon_a1_0_epd0_only
-	/* Geometry change (e.g. 4K -> 16K): BBM + local TLBI while EPD0=1 */
+	b.ne	.Lmon_enter_slow
+	msr	ttbr0_el1, x11
+	isb
+	b	.Lmon_ttbr0_skip
+
+.Lmon_enter_slow:
+	/*
+	 * BBM entry (A1 == 0 with TCR change, or A1 == 1): disable TTBR0 walks
+	 * (EPD0=1) first so neither (user_pgd, mon_asid) nor (mon_ttbr0,
+	 * user_asid) can ever be walked into the TLB, run local TLBI only if a
+	 * non-EPD0 geometry bit changed, switch TTBR1.ASID -> mon_asid (when
+	 * A1 == 1) and TTBR0 -> mon_ttbr0, then install mon_tcr (EPD0=0).
+	 */
+	tbnz	x27, #7, 1f
 	orr	x12, x27, #0x80
 	msr	tcr_el1, x12
 	isb
+1:
+	cbz	x15, 2f
 	dsb	nsh
 	tlbi	alle2
 	dsb	nsh
 	isb
-.Lmon_a1_0_epd0_only:
-	msr	ttbr0_el1, x11
-	isb
-	msr	tcr_el1, x14
-	isb
-	b	.Lmon_ttbr0_skip
-.Lmon_a1_0_fast:
-	msr	ttbr0_el1, x11
-	isb
-	b	.Lmon_ttbr0_skip
-
-.Lmon_enter_a1_1:
-	/*
-	 * A1 == 1: ASID is in TTBR1_EL1. Disable TTBR0 walks (EPD0=1) first so
-	 * neither (user_pgd, mon_asid) nor (mon_ttbr0, user_asid) can ever be
-	 * walked into the TLB, switch TTBR1.ASID -> mon_asid (keeping kernel
-	 * root BADDR unchanged) and TTBR0 -> mon_ttbr0, then clear EPD0=0.
-	 * Local TLBI runs only if a non-EPD0 geometry bit changed.
-	 */
+2:
+	tbz	x27, #22, 3f
 	lsr	x12, x11, #48
 	mov	x13, x28
 	bfi	x13, x12, #48, #16	/* (mon_asid << 48) | caller_ttbr1[47:0] */
-	tbnz	x27, #7, .Lmon_a1_1_epd0_set
-	orr	x12, x27, #0x80
-	msr	tcr_el1, x12
-	isb
-.Lmon_a1_1_epd0_set:
-	cbz	x15, .Lmon_a1_1_no_tlbi
-	dsb	nsh
-	tlbi	alle2
-	dsb	nsh
-	isb
-.Lmon_a1_1_no_tlbi:
 	msr	ttbr1_el1, x13
+3:
 	msr	ttbr0_el1, x11
 	isb
 	msr	tcr_el1, x14
@@ -1187,12 +1136,11 @@ gl2_ftpm_vectors:
 
 .Labort_sp_below:
 	mov	w17, #GL2_PT_ABORT_SP_BELOW
-	mvn	w18, wzr
-	mov	x13, xzr
-	b	.Labort_record
+	b	.Labort_sp_oob
 
 .Labort_sp_above:
 	mov	w17, #GL2_PT_ABORT_SP_ABOVE
+.Labort_sp_oob:
 	mvn	w18, wzr
 	mov	x13, xzr
 	b	.Labort_record
@@ -1206,31 +1154,24 @@ gl2_ftpm_vectors:
 	str	x10, [x16, #0x08]
 	mov	w10, #GL2_PT_CRASH_VERSION
 	str	w10, [x16, #0x04]
-	str	w18, [x16, #0x10]	/* cpu_slot */
-	str	w17, [x16, #0x14]	/* check_failed */
+	stp	w18, w17, [x16, #0x10]	/* cpu_slot, check_failed */
 	str	w15, [x16, #0x18]	/* vector_slot */
 
 	cbnz	w17, .Labort_rec_raw_args
 	/* Frame is intact at x13: record original call op/arg0/arg1 and caller ELR/SPSR */
-	ldr	x10, [x13, #80]
-	str	x10, [x16, #0x20]	/* orig_op */
-	ldr	x10, [x13, #88]
-	str	x10, [x16, #0x28]	/* orig_arg0 */
+	ldp	x10, x11, [x13, #80]
+	stp	x10, x11, [x16, #0x20]	/* orig_op, orig_arg0 */
 	ldr	x10, [x13, #96]
 	str	x10, [x16, #0x30]	/* orig_arg1 */
-	ldr	x10, [x13, #56]
-	str	x10, [x16, #0x68]	/* orig_elr_gl1 */
-	ldr	x10, [x13, #64]
-	str	x10, [x16, #0x70]	/* orig_spsr_gl1 */
+	ldp	x10, x11, [x13, #56]
+	stp	x10, x11, [x16, #0x68]	/* orig_elr_gl1, orig_spsr_gl1 */
 	mov	w11, #GL2_PT_CRASH_F_INTACT_FRAME
 	b	.Labort_rec_sysregs
 
 .Labort_rec_raw_args:
-	str	x0, [x16, #0x20]
-	str	x1, [x16, #0x28]
+	stp	x0, x1, [x16, #0x20]
 	str	x2, [x16, #0x30]
-	str	xzr, [x16, #0x68]
-	str	xzr, [x16, #0x70]
+	stp	xzr, xzr, [x16, #0x68]
 	mov	w11, wzr
 
 .Labort_rec_sysregs:
@@ -1276,4 +1217,22 @@ gl2_ftpm_vectors:
 	mov	x0, #-14		/* -EFAULT */
 	mov	x1, xzr
 	b	.Lgl2_return
+
+.Labort_fatal_tail:
+	mov	x17, xzr
+	mov	x18, xzr
+	mov	x19, xzr
+	mov	x20, xzr
+	mov	x21, xzr
+	mov	x22, xzr
+	mov	x23, xzr
+	mov	x24, xzr
+	mov	x25, xzr
+	mov	x26, xzr
+	mov	x27, xzr
+	mov	x28, xzr
+	mov	x29, xzr
+	mov	x30, xzr
+	isb
+	GEXIT
 #endif

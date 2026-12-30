@@ -14280,6 +14280,8 @@ static void test_gl2_hibernate_authenticated_restore(void)
 	/* Fill Boot A data pages: data0=0xA5, data1=all-zero (exercises data_pa==0 zero-page fastpath!) */
 	memset(pfn_va(env, data0_pfn), 0xA5, GL2_PT_PAGE_SIZE);
 	memset(pfn_va(env, data1_pfn), 0x00, GL2_PT_PAGE_SIZE);
+	for (size_t i = 0; i < 16U; i++)
+		env->pt.hib.os_uuid[i] = (uint8_t)(0x50U + i);
 
 	/* Exercise PREPARE_SLEEP + ABORT on CPU 0 so active_user_root_pa == 0 before DMA seeding */
 	assert(gl2_pt_prepare_sleep(&env->pt, 1, 0ULL) == GL2_PT_OK);
@@ -15754,6 +15756,8 @@ test_phase21_s4_nv_seq_and_sep_rev_anti_rollback(void)
 	/* Stamp Boot A anti-rollback floors: nv_seq_floor = 7, sep_rev_floor = 19 */
 	env->pt.nv_seq_floor = 7ULL;
 	env->pt.sep_rev_floor = 19ULL;
+	for (size_t i = 0; i < 16U; i++)
+		env->pt.hib.os_uuid[i] = (uint8_t)(0x70U + i);
 	memset(pfn_va(env, data0_pfn), 0x5CU, GL2_PT_PAGE_SIZE);
 
 	/* Wire a hardware-frozen SEP DART_PT frame (PFN 270) and secondary CPU 1 */
@@ -16423,6 +16427,13 @@ test_review_1018_regressions(void)
 		rreq->range_count = 3U;
 		uint64_t caller_ctx[6] = { 0 };
 
+		/* Fix 5a: All-zero os_uuid refused by BEGIN and RESTORE (-EOPNOTSUPP) */
+		memset(pt->hib.os_uuid, 0, 16U);
+		assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+					  NULL, 0U, NULL) == GL2_PT_ERR_OPNOTSUPP);
+		assert(gl2_pt_hib_begin(pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+		       GL2_PT_ERR_OPNOTSUPP);
+
 		/* Fix 2a: Resuming boot with uuid_b rejects at header HMAC in Phase 1 */
 		memcpy(pt->hib.os_uuid, uuid_b, 16U);
 		assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
@@ -16532,6 +16543,101 @@ test_review_1018_regressions(void)
 					  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
 		assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEEU);
 		pt->dma.mmio[2].kind = GL2_PT_DMA_MMIO_KIND_DART;
+
+		/* Fix 8: SART pin overflow (boot_cnt == MAX_DMA_SART_PINS + 1 snapshot pin) caught in Phase 1! */
+		for (uint32_t si = 0; si < GL2_PT_MAX_DMA_SART_PINS; si++) {
+			pt->dma.sart_pins[si] = (struct gl2_pt_dma_sart_pin){
+				.pa_start = pfn_pa(290), .size = GL2_PT_PAGE_SIZE,
+				.mmio_idx = 0U, .entry_idx = (uint8_t)(10U + si),
+				.flags = GL2_SART_PIN_BOOT | GL2_SART_PIN_ACTIVE,
+			};
+		}
+		pt->dma.sart_pin_count = GL2_PT_MAX_DMA_SART_PINS;
+		assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+					  NULL, 0U, NULL) == GL2_PT_ERR_OVERFLOW);
+		assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEEU);
+		memset(pt->dma.sart_pins, 0, sizeof(pt->dma.sart_pins));
+		pt->dma.sart_pin_count = 1U;
+		pt->dma.sart_pins[0] = (struct gl2_pt_dma_sart_pin){
+			.pa_start = pfn_pa(290), .size = GL2_PT_PAGE_SIZE,
+			.mmio_idx = 0U, .entry_idx = 0U,
+			.flags = GL2_SART_PIN_BOOT | GL2_SART_PIN_ACTIVE,
+		};
+
+		/* Fix 1: Aborted gl2_pt_dma_hib_quiesce() on unstable power domain leaves live DART root pinned! */
+		{
+			const uint64_t live_root_pfn = 260U;
+			struct dma_mmio_ctx qctx = {
+				.ps_pa = { 0x502800200ULL, 0x502800208ULL },
+				.ps_val = { 0xffU, 0x0fU },
+			};
+			const struct gl2_pt_host_ops qhops = {
+				.mmio_read32 = dma_host_mmio_read32,
+				.mmio_write32 = dma_host_mmio_write32,
+				.tlbi_all = dma_host_tlbi_all,
+			};
+			const struct gl2_pt_host_ops *prev_ops = pt->host_ops;
+			void *prev_opq = pt->host_opaque;
+
+			pt->host_ops = &qhops;
+			pt->host_opaque = &qctx;
+			pt->dma.mmio[2].state |= GL2_DMA_MMIO_S_READY | GL2_DMA_MMIO_S_MON_MAPPED;
+			pt->dma.mmio[2].mon_va_off = 0x4000U;
+			pt->dma.mmio[2].pd_start = 0U;
+			pt->dma.mmio[2].pd_count = 1U;
+			pt->dma.mmio[3] = (struct gl2_pt_dma_mmio_range){
+				.pa_base = 0x392f00000ULL, .size = GL2_PT_PAGE_SIZE,
+				.kind = GL2_PT_DMA_MMIO_KIND_DART,
+				.flags = GL2_PT_DART_MMIO_F_T8110 | GL2_PT_DART_MMIO_F_DART2_FMT,
+				.state = GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_READY |
+					 GL2_DMA_MMIO_S_MON_MAPPED,
+				.mon_va_off = 0x10000U, .pd_start = 1U, .pd_count = 1U,
+			};
+			pt->dma.mmio_count = 4U;
+			pt->dma.pd_psreg_count = 2U;
+			pt->dma.pd_psregs[0] = 0x502800200ULL;
+			pt->dma.pd_psregs[1] = 0x502800208ULL;
+			memset(pt->dma.usb_pd, 0, sizeof(pt->dma.usb_pd));
+			pt->dma.usb_pd[2].always_on = 1U;
+			pt->dma.usb_pd[3].always_on = 1U;
+			pt->dma.pd_mon_slot[0] = 5U;
+			pt->dma.pd_mon_slot[1] = 6U;
+			pt->dma.ttbr_pins[0] = GL2_TTBR_PIN_USED | (2ULL << GL2_TTBR_PIN_IDX_SHIFT) |
+					       (live_root_pfn << GL2_TTBR_PIN_PFN_SHIFT);
+			pt->dma.ttbr_pins[1] = GL2_TTBR_PIN_USED | (3ULL << GL2_TTBR_PIN_IDX_SHIFT) |
+					       (live_root_pfn << GL2_TTBR_PIN_PFN_SHIFT);
+			env->frames[live_root_pfn] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 1U, 1U,
+								 true, 0U, 0U, 2U);
+			pt->dma.ttbr_pin_count = 2U;
+
+			assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+						  NULL, 0U, NULL) == GL2_PT_ERR_BUSY);
+			/* Earlier pin [0] MUST remain pinned (aux_cnt == 2, ttbr_pins[0] intact)! */
+			assert(gl2_fr_aux_cnt(env->frames[live_root_pfn]) == 2U);
+			assert((pt->dma.ttbr_pins[0] & GL2_TTBR_PIN_USED) != 0ULL);
+			assert(pt->dma.ttbr_pin_count == 2U);
+			/* Cannot RETYPE live_root_pfn to ORDINARY while still pinned! */
+			assert(gl2_pt_retype(pt, 0, pfn_pa(live_root_pfn),
+					     GL2_PT_FRAME_ORDINARY, 0, 0) == GL2_PT_ERR_BUSY);
+
+			/* Clean up mock live pins before Fix 4e */
+			pt->host_ops = prev_ops;
+			pt->host_opaque = prev_opq;
+			pt->dma.ttbr_pins[0] = 0ULL;
+			pt->dma.ttbr_pins[1] = 0ULL;
+			pt->dma.ttbr_pin_count = 0U;
+			env->frames[live_root_pfn] = 0ULL;
+			pt->dma.mmio_count = 3U;
+			memset(pt->dma.usb_pd, 0, sizeof(pt->dma.usb_pd));
+			pt->dma.usb_pd[2].firmware = 0x1U;
+			pt->dma.pd_mon_slot[0] = 0U;
+			pt->dma.pd_mon_slot[1] = 0U;
+			pt->dma.mmio[2].pd_start = 0U;
+			pt->dma.mmio[2].pd_count = 2U;
+			pt->dma.mmio[2].state = GL2_DMA_MMIO_S_BOOT_INV;
+			pt->dma.mmio[2].mon_va_off = 0U;
+			pt->dma.mon_mmio_next_slot = 16U;
+		}
 
 		/* Fix 4e: Valid permuted Boot B restore remaps ttbr_pins, tlbi_pins, sart_pins, nvmmu! */
 		assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
