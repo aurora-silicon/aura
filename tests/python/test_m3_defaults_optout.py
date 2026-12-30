@@ -951,10 +951,16 @@ def test_a_mach_o_stage_1_reads_its_own_lines_up_to_the_plist(tools, config, los
 
 # ---- from /etc/m1n1.conf through update-m1n1 ----
 
+FIXED_PATHS = ("/etc/default/update-m1n1", "/run/m1n1.conf")
+
+
 def updater():
     path = os.environ.get("M1N1_TEST_UPDATE_M1N1") or shutil.which("update-m1n1")
     if not path or not Path(path).is_file():
         pytest.skip("no update-m1n1 (set M1N1_TEST_UPDATE_M1N1 to asahi-scripts' update-m1n1)")
+    # Aurora installs a script of its own under this name, which works in another way
+    if not os.environ.get("M1N1_TEST_UPDATE_M1N1") and FIXED_PATHS[0] not in Path(path).read_text():
+        pytest.skip("the installed update-m1n1 is not asahi-scripts' (set M1N1_TEST_UPDATE_M1N1)")
     return Path(path)
 
 
@@ -966,7 +972,7 @@ def run_updater(tools, conf, board="j613", fix_last_line=False):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
     text = script.read_text()
-    for fixed in ("/etc/default/update-m1n1", "/run/m1n1.conf"):
+    for fixed in FIXED_PATHS:
         assert fixed in text
         text = text.replace(fixed, str(work / fixed.strip("/").replace("/", "_")))
     if fix_last_line:
