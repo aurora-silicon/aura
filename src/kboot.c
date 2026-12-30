@@ -44,6 +44,8 @@
 #include "sart.h"
 #include "secboot.h"
 #include "sep.h"
+
+#include "dcp/dptx_phy.h"
 #ifdef ESP_STAGE2
 #include "sep_csr.h"
 #include "sep_xarm.h"
@@ -15910,6 +15912,53 @@ static void dt_set_isp_adt_t8152(void)
         printf("FDT: T8152 ISP: CIL configuration copied from the ADT\n");
 }
 
+/*
+ * T8152: the calibration of the HDMI port's PHY, which the kernel applies when it starts the PHY
+ * from cold, as aura does itself (dptx_t8152_apply_tunables()): every row of the ADT's groups, in
+ * their order, at its offset in the PHY's core registers. It has a value trimmed for the single
+ * PHY, so it takes the place of any table in the tree. Without the PHY in the ADT, or with a row
+ * that is not a 32-bit register inside it, the node keeps what the tree gave it.
+ */
+#define T8152_DPTX_PHY_COMPAT "apple,t8152-dptx-phy"
+
+static int dt_set_dptx_phy_t8152_one(unsigned int unused)
+{
+    int phy = fdt_node_offset_by_compatible(dt, -1, T8152_DPTX_PHY_COMPAT);
+    int trace[8];
+    u64 base, size;
+
+    UNUSED(unused);
+    int anode = adt_path_offset_trace(adt, "/arm-io/dptx-phy", trace);
+    if (phy < 0 || anode < 0 || !adt_is_compatible(adt, anode, "dptx-phy,t8152") ||
+        adt_get_reg(adt, trace, "reg", 0, &base, &size) < 0)
+        return -1;
+    int ret = fdt_delprop(dt, phy, "apple,tunable-phy");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
+    for (size_t i = 0; i < DPTX_T8152_TUNABLES; i++) {
+        const struct dptx_t8152_tunable *group = &dptx_t8152_tunables[i];
+        struct adt_tunable_info info = {
+            .adt_name = group->name,
+            .fdt_name = "apple,tunable-phy",
+            .reg_offset = group->offset,
+            .reg_size = size > group->offset ? size - group->offset : 0,
+        };
+        if (dt_append_acio_tunable(anode, phy, &info) < 0)
+            return -1;
+    }
+    return fdt_getprop(dt, phy, "apple,tunable-phy", NULL) ? 0 : -1;
+}
+
+static void dt_set_dptx_phy_t8152(void)
+{
+    if (fdt_node_offset_by_compatible(dt, -1, T8152_DPTX_PHY_COMPAT) < 0)
+        return;
+    if (dt_display_transaction(dt_set_dptx_phy_t8152_one, 0))
+        printf("FDT: T8152 HDMI PHY calibration not copied from the ADT; left as it was\n");
+    else
+        printf("FDT: T8152 HDMI PHY calibration copied from the ADT\n");
+}
+
 #ifdef ESP_STAGE2
 static u64 dt_retained_heap_end;
 
@@ -15989,6 +16038,7 @@ static int dt_prepare_t8152(void)
      */
     dt_set_pmp_t8152();
     dt_set_isp_adt_t8152();
+    dt_set_dptx_phy_t8152();
     dt_set_gpu_perf_states_t8152(dt);
     if (dt_set_clpc_low_power())
         return -1;

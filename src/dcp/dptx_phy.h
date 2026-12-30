@@ -13,6 +13,15 @@ typedef struct dptx_drive_settings {
     u32 pre_emphasis;
 } dptx_drive_settings_t;
 
+/* The T8152 DPTX tunable groups in the ADT and where each group starts in the
+ * core register block (regs[0]), in the order they are applied. */
+struct dptx_t8152_tunable {
+    const char *name;
+    u32 offset;
+};
+#define DPTX_T8152_TUNABLES 16
+extern const struct dptx_t8152_tunable dptx_t8152_tunables[DPTX_T8152_TUNABLES];
+
 int dptx_phy_activate(dptx_phy_t *phy);
 int dptx_phy_deactivate(dptx_phy_t *phy);
 int dptx_phy_set_route(dptx_phy_t *phy, bool enable);
