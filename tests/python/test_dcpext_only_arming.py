@@ -191,6 +191,7 @@ static int dt_set_dcp_firmware(const char *alias)
         function("adt_nub_first_segment", "static bool ") +
         function("dt_t8122_dcpext_shares_image", "static bool ") +
         function("dt_t8122_dcpext_armed", "static bool ") +
+        function("dt_t6031_dcpext_switch", "static const char *") +
         function("dt_t6031_dcpext_armed", "static bool ") +
         function("dt_reserve_dcpext_firmware") +
         function("adt_dcpext_only", "static bool ") + table("dcpext_only_images") +
@@ -269,10 +270,11 @@ static void none_armed(void)
         assert(!ready(i) && !fw_uuid(i));
     still_disabled();
 }
-static void set_chosen(const char *value)
+static void set_chosen_named(const char *name, const char *value)
 {
-    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6031-dcpext", value));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), name, value));
 }
+static void set_chosen(const char *value) { set_chosen_named("aurora,t6031-dcpext", value); }
 
 int main(void)
 {
@@ -386,11 +388,13 @@ int main(void)
             assert(dcp >= 0 && !fdt_setprop_u32(dt, dcp, "apple,t6031-handoff", 1));
             assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcp", "/soc/dcp"));
             dcp_segs[0] = segs[0][0]; dcp_segs[1] = segs[0][1]; dcp_uuid = IMAGE;
-            if (c == 1) set_chosen("0");
+            /* A T6034 reads its own namespace, as its other config lines do. */
+            const char *sw = t ? "aurora,t6034-dcpext" : "aurora,t6031-dcpext";
+            if (c == 1) set_chosen_named(sw, "0");
             if (c == 2) chosen_lost = true;
             if (c == 3) assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t6031-handoff"));
             if (c == 4) dcp_uuid = "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD";
-            if (c == 5) set_chosen("1");
+            if (c == 5) set_chosen_named(sw, "1");
             assert(!adt_dcpext_only());
             if (pass == 0) {
                 assert(!dt_reserve_dcpext_firmware(false));
@@ -403,6 +407,24 @@ int main(void)
         /* The laptop path never publishes a dcpext image uuid; it arms only beside the panel. */
         assert(!fw_uuid(0) && !fw_uuid(1));
         assert(ready(0) == (c == 0 || c == 5));
+    }
+
+    /*
+     * T6034: the T6031 line answers nothing there. =0 leaves it armed by default, and =1 does not
+     * arm it past a lost config line.
+     */
+    for (int c = 0; c < 2; c++) {
+        studio(); chip_id = T6034;
+        has_dcp = has_disp0 = true; has_ext[2] = false;
+        assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t6034"));
+        int dcp = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "dcp");
+        assert(dcp >= 0 && !fdt_setprop_u32(dt, dcp, "apple,t6031-handoff", 1));
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcp", "/soc/dcp"));
+        dcp_segs[0] = segs[0][0]; dcp_segs[1] = segs[0][1]; dcp_uuid = IMAGE;
+        set_chosen(c ? "1" : "0");
+        if (c) chosen_lost = true;
+        dispatch();
+        assert(ready(0) == !c);
     }
 
     /* T6034: a dcpext the dcpext6 protocol already took is not reserved or marked again. */

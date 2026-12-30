@@ -143,6 +143,7 @@ static int set_u32(void *tree, int node, const char *name, uint32_t value)
         function("adt_nub_first_segment", "static bool ") +
         function("dt_t8122_dcpext_shares_image", "static bool ") +
         function("dt_t8122_dcpext_armed", "static bool ") +
+        function("dt_t6031_dcpext_switch", "static const char *") +
         function("dt_t6031_dcpext_armed", "static bool ") +
         function("dt_reserve_dcpext_firmware") + r'''
 static void world(void)

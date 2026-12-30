@@ -187,6 +187,7 @@ static int dt_reserve_asc_firmware(const char *path, const char *alt,
 { reservations++; return 0; }
 static int dt_set_dcp_firmware(const char *alias) { versions++; return 0; }
 static int dt_reserve_t6031_dcpext_one(unsigned int n) { assert(0); return -1; }
+static const char *dt_t6031_dcpext_switch(void) { return "aurora,t6031-dcpext"; }
 static bool dt_t6031_dcpext_armed(const char *alias) { (void)alias; assert(0); return false; }
 static int dt_reserve_t8122_dcpext_one(unsigned int n) { assert(0); return -1; }
 static bool dt_t8122_dcpext_armed(const char *alias) { (void)alias; assert(0); return false; }

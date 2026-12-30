@@ -7037,13 +7037,20 @@ static bool dt_t8122_dcpext_armed(const char *alias)
  * was handed over (apple,t6031-handoff on dcp) and the external processor shares the internal
  * image's ADT text range and UUID (dt_t8122_dcpext_shares_image()). With
  * chosen.aurora,t6031-dcpext=1 it is armed; any other value turns it off. Without a line it is on
- * by default unless a config line was lost.
+ * by default unless a config line was lost. A T6034 reads chosen.aurora,t6034-dcpext instead, in
+ * the namespace of its other lines (m3_max14_graphics[], dcpext6_socs[]).
  */
+static const char *dt_t6031_dcpext_switch(void)
+{
+    return t6034_tree(dt) ? "aurora,t6034-dcpext" : "aurora,t6031-dcpext";
+}
+
 static bool dt_t6031_dcpext_armed(const char *alias)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     int len = 0;
-    const char *opt = chosen < 0 ? NULL : fdt_getprop(dt, chosen, "aurora,t6031-dcpext", &len);
+    const char *opt =
+        chosen < 0 ? NULL : fdt_getprop(dt, chosen, dt_t6031_dcpext_switch(), &len);
     int panel = fdt_path_offset(dt, "dcp");
 
     if (panel < 0 || !fdt_getprop(dt, panel, "apple,t6031-handoff", NULL))
@@ -7105,21 +7112,9 @@ static int dt_reserve_dcpext_firmware(bool enable)
                             fdt_getprop(dt, panel, "apple,j613-25g83-mapping-handoff", NULL);
             if (native26)
                 dt_ext26_step("native-switch-and-internal-handoff");
-            bool armed = is_t6031 ? dt_t6031_dcpext_armed(dcpext_alias)
-                                  : dt_t8122_dcpext_armed(dcpext_alias);
-            if (!armed) {
-                if (native26)
-                    dt_ext26_result(-1);
-                printf("FDT: '%s' firmware not reserved (needs the internal display handoff, and "
-                       "chosen.aurora,%s-dcpext=1 unless it runs the handed-over image); "
-                       "kernel gate remains closed\n",
-                       dcpext_alias, is_t6031 ? "t6031" : "t8122");
-                continue;
-            }
-            dcpext_node = fdt_path_offset(dt, dcpext_alias);
             /*
              * T6031 family: already taken by the T6030-protocol (dcpext6) handoff, which T6034
-             * also has. Never reserve it twice.
+             * also has. Never reserve it twice, and do not report its gate closed.
              */
             if (is_t6031 &&
                 fdt_getprop(dt, dcpext_node, "apple,t6030-dcpext-memory-ready", NULL)) {
@@ -7127,6 +7122,18 @@ static int dt_reserve_dcpext_firmware(bool enable)
                        dcpext_alias);
                 continue;
             }
+            bool armed = is_t6031 ? dt_t6031_dcpext_armed(dcpext_alias)
+                                  : dt_t8122_dcpext_armed(dcpext_alias);
+            if (!armed) {
+                if (native26)
+                    dt_ext26_result(-1);
+                printf("FDT: '%s' firmware not reserved (needs the internal display handoff, and "
+                       "chosen.%s=1 unless it runs the handed-over image); "
+                       "kernel gate remains closed\n",
+                       dcpext_alias, is_t6031 ? dt_t6031_dcpext_switch() : "aurora,t8122-dcpext");
+                continue;
+            }
+            dcpext_node = fdt_path_offset(dt, dcpext_alias);
             int len = 0;
             const char *status = fdt_getprop(dt, dcpext_node, "status", &len);
             if (!status || len != sizeof("disabled") || strcmp(status, "disabled") ||
