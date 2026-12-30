@@ -49,6 +49,7 @@
 #include "smp.h"
 #include "string.h"
 #include "tick_deadline.h"
+#include "tinf/tinf.h"
 #include "tps6598x.h"
 #include "usb.h"
 #include "utils.h"
@@ -944,26 +945,32 @@ static bool hv_windows_check_el2_ctxr(void)
  * CTRR_C..D (secondary read-only ranges) and, when CTXR_D is enforced, clear
  * of CTXR_A..D (where EL1/EL0 instruction fetches trap with ESR 0x8200000c).
  */
-static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
+bool hv_windows_check_range_ctxr(u64 base, u64 size)
 {
-    if (!gba || !gba->mem_size || gba->phys_base > UINT64_MAX - gba->mem_size) {
-        printf("HV: invalid guest boot_args RAM bounds\n");
+    if (!size || base > UINT64_MAX - size)
         return false;
-    }
     for (size_t i = 0; i < ARRAY_SIZE(hv_ctxr_all); i++) {
         bool is_ctrr = hv_ctxr_all[i].kind == CTRR_RANGE_C || hv_ctxr_all[i].kind == CTRR_RANGE_D;
         if (!is_ctrr && !hv_ctxr_d_enforced)
             continue;
         u64 lo = 0, hi = 0;
         bool armed = ctxr_range(hv_ctxr_all[i].kind, &lo, &hi);
-        if (!hv_ctxr_guest_ram_clear(gba->phys_base, gba->mem_size, armed, lo, hi)) {
-            printf("HV: guest RAM [0x%lx, 0x%lx) overlaps %s [0x%lx, 0x%lx); "
-                   "refusing guest entry\n",
-                   gba->phys_base, gba->phys_base + gba->mem_size, hv_ctxr_all[i].name, lo, hi);
+        if (!hv_ctxr_guest_ram_clear(base, size, armed, lo, hi)) {
+            printf("HV: range [0x%lx, 0x%lx) overlaps %s [0x%lx, 0x%lx)\n", base, base + size,
+                   hv_ctxr_all[i].name, lo, hi);
             return false;
         }
     }
     return true;
+}
+
+static bool hv_windows_check_guest_ctxr(const struct boot_args *gba)
+{
+    if (!gba || !gba->mem_size || gba->phys_base > UINT64_MAX - gba->mem_size) {
+        printf("HV: invalid guest boot_args RAM bounds\n");
+        return false;
+    }
+    return hv_windows_check_range_ctxr(gba->phys_base, gba->mem_size);
 }
 
 static bool handle_zero_page_read(struct exc_info *ctx, u64 addr, u64 *val, bool write, int width)
@@ -1063,7 +1070,7 @@ int hv_init(void)
         printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
                chip_id);
 
-    if (chip_id != T8103)
+    if (chip_id != T8103 && !(chip_id == T8132 && hv_standalone_mu_active()))
         pcie_shutdown();
     // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
     if (display_is_external && display_start_dcp() >= 0)
@@ -1071,7 +1078,7 @@ int hv_init(void)
     // On T8142 and T6031, cleanly stop any non-proxy USB CDC gadget and park
     // its DWC3 reset+clamped on DUMMY in host USB2 state before restoring HPM
     // IRQs and handing control to Mu/Windows.
-    if (caps->release_non_proxy_usb)
+    if (caps->release_non_proxy_usb && !hv_standalone_mu_active())
         usb_release_non_proxy_for_guest(uartproxy_iodev);
     // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
     // from ADT dapf-instance-0 before handing control to Mu/Windows.
@@ -1095,7 +1102,7 @@ int hv_init(void)
         }
     }
     // Re-enable HPM interrupts for the guest on platforms where USB-C is handed off.
-    if (caps->restore_hpm_irqs)
+    if (caps->restore_hpm_irqs && !hv_standalone_mu_active())
         usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     hv_windows_log_boot_ctxr();
     hv_sleep_init();
@@ -1306,8 +1313,14 @@ int hv_init(void)
     sysop("dsb ish");
     sysop("isb");
     if (!hv_windows_mtp_prepare()) {
-        hv_windows_quarantine();
-        return -1;
+        if (hv_standalone_mu_active() && chip_id == T8132) {
+            printf("HV: T8132 standalone MTP handoff unavailable; continuing with aura,windows-mtp-disabled=1\n");
+            hv_windows_mtp_disable();
+            hv_windows_flags &= ~HV_WINDOWS_MTP;
+        } else {
+            hv_windows_quarantine();
+            return -1;
+        }
     }
     hv_windows_ready = true;
     return 0;
@@ -2386,10 +2399,12 @@ struct hv_j313_gpu_regions {
 
 static bool hv_j313_overlaps_mcc_carveout(u64 base, u64 size)
 {
+    if (!size || base > UINT64_MAX - size)
+        return true;
     for (size_t i = 0; i < mcc_carveout_count; i++) {
         u64 cb = mcc_carveouts[i].base;
         u64 cs = mcc_carveouts[i].size;
-        if (cs && base < cb + cs && cb < base + size)
+        if (cs && (cb > UINT64_MAX - cs || (base < cb + cs && cb < base + size)))
             return true;
     }
     return false;
@@ -2531,6 +2546,335 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+struct __attribute__((packed)) nwh2_v2_desc {
+    u32 signature;
+    u16 version;
+    u16 struct_size;
+    u32 flags;
+    u16 sid;
+    u16 page_shift;
+    u64 rsv_base;
+    u64 rsv_size;
+    u64 guest_top;
+    u64 phys_top;
+    u64 dart_base;
+    u64 l1_phys;
+    u64 msi_l2_phys;
+    u64 desc_phys;
+    u32 l1_crc;
+    u32 msi_l2_crc;
+    u32 desc_crc;
+    u32 reserved;
+};
+_Static_assert(sizeof(struct nwh2_v2_desc) == 96, "NWH2 v2 descriptor size");
+
+static inline u64 nwh2_encode_pte(u64 pa)
+{
+    return (0xfffULL << 40) | (((pa >> 14) & 0x3fffffffULL) << 10) | 1ULL;
+}
+
+static void hv_t8132_gpio_set_output(u64 gpio0, u32 pin, bool high)
+{
+    u64 addr = gpio0 + 4ULL * pin;
+    u32 v = (read32(addr) & ~0xfU) | (1U << 1) | (high ? 1U : 0U);
+    write32(addr, v);
+}
+
+/*
+ * Standalone T8132 (J713/J715/J773g) apcie port 0 (BCM4388/BCM4387 Wi-Fi/BT)
+ * bring-up and NWH2 ABI v2 wireless DART handoff, mirroring
+ * proxyclient/aura/windows_pcie_t6031.py. Non-fatal on any failure.
+ */
+static void hv_t8132_power_wireless_rail(void)
+{
+    struct smc_adt_function reg_on;
+    if (smc_adt_function_get("/amfm", "function-reg_on", &reg_on) != 0)
+        return;
+    smc_dev_t *smc = smc_init_adopt_timed(1500000);
+    if (!smc)
+        return;
+    /* Power-cycle the BCM4388 radio rail so Bluetooth always starts cold even on warm reboots. */
+    if (smc_adt_function_write(smc, &reg_on, 0) == 0)
+        mdelay(50);
+    int smc_rc = smc_adt_function_write(smc, &reg_on, 1);
+    smc_shutdown(smc);
+    if (smc_rc == 0)
+        mdelay(100);
+}
+
+static bool hv_t8132_overlaps_adt_map(const char *path, u64 base, u64 size)
+{
+    int node = adt_path_offset(adt, path);
+    /* Fail closed if the ADT memory/carveout map is missing or bounds overflow. */
+    if (node < 0 || !size || base > UINT64_MAX - size ||
+        cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
+        return true;
+    u64 end = base + size;
+    u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    ADT_FOREACH_PROPERTY(adt, node, prop)
+    {
+        u64 r[2];
+        if (prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (!r[1] || r[0] == UINT64_MAX)
+            continue;
+        if (r[0] > UINT64_MAX - r[1])
+            return true;
+        if (r[0] <= cur_boot_args.phys_base && r[0] + r[1] >= orig_mem_top)
+            continue;
+        if (base < r[0] + r[1] && r[0] < end)
+            return true;
+    }
+    return false;
+}
+
+static void hv_t8132_prepare_wireless_pcie(u64 mem_top, u64 dram_top)
+{
+    int apcie_path[8], gpio_path[8], dart_path[8];
+    int apcie_node = adt_path_offset_trace(adt, "/arm-io/apcie", apcie_path);
+    int gpio_node = adt_path_offset_trace(adt, "/arm-io/gpio0", gpio_path);
+    int dart_node = adt_path_offset_trace(adt, "/arm-io/dart-apcie0", dart_path);
+    int br_node = adt_path_offset(adt, "/arm-io/apcie/pci-bridge0");
+    if (apcie_node < 0 || gpio_node < 0 || dart_node < 0 || br_node < 0)
+        goto early_shutdown;
+
+    if (!adt_is_compatible(adt, apcie_node, "apcie,t8132") ||
+        !adt_is_compatible(adt, dart_node, "dart,t8110"))
+        goto early_shutdown;
+
+    u64 ecam = 0, ecam_size = 0;
+    u64 port0_base = 0, port0_base_size = 0;
+    u64 port0_phy = 0, port0_phy_size = 0;
+    u64 gpio0 = 0, gpio0_size = 0;
+    u64 dart0_base = 0, dart0_size = 0;
+    if (adt_get_reg(adt, apcie_path, "reg", 0, &ecam, &ecam_size) < 0 ||
+        adt_get_reg(adt, apcie_path, "reg", 7, &port0_base, &port0_base_size) < 0 ||
+        adt_get_reg(adt, apcie_path, "reg", 9, &port0_phy, &port0_phy_size) < 0 ||
+        adt_get_reg(adt, gpio_path, "reg", 0, &gpio0, &gpio0_size) < 0 ||
+        adt_get_reg(adt, dart_path, "reg", 0, &dart0_base, &dart0_size) < 0 ||
+        !ecam || !port0_base || !port0_phy || !gpio0 || !dart0_base ||
+        ecam_size < (1ULL << 20) + 0x2000ULL || port0_base_size < 0x4000ULL ||
+        port0_phy_size < 0x10ULL || gpio0_size < 4ULL || dart0_size < 0x2000ULL) {
+        printf("HV: T8132 wireless: missing or undersized ADT reg properties; skipping\n");
+        goto early_shutdown;
+    }
+
+    u32 fp[4];
+    if (adt_getprop_copy(adt, br_node, "function-perst", fp, sizeof(fp)) != sizeof(fp)) {
+        printf("HV: T8132 wireless: pci-bridge0 missing function-perst; skipping\n");
+        goto early_shutdown;
+    }
+    u32 perst_pin = fp[2];
+    if ((u64)perst_pin >= gpio0_size / 4ULL) {
+        printf("HV: T8132 wireless: perst_pin %u out of gpio0 bounds (size 0x%lx); skipping\n",
+               perst_pin, gpio0_size);
+        goto early_shutdown;
+    }
+
+    const u64 rsv_size = 0x10000ULL;
+    if (cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size) {
+        printf("HV: T8132 wireless: boot_args RAM range overflow; skipping\n");
+        goto early_shutdown;
+    }
+    u64 usable_top = dram_top;
+    u64 ram_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    if (ram_top < usable_top)
+        usable_top = ram_top;
+    if (mem_top > UINT64_MAX - rsv_size) {
+        printf("HV: T8132 wireless: mem_top overflow; skipping\n");
+        goto early_shutdown;
+    }
+    u64 rsv_base = (mem_top + rsv_size) & ~0x3fffULL;
+    if (rsv_base > UINT64_MAX - rsv_size || usable_top <= rsv_size ||
+        rsv_base < mem_top + SZ_16K || rsv_base > usable_top - rsv_size ||
+        rsv_base > (1ULL << 42) - rsv_size || (rsv_base & (SZ_16K - 1))) {
+        printf("HV: T8132 wireless: NWH2 window 0x%lx+0x%lx out of bounds (mem_top=0x%lx usable_top=0x%lx)\n",
+               rsv_base, rsv_size, mem_top, usable_top);
+        goto early_shutdown;
+    }
+    u64 fb_base = cur_boot_args.video.base;
+    u64 fb_size = (u64)cur_boot_args.video.stride * (u64)cur_boot_args.video.height;
+    if (fb_base && fb_size) {
+        if (fb_base > UINT64_MAX - fb_size || fb_base + fb_size > UINT64_MAX - (SZ_16K - 1)) {
+            printf("HV: T8132 wireless: framebuffer 0x%lx+0x%lx overflows\n", fb_base, fb_size);
+            goto early_shutdown;
+        }
+        u64 fb_lo = ALIGN_DOWN(fb_base, SZ_16K);
+        u64 fb_hi = ALIGN_UP(fb_base + fb_size, SZ_16K);
+        if (rsv_base < fb_hi && rsv_base + rsv_size > fb_lo) {
+            printf("HV: T8132 wireless: NWH2 window 0x%lx+0x%lx overlaps framebuffer [0x%lx, 0x%lx)\n",
+                   rsv_base, rsv_size, fb_lo, fb_hi);
+            goto early_shutdown;
+        }
+    }
+    if (hv_j313_overlaps_mcc_carveout(rsv_base, rsv_size) ||
+        hv_t8132_overlaps_adt_map("/chosen/carveout-memory-map", rsv_base, rsv_size) ||
+        hv_t8132_overlaps_adt_map("/chosen/memory-map", rsv_base, rsv_size) ||
+        !hv_windows_check_range_ctxr(rsv_base, rsv_size)) {
+        printf("HV: T8132 wireless: NWH2 window 0x%lx+0x%lx overlaps reserved/CTXR memory\n",
+               rsv_base, rsv_size);
+        goto early_shutdown;
+    }
+
+    int before = exc_count;
+    enum exc_guard_t saved = exc_guard;
+    bool port_reset_released = false, mapped = false, dart_written = false, port_cfg_written = false;
+
+    if (pcie_init() != 0) {
+        printf("HV: T8132 wireless: pcie_init() failed; skipping\n");
+        goto early_shutdown;
+    }
+
+    before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+
+    port_reset_released = true;
+    hv_t8132_gpio_set_output(gpio0, perst_pin, false);
+    mdelay(1);
+    set32(port0_base + 0x82c, 1); /* APCIE_T602X_PORT_RESET_DIS */
+    hv_t8132_gpio_set_output(gpio0, perst_pin, true);
+    mdelay(110);
+    if (exc_count != before)
+        goto fail;
+    set32(port0_phy + 0x0, BIT(30)); /* REFCLKCGEN */
+    write32(port0_base + 0x80, 1);   /* LTSSMCTL_START */
+    if (poll32(port0_base + 0x208, 1, 1, 500000) < 0 || exc_count != before) {
+        printf("HV: T8132 wireless: port0 LTSSM failed\n");
+        goto fail;
+    }
+
+    u32 bus_val = (read32(ecam + 0x18) & 0xff000000U) | (1U << 16) | (1U << 8);
+    write32(ecam + 0x18, bus_val);
+    sysop("dsb sy");
+    u32 ep0_id = read32(ecam + (1ULL << 20));
+    u32 ep1_id = read32(ecam + (1ULL << 20) + (1ULL << 12));
+    if (exc_count != before)
+        goto fail;
+    if (!((ep0_id == 0x443414e4U && ep1_id == 0x5f7214e4U) ||
+          (ep0_id == 0x443314e4U && ep1_id == 0x5f7114e4U))) {
+        printf("HV: T8132 wireless: unexpected PCIe endpoints fn0=0x%08x fn1=0x%08x\n",
+               ep0_id, ep1_id);
+        goto fail;
+    }
+
+    if ((read32(dart0_base + 0x200) & 1U) || (read32(dart0_base + 0x080) & BIT(31)) ||
+        (read32(dart0_base + 0x1404) & 1U) || (read32(dart0_base + 0xc00) & 2U) ||
+        exc_count != before) {
+        printf("HV: T8132 wireless: dart-apcie0 not idle/clean\n");
+        goto fail;
+    }
+    exc_guard = saved;
+
+    if (hv_map_hw(rsv_base, rsv_base, rsv_size) < 0) {
+        printf("HV: T8132 wireless: failed to map NWH2 window 0x%lx+0x%lx\n", rsv_base, rsv_size);
+        goto fail;
+    }
+    mapped = true;
+
+    u64 l1_phys = rsv_base + 0x0000ULL;
+    u64 msi_l2_phys = rsv_base + 0x4000ULL;
+    u64 desc_phys = rsv_base + 0xc000ULL;
+
+    memset((void *)rsv_base, 0, rsv_size);
+    ((u64 *)l1_phys)[127] = nwh2_encode_pte(msi_l2_phys);
+    ((u64 *)msi_l2_phys)[2047] = nwh2_encode_pte(0xffffc000ULL);
+
+    struct nwh2_v2_desc desc = {
+        .signature = 0x3248574eU, /* NWH2 */
+        .version = 2,
+        .struct_size = sizeof(struct nwh2_v2_desc),
+        .flags = 1,
+        .sid = 1,
+        .page_shift = 14,
+        .rsv_base = rsv_base,
+        .rsv_size = rsv_size,
+        .guest_top = mem_top,
+        .phys_top = dram_top,
+        .dart_base = dart0_base,
+        .l1_phys = l1_phys,
+        .msi_l2_phys = msi_l2_phys,
+        .desc_phys = desc_phys,
+        .l1_crc = tinf_crc32((const void *)l1_phys, SZ_16K),
+        .msi_l2_crc = tinf_crc32((const void *)msi_l2_phys, SZ_16K),
+        .desc_crc = 0,
+        .reserved = 0,
+    };
+    desc.desc_crc = tinf_crc32(&desc, sizeof(desc));
+    memcpy((void *)desc_phys, &desc, sizeof(desc));
+    dc_civac_range((void *)rsv_base, rsv_size);
+    sysop("dsb sy");
+
+    u32 ttbr_val = 1U | (u32)(((l1_phys >> 14) & 0xfffffffULL) << 2);
+    before = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    dart_written = true;
+    write32(dart0_base + 0x1004, 0);
+    write32(dart0_base + 0x1404, 0);
+    write32(dart0_base + 0xc00, 1U << 1);
+    write32(dart0_base + 0x1404, ttbr_val);
+    write32(dart0_base + 0x1004, 1);
+    write32(dart0_base + 0x80, 0x101);
+    if (poll32(dart0_base + 0x80, BIT(31), 0, 100000) < 0 || exc_count != before) {
+        printf("HV: T8132 wireless: dart-apcie0 TLB flush failed\n");
+        goto fail;
+    }
+
+    port_cfg_written = true;
+    write32(port0_base + 0x3000, 0x80010100U); /* VALID | SID=1 | RID=01:00.0 */
+    write32(port0_base + 0x3004, 0x80010101U); /* VALID | SID=1 | RID=01:00.1 */
+
+    u32 msi_addr = (hv_windows_nested_el2_enabled() || hv_standalone_mu_active()) ? 0xfffff040U
+                                                                                  : 0xfffff000U;
+    write32(port0_base + 0x16c, msi_addr);
+    write32(port0_base + 0x170, 0);
+    for (u32 vec = 0; vec < 32; vec++)
+        write32(port0_base + 0x3800 + 4U * vec, 0x80000000U | vec);
+    for (u32 vec = 0; vec < 16; vec++)
+        write32(port0_base + 0x3800 + 4U * (160U + vec), 0x80000000U | vec);
+    write32(port0_base + 0x124, 1);
+    write32(port0_base + 0x100, 0xc0000U); /* W1C MSI_ERR | MSI_BAD_DATA */
+    sysop("dsb sy");
+    if (exc_count != before)
+        goto fail;
+    exc_guard = saved;
+
+    printf("HV: T8132: wireless PCIe + NWH2 v2 ready @ 0x%lx+0x%lx (ep0=0x%08x ep1=0x%08x dart0=0x%lx crc=0x%08x)\n",
+           rsv_base, rsv_size, ep0_id, ep1_id, dart0_base, desc.desc_crc);
+    return;
+
+fail:
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    if (port_cfg_written) {
+        write32(port0_base + 0x124, 0);
+        write32(port0_base + 0x3000, 0);
+        write32(port0_base + 0x3004, 0);
+        sysop("dsb sy");
+    }
+    if (port_reset_released) {
+        hv_t8132_gpio_set_output(gpio0, perst_pin, false);
+        clear32(port0_phy + 0x0, BIT(30)); /* REFCLKCGEN */
+        clear32(port0_base + 0x82c, 1);    /* APCIE_T602X_PORT_RESET_DIS */
+        sysop("dsb sy");
+    }
+    if (dart_written) {
+        write32(dart0_base + 0x1004, 0);
+        write32(dart0_base + 0x1404, 0);
+        write32(dart0_base + 0xc20, 1U << 1);
+        write32(dart0_base + 0x80, 0x101);
+        poll32(dart0_base + 0x80, BIT(31), 0, 100000);
+    }
+    exc_guard = saved;
+    if (mapped) {
+        memset((void *)rsv_base, 0, rsv_size);
+        dc_civac_range((void *)rsv_base, rsv_size);
+        sysop("dsb sy");
+        hv_unmap(rsv_base, rsv_size);
+    }
+early_shutdown:
+    pcie_shutdown();
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -2564,13 +2908,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
 
     hv_standalone_prepare_board();
+    if (chip_id == T8132)
+        hv_t8132_power_wireless_rail();
 
     const struct hv_soc_caps *caps = hv_soc_caps_get();
     u64 flags = HV_WINDOWS_TSO;
+    if (chip_id == T8132 && caps->absent_pmuv3)
+        flags |= HV_WINDOWS_GUEST_COMPAT;
     if ((cur_boot_args.video.depth & 0xff) == 30)
         flags |= HV_WINDOWS_FB_SHADOW;
     if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
+    if (chip_id == T8132 && caps->supports_mtp_handoff && adt_path_offset(adt, "/arm-io/mtp") >= 0)
+        flags |= HV_WINDOWS_MTP;
     if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
     if (hv_windows_configure(flags) < 0) {
@@ -2587,6 +2937,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 
     if (hv_init() < 0) {
         printf("HV: standalone hv_init() failed\n");
+        if (chip_id == T8132)
+            pcie_shutdown();
         standalone_mu_active = false;
         return -1;
     }
@@ -2599,8 +2951,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
         printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
-        standalone_mu_active = false;
-        return -1;
+        goto fail_post_init;
     }
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
@@ -2608,8 +2959,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
          * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
         if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
             printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
-            standalone_mu_active = false;
-            return -1;
+            goto fail_post_init;
         }
     }
 #ifdef WINDOWS_AUDIO
@@ -2631,14 +2981,22 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * stacks, and Stage-2 page tables) strictly below the guest RAM window,
      * mirroring proxyclient/aura/hv/__init__.py.
      */
+    if (cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size) {
+        printf("HV: standalone boot_args RAM range overflows\n");
+        goto fail_post_init;
+    }
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
-    if (chip_id == T8152) {
+    if (chip_id == T8152 || chip_id == T8132) {
         /*
          * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
          * entries (e.g. MTE tag storage region-id-218 at the top of RAM) so
          * neither Mu's PrePi stack nor Windows uses firmware-reserved RAM.
+         * On T8132, only trim mem_top for carveouts in the upper half of RAM
+         * so low carveouts near guest_phys_base don't collapse the window.
          */
+        u64 orig_mem_top = mem_top;
+        u64 ram_mid = cur_boot_args.phys_base + (cur_boot_args.mem_size / 2);
         int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
         if (cnode >= 0) {
             ADT_FOREACH_PROPERTY(adt, cnode, prop)
@@ -2647,17 +3005,67 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 if (prop->size != sizeof(r))
                     continue;
                 memcpy(r, prop->value, sizeof(r));
-                if (!r[1] || r[0] + r[1] < r[0] ||
-                    (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size))
+                if (!r[1] || r[0] == UINT64_MAX)
+                    continue;
+                if (r[0] > UINT64_MAX - r[1]) {
+                    printf("HV: standalone carveout '%s' overflows [0x%lx, +0x%lx)\n", prop->name,
+                           r[0], r[1]);
+                    goto fail_post_init;
+                }
+                if (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size)
                     continue;
                 u64 r_end = r[0] + r[1];
-                if (r[0] <= cur_boot_args.phys_base && r_end >= mem_top)
+                if (r[0] <= cur_boot_args.phys_base && r_end >= orig_mem_top)
                     continue;
+                if (chip_id == T8132) {
+                    if (r_end <= guest_phys_base || r[0] >= mem_top)
+                        continue;
+                    if (r[0] < ram_mid && r_end <= ram_mid) {
+                        guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
+                    } else if (r[0] < mem_top) {
+                        printf("HV: T8132: trimming mem_top 0x%lx -> 0x%lx (carveout %s)\n",
+                               mem_top, ALIGN_DOWN(r[0], SZ_16K), prop->name);
+                        mem_top = ALIGN_DOWN(r[0], SZ_16K);
+                    }
+                    continue;
+                }
                 if (r[0] <= guest_phys_base && r_end > guest_phys_base)
                     guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
                 else if (r[0] > guest_phys_base && r[0] < mem_top)
                     mem_top = ALIGN_DOWN(r[0], SZ_16K);
             }
+        }
+        if (chip_id == T8132) {
+            for (size_t i = 0; i < mcc_carveout_count; i++) {
+                u64 cb = mcc_carveouts[i].base;
+                u64 cs = mcc_carveouts[i].size;
+                if (!cs)
+                    continue;
+                if (cb > UINT64_MAX - cs) {
+                    printf("HV: standalone mcc carveout %zu overflows [0x%lx, +0x%lx)\n", i, cb, cs);
+                    goto fail_post_init;
+                }
+                u64 c_end = cb + cs;
+                if (c_end <= guest_phys_base || cb >= mem_top)
+                    continue;
+                if (cb < ram_mid && c_end <= ram_mid) {
+                    guest_phys_base = ALIGN_UP(c_end, 16UL << 20);
+                } else if (cb < mem_top) {
+                    printf("HV: T8132: trimming mem_top 0x%lx -> 0x%lx (mcc carveout %zu)\n",
+                           mem_top, ALIGN_DOWN(cb, SZ_16K), i);
+                    mem_top = ALIGN_DOWN(cb, SZ_16K);
+                }
+            }
+            /* Keep guest_adt/mu_base/guest_ba/nvstore_pa clear of live T8132 MTP DMA pool. */
+            if (hv_windows_mtp_active() && guest_phys_base < MTP_T8132_STANDALONE_STAGE_END)
+                guest_phys_base = ALIGN_UP(MTP_T8132_STANDALONE_STAGE_END, 16UL << 20);
+            /*
+             * Reserve the top 128 KiB of uncarved usable DRAM (64 KiB guard +
+             * 64 KiB NWH2 v2 window at guest_top + 64 KiB) before any cursor,
+             * RTC, or secboot layout checks so nothing overlaps the NWH2 window.
+             */
+            if (mem_top > guest_phys_base && mem_top - guest_phys_base > 0x20000ULL)
+                mem_top = ALIGN_DOWN(mem_top - 0x20000ULL, SZ_16K);
         }
     }
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
@@ -2704,8 +3112,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (guest_phys_base >= mem_top || cursor >= mem_top) {
         printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
                mem_top);
-        standalone_mu_active = false;
-        return -1;
+        goto fail_post_init;
     }
 
     memset(guest_adt, 0, adt_cap);
@@ -2738,6 +3145,20 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     {
         u32 one = 1;
+        if (chip_id == T8132) {
+            /*
+             * Publish MTP admission state based on whether MTP handoff succeeded.
+             * Omit aura,windows-usb-disabled so Mu leaves XHC0/XHC1 enabled from ADT.
+             */
+            u32 mtp_disabled = (hv_windows_mtp_enabled() && hv_windows_mtp_active()) ? 0 : 1;
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              "aura,windows-mtp-disabled", &mtp_disabled,
+                                              sizeof(mtp_disabled)))
+                printf("HV: standalone failed to insert /chosen/aura,windows-mtp-disabled\n");
+            else
+                printf("HV: standalone MTP policy: %s\n", mtp_disabled ? "withheld" : "admitted");
+            printf("HV: standalone USB policy: admitted\n");
+        }
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           HV_WINDOWS_PSCI_SUSPEND_PROPERTY, &one, sizeof(one)))
             printf("HV: standalone failed to insert /chosen/%s\n",
@@ -2800,8 +3221,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (hv_windows_secboot_prepare(guest_adt, &guest_adt_size, adt_cap, mu_image, mu_size,
                                    guest_phys_base, mem_top - guest_phys_base, nvstore_pa) < 0) {
         printf("HV: standalone secboot handoff preparation failed\n");
-        standalone_mu_active = false;
-        return -1;
+        goto fail_post_init;
     }
     memcpy(mu_base, mu_image, mu_size);
 
@@ -2824,8 +3244,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_start_step(PMU_WIN_START_RAM);
     if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
-        standalone_mu_active = false;
-        return -1;
+        goto fail_post_init;
     }
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
@@ -2837,8 +3256,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 if (hv_map_hw(rbase, rbase, rsize) < 0) {
                     printf("HV: failed to map J313 GPU carveout %d [0x%lx, +0x%lx)\n", i, rbase,
                            rsize);
-                    standalone_mu_active = false;
-                    return -1;
+                    goto fail_post_init;
                 }
             }
         }
@@ -2856,9 +3274,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (fb_base < guest_phys_base || fb_end > mem_top) {
             if (hv_map_hw(fb_base, fb_base, fb_end - fb_base) < 0) {
                 printf("HV: failed to map framebuffer [0x%lx, 0x%lx)\n", fb_base, fb_end);
-                standalone_mu_active = false;
-                return -1;
+                goto fail_post_init;
             }
+        }
+    }
+    if (chip_id == T8132) {
+        if (ram_base && mem_size_actual && mem_size_actual <= UINT64_MAX - ram_base) {
+            u64 dram_top = ALIGN_DOWN(ram_base + mem_size_actual, SZ_16K);
+            if (dram_top > mem_top)
+                hv_t8132_prepare_wireless_pcie(mem_top, dram_top);
+            else
+                pcie_shutdown();
+        } else {
+            pcie_shutdown();
         }
     }
 
@@ -2891,6 +3319,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * Any return from hv_start() reboots cleanly rather than returning to
      * ordinary payload failure handling without USB or watchdog recovery.
      */
+    if (caps->release_non_proxy_usb)
+        usb_release_non_proxy_for_guest(IODEV_MAX);
     if (chip_id == T8103) {
         usb_iodev_shutdown();
         for (int idx = 0; idx < 2; idx++) {
@@ -2918,6 +3348,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
+    if (caps->restore_hpm_irqs)
+        usb_hpm_restore_irqs(true);
 
     wdt_disarm_boot();
     if (!hv_windows_trial_start())
@@ -2951,10 +3383,20 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("%c", c);
     }
     printf("\n--- REBOOTING IN 3s (ret=%d) ---\n", ret);
+    if (chip_id == T8132)
+        pcie_shutdown();
     iodev_console_flush();
     mdelay(3000);
     flush_and_reboot();
     return ret;
+
+fail_post_init:
+    if (hv_windows_mtp_active() && !hv_windows_mtp_stop())
+        hv_windows_quarantine();
+    if (chip_id == T8132)
+        pcie_shutdown();
+    standalone_mu_active = false;
+    return -1;
 }
 
 static int hv_start_session(void *entry, u64 regs[4])
@@ -3178,6 +3620,11 @@ static int hv_start_session(void *entry, u64 regs[4])
         printf("HV: host tick: the boot CPU %d\n", boot_cpu_idx);
     printf("HV: Entering guest at %p (x0=0x%lx)\n", entry, regs[0]);
     hv_nv2_cpu_arm();
+    if (!hv_nv2_cpu_armed() && hv_standalone_mu_active() && chip_id == T8132 && hv_absent_pmuv3() &&
+        hv_windows_guest_compat_enabled() && FIELD_GET(ID_AA64MMFR0_FGT, mrs(ID_AA64MMFR0_EL1))) {
+        msr(SYS_HFGWTR_EL2, mrs(SYS_HFGWTR_EL2) | BIT(29) | BIT(38)); /* SCTLR_EL1 | VBAR_EL1 */
+        sysop("isb");
+    }
     hv_refresh_pmccntr_fastpath();
     hv_windows_trial_watcher_start();
     if (hv_standalone_mu_active()) {
@@ -3298,6 +3745,11 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
         hv_nv2_cpu_arm();
     else if (hv_sw_vel2_active())
         hv_sw_vel2_enter_nonvm_child();
+    if (!hv_nv2_cpu_armed() && hv_standalone_mu_active() && chip_id == T8132 && hv_absent_pmuv3() &&
+        hv_windows_guest_compat_enabled() && FIELD_GET(ID_AA64MMFR0_FGT, mrs(ID_AA64MMFR0_EL1))) {
+        msr(SYS_HFGWTR_EL2, mrs(SYS_HFGWTR_EL2) | BIT(29) | BIT(38)); /* SCTLR_EL1 | VBAR_EL1 */
+        sysop("isb");
+    }
     hv_refresh_cntpct_fastpath_cpu();
 }
 

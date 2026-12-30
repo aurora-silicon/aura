@@ -476,7 +476,7 @@ def test_phase1_gen3_dart_tlbi_compiled_e2e_and_no_hardcoded_pas(tmp_path):
     assert "HV_WINDOWS_CPUFREQ" in standalone_body
     assert "aura,windows-cpufreq-v1" in standalone_body
     assert "HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY" in standalone_body
-    assert "r_end >= mem_top" in standalone_body
+    assert "r_end >= orig_mem_top" in standalone_body
 
 
 def test_phase1_shared_abis_preserved():
