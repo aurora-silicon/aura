@@ -399,6 +399,34 @@ static int test_short_sized_payload_no_oob(void)
     return 0;
 }
 
+/* An unreadable line of m1n1's, at every size up to its end and past it */
+static int test_unreadable_line_sized_no_oob(void)
+{
+    static const char next_line[] = "tso=1\n";
+    const size_t line = 7 + MAX_VAR_NAME + 8;
+    for (size_t size = 1; size <= line + sizeof(next_line) - 1; size++) {
+        reset_state();
+        u8 *buf = malloc(size);
+        assert(buf);
+        memset(buf, 'n', size);
+        memcpy(buf, "chosen.", size < 7 ? size : 7);
+        if (size >= line)
+            buf[line - 1] = '\n';
+        if (size > line)
+            memcpy(buf + line, next_line, size - line);
+        void *next = load_one_payload(buf, size);
+        void *want = size > line + 3 ? buf + line : NULL;
+        if (next != want || config_lost != (size >= 7)) {
+            fprintf(stderr, "size %zu returned %p, expected %p, lost=%d\n", size, next, want,
+                    config_lost);
+            free(buf);
+            return 1;
+        }
+        free(buf);
+    }
+    return 0;
+}
+
 static int test_short_fdt_sized_no_oob(void)
 {
     reset_state();
@@ -662,6 +690,8 @@ int main(int argc, char **argv)
         return test_short_sized_payload_no_oob();
     if (!strcmp(argv[1], "short_fdt_sized_no_oob"))
         return test_short_fdt_sized_no_oob();
+    if (!strcmp(argv[1], "unreadable_line_sized_no_oob"))
+        return test_unreadable_line_sized_no_oob();
     if (!strcmp(argv[1], "kernel_invalid_header"))
         return test_kernel_invalid_header();
     if (!strcmp(argv[1], "decompress_size_truncation"))
@@ -723,6 +753,7 @@ def payload_bounds_bin(tmp_path_factory):
     [
         "short_sized_payload_no_oob",
         "short_fdt_sized_no_oob",
+        "unreadable_line_sized_no_oob",
         "kernel_invalid_header",
         "decompress_size_truncation",
         "sig_initramfs_logo_and_var_bounds",

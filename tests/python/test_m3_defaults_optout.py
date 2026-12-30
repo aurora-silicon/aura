@@ -845,6 +845,33 @@ def test_a_clean_stage_1_hands_over_its_lines_only(tools):
     assert "aurora,t8122-gpu" in b.armed and b.chosen["aurora,efi-system-partition"] == "X"
 
 
+UNREADABLE = {
+    "overlong-value": b"chosen.bootargs=" + b"x" * 1025 + b"\n",
+    "overlong-name": b"chosen." + b"n" * 70 + b"=1\n",
+    "nul-in-value": b"chosen.test,nul=a\x00b\n",
+    "two-of-them": b"display=" + b"x" * 1100 + b"\nchosen." + b"n" * 70 + b"\n",
+}
+
+
+@pytest.mark.parametrize("line", sorted(UNREADABLE))
+def test_an_unreadable_owner_line_keeps_the_lines_after_it(tools, line):
+    """Stage 1's come last: without its ESP, Linux has no firmware for Wi-Fi"""
+    forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
+    b = boot(tools, "stage2", GPU_ON + UNREADABLE[line] + b"chosen.test,later=1\n", trailer=forwarded)
+    graphics_off(b)                                     # it is still a lost line
+    assert b.chosen["aurora,efi-system-partition"] == "X" and b.chosen["test,later"] == "1"
+    assert not any(name.startswith("n" * 64) or name == "test,nul" for name in b.chosen)
+
+
+@pytest.mark.parametrize("end", [bytes(4), b"\x30\x83\x01\x02\x00\x16\x04IMG4", b"<?xml "],
+                         ids=["zeros", "img4", "plist"])
+def test_an_unreadable_line_at_the_end_does_not_reach_what_lies_behind(tools, end):
+    b = boot(tools, "stage2", b"chosen.bootargs=" + b"x" * 1025,
+             trailer=end + b"\nchosen.test,stale=1\n")
+    booted(b)
+    assert "test,stale" not in b.chosen
+
+
 def test_stage_2_overflowing_with_stage_1_lines_keeps_graphics_off(tools):
     forwarded = stage1(tools, b"".join(b"chosen.test,s1-%d=1\n" % i for i in range(3)))
     owner = GPU_ON + b"".join(b"chosen.test,owner-%d=1\n" % i
