@@ -959,7 +959,7 @@ def updater():
     if not path or not Path(path).is_file():
         pytest.skip("no update-m1n1 (set M1N1_TEST_UPDATE_M1N1 to asahi-scripts' update-m1n1)")
     # Aurora installs a script of its own under this name, which works in another way
-    if "M1N1_TEST_UPDATE_M1N1" not in os.environ and FIXED_PATHS[0] not in Path(path).read_text():
+    if not os.environ.get("M1N1_TEST_UPDATE_M1N1") and FIXED_PATHS[0] not in Path(path).read_text():
         pytest.skip("the installed update-m1n1 is not asahi-scripts' (set M1N1_TEST_UPDATE_M1N1)")
     return Path(path)
 
