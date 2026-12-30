@@ -47,8 +47,9 @@ keep the image from before the last update.
 
 A file has an image if it starts like one of aura or m1n1 and is not shorter than the
 footprint in its load header. A Mach-O has to be well-formed. Stage 1 cannot see more than
-that: wrong bytes in the middle go unnoticed, and so does a cut in the device trees or the
-U-Boot behind the image. A trial image is not judged, since the next boot is a normal one.
+that: wrong bytes in the middle go unnoticed, and so does a cut in what follows the image: the
+device trees, the U-Boot or Linux. A trial image is not judged, since the next boot is a normal
+one.
 
 After an SSD timeout, Stage 1 restarts the SSD once and reads again, without a trial. On M4
 and later it cannot do that: nothing boots, and the Mac restarts after 10 s. What it has read
