@@ -448,6 +448,8 @@ void hv_tick(struct exc_info *ctx);
 bool hv_handle_t8142_sysreg_assist(u32 instruction, u64 input, u64 *output);
 bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx);
 void hv_track_t8142_undef_vector(struct exc_info *ctx);
+void hv_recheck_t8142_undef_vector(struct exc_info *ctx);
+bool hv_windows_check_range_ctxr(u64 base, u64 size);
 void hv_verify_t8142_undef_vectors(void);
 void hv_scan_t8142_guest_modules(void);
 void hv_report_t8142_process(struct exc_info *ctx);

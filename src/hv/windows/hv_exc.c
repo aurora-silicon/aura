@@ -2686,8 +2686,9 @@ void hv_exc_sync(struct exc_info *ctx)
             u32 imm = esr & 0xffff;
             if ((hv_undef_trap_vector_insn(imm) & 0xffc003ffU) == 0xd10003ffU) {
                 u64 esr12 = mrs(ESR_EL12);
-                if (esr12 != 0x02000000 && FIELD_GET(ESR_EC, esr12) != ESR_EC_MSR &&
-                    (hv_get_spsr() & 1)) {
+                /* EC 0 is UNDEF even when the IL bit is clear. Never pass that to Windows. */
+                if (FIELD_GET(ESR_EC, esr12) != ESR_EC_UNKNOWN &&
+                    FIELD_GET(ESR_EC, esr12) != ESR_EC_MSR && (hv_get_spsr() & 1)) {
                     u64 vec_va = hv_get_elr() - sizeof(u32);
                     msr(SP_EL1, mrs(SP_EL1) - ((hv_undef_trap_vector_insn(imm) >> 10) & 0xfff));
                     hv_windows_trial_note_trap(esr, vec_va, 0, hv_get_spsr());
@@ -3578,9 +3579,54 @@ void hv_exc_serr(struct exc_info *ctx)
            "boot cpu %d)\n",
            smp_id(), ctx->elr, ctx->esr, ctx->far, hv_tick_owner(), boot_cpu_idx);
     iodev_console_must_deliver(0);
-    /* Standalone T8103 has no USB proxy host to answer hv_exc_proxy(). Acknowledge
-     * transient non-recursive L2C access faults (e.g. unpowered MMIO probes during
+    /* Standalone T8103/T8132 has no USB proxy host to answer hv_exc_proxy().
+     * Acknowledge transient SErrors (e.g. unpowered MMIO probes during
      * Mu/Windows bringup) and reboot cleanly if an SError storm persists. */
+    if (hv_standalone_mu_active() && chip_id == T8132) {
+        static u32 standalone_t8132_serr_count;
+        static u32 standalone_t8132_same_elr;
+        static u64 standalone_t8132_last_elr;
+        u64 sts = 0, adr = 0, inf = 0;
+        bool l2c_ok = cpu_features->apple_sysregs_unlocked;
+        if (l2c_ok) {
+            sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+            adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
+            inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
+            sysop("isb");
+        }
+        if (ctx->elr == standalone_t8132_last_elr)
+            standalone_t8132_same_elr++;
+        else {
+            standalone_t8132_last_elr = ctx->elr;
+            standalone_t8132_same_elr = 1;
+        }
+        if (l2c_ok && (sts & L2C_ERR_STS_ACCESS_FAULT) && !(sts & L2C_ERR_STS_RECURSIVE_FAULT) &&
+            standalone_t8132_serr_count < 64 && standalone_t8132_same_elr < 16) {
+            msr(SYS_IMP_APL_L2C_ERR_STS, sts);
+            sysop("dsb sy");
+            sysop("isb");
+            u64 post_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+            sysop("isb");
+            if (!(post_sts & (L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT))) {
+                standalone_t8132_serr_count++;
+                if (standalone_t8132_serr_count <= 8 || (standalone_t8132_serr_count % 32) == 0)
+                    printf("HV: standalone T8132 SError #%u on cpu%d (ELR=0x%lx STS=0x%lx ADR=0x%lx INF=0x%lx)\n",
+                           standalone_t8132_serr_count, smp_id(), ctx->elr, sts, adr, inf);
+                hv_exc_exit(ctx);
+                hv_wdt_breadcrumb('e');
+                return;
+            }
+        }
+        hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        fb_set_active(true);
+        printf("\nHV: FATAL standalone T8132 SError storm (#%u, same=%u, l2c=%d) on cpu%d\n",
+               standalone_t8132_serr_count, standalone_t8132_same_elr, l2c_ok ? 1 : 0, smp_id());
+        printf("HV:   ELR=0x%lx ESR=0x%lx FAR=0x%lx SPSR=0x%lx\n",
+               ctx->elr, ctx->esr, ctx->far, ctx->spsr);
+        printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n", sts, adr, inf);
+        iodev_console_flush();
+        hv_safe_reset("unrecoverable standalone guest SError");
+    }
     if (hv_standalone_mu_active() && chip_id == T8103 && cpu_features->apple_sysregs_unlocked) {
         static u32 standalone_serr_count;
         u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);

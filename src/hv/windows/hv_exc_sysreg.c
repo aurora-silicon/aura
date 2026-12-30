@@ -521,8 +521,31 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
     if (FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_MSR && hv_nv2_handle_l1_sysreg(ctx, ctx->esr))
         return true;
 
-    /* Keep non-VM EL1 children (winload/hvloader) consistent with NV2 ID regs
-     * and service HFGWTR_EL2 VBAR_EL1/SCTLR_EL1 vector-tracking traps. */
+    /* Service HFGWTR_EL2 VBAR_EL1/SCTLR_EL1 vector-tracking traps (both NV2
+     * and standalone absent-PMUv3 guests). */
+    if (hv_nv2_cpu_armed() ||
+        (hv_standalone_mu_active() && hv_absent_pmuv3() && hv_windows_guest_compat_enabled())) {
+        if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 12, 0, 0))) {
+            msr(VBAR_EL12, rt < 31 ? regs[rt] : 0);
+            sysop("isb");
+            if (hv_nv2_cpu_armed())
+                hv_track_t8142_undef_vector(ctx);
+            else
+                hv_recheck_t8142_undef_vector(ctx);
+            return true;
+        }
+        if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 1, 0, 0))) {
+            msr(SCTLR_EL12, rt < 31 ? regs[rt] : 0);
+            sysop("isb");
+            if (hv_nv2_cpu_armed())
+                hv_track_t8142_undef_vector(ctx);
+            else
+                hv_recheck_t8142_undef_vector(ctx);
+            return true;
+        }
+    }
+
+    /* Keep non-VM EL1 children (winload/hvloader) consistent with NV2 ID regs. */
     if (hv_nv2_cpu_armed()) {
         if (is_read && reg == SYSREG_ISS(sys_reg(3, 1, 0, 0, 0))) {
             if (rt < 31)
@@ -536,18 +559,6 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
             } else {
                 hv_nv2_write_csselr_pub(rt < 31 ? regs[rt] : 0);
             }
-            return true;
-        }
-        if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 12, 0, 0))) {
-            msr(VBAR_EL12, rt < 31 ? regs[rt] : 0);
-            sysop("isb");
-            hv_track_t8142_undef_vector(ctx);
-            return true;
-        }
-        if (!is_read && reg == SYSREG_ISS(sys_reg(3, 0, 1, 0, 0))) {
-            msr(SCTLR_EL12, rt < 31 ? regs[rt] : 0);
-            sysop("isb");
-            hv_track_t8142_undef_vector(ctx);
             return true;
         }
         if (is_read &&

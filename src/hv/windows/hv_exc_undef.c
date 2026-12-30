@@ -249,7 +249,8 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, bool from_vecto
         return false;
 
     u64 esr12 = mrs(ESR_EL12);
-    if (esr12 != 0x02000000) { /* EC 0, "unknown reason" == UNDEF */
+    /* EC 0 is UNDEF. The IL bit may be clear, so 0x02000000 is not the only encoding. */
+    if (FIELD_GET(ESR_EC, esr12) != ESR_EC_UNKNOWN) {
         /*
          * Apple M5 (T8142) delivers EC=0x18 directly to EL1 when CCSIDR_EL1
          * (S3_1_C0_C0_0) is read with CSSELR_EL1 selecting an absent cache
@@ -278,9 +279,22 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, bool from_vecto
     }
 
     u64 fault_pc = mrs(ELR_EL12);
-    u64 insn_pa = hv_absent_pmu_translate(fault_pc, false, 4);
+    u64 spsr = mrs(SPSR_EL12);
+    bool from_el0 = (spsr & 0x1f) == 0;
+    u64 insn_pa;
+    if (from_el0 && (fault_pc & BIT(55)))
+        return false;
+    if (hv_absent_pmuv3() && from_el0) {
+        if (fault_pc & 3)
+            return false;
+        insn_pa = hv_translate_el(fault_pc, false, false, 0, NULL);
+        if (insn_pa && (!hv_pt_is_ram(insn_pa) || !hv_pt_is_ram(insn_pa + 3)))
+            insn_pa = 0;
+    } else {
+        insn_pa = hv_absent_pmu_translate(fault_pc, false, 4);
+    }
     if (!insn_pa && hv_nv2_cpu_in_vm())
-        insn_pa = hv_nv2_translate_l2_insn_sw(fault_pc, (mrs(SPSR_EL12) & 0xf) == 0);
+        insn_pa = hv_nv2_translate_l2_insn_sw(fault_pc, from_el0);
     if (!insn_pa) {
         static u32 fail_log;
         if (fail_log < 8) {
@@ -294,9 +308,17 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, bool from_vecto
     }
 
     u32 insn = read32(insn_pa);
-    u64 spsr = mrs(SPSR_EL12);
     if (from_vector && hv_nv2_cpu_in_vel2() && !(spsr & 0x10) && (spsr & 0xc))
         insn = hv_vel2_fault_insn(fault_pc, insn_pa, insn);
+
+    /*
+     * Never emulate EL1-privileged sysregs (or any MSR write) on behalf of an
+     * EL0 fault; restrict EL0 to EL0-accessible MRS (op0=3, op1=3, e.g. PMU
+     * counter reads such as PMCCNTR_EL0).
+     */
+    if (from_el0 && (insn & 0xffff0000U) != 0xd53b0000U)
+        return false;
+
     u64 rt = insn & 0x1f;
     u64 out = 0;
 
@@ -552,13 +574,61 @@ static bool hv_patch_undef_vector_in(u64 vbar, u64 slot)
 
     spin_lock(&t8142_vec_lock);
 
-    /* Already decided about this one, either way; do not look at it again. */
+    /*
+     * A recorded redirect is not proof the guest still fetches it. NT rebuilds
+     * its page tables, so the same vector VA can resolve to a new page that
+     * still holds the original instruction. The periodic verify is too slow
+     * for the first user-mode PMU read, which happens as soon as ntdll runs.
+     * Re-read the live word and reinstall the trap if it is gone.
+     */
     for (u32 i = 0; i < t8142_undef_vec_count; i++) {
-        if (t8142_undef_vec[i].vttbr == vttbr && t8142_undef_vec[i].va == va) {
-            bool ok = !t8142_undef_vec[i].refused;
+        if (t8142_undef_vec[i].vttbr != vttbr || t8142_undef_vec[i].va != va)
+            continue;
+        if (t8142_undef_vec[i].refused) {
             spin_unlock(&t8142_vec_lock);
-            return ok;
+            return false;
         }
+
+        u64 live_pa = hv_absent_pmu_translate(va, false, 4);
+        u32 live = live_pa ? read32(live_pa) : 0;
+        u32 orig = t8142_undef_vec[i].orig;
+        u32 trap = hv_t8142_vector_trap(orig);
+        if (live_pa && live == trap) {
+            u64 old_pa = t8142_undef_vec[i].pa;
+            if (old_pa && old_pa != live_pa) {
+                /* Do not unpatch old_pa: sibling CPUs may still translate va -> old_pa. */
+                __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
+                __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
+            }
+            spin_unlock(&t8142_vec_lock);
+            return true;
+        }
+        if (live_pa && live == orig) {
+            hv_write_guest_insn(live_pa, trap);
+            if (read32(live_pa) != trap) {
+                spin_unlock(&t8142_vec_lock);
+                return false;
+            }
+            __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
+            __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
+            spin_unlock(&t8142_vec_lock);
+            return true;
+        }
+        if (live_pa && hv_can_displace_vector_insn(live)) {
+            u32 new_trap = hv_t8142_vector_trap(live);
+            hv_write_guest_insn(live_pa, new_trap);
+            if (read32(live_pa) != new_trap) {
+                spin_unlock(&t8142_vec_lock);
+                return false;
+            }
+            t8142_undef_vec[i].orig = live;
+            __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
+            __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
+            spin_unlock(&t8142_vec_lock);
+            return true;
+        }
+        spin_unlock(&t8142_vec_lock);
+        return false;
     }
 
     if (t8142_undef_vec_count >= HV_T8142_MAX_UNDEF_VECTORS) {
@@ -2096,6 +2166,10 @@ static void hv_bugcheck_place(u64 code, u64 p1, u64 p2, u64 p3, u64 p4, u64 *whe
             *where = p2;
             *what = p1;
             break;
+        case 0x1aa: /* EXCEPTION_ON_INVALID_STACK: P4 is the exception record */
+            *where = p4;
+            *what = p1;
+            break;
         case 0x10e: /* VIDEO_MEMORY_MANAGEMENT_INTERNAL */
             if (p1 != 0xb)
                 break;
@@ -2160,11 +2234,65 @@ void hv_check_t8142_bugcheck(void)
     u64 mod_off = 0;
     const char *mod_name = hv_bugstack_lookup(p2, &mod_off);
     char b1[160], b2[160], b3[160];
-    snprintf(b1, sizeof(b1), "BC=0x%lx P1=%lx P2=%lx P3=%lx", code, p1, p2, p3);
+    snprintf(b1, sizeof(b1), "BC=0x%lx P1=%lx P2=%lx P3=%lx P4=%lx", code, p1, p2, p3, p4);
     snprintf(b2, sizeof(b2), "P4=%lx MOD=%s+0x%lx INSN=%08x(%d)", p4, mod_name ? mod_name : "?",
              mod_name ? mod_off : 0, fault_insn, have_insn ? 1 : 0);
     snprintf(b3, sizeof(b3), "K=%lx PSL=+0x%lx KBC=+0x%lx SITES=%u VBAR=%lx", t8142_kernel_base,
              hv_nt_psloadedmodulelist_rva(), kbc_rva, t8142_pmu_site_count, mrs(VBAR_EL12));
+    if (code == 0x1aa) {
+        /*
+         * 0x1AA EXCEPTION_ON_INVALID_STACK: P2 is the stack-limit type, not a PC.
+         * P3 is the CONTEXT being unwound, P4 is the EXCEPTION_RECORD. ARM64
+         * CONTEXT: Lr at +0xf8, Sp at +0x100, Pc at +0x108. EXCEPTION_RECORD64:
+         * code +0, address +0x10, info0 +0x20, info1 +0x28.
+         */
+        u32 exc_code = 0, exc_info_n = 0, exc_insn = 0;
+        u64 exc_addr = 0, exc_p0 = 0, exc_p1 = 0;
+        u64 cx_pc = 0, cx_sp = 0, cx_lr = 0;
+        u64 rec0 = 0, rec1 = 0, rec2 = 0, ctx0 = 0;
+        bool have_exc_insn = false;
+        bool p4_ok = p4 >= 0xffff000000000000UL && p4 <= UINT64_MAX - 0x30ULL && !(p4 & 3);
+        bool p3_ok = p3 >= 0xffff000000000000UL && p3 <= UINT64_MAX - 0x110ULL && !(p3 & 3);
+        if (p4_ok) {
+            hv_read_guest64(p4 + 0x00, &rec0);
+            exc_code = (u32)rec0;
+            hv_read_guest64(p4 + 0x08, &rec1);
+            hv_read_guest64(p4 + 0x10, &rec2);
+            exc_addr = rec2;
+            hv_read_guest32(p4 + 0x18, &exc_info_n);
+            hv_read_guest64(p4 + 0x20, &exc_p0);
+            hv_read_guest64(p4 + 0x28, &exc_p1);
+        }
+        if (p3_ok) {
+            hv_read_guest64(p3 + 0x00, &ctx0);
+            hv_read_guest64(p3 + 0xf8, &cx_lr);
+            hv_read_guest64(p3 + 0x100, &cx_sp);
+            hv_read_guest64(p3 + 0x108, &cx_pc);
+        }
+        if (exc_addr >= 0xffff000000000000UL && !(exc_addr & 3))
+            have_exc_insn = hv_read_guest32(exc_addr, &exc_insn);
+        else if (cx_pc >= 0xffff000000000000UL && !(cx_pc & 3))
+            have_exc_insn = hv_read_guest32(cx_pc, &exc_insn);
+        u64 addr_off = 0, pc_off = 0;
+        const char *addr_mod = hv_bugstack_lookup(exc_addr, &addr_off);
+        const char *pc_mod = hv_bugstack_lookup(cx_pc, &pc_off);
+        u64 vbar = mrs(VBAR_EL12);
+        u32 el0vec = 0;
+        if (vbar <= UINT64_MAX - 0x400)
+            hv_read_guest32(vbar + 0x400, &el0vec);
+        printf("HV: %s: 0x1aa p4=0x%lx rec=%lx/%lx/%lx ctx0=%lx el0vec=0x%08x\n",
+               hv_absent_pmu_chip(), p4, rec0, rec1, rec2, ctx0, el0vec);
+        printf("HV: %s: 0x1aa exception 0x%x at 0x%lx %s+0x%lx insn=0x%08x(%d) info=%u p0=0x%lx p1=0x%lx\n",
+               hv_absent_pmu_chip(), exc_code, exc_addr, addr_mod ? addr_mod : "?",
+               addr_mod ? addr_off : 0, exc_insn, have_exc_insn ? 1 : 0, exc_info_n, exc_p0, exc_p1);
+        printf("HV: %s: 0x1aa context pc=0x%lx %s+0x%lx sp=0x%lx lr=0x%lx\n",
+               hv_absent_pmu_chip(), cx_pc, pc_mod ? pc_mod : "?", pc_mod ? pc_off : 0, cx_sp,
+               cx_lr);
+        snprintf(b2, sizeof(b2), "EXC=0x%x ADDR=%lx INSN=%08x EL0V=%08x P4=%lx", exc_code, exc_addr,
+                 exc_insn, el0vec, p4);
+        snprintf(b3, sizeof(b3), "CXPC=%lx CXSP=%lx CXLR=%lx REC2=%lx CTX0=%lx", cx_pc, cx_sp, cx_lr,
+                 rec2, ctx0);
+    }
     hv_fb_draw_bugcheck_banner(b1, b2, b3);
     if (hv_native_aic_windows_active()) {
         u32 cpu = smp_id();
@@ -2437,6 +2565,58 @@ static void hv_patch_nt_vector_variants(u64 vbar)
     }
 }
 
+void hv_recheck_t8142_undef_vector(struct exc_info *ctx)
+{
+    hv_track_t8142_undef_vector(ctx);
+
+    if (!hv_windows_guest_compat_enabled() || !hv_absent_pmuv3())
+        return;
+
+    u64 vbar = mrs(VBAR_EL12);
+    if (!vbar)
+        return;
+
+    u64 live_pa = hv_absent_pmu_translate(vbar, false, 4);
+    if (!live_pa)
+        return;
+
+    /* Fast-path: if (vttbr, vbar, live_pa) was already verified on this CPU, avoid PE/variant walks. */
+    static u64 recheck_vbar[MAX_CPUS];
+    static u64 recheck_vttbr[MAX_CPUS];
+    static u64 recheck_pa[MAX_CPUS];
+    u64 cur_vttbr = hv_nv2_current_vttbr();
+    u32 cpu = smp_id();
+    if (cpu < MAX_CPUS && recheck_vbar[cpu] == vbar && recheck_vttbr[cpu] == cur_vttbr &&
+        recheck_pa[cpu] == live_pa)
+        return;
+
+    if (hv_nv2_cpu_in_vel2() || vbar < 0xffff000000000000UL) {
+        hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SP0);
+        hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
+    } else {
+        u64 pe_base = hv_find_guest_pe_base(vbar);
+        u32 arm64_magic = 0;
+        bool is_linux = pe_base && hv_read_guest32(pe_base + 0x38, &arm64_magic) &&
+                        arm64_magic == 0x644d5241U;
+        hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SP0);
+        if (pe_base && !is_linux) {
+            if (chip_id == T8132)
+                hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
+            hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_LOWER_A64);
+            hv_patch_nt_vector_variants(vbar);
+        } else {
+            hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
+            hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_LOWER_A64);
+        }
+    }
+
+    if (cpu < MAX_CPUS) {
+        recheck_vbar[cpu] = vbar;
+        recheck_vttbr[cpu] = cur_vttbr;
+        recheck_pa[cpu] = live_pa;
+    }
+}
+
 void hv_track_t8142_undef_vector(struct exc_info *ctx)
 {
     if (!hv_windows_guest_compat_enabled())
@@ -2530,6 +2710,9 @@ void hv_track_t8142_undef_vector(struct exc_info *ctx)
             }
 
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SP0);
+            /* T8132 standalone NT takes absent-PMUv3 UNDEF traps on EL1h (+0x200) before image sweep. */
+            if (chip_id == T8132)
+                hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_CURRENT_SPX);
             hv_patch_t8142_undef_vector(HV_VECTOR_SYNC_LOWER_A64);
             hv_patch_nt_vector_variants(vbar);
         } else {

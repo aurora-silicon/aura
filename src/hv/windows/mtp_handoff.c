@@ -18,6 +18,7 @@
 #include "hv_s2r_soc.h"
 #endif
 #include "iova.h"
+#include "mcc.h"
 #include "memory.h"
 #include "pmgr.h"
 #include "rtkit.h"
@@ -134,11 +135,15 @@ static u64 mtp_stage_pa_for_soc(u32 soc_chip_id)
         case T6020:
         case T6021:
             return 0x10020000000ULL;
+        case T8132:
+            /* On standalone T8132 (J713), 0x10100000000..0x1010d468000 holds iBoot carveouts
+             * (region-id-181..344); place standalone MTP staging cleanly above at 0x10110000000
+             * (matched by Mu PcdAppleMtpStagingBase) while leaving proxy-launched T8132 unchanged. */
+            return hv_standalone_mu_active() ? MTP_T8132_STANDALONE_STAGE_PA : 0x10100000000ULL;
         case T8122:
         case T6030:
         case T6031:
         case T6034:
-        case T8132:
         case T6040:
         case T6041:
         case T8140:
@@ -189,21 +194,109 @@ static bool memory_valid(const struct mtp_resources *r)
     int mm = adt_path_offset(adt, "/chosen/memory-map");
     if (mm < 0)
         return false;
-    const char *names[] = {"SEPFW", "TrustCache", "preoslog"};
-    for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
-        u32 length;
-        const void *p = adt_getprop(adt, mm, names[i], &length);
-        if (!p)
-            continue;
+    u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    ADT_FOREACH_PROPERTY(adt, mm, prop)
+    {
         u64 range[2];
-        if (length != sizeof(range))
+        if (prop->size != sizeof(range))
+            continue;
+        memcpy(range, prop->value, sizeof(range));
+        if (!range[1] || range[0] == UINT64_MAX)
+            continue;
+        if (range[0] > UINT64_MAX - range[1]) {
+            printf("mtp-handoff: memory-map '%s' overflow [0x%lx, +0x%lx)\n", prop->name, range[0],
+                   range[1]);
             return false;
-        memcpy(range, p, sizeof(range));
-        if (range[0] > UINT64_MAX - range[1] ||
-            overlaps(stage_pa, MTP_RESERVE_SIZE, range[0], range[1]))
+        }
+        if (range[0] <= cur_boot_args.phys_base && range[0] + range[1] >= orig_mem_top)
+            continue;
+        if (overlaps(stage_pa, MTP_RESERVE_SIZE, range[0], range[1])) {
+            printf("mtp-handoff: stage_pa 0x%lx overlaps memory-map '%s' [0x%lx, +0x%lx)\n",
+                   stage_pa, prop->name, range[0], range[1]);
             return false;
+        }
+    }
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = mcc_carveouts[i].base;
+        u64 cs = mcc_carveouts[i].size;
+        if (cs && (cb > UINT64_MAX - cs || overlaps(stage_pa, MTP_RESERVE_SIZE, cb, cs))) {
+            printf("mtp-handoff: stage_pa 0x%lx overlaps mcc carveout %zu [0x%lx, +0x%lx)\n",
+                   stage_pa, i, cb, cs);
+            return false;
+        }
+    }
+    if (cur_boot_args.video.base && cur_boot_args.video.stride && cur_boot_args.video.height) {
+        u64 fb_len = (u64)cur_boot_args.video.stride * cur_boot_args.video.height;
+        if (cur_boot_args.video.base > UINT64_MAX - fb_len ||
+            overlaps(stage_pa, MTP_RESERVE_SIZE, cur_boot_args.video.base, fb_len)) {
+            printf("mtp-handoff: stage_pa 0x%lx overlaps framebuffer [0x%lx, +0x%lx)\n", stage_pa,
+                   cur_boot_args.video.base, fb_len);
+            return false;
+        }
+    }
+    if (!hv_windows_check_range_ctxr(stage_pa, MTP_RESERVE_SIZE)) {
+        printf("mtp-handoff: stage_pa 0x%lx overlaps CTXR/CTRR\n", stage_pa);
+        return false;
     }
     return true;
+}
+
+static bool range_in_carveout_map(u64 base, u64 size)
+{
+    int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    if (cnode < 0 || !size || base > UINT64_MAX - size ||
+        cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
+        return false;
+    u64 end = base + size;
+    u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    ADT_FOREACH_PROPERTY(adt, cnode, prop)
+    {
+        u64 r[2];
+        if (prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (!r[1] || r[0] == UINT64_MAX)
+            continue;
+        if (r[0] > UINT64_MAX - r[1])
+            return false;
+        if (r[0] <= cur_boot_args.phys_base && r[0] + r[1] >= orig_mem_top)
+            continue;
+        if (base >= r[0] && end <= r[0] + r[1])
+            return true;
+    }
+    return false;
+}
+
+static bool range_overlaps_carveout_map(u64 base, u64 size)
+{
+    int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    /* Fail closed if the carveout map is absent or bounds overflow. */
+    if (cnode < 0 || !size || base > UINT64_MAX - size ||
+        cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size)
+        return true;
+    u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    ADT_FOREACH_PROPERTY(adt, cnode, prop)
+    {
+        u64 r[2];
+        if (prop->size != sizeof(r))
+            continue;
+        memcpy(r, prop->value, sizeof(r));
+        if (!r[1] || r[0] == UINT64_MAX)
+            continue;
+        if (r[0] > UINT64_MAX - r[1]) {
+            printf("mtp-handoff: carveout-map '%s' overflow [0x%lx, +0x%lx)\n", prop->name, r[0],
+                   r[1]);
+            return true;
+        }
+        if (r[0] <= cur_boot_args.phys_base && r[0] + r[1] >= orig_mem_top)
+            continue;
+        if (overlaps(base, size, r[0], r[1])) {
+            printf("mtp-handoff: stage_pa 0x%lx overlaps carveout '%s' [0x%lx, +0x%lx)\n", base,
+                   prop->name, r[0], r[1]);
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool resources_valid(void)
@@ -247,6 +340,8 @@ static bool resources_valid(void)
         return false;
 
     r.stage_pa = mtp_stage_pa_for_soc(chip_id);
+    if (chip_id == T8132 && range_overlaps_carveout_map(r.stage_pa, MTP_RESERVE_SIZE))
+        return false;
 
     /* Derive the enclosing 1 MiB-aligned SRAM window from live firmware segment-ranges
      * and reject malformed, overlapping, or out-of-bounds carveouts. */
@@ -282,9 +377,12 @@ static bool resources_valid(void)
                 sram_max = physical + bytes;
             found_sram = true;
         } else {
-            /* Small IOP metadata segments may reside in iBoot-owned DRAM. */
-            if (physical + bytes > cur_boot_args.top_of_kernel_data ||
-                overlaps(r.stage_pa, MTP_RESERVE_SIZE, physical, bytes))
+            /* Small IOP metadata segments may reside in iBoot-owned DRAM. On T8132,
+             * iBoot places region-id-45 above top_of_kernel_data; only allow segments
+             * above top_of_kernel_data when strictly enclosed in /chosen/carveout-memory-map. */
+            bool within_iboot = physical + bytes <= cur_boot_args.top_of_kernel_data ||
+                                (chip_id == T8132 && range_in_carveout_map(physical, bytes));
+            if (!within_iboot || overlaps(r.stage_pa, MTP_RESERVE_SIZE, physical, bytes))
                 return false;
         }
         last_iova = iova + bytes;
@@ -414,18 +512,25 @@ bool hv_windows_mtp_prepare(void)
         goto fail;
     printf("mtp-handoff: phase3 inherited ASC/DART state\n");
     mtp.asc = asc_init(MTP_PATH);
+    u32 d_prot = read32(mtp.dart_base + DART_PROTECT);
+    u32 d_ttbr = read32(mtp.dart_base + DART_TTBR + 4 * sid);
+    u32 d_en = read32(mtp.dart_base + DART_ENABLE);
+    u32 d_tcr = read32(mtp.dart_base + DART_TCR + 4 * sid);
+    u32 d_tlbi = read32(mtp.dart_base + DART_TLBI);
+    /* On DART_T8110, BIT(1)=BYPASS_DART and BIT(2)=BYPASS_DAPF may be left set on halted DART. */
+    u32 allowed_tcr = (chip_id == T8132) ? (1U | (u32)BIT(1) | (u32)BIT(2)) : 1U;
     if (!mtp.asc || asc_cpu_running(mtp.asc) || exc_count != before ||
-        read32(mtp.dart_base + DART_PROTECT) & 1 ||
-        read32(mtp.dart_base + DART_TTBR + 4 * sid) & 1 ||
-        read32(mtp.dart_base + DART_ENABLE) & (u32)BIT(sid) ||
-        (read32(mtp.dart_base + DART_TCR + 4 * sid) & ~1U) ||
-        (read32(mtp.dart_base + DART_TLBI) & BIT(31)) || exc_count != before) {
-        printf("mtp-handoff: inherited ASC/DART is active, locked or unreadable\n");
+        (d_prot & 1) || (d_ttbr & 1) || (d_en & (u32)BIT(sid)) || (d_tcr & ~allowed_tcr) ||
+        (d_tlbi & BIT(31)) || exc_count != before) {
+        printf("mtp-handoff: phase3 fail asc=%d run=%d prot=0x%x ttbr=0x%x en=0x%x tcr=0x%x tlbi=0x%x\n",
+               mtp.asc != NULL, mtp.asc ? asc_cpu_running(mtp.asc) : -1,
+               d_prot, d_ttbr, d_en, d_tcr, d_tlbi);
         goto fail;
     }
     mtp.owned = true;
     printf("mtp-handoff: phase4 DAPF and DART setup\n");
-    if (dapf_init(DART_PATH, 1) < 0 || !power(DART_PATH) || exc_count != before)
+    int dapf_rc = (chip_id == T8132) ? dapf_init_t8132_halted(DART_PATH, 1) : dapf_init(DART_PATH, 1);
+    if (dapf_rc < 0 || !power(DART_PATH) || exc_count != before)
         goto fail;
     mtp.dart = dart_init_adt(DART_PATH, 0, sid, false);
     if (!mtp.dart || dart_is_locked(mtp.dart) || exc_count != before ||
