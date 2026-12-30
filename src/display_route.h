@@ -38,8 +38,8 @@ enum display_route_result {
  * (dp-switch-ufp-endpoint into its ufp-endpoints) of the PHY's domain. The route's source is
  * that input plus the PHY's source-select-offset; the PHY driver selects it when it brings the
  * link up. Nothing the boot loader left (the PHY's source select, which engines are on) is used.
- * Only machines whose internal engine has no panel (/arm-io/disp0 carries "external") are routed
- * this way.
+ * Only machines without an internal panel (/arm-io/disp0 absent or carrying "external") are
+ * routed this way.
  */
 int display_route_hdmi(struct display_route *route);
 

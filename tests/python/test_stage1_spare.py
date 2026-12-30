@@ -55,6 +55,7 @@ static bool stage1_proxy_request_window(void) { return false; }
 static void stage1_log_handoff(char **vars, size_t *count, size_t capacity) {}
 static char *display_afk_var(void) { return NULL; }
 static int display_shutdown(int mode) { return 0; }
+static void cpufreq_payload_boost(bool enable) {}
 static char *nvme_sart_var(void) { return NULL; }
 ''' + load_header() + _between(SOURCE, "#define MH_MAGIC_64", "/*\n * A Mach-O aura") + \
     function(SOURCE, "chainload_macho") + _between(MACHO, "/* aura.ld's layout", "/* What the image sees") + r'''

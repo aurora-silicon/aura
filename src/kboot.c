@@ -15117,6 +15117,15 @@ bool kboot_config_lost(void)
     return chosen_lost;
 }
 
+size_t kboot_chosen_free(void)
+{
+    size_t used = 0;
+
+    while (used < MAX_CHOSEN_PARAMS && chosen_params[used][0])
+        used++;
+    return MAX_CHOSEN_PARAMS - used;
+}
+
 void kboot_delete_chosen(const char *name)
 {
     if (!name)

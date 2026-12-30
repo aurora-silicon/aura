@@ -899,8 +899,10 @@ static void mmu_remap_ranges(void)
 void mmu_map_framebuffer(u64 addr, size_t size)
 {
     printf("MMU: Adding Normal-NC mapping at 0x%lx (0x%zx) for framebuffer\n", addr, size);
-    dc_civac_range((void *)addr, size);
     mmu_add_mapping(addr, addr, size, MAIR_IDX_NORMAL_NC, PERM_RW_EL0);
+    /* After the remap, so that no speculative read can bring a line back */
+    dc_civac_range((void *)addr, size);
+    sysop("dsb sy");
 }
 
 static void mmu_remap_smp_shared(void)

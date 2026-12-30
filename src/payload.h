@@ -9,6 +9,13 @@ bool payload_logo(void **custom_128, void **custom_256);
 
 int payload_run(void);
 int payload_boot_storage(const char *spec);
+#ifndef STAGE1
+/*
+ * Whether kboot has room for every chosen line of the config, bootargs and extra more. A line
+ * given twice under an old and a new name counts twice.
+ */
+bool payload_chosen_fits(size_t extra);
+#endif
 #ifdef ESP_STAGE2
 /* The PARTUUID this stage's lines will give the next one as aurora,efi-system-partition, or NULL */
 const char *payload_esp(void);

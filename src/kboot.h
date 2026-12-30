@@ -34,6 +34,8 @@ void kboot_request_hibernate_resume_boot(bool on);
 bool kboot_hibernate_resume_boot(void);
 int kboot_set_chosen(const char *name, const char *value);
 void kboot_delete_chosen(const char *name);
+/* How many more names kboot_set_chosen() can take. */
+size_t kboot_chosen_free(void);
 void kboot_set_config_lost(void);
 bool kboot_config_lost(void);
 int kboot_set_uboot(const char *name, const char *value);

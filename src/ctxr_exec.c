@@ -472,6 +472,34 @@ bool ctxr_exec_window_is_fixed(void)
     return ctxr_exec_window(NULL, NULL) && window_fixed;
 }
 
+bool ctxr_exec_max_kernel_span(u64 *span)
+{
+    u64 lower = 0, armed_end = 0;
+
+    *span = UINT64_MAX;
+    if (!ctxr_range(CTXR_RANGE_D, &lower, &armed_end))
+        return true;
+    armed_end = ALIGN_DOWN(armed_end, SZ_16K);
+    if (armed_end <= lower)
+        return false;
+
+    u64 start = ALIGN_UP((u64)_base + CTXR_EXEC_AURA_SLOT, CTXR_EXEC_ALIGN);
+    u64 end = start + CTXR_EXEC_WINDOW_SIZE;
+    if (fixed_requested) {
+        u64 fixed_start = 0, fixed_end = 0;
+
+        if (!ctxr_exec_fixed_window(armed_end, &fixed_start, &fixed_end) &&
+            !ctxr_exec_window_unusable(lower, armed_end, fixed_start, fixed_end)) {
+            start = fixed_start;
+            end = fixed_end;
+        }
+    }
+    if (ctxr_exec_window_unusable(lower, armed_end, start, end))
+        return false;
+    *span = end - start;
+    return true;
+}
+
 bool ctxr_exec_os_may_start(void)
 {
     bool confined = ctxr_exec_confined();

@@ -20,7 +20,8 @@ static struct { void *entry; } next_stage;
 static char image[16];
 static int load_error, copy_error, freed, copied, loads, windows, recoveries, inits, trial_copy_error;
 static bool shutdown_ok, request, host, stage1_chained, recovery, recovery_host, marker, in_trial,
-    trial_room = true;
+    trial_room = true, boosted;
+static void cpufreq_payload_boost(bool enable) { boosted = enable; }
 static int trials_started, trial_loads;
 #define CMDLINE_LENGTH_RV3 1024
 static struct { struct { char cmdline[CMDLINE_LENGTH_RV3]; } rv3; } cur_boot_args;
@@ -47,6 +48,7 @@ static bool nvme_shutdown(void) { return shutdown_ok; }
 static int rust_load_image(const char *spec, void **data, size_t *size, bool *proxy_request,
                            char *trial, size_t trial_capacity)
 {
+    assert(boosted);
     loads++;
     if (fail_first_io && loads == 1) {
         /* the marker was taken (or not) when its write timed out; nothing more can be read */
@@ -80,6 +82,7 @@ static int rust_load_image(const char *spec, void **data, size_t *size, bool *pr
 static bool chainload_is_whole(const void *data, size_t size) { return true; }
 static int chainload_image(void *data, size_t size, char **vars, size_t count)
 {
+    assert(boosted);
     assert(data == image && size == sizeof(image) && freed == loads - 1 - failed_loads);
     assert(count == 1 && vars[0] == sart_var);
     copied++;
@@ -109,11 +112,13 @@ static int chip_id;
 static int secboot_check_chainload(void *data, size_t *size, char **vars, size_t *var_cnt,
                                    size_t var_capacity)
 {
+    assert(boosted);
     return 0;
 }
 /* A recovery window opens before NVMe is touched; a host that takes it supplies the next stage. */
 static bool stage1_recovery_window(void)
 {
+    assert(!boosted);
     if (!recovery)
         return false;
     assert(!inits);
@@ -124,6 +129,7 @@ static bool stage1_recovery_window(void)
 }
 static bool stage1_proxy_request_window(void)
 {
+    assert(!boosted);
     windows++;
     if (host)
         next_stage.entry = (void *)2;
@@ -140,6 +146,7 @@ int main(void)
         copy_error = failure == 2 ? -1 : 0;
         shutdown_ok = failure != 3;
         assert(chainload_load("test", vars, &count, 1) == (failure ? -1 : 0));
+        assert(!boosted);
         assert(freed == (failure != 1));
         assert(copied == (failure != 1));
         assert(!!next_stage.entry == !failure);
@@ -154,6 +161,7 @@ int main(void)
     char *vars[1];
     size_t count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(windows == 1 && loads == 2 && freed == 2 && copied == 1 && next_stage.entry == (void *)1);
     /* A host takes the window: nothing is chainloaded and its next stage stands. */
     host = true;
@@ -161,6 +169,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(windows == 1 && loads == 1 && freed == 1 && copied == 0 && next_stage.entry == (void *)2);
     /* After a failed boot, no host: the recovery window ends and the Stage 2 boots as normal. */
     request = host = false;
@@ -170,6 +179,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(recoveries == 1 && inits == 1 && loads == 1 && copied == 1 && next_stage.entry == (void *)1);
     /* A host takes the recovery window: NVMe is never started and the host's next stage stands. */
     recovery_host = true;
@@ -177,6 +187,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == 0);
+    assert(!boosted);
     assert(recoveries == 1 && inits == 0 && loads == 0 && copied == 0 && next_stage.entry == (void *)3);
     recovery = recovery_host = false;
 
@@ -241,6 +252,7 @@ int main(void)
     next_stage.entry = NULL;
     count = 0;
     assert(chainload_load("test", vars, &count, 1) == -1);
+    assert(!boosted);
     assert(inits == 1 && loads == 1 && !copied && !next_stage.entry);
     fail_first_io = io_failed = false;
     return 0;
