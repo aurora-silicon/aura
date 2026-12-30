@@ -9483,8 +9483,10 @@ static int dt_set_j713_display_maps(const struct adt_segment_ranges *segments, u
  * and disp0_piodma (SID 16) get the flags-2 segments their tables map, with iommu-addresses. The
  * coprocessor and both DARTs are found by their ADT reg.
  *
- * The DCP stays as iBoot started it, so apple,dcp-rtkit-running stays absent:
- * dt_set_dcp_state_t8152() publishes it only for a DCP aura itself started.
+ * On a Mac without a panel, /chosen apple,dcp-rtkit-running always says whether an aura stage left
+ * the DCP's RTKit session running (1, the kernel takes it over) or none did (0, the kernel starts
+ * one, as iBoot leaves the firmware waiting for that). For a panel's DCP the kernel always starts
+ * one.
  */
 /* The DCP's stream on dart-dcp. */
 #define T8152_DCP_SID 23
@@ -9694,6 +9696,23 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
     if (dcp < 0 || firmware_set_fdt(dt, dcp, "apple,firmware-compat", ver))
         bail("FDT: T8152 DCP: cannot publish the firmware compat\n");
 
+    /*
+     * This stage knows the state of a DCP it started. One it did not start runs only if an earlier
+     * stage left it running, and then it still maps that stage's RTKit buffers.
+     */
+    int session = display_dcp_handoff_state();
+    if (session < 0)
+        session = dcpmap.retained_used;
+    /*
+     * Not for a panel's DCP: the kernel does not ask for its state, and a MacBook's tree has
+     * apple,t8152-dcp-iboot nodes for the external DCPs. apple_dcpib would take a 0 for theirs.
+     */
+    if (external) {
+        int chosen = fdt_path_offset(dt, "/chosen");
+        if (chosen < 0 || fdt_setprop_u32(dt, chosen, "apple,dcp-rtkit-running", session))
+            bail("FDT: T8152 DCP: cannot publish the RTKit state\n");
+    }
+
     if (dt_reserve_asc_firmware("/arm-io/dcp/iop-dcp-nub", NULL, "dcp", true, 0))
         bail("FDT: T8152 DCP: firmware reservation failed\n");
 
@@ -9738,8 +9757,8 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
     if (dt_set_status_okay_iommu("dcp") || dt_set_status_okay_iommu("disp0") ||
         dt_set_status_okay_iommu(piodma_alias))
         bail("FDT: T8152 DCP: could not enable the display nodes\n");
-    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s, compat %s)\n", count, uuid,
-           ver->string);
+    printf("FDT: T8152 DCP handoff published (%u segments, firmware %s, compat %s, RTKit %s)\n",
+           count, uuid, ver->string, session ? "running" : "to be started");
     return 0;
 }
 
@@ -15807,7 +15826,9 @@ static void dt_set_dcpext_t8152(void)
 
 /*
  * The internal DCP's RTKit state at the hand-off, for apple_dcpib: 1 when it runs, 0 when
- * aura quiesced it after a failed display setup. Omitted when aura never started it.
+ * aura quiesced it after a failed display setup. Omitted when aura never started it, which
+ * apple_dcpib tells apart from 0. The native driver needs a state then, too, for a DCP without a
+ * panel: dt_set_t8152_dcp_handoff_one() has written it by now.
  */
 static int dt_set_dcp_state_t8152(void)
 {
