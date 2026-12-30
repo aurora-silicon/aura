@@ -19,7 +19,15 @@
     } while (0)
 #endif
 
+/*
+ * In the ESP stage this ring is all that is kept of the log until dt_setup_mtd_phram() sets up the
+ * buffer for Linux, which is after the displays came up.
+ */
+#ifdef ESP_STAGE2
+#define CONSOLE_BUFFER_SIZE SZ_32K
+#else
 #define CONSOLE_BUFFER_SIZE 8192
+#endif
 
 extern struct iodev iodev_uart;
 extern struct iodev iodev_dockchannel_uart;
@@ -42,6 +50,7 @@ struct iodev *iodevs[IODEV_NUM] = {
 /* clang-format on */
 
 char con_buf[CONSOLE_BUFFER_SIZE];
+const size_t con_buf_size = CONSOLE_BUFFER_SIZE;
 size_t con_wp;
 size_t con_rp[IODEV_NUM];
 

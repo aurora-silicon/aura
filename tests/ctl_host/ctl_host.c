@@ -205,6 +205,7 @@ volatile bool sptm_virt_s2r_quiet = true;
 volatile bool sptm_virt_xnu_live = true;
 volatile bool sptm_virt_s2r_ctl_paused;
 char con_buf[8192];
+const size_t con_buf_size = sizeof(con_buf);
 size_t con_wp;
 const char *const aura_version = "host-test";
 

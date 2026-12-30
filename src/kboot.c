@@ -15179,7 +15179,7 @@ int kboot_set_uboot(const char *name, const char *value)
     return i;
 }
 
-#define LOGBUF_SIZE SZ_16K
+#define LOGBUF_SIZE SZ_64K
 
 struct {
     void *buffer;
@@ -15265,7 +15265,7 @@ static int dt_setup_mtd_phram(void)
         bail("FDT: failed to allocate aura log buffer\n");
 
     snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)logbuf.buffer);
-    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, SZ_16K);
+    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, LOGBUF_SIZE);
 
     if (node > 0) {
         int ret = fdt_setprop_string(dt, node, "label", "aura_stage2.log");

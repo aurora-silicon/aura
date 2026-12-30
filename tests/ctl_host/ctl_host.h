@@ -63,6 +63,7 @@ void ctl_host_at(u64 va, bool write);
 u32 ctl_host_read32(u64 pa);
 
 extern char con_buf[];
+extern const size_t con_buf_size;
 extern size_t con_wp;
 extern const char *const aura_version;
 extern volatile bool sptm_virt_s2r_quiet;
