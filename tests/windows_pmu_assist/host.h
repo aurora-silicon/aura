@@ -13,8 +13,20 @@ typedef uint64_t u64; typedef uint32_t u32; typedef uint16_t u16; typedef uint8_
 #include "hv/windows/windows_regs.h"
 #define T8142 0x8142
 #define T8152 0x8152
-#define HV_T8142_UNDEF_HVC_IMM 0x4d31
-#define HV_T8142_SITE_HVC_IMM_BASE 0x4e00
+#include "hv/windows/hv_undef_trap.h"
+#define FIELD_GET(mask, value) (((value) & (mask)) >> __builtin_ctzll(mask))
+#define MAX_CPUS 16
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+static u64 hv_sw_pmcr[MAX_CPUS];
+static bool vel2, vm;
+static bool hv_windows_nested_el2_enabled(void) { return vel2 || vm; }
+static bool hv_nv2_cpu_armed(void) { return vel2 || vm; }
+static bool hv_nv2_cpu_in_vel2(void) { return vel2; }
+static bool hv_nv2_cpu_in_vm(void) { return vm; }
+static u64 hv_nv2_current_vttbr(void) { return 0; }
+static u64 hv_nv2_translate_l2_insn_sw(u64 va, bool user) { return 0; }
+static u64 hv_nv2_read_ccsidr_pub(bool read) { abort(); }
+static void hv_windows_trial_note_site(u32 word, u64 out) {}
 /* ACTUAL_EXC_INFO */
 static struct {bool apple_sysregs_unlocked;} feature_value,*cpu_features=&feature_value;
 static u32 chip_id=T8142;
@@ -24,16 +36,18 @@ static u64 fault_pc=0x100000,model_esr=0x02000000,model_pstate=4;static u32 mode
 static u32 pending=41,active=1023,ack_count,eoi_count;static u64 carrier_x18;
 static u64 el0_sync_pass,el0_sync_emul,el1_sync_pass,el1_sync_emul;
 static u64 el0_sync_pass_cpu[16],el1_sync_pass_cpu[16];
-static struct {u64 va,pa;u32 orig;} t8142_pmu_site[1024];static u32 t8142_pmu_site_count;
-static struct {u64 va,pa;u32 orig;bool refused;} t8142_undef_vec[16];static u32 t8142_undef_vec_count;
+static u32 t8142_pmu_site_count, t8142_pmu_site_callee_saved;
+static struct {u64 va,pa,vttbr;u32 orig;bool refused;} t8142_undef_vec[16];static u32 t8142_undef_vec_count;
 static bool hv_windows_guest_compat_enabled(void){return compat;}
 static bool hv_absent_pmuv3(void){return chip_id==T8142||chip_id==T8152;}
 static const char *hv_absent_pmu_chip(void){return chip_id==T8152?"T8152":"T8142";}
 static struct hv_guest_diag { u64 pmc_reads, pmc_last; } hv_guest_diag[16];
-static unsigned smp_id(void){return 0;}
+static unsigned current_cpu;
+static unsigned smp_id(void){return current_cpu;}
 static u64 model_mrs(const char *reg){
  if(!strcmp(reg,"SYS_IMP_APL_CNTVCT_ALIAS_EL0")){clock_reads++;return alias_value;}
  if(!strcmp(reg,"CNTPCT_EL0")){clock_reads++;return physical_value;}
+ if(!strcmp(reg,"TTBR0_EL12") || !strcmp(reg,"TTBR1_EL12") || !strcmp(reg,"TCR_EL12"))return 0;
  if(!strcmp(reg,"ESR_EL12"))return model_esr;
  if(!strcmp(reg,"ELR_EL12"))return fault_pc;
  if(!strcmp(reg,"SPSR_EL12"))return model_pstate;
@@ -44,7 +58,11 @@ static u64 hv_translate(u64 va,bool write,bool stage1,void *unused){(void)write;
 static u64 hv_absent_pmu_translate(u64 va,bool write,u64 size){(void)size;return hv_translate(va,write,true,NULL);}
 static u32 read32(u64 pa){return *(u32 *)(uintptr_t)pa;}
 static bool hv_replay_vector_insn(struct exc_info *ctx,u64 va,u32 orig,bool consume){(void)ctx;(void)va;(void)orig;(void)consume;return false;}
-static bool hv_unpatch_t8142_undef_vector(u64 va){(void)va;return false;}
+/* Exercise the actual patcher. Only code publication and locking are modeled. */
+static int t8142_scan_lock;
+static void spin_lock(int *l) { if ((*l)++) abort(); }
+static void spin_unlock(int *l) { if (--(*l)) abort(); }
+static void hv_write_guest_insn(u64 pa, u32 insn) { *(u32 *)(uintptr_t)pa = insn; }
 static int production_printf(const char *fmt,...){(void)fmt;diagnostics++;return 0;}
 #define printf production_printf
 /* EL2 accounting classification is exercised by tests/windows_el2_acct. */

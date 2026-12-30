@@ -204,6 +204,36 @@ struct hv_t8142_undef_vec t8142_undef_vec[HV_T8142_MAX_UNDEF_VECTORS];
 u32 t8142_undef_vec_count;
 
 /*
+ * Several virtual EL2 CPUs can take UNDEF on the same register access before
+ * any of them reaches the vector. The first handler can replace the access
+ * with a NOP (e.g. PMINTENCLR_EL1 during Hyper-V shutdown). A later handler
+ * must still emulate the instruction its CPU fetched, using that CPU's Rt.
+ *
+ * Writers hold t8142_scan_lock. Publish immutable entries before modifying
+ * guest text. A reader that sees the replacement can then find its original
+ * without acquiring the scanner lock from the exception path.
+ */
+struct hv_vel2_patch {
+    u64 va, pa;
+    u32 original, replacement;
+};
+static struct hv_vel2_patch vel2_patches[128];
+static u32 vel2_patch_count;
+
+static u32 hv_vel2_fault_insn(u64 va, u64 pa, u32 word)
+{
+    /* Pair the instruction load with the publisher's store barrier below. */
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    u32 count = __atomic_load_n(&vel2_patch_count, __ATOMIC_ACQUIRE);
+    while (count) {
+        const struct hv_vel2_patch *p = &vel2_patches[--count];
+        if (p->pa == pa && p->va == va)
+            return p->replacement == word ? p->original : word;
+    }
+    return word;
+}
+
+/*
  * Emulate the undefined-instruction fault the guest is currently sitting in.
  *
  * Reads the guest's pending fault state via the _EL12 aliases (under E2H the
@@ -212,7 +242,8 @@ u32 t8142_undef_vec_count;
  * the guest's exception entry so it resumes after the access with the PSTATE
  * it had before faulting.
  */
-static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, u32 *insn_out, u64 *pc_out)
+static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, bool from_vector, u32 *insn_out,
+                                           u64 *pc_out)
 {
     if (!hv_windows_guest_compat_enabled())
         return false;
@@ -263,6 +294,9 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, u32 *insn_out, 
     }
 
     u32 insn = read32(insn_pa);
+    u64 spsr = mrs(SPSR_EL12);
+    if (from_vector && hv_nv2_cpu_in_vel2() && !(spsr & 0x10) && (spsr & 0xc))
+        insn = hv_vel2_fault_insn(fault_pc, insn_pa, insn);
     u64 rt = insn & 0x1f;
     u64 out = 0;
 
@@ -281,7 +315,6 @@ static bool hv_emulate_t8142_pending_undef(struct exc_info *ctx, u32 *insn_out, 
      * addresses before it republishes SPSR.  Changing the register early makes
      * those kernel translations run as EL0 and fail.
      */
-    u64 spsr = mrs(SPSR_EL12);
     if (hv_nv2_cpu_in_vel2() && !(spsr & 0x10) && ((spsr & 0xf) == 8 || (spsr & 0xf) == 9))
         spsr -= 4;
     ctx->spsr = spsr;
@@ -874,19 +907,29 @@ static bool hv_patch_t8142_pmu_site_locked(u64 va, u32 insn, bool verbose)
      * accesses: rewrites directly to MRS CNTVCT_EL0, MOV Xd, #0, or NOP so
      * Windows, Hyper-V (hvaa64.exe), and VTL1 avoid millions of EL2 traps.
      */
-    u32 inline_insn = 0;
-    if (hv_t8142_pmu_inline_replacement(insn, &inline_insn)) {
-        hv_write_guest_insn(pa, inline_insn);
-        return read32(pa) == inline_insn;
+    u32 replacement;
+    bool inlined = hv_t8142_pmu_inline_replacement(insn, &replacement);
+    if (!inlined) {
+        replacement = hv_undef_trap_encode_site(insn);
+        if (!replacement)
+            return false;
     }
 
-    u32 trap = hv_undef_trap_encode_site(insn);
-    if (!trap)
+    if (hv_nv2_cpu_in_vel2()) {
+        u32 n = __atomic_load_n(&vel2_patch_count, __ATOMIC_RELAXED);
+        /* If full, keep emulating through the vector without rewriting the site. */
+        if (n == ARRAY_SIZE(vel2_patches))
+            return false;
+        vel2_patches[n] = (struct hv_vel2_patch){va, pa, insn, replacement};
+        __atomic_store_n(&vel2_patch_count, n + 1, __ATOMIC_RELEASE);
+        /* The count must also be visible before the following plain code store. */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+    hv_write_guest_insn(pa, replacement);
+    if (read32(pa) != replacement)
         return false;
-
-    hv_write_guest_insn(pa, trap);
-    if (read32(pa) != trap)
-        return false;
+    if (inlined)
+        return true;
 
     t8142_pmu_site_count++;
     if ((insn & 0x1f) >= 19 && (insn & 0x1f) <= 28)
@@ -1328,7 +1371,7 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     /* PSTATE.M of the state that faulted; 0b0000 is EL0t, i.e. user mode. */
     bool from_el0 = (mrs(SPSR_EL12) & 0xf) == 0;
 
-    if (hv_emulate_t8142_pending_undef(ctx, &insn, &fault_pc)) {
+    if (hv_emulate_t8142_pending_undef(ctx, true, &insn, &fault_pc)) {
         /*
          * Rate-limited: this is the hot path once a guest spins on an absent
          * register, so log enough to prove it is being serviced and to show
@@ -1797,7 +1840,7 @@ bool hv_recover_t8142_sysreg_undef(struct exc_info *ctx)
     if (!pc_pa || read32(pc_pa) != 0x14000000) /* B .   (branch to self) */
         return false;
 
-    if (!hv_emulate_t8142_pending_undef(ctx, &insn, &fault_pc))
+    if (!hv_emulate_t8142_pending_undef(ctx, false, &insn, &fault_pc))
         return false;
 
     printf("HV: %s: recovered guest from undefined sysreg access 0x%08x at 0x%lx\n",
