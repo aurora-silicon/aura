@@ -15263,6 +15263,8 @@ static int dt_setup_mtd_phram(void)
     logbuf.buffer = (void *)top_of_memory_alloc(LOGBUF_SIZE);
     if (!logbuf.buffer)
         bail("FDT: failed to allocate aura log buffer\n");
+    /* Linux gets all of it: no leftovers from before a warm restart behind the log. */
+    memset(logbuf.buffer, 0, LOGBUF_SIZE);
 
     snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)logbuf.buffer);
     node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, LOGBUF_SIZE);

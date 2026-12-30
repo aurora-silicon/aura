@@ -332,6 +332,8 @@ static int rust_dump_esp_log(const char *uuid, const void *data, size_t len)
     return -1;
 }
 
+static const size_t con_buf_size = 32768;
+
 static size_t iodev_console_snapshot(char *dst, size_t max_len)
 {
     (void)dst;
