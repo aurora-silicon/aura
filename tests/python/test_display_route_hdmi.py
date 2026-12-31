@@ -45,7 +45,8 @@ for n, (gate, cpu) in enumerate(((610, 69), (611, 82), (612, 76), (613, 79))):
 
 
 def model(external=True, has_disp0=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, disp_dart=True,
-          twin=None, domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050"):
+          twin=None, domains=(0, 0, 0, 0), first=0, phy_compat="dptx-phy,t6050",
+          phy_domain=0):
     arm_io = []
     if has_disp0:
         disp0 = {"compatible": strs("disp0,t605x")}
@@ -60,7 +61,7 @@ def model(external=True, has_disp0=True, hdmi_phys=1, dcp_ep=15, inputs=INPUTS, 
         arm_io.append({"name": f"lpdptx-phy{p}", "props": {
             "compatible": strs(phy_compat), "AAPL,phandle": u32(666 + p),
             "dp2hdmi-gpio-parent": u32(GPIO), "dp-switch-parent": u32(XBAR),
-            "dp-switch-dfp-endpoint": u32(4), "dp-switch-dfp-domain": u32(0),
+            "dp-switch-dfp-endpoint": u32(4), "dp-switch-dfp-domain": u32(phy_domain),
             "source-select-offset": u32(1), "power-gates": u32(229)}})
     # The crossbar's DPTX AUX engines sit on inputs too, and are powered
     for n in range(2):
@@ -300,6 +301,13 @@ def test_desktop_without_disp0_routes_hdmi(tmp_path):
     assert r["alias"] == "dcpext0"
     assert r["source"] == "1"
     assert r["die"] == "0"
+
+
+def test_a_port_on_the_second_die_is_left_alone(tmp_path):
+    """The M5 Ultra (J775d): HDMI on die 1, behind an engine the device tree has no alias for."""
+    out, r = route(tmp_path, model(has_disp0=False, phy_domain=1, domains=(1, 1, 1, 1)))
+    assert r["result"] == "-1", out
+    assert "die 1" in out
 
 
 def test_a_phy_the_driver_does_not_drive(tmp_path):
