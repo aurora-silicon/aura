@@ -1309,13 +1309,14 @@ static bool hv_nv2_child_enter(struct hv_nv2_cpu *c, struct exc_info *ctx, u64 s
 
         /*
          * L2 VM hardware HCR_EL2: always keep L0's mandatory controls
-         * (VM, IMO, FMO, AMO, TEA, TSC, TWI, TID3, RW, E2H, API, APK) and
+         * (VM, IMO, FMO, AMO, TEA, TSC, TWI, TID3, RW, E2H) and
          * drop NV/NV2/AT/TGE/VI/VF so L2 runs as real EL1 under Shadow S2
-         * and hardware GICv3 LRs.
+         * and hardware GICv3 LRs. Preserve L1's API and APK bits through
+         * NV2_CHILD_HCR_PASS instead of forcing them on behind L1's back.
          */
         chcr = (vhcr & NV2_CHILD_HCR_PASS) |
                HCR_VM | HCR_IMO | HCR_FMO | HCR_AMO | HCR_TEA | HCR_TSC |
-               HCR_TWI | HCR_TID3 | HCR_RW | HCR_E2H | HCR_API | HCR_APK;
+               HCR_TWI | HCR_TID3 | HCR_RW | HCR_E2H;
     } else {
         /*
          * Non-VM EL1 drop (e.g. winload.efi with hypervisorlaunchtype off):
@@ -2405,6 +2406,21 @@ u64 hv_nv2_idreg(unsigned crm, unsigned op2)
         v &= ~(0xfULL << 32);
         if ((v & 0xfULL) > 0xaULL)
             v = (v & ~0xfULL) | 0xaULL;
+    } else if (crm == 6 && op2 == 1) {
+        /*
+         * ID_AA64ISAR1_EL1: hide Pointer Authentication (APA/API/GPA/GPI) in
+         * nested EL2. Hyper-V leaves V_HCR.{API,APK}=0 on Apple IMPDEF PAC
+         * (API!=0, APA=0) and Apple M5's locked PAC diversifiers are not
+         * accessible across cold S4 resumes; hiding PAC keeps L1 and L2 in
+         * sync while preserving Hyper-V, VBS and HVCI.
+         */
+        v &= ~(GENMASK(11, 4) | GENMASK(31, 24));
+    } else if (crm == 6 && op2 == 2) {
+        /* ID_AA64ISAR2_EL1: hide QARMA3/PAC_frac/ConstPACField. */
+        v &= ~(GENMASK(15, 8) | GENMASK(27, 24) | GENMASK(63, 60));
+    } else if (crm == 6 && op2 == 3) {
+        /* ID_AA64ISAR3_EL1: hide FEAT_PAuth_LR (PACM). */
+        v &= ~GENMASK(15, 12);
     } else if (crm == 7 && op2 == 0) {
         /* ID_AA64MMFR0_EL1: clamp FGT2 (>1) to FGT (1) since NV2 virtualizes FGT1 only. */
         if (((v >> 56) & 0xfULL) > 1ULL)
