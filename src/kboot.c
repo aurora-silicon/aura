@@ -1840,93 +1840,6 @@ static int dt_set_chosen(void)
     return 0;
 }
 
-static int dt_set_speaker_safety(void)
-{
-    int chosen = fdt_path_offset(dt, "/chosen");
-    if (chosen < 0)
-        return -1;
-
-    for (int node = fdt_first_subnode(dt, chosen); node >= 0;) {
-        int next = fdt_next_subnode(dt, node);
-        const char *name = fdt_get_name(dt, node, NULL);
-        if ((!strncmp(name, "aurora-speaker-safety", 21) && (name[21] == 0 || name[21] == '@')) ||
-            (!strncmp(name, "asahi-speaker-safety", 20) && (name[20] == 0 || name[20] == '@')))
-            fdt_nop_node(dt, node);
-        node = next;
-    }
-
-    static const struct {
-        const char *adt_name;
-        const char *dt_name;
-    } words[] =
-        {
-            {"enabledChannels", "aurora,adt-enabled-channels"},
-            {"historyChannels", "aurora,adt-history-channels"},
-            {"supportedChannels", "aurora,adt-supported-channels"},
-            {"safety-offset-seed-us", "aurora,adt-safety-offset-seed-us"},
-        },
-      longs[] = {
-          {"speaker-cpms-bgd_100ms", "aurora,adt-speaker-cpms-bgd-100ms-raw"},
-          {"speaker-cpms-bgd_1s", "aurora,adt-speaker-cpms-bgd-1s-raw"},
-          {"speaker-cpms-bgd_inst", "aurora,adt-speaker-cpms-instant-raw"},
-      };
-
-    /*
-     * The profile is published wherever /product/audio carries the speaker CPMS background
-     * values (speaker-cpms-bgd_*), whatever the SoC or board. Without them the ADT describes no
-     * such profile and none is published. With any of them, the acoustic ID and the whole set
-     * above must be there: a partial profile stops the boot rather than publish half of it.
-     */
-    int audio = adt_path_offset(adt, "/product/audio");
-    if (audio < 0)
-        return 0;
-    bool described = false;
-    for (size_t i = 0; i < ARRAY_SIZE(longs); i++)
-        described |= adt_getprop(adt, audio, longs[i].adt_name, NULL) != NULL;
-    if (!described)
-        return 0;
-
-    u32 acoustic_id;
-    if (ADT_GETPROP(adt, audio, "acoustic-id", &acoustic_id) != sizeof(acoustic_id))
-        bail("ADT: incomplete speaker safety profile\n");
-    u32 word_values[ARRAY_SIZE(words)];
-    u64 long_values[ARRAY_SIZE(longs)];
-    for (size_t i = 0; i < ARRAY_SIZE(words); i++)
-        if (ADT_GETPROP(adt, audio, words[i].adt_name, &word_values[i]) != sizeof(u32))
-            bail("ADT: incomplete speaker safety profile\n");
-    for (size_t i = 0; i < ARRAY_SIZE(longs); i++)
-        if (ADT_GETPROP(adt, audio, longs[i].adt_name, &long_values[i]) != sizeof(u64))
-            bail("ADT: incomplete speaker safety profile\n");
-
-    /*
-     * J700 (acoustic ID 44) keeps the board compatible its binding names first; every
-     * profile also carries the board-independent one.
-     */
-    static const char j700_compatible[] = "aurora,j700-speaker-safety\0aurora,adt-speaker-safety";
-    static const char adt_compatible[] = "aurora,adt-speaker-safety";
-    int node = fdt_add_subnode(dt, chosen, "aurora-speaker-safety");
-    if (node < 0 ||
-        (acoustic_id == 44
-             ? fdt_setprop(dt, node, "compatible", j700_compatible, sizeof(j700_compatible))
-             : fdt_setprop(dt, node, "compatible", adt_compatible, sizeof(adt_compatible))) ||
-        fdt_setprop_u32(dt, node, "aurora,schema-version", 1) ||
-        fdt_setprop_string(dt, node, "aurora,speaker-output-policy", "forbidden") ||
-        fdt_setprop_string(dt, node, "aurora,cpms-value-encoding", "opaque-adt-u64") ||
-        fdt_setprop_string(dt, node, "aurora,calibration-data-status", "not-provided") ||
-        fdt_setprop_string(dt, node, "aurora,source", "adt:/product/audio") ||
-        fdt_setprop_u32(dt, node, "aurora,adt-acoustic-id", acoustic_id))
-        bail("FDT: could not create speaker safety profile\n");
-
-    for (size_t i = 0; i < ARRAY_SIZE(words); i++)
-        if (fdt_setprop_u32(dt, node, words[i].dt_name, word_values[i]))
-            bail("FDT: could not set speaker safety profile\n");
-    for (size_t i = 0; i < ARRAY_SIZE(longs); i++)
-        if (fdt_setprop_u64(dt, node, longs[i].dt_name, long_values[i]))
-            bail("FDT: could not set speaker safety profile\n");
-
-    return 0;
-}
-
 static int dt_set_uboot_config(void)
 {
     // return without modifying dt if no params are set
@@ -9405,6 +9318,7 @@ struct j713_display_maps {
     u64 bytes[32];
     u64 fb_base, fb_size; /* the retained framebuffer a stream may also map; none when 0 */
     u64 retained_base, retained_size; /* reserved Stage 1 RTKit heap span (dart-dcp SID 23 only) */
+    bool retained_used;
 };
 
 static int j713_display_page(u64 iova, u64 physical, void *opaque)
@@ -9598,8 +9512,10 @@ static int t8152_dcp_page(u64 iova, u64 physical, void *opaque)
     if (physical >= maps->fb_base && physical - maps->fb_base < maps->fb_size)
         return 0;
     if (maps->retained_size && physical >= maps->retained_base &&
-        physical - maps->retained_base < maps->retained_size)
+        physical - maps->retained_base < maps->retained_size) {
+        maps->retained_used = true;
         return 0;
+    }
     return -1;
 }
 
@@ -9627,6 +9543,7 @@ static int dt_set_status_okay_iommu(const char *alias)
 }
 
 static int dt_t8152_dram(u64 *dram, u64 *size);
+static int dt_set_dcp_fw27_clocks(const char *alias, const char *adt_engine);
 
 /*
  * Every firmware segment whole inside DRAM [dram_start, dram_start + dram_size), 16K-aligned at
@@ -9746,6 +9663,11 @@ static int dt_set_t8152_dcp_handoff_one(unsigned int unused)
         {.segments = segments, .count = count},
     };
     for (u32 n = 0; n < 2; n++) {
+        int state = dart_t8110_stream_state(dart_disp0, dart_disp0_size, streams[n]);
+        if (state < 0)
+            bail("FDT: T8152 DCP: dart-disp0 SID %u invalid\n", streams[n]);
+        if (!state)
+            continue;
         if (dart_walk_locked_t8110(dart_disp0, dart_disp0_size, streams[n], dram_start, dram_size,
                                    j713_display_page, &maps[n]))
             bail("FDT: T8152 DCP: dart-disp0 SID %u maps outside the firmware segments\n",
@@ -9828,6 +9750,335 @@ static int dt_set_t8152_dcp_handoff(void)
     if (dcp < 0 || fdt_node_check_compatible(dt, dcp, "apple,t8152-dcp"))
         return 0;
     return dt_display_transaction(dt_set_t8152_dcp_handoff_one, 0);
+}
+
+static const char *t8152_dcpext_result;
+
+/*
+ * T8152 external USB-C display handoff for Linux's native IOMFB DCP driver, on
+ * any tree whose "dcpextN" alias names a disabled apple,t8152-dcpext node.
+ * Each controller runs in its own dt_display_transaction() so a refusal leaves
+ * that controller and its routes disabled without affecting its sibling.
+ */
+static int dt_set_t8152_dcpext_handoff_one(unsigned int n)
+{
+    static const struct {
+        const char *alias;
+        const char *adt_path;
+        const char *nub_path;
+        const char *dispext_path;
+        const char *dart_dcp_path;
+        const char *dart_disp_path;
+    } info[2] = {
+        {
+            .alias = "dcpext0",
+            .adt_path = "/arm-io/dcpext0",
+            .nub_path = "/arm-io/dcpext0/iop-dcpext0-nub",
+            .dispext_path = "/arm-io/dispext0",
+            .dart_dcp_path = "/arm-io/dart-dcpext0",
+            .dart_disp_path = "/arm-io/dart-dispext0",
+        },
+        {
+            .alias = "dcpext1",
+            .adt_path = "/arm-io/dcpext1",
+            .nub_path = "/arm-io/dcpext1/iop-dcpext1-nub",
+            .dispext_path = "/arm-io/dispext1",
+            .dart_dcp_path = "/arm-io/dart-dcpext1",
+            .dart_disp_path = "/arm-io/dart-dispext1",
+        },
+    };
+
+    if (n >= ARRAY_SIZE(info))
+        return -1;
+
+    const char *alias = info[n].alias;
+    const char *adt_path = info[n].adt_path;
+    const char *nub_path = info[n].nub_path;
+    const char *dispext_path = info[n].dispext_path;
+    const char *dart_dcp_path = info[n].dart_dcp_path;
+    const char *dart_disp_path = info[n].dart_disp_path;
+    char dcp_path[160], pio_path[160];
+    int len;
+
+    t8152_dcpext_result = "started by aura";
+    if (n == 0 && display_dcpext0_handoff_state() == 1)
+        return -1;
+
+    t8152_dcpext_result = "not powered";
+    int adt_node = adt_path_offset(adt, adt_path);
+    u32 gate = 0;
+    if (adt_node < 0 || ADT_GETPROP(adt, adt_node, "power-gates", &gate) != sizeof(gate) ||
+        t8152_psd_state(gate) != 0)
+        return -1;
+
+    t8152_dcpext_result = "coprocessor not running";
+    asc_dev_t *asc = asc_init(adt_path);
+    bool running = asc && asc_cpu_running(asc);
+    asc_free(asc);
+    if (!running)
+        return -1;
+
+    t8152_dcpext_result = "invalid segment-ranges";
+    int nub = adt_path_offset(adt, nub_path);
+    u64 dram_start, dram_size;
+    u32 ulen;
+    if (nub < 0 || dt_t8152_dram(&dram_start, &dram_size))
+        return -1;
+    const struct adt_segment_ranges *segments = adt_getprop(adt, nub, "segment-ranges", &ulen);
+    if (!segments || !ulen || ulen % sizeof(*segments) || ulen / sizeof(*segments) > 32)
+        return -1;
+    u32 count = ulen / sizeof(*segments);
+    if (t8152_dcp_bad_segment(segments, count, dram_start, dram_size) >= 0)
+        return -1;
+
+    t8152_dcpext_result = "missing DART reg";
+    u64 dart_dcp, dart_dcp_size, dart_disp, dart_disp_size;
+    if (t8152_dcp_dart(dart_dcp_path, &dart_dcp, &dart_dcp_size) ||
+        t8152_dcp_dart(dart_disp_path, &dart_disp, &dart_disp_size))
+        return -1;
+
+    u64 fb_base = 0, fb_size = 0;
+    int vram_path[8];
+    if (adt_path_offset_trace(adt, "/vram", vram_path) >= 0 &&
+        adt_get_reg(adt, vram_path, "reg", 0, &fb_base, &fb_size) >= 0 && fb_size &&
+        !((fb_base | fb_size) & (SZ_16K - 1)) && fb_base >= dram_start && fb_size <= dram_size &&
+        fb_base - dram_start <= dram_size - fb_size) {
+        /* Desktop T8152 iBoot can map /vram into dart-dcpext0 SID 23 / dart-dispext0 SID 0. */
+    } else {
+        fb_base = 0;
+        fb_size = 0;
+    }
+
+    t8152_dcpext_result = "firmware DART maps outside segments";
+    struct j713_display_maps dcpmap = {
+        .segments = segments,
+        .count = count,
+        .fb_base = fb_base,
+        .fb_size = fb_size,
+        .retained_base = dt_t8152_retained_lo,
+        .retained_size = dt_t8152_retained_hi > dt_t8152_retained_lo
+                             ? dt_t8152_retained_hi - dt_t8152_retained_lo
+                             : 0,
+    };
+    if (dart_walk_locked_t8110(dart_dcp, dart_dcp_size, T8152_DCP_SID, dram_start, dram_size,
+                               t8152_dcp_page, &dcpmap))
+        return -1;
+
+    t8152_dcpext_result = "display DART maps outside segments";
+    const u8 streams[] = {0, 16};
+    struct j713_display_maps maps[2] = {
+        {.segments = segments, .count = count, .fb_base = fb_base, .fb_size = fb_size},
+        {.segments = segments, .count = count},
+    };
+    for (u32 s = 0; s < 2; s++) {
+        int state = dart_t8110_stream_state(dart_disp, dart_disp_size, streams[s]);
+        if (state < 0)
+            return -1;
+        if (!state)
+            continue;
+        if (dart_walk_locked_t8110(dart_disp, dart_disp_size, streams[s], dram_start, dram_size,
+                                   j713_display_page, &maps[s]))
+            return -1;
+        for (u32 i = 0; i < count; i++)
+            if (maps[s].bytes[i] && maps[s].bytes[i] != ALIGN_UP((u64)segments[i].size, SZ_16K))
+                return -1;
+    }
+
+    t8152_dcpext_result = "missing device tree nodes";
+    int node = fdt_path_offset(dt, alias);
+    if (node < 0 || fdt_get_path(dt, node, dcp_path, sizeof(dcp_path)))
+        return -1;
+    int piodma = kboot_t8142_dcpext_piodma(dt, alias);
+    if (piodma < 0 || fdt_get_path(dt, piodma, pio_path, sizeof(pio_path)))
+        return -1;
+    int display = fdt_path_offset(dt, "disp0");
+    if (display < 0)
+        return -1;
+
+    const fdt32_t *prop = fdt_getprop(dt, node, "iommus", &len);
+    if (!prop || len != 8)
+        return -1;
+    u32 fw_dart = fdt32_ld(&prop[0]);
+    prop = fdt_getprop(dt, piodma, "iommus", &len);
+    if (!prop || len != 8)
+        return -1;
+    u32 pio_dart = fdt32_ld(&prop[0]);
+    prop = fdt_getprop(dt, node, "mboxes", &len);
+    u32 mbox = prop && len == 4 ? fdt32_ld(prop) : 0;
+    if (!fw_dart || !pio_dart || !mbox)
+        return -1;
+
+    t8152_dcpext_result = "unknown firmware version";
+    enum fw_version fw = firmware_os_components();
+    if (fw == V_UNKNOWN || !fw_versions[fw].num_length)
+        return -1;
+    const struct fw_version_info *ver = &fw_versions[fw];
+
+    t8152_dcpext_result = "firmware identity not published";
+    const char *uuid = adt_getprop(adt, nub, "uuid", &ulen);
+    node = fdt_path_offset(dt, dcp_path);
+    if (!uuid || ulen != 37 || uuid[ulen - 1] || node < 0 ||
+        fdt_setprop_string(dt, node, "apple,firmware-uuid", uuid))
+        return -1;
+    node = fdt_path_offset(dt, dcp_path);
+    if (node < 0 || firmware_set_fdt(dt, node, "apple,firmware-version", ver))
+        return -1;
+    node = fdt_path_offset(dt, dcp_path);
+    if (node < 0 || firmware_set_fdt(dt, node, "apple,firmware-compat", ver))
+        return -1;
+    /*
+     * If an earlier Aura stage already booted this controller's RTKit (leaving
+     * retained Stage 1 heap mappings in its firmware DART), Linux must adopt
+     * the running session rather than sending a fresh RTKit HELLO/wake.
+     */
+    if (dcpmap.retained_used) {
+        node = fdt_path_offset(dt, dcp_path);
+        if (node < 0 || fdt_setprop_empty(dt, node, "apple,rtkit-running"))
+            return -1;
+    }
+
+    t8152_dcpext_result = "firmware reservation failed";
+    if (dt_reserve_asc_firmware(nub_path, NULL, alias, true, 0))
+        return -1;
+
+    t8152_dcpext_result = "display memory-region update failed";
+    const char *owners[2] = {"disp0", pio_path};
+    u32 phandles[2];
+    for (u32 s = 0; s < 2; s++) {
+        int owner = fdt_path_offset(dt, owners[s]);
+        if (owner < 0)
+            return -1;
+        phandles[s] = fdt_get_phandle(dt, owner);
+        if (!phandles[s] && (fdt_generate_phandle(dt, &phandles[s]) ||
+                             fdt_setprop_u32(dt, owner, "phandle", phandles[s])))
+            return -1;
+    }
+    if (fb_size) {
+        int disp = fdt_path_offset(dt, "disp0");
+        if (disp < 0)
+            return -1;
+        if (fdt_stringlist_search(dt, disp, "memory-region-names", "framebuffer") < 0) {
+            char name[64];
+            snprintf(name, sizeof(name), "framebuffer@%lx", fb_base);
+            int fb = dt_get_or_add_reserved_mem(name, "framebuffer", true, fb_base, fb_size);
+            if (fb < 0 || dt_device_add_mem_region("disp0", fdt_get_phandle(dt, fb), "framebuffer"))
+                return -1;
+        }
+    }
+    for (u32 i = 0; i < count; i++) {
+        if (!maps[0].bytes[i] && !maps[1].bytes[i])
+            continue;
+        char name[64];
+        snprintf(name, sizeof(name), "asc-firmware@%lx", segments[i].phys);
+        u64 size = ALIGN_UP((u64)segments[i].size, SZ_16K);
+        int mem = dt_get_or_add_reserved_mem(name, "apple,asc-mem", true, segments[i].phys, size);
+        if (mem < 0)
+            return -1;
+        u32 phandle = fdt_get_phandle(dt, mem);
+        for (u32 s = 0; s < 2; s++) {
+            if (!maps[s].bytes[i])
+                continue;
+            mem = fdt_subnode_offset(dt, fdt_path_offset(dt, "/reserved-memory"), name);
+            if (mem < 0 ||
+                dt_device_set_reserved_mem(mem, name, phandles[s], segments[i].remap, size) ||
+                dt_device_add_mem_region(owners[s], phandle, NULL))
+                return -1;
+        }
+    }
+
+    t8152_dcpext_result = "device tree update failed";
+    display = fdt_path_offset(dt, "disp0");
+    if (display < 0)
+        return -1;
+    const char *disp_status = fdt_getprop(dt, display, "status", NULL);
+    bool disp_enabled = !disp_status || !strcmp(disp_status, "okay");
+    fdt32_t scanout[2] = {cpu_to_fdt32(pio_dart), 0};
+    if (!disp_enabled) {
+        if (fdt_setprop(dt, display, "iommus", scanout, sizeof(scanout)) ||
+            fdt_setprop_string(dt, display, "status", "okay"))
+            return -1;
+    } else {
+        bool listed = false;
+        prop = fdt_getprop(dt, display, "iommus", &len);
+        for (int i = 0; prop && i + 1 < len / (int)sizeof(*prop); i += 2)
+            listed |= fdt32_ld(&prop[i]) == pio_dart && !fdt32_ld(&prop[i + 1]);
+        if (!listed && fdt_appendprop(dt, display, "iommus", scanout, sizeof(scanout)))
+            return -1;
+    }
+
+    if (dt_set_dcp_fw27_clocks(alias, dispext_path))
+        return -1;
+
+    u32 deps[] = {fw_dart, pio_dart, mbox};
+    for (size_t i = 0; i < ARRAY_SIZE(deps); i++) {
+        int dep = fdt_node_offset_by_phandle(dt, deps[i]);
+        if (dep < 0 || fdt_setprop_string(dt, dep, "status", "okay"))
+            return -1;
+    }
+    piodma = fdt_path_offset(dt, pio_path);
+    if (piodma < 0 || fdt_setprop_string(dt, piodma, "status", "okay"))
+        return -1;
+
+    node = fdt_path_offset(dt, dcp_path);
+    int routes = node < 0 ? node : fdt_subnode_offset(dt, node, "typec-routes");
+    if (routes >= 0) {
+        char names[4][32];
+        size_t rcount = 0;
+        int route;
+        fdt_for_each_subnode(route, dt, routes)
+        {
+            const char *name = fdt_get_name(dt, route, &len);
+            if (!name || len < 0 || (size_t)len >= sizeof(names[0]) || rcount == ARRAY_SIZE(names))
+                return -1;
+            const char *status = fdt_getprop(dt, route, "status", NULL);
+            if (status && !strcmp(status, "reserved"))
+                continue;
+            memcpy(names[rcount++], name, len + 1);
+        }
+        for (size_t i = 0; i < rcount; i++) {
+            char rpath[224];
+            snprintf(rpath, sizeof(rpath), "%s/typec-routes/%s", dcp_path, names[i]);
+            int rnode = fdt_path_offset(dt, rpath);
+            if (rnode < 0 || fdt_setprop_string(dt, rnode, "status", "okay"))
+                return -1;
+        }
+    } else if (routes != -FDT_ERR_NOTFOUND) {
+        return -1;
+    }
+
+    node = fdt_path_offset(dt, dcp_path);
+    if (node < 0 || fdt_setprop_string(dt, node, "status", "okay"))
+        return -1;
+
+    t8152_dcpext_result = "okay";
+    printf("FDT: T8152 %s handoff published (%u segments, firmware %s, compat %s)\n", alias, count,
+           uuid, ver->string);
+    return 0;
+}
+
+static void dt_set_t8152_dcpext_handoff(void)
+{
+    for (unsigned int n = 0; n < 2; n++) {
+        char alias[16];
+        snprintf(alias, sizeof(alias), "dcpext%u", n);
+        int node = fdt_path_offset(dt, alias);
+        if (node < 0)
+            continue;
+        const char *status = fdt_getprop(dt, node, "status", NULL);
+        if (!status || strcmp(status, "disabled") ||
+            fdt_node_check_compatible(dt, node, "apple,t8152-dcpext"))
+            continue;
+        t8152_dcpext_result = "refused";
+        if (dt_display_transaction(dt_set_t8152_dcpext_handoff_one, n) &&
+            !strcmp(t8152_dcpext_result, "okay"))
+            t8152_dcpext_result = "refused";
+        printf("FDT: %s handoff: %s\n", alias, t8152_dcpext_result);
+        char property[40];
+        snprintf(property, sizeof(property), "aurora,%s-handoff", alias);
+        int chosen = fdt_path_offset(dt, "/chosen");
+        if (chosen >= 0)
+            fdt_setprop_string(dt, chosen, property, t8152_dcpext_result);
+    }
 }
 
 /* The display transaction callback takes an index; handoff runs single-threaded. */
@@ -10941,7 +11192,7 @@ static const struct pmp_device_dvfs_policy pmp_device_dvfs_policies[] = {
      .source = "VENC-SOC-VMAX",
      .alternate_source = "VENC-AVE-VMAX",
      .main_source = "VENC-SOC-VMAX"},
-    {.label = "pmp-avd-sys", .source = "AVD-SOC-VMAX"},
+    {.label = "pmp-avd-sys", .source = "AVD-SOC-VMAX", .main_source = "AVD-SOC-VMAX"},
     {.label = "pmp-jpg", .source = "JPG-SOC-VNOM", .alternate_source = "JPG1-SOC-VNOM"},
     {.label = "pmp-msr0", .source = "MSR0-AVMSR-VMAX"},
     {.label = "pmp-scodec", .source = "SCODEC-SOC-VMAX"},
@@ -15707,8 +15958,6 @@ static int dt_reserve_late_post_m4_ans(void)
 
 static int dt_prepare_t8152(void)
 {
-    if (dt_set_speaker_safety())
-        return -1;
     kboot_audio_amp_config(dt, adt);
     kboot_audio_speaker_id(dt, adt);
     if (fdt_getprop(dt, 0, "aurora,minimal-boot", NULL)) {
@@ -15722,6 +15971,7 @@ static int dt_prepare_t8152(void)
         /* Fail-soft: a refused handoff leaves the display nodes disabled. */
         if (dt_set_t8152_dcp_handoff())
             printf("FDT: T8152 DCP handoff not published\n");
+        dt_set_t8152_dcpext_handoff();
         dt_set_dcpext_t8152();
         /* The camera's preloaded firmware: keep it and export its CRCs; never fatal. */
         dt_set_t8152_isp();
@@ -16171,8 +16421,6 @@ int kboot_prepare_dt(void *fdt)
     secboot_export_fdt(dt);
     if (chip_id == T8152)
         return dt_prepare_t8152();
-    if (dt_set_speaker_safety())
-        return -1;
     kboot_audio_amp_config(dt, adt);
     kboot_audio_speaker_id(dt, adt);
     if (dt_set_uboot_config())

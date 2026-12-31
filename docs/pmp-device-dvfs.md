@@ -19,12 +19,12 @@ whose `label` identifies VENC, AVD, JPEG, the scaler (MSR0) or the ProRes codec
    as `apple,dvfs` and `apple,dvfs-request-levels` on the report entry.
 
 VENC selects the named `VENC-SOC-VMAX` or `VENC-AVE-VMAX` source; unrelated
-fabric sources are left to their owner. The VENC default lane is populated
-only when the ADT names the legacy `VENC-SOC-VMAX` source. All other lanes and
-levels come directly from the selected records. Missing, malformed, duplicate
-or out-of-range ADT records leave the existing device-tree properties
-unchanged. Device trees that opt into neither handoff retain their power domains
-and report properties.
+fabric sources are left to their owner. The default lane is populated for VENC
+and AVD when the ADT names their legacy `VENC-SOC-VMAX` or `AVD-SOC-VMAX`
+source. All other lanes and levels come directly from the selected records.
+Missing, malformed, duplicate or out-of-range ADT records leave the existing
+device-tree properties unchanged. Device trees that opt into neither handoff
+retain their power domains and report properties.
 
 An encoder with `apple,pmp-perf-domain` names a separate, initially disabled
 report entry. Stage 2 derives a main-field SOC vote from the matching PMGR
