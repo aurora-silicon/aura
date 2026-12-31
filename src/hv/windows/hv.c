@@ -2627,7 +2627,40 @@ static bool hv_t8132_overlaps_adt_map(const char *path, u64 base, u64 size)
     return false;
 }
 
-static void hv_t8132_prepare_wireless_pcie(u64 mem_top, u64 dram_top)
+/* Mu reads these flags before probing the NWH2 descriptor above guest RAM.
+ * The standalone virtual MSI frame is active even if wireless setup fails. */
+#define HV_T8132_PCIE_PROPERTY "aura,windows-pcie-v1"
+#define HV_T8132_PCIE_STANDALONE BIT(0)
+#define HV_T8132_PCIE_NWH2_READY BIT(1)
+
+/* The indexed ADT functions walk the resident tree. All guest insertions are
+ * inside /chosen, so its offset is stable, but its properties have moved.
+ * Find the reserved word in the final guest copy without moving other records. */
+static u32 *hv_t8132_guest_pcie_flags(void *guest_adt, size_t size)
+{
+    int chosen = adt_path_offset(adt, "/chosen");
+    if (chosen < 0 || (size_t)chosen > size || size - chosen < sizeof(struct adt_node_hdr))
+        return NULL;
+
+    u8 *buf = guest_adt;
+    const struct adt_node_hdr *node = (const void *)(buf + chosen);
+    size_t off = (size_t)chosen + sizeof(*node);
+    for (u32 i = 0; i < node->property_count; i++) {
+        if (size - off < sizeof(struct adt_property))
+            return NULL;
+        struct adt_property *prop = (void *)(buf + off);
+        size_t bytes = ALIGN_UP(prop->size & 0x00ffffffu, 4u);
+        off += sizeof(*prop);
+        if (bytes > size - off)
+            return NULL;
+        if (!memcmp(prop->name, HV_T8132_PCIE_PROPERTY, sizeof(HV_T8132_PCIE_PROPERTY)))
+            return prop->size == sizeof(u32) ? (u32 *)prop->value : NULL;
+        off += bytes;
+    }
+    return NULL;
+}
+
+static void hv_t8132_prepare_wireless_pcie(u64 mem_top, u64 dram_top, u32 *pcie_flags)
 {
     int apcie_path[8], gpio_path[8], dart_path[8];
     int apcie_node = adt_path_offset_trace(adt, "/arm-io/apcie", apcie_path);
@@ -2651,10 +2684,10 @@ static void hv_t8132_prepare_wireless_pcie(u64 mem_top, u64 dram_top)
         adt_get_reg(adt, apcie_path, "reg", 9, &port0_phy, &port0_phy_size) < 0 ||
         adt_get_reg(adt, gpio_path, "reg", 0, &gpio0, &gpio0_size) < 0 ||
         adt_get_reg(adt, dart_path, "reg", 0, &dart0_base, &dart0_size) < 0 ||
-        !ecam || !port0_base || !port0_phy || !gpio0 || !dart0_base ||
+        !ecam || !port0_base || !port0_phy || !gpio0 || dart0_base != 0x490000000ULL ||
         ecam_size < (1ULL << 20) + 0x2000ULL || port0_base_size < 0x4000ULL ||
-        port0_phy_size < 0x10ULL || gpio0_size < 4ULL || dart0_size < 0x2000ULL) {
-        printf("HV: T8132 wireless: missing or undersized ADT reg properties; skipping\n");
+        port0_phy_size < 0x10ULL || gpio0_size < 4ULL || dart0_size < SZ_16K) {
+        printf("HV: T8132 wireless: invalid or undersized ADT register range; skipping\n");
         goto early_shutdown;
     }
 
@@ -2836,6 +2869,10 @@ static void hv_t8132_prepare_wireless_pcie(u64 mem_top, u64 dram_top)
     if (exc_count != before)
         goto fail;
     exc_guard = saved;
+
+    *pcie_flags |= HV_T8132_PCIE_NWH2_READY;
+    dc_civac_range(pcie_flags, sizeof(*pcie_flags));
+    sysop("dsb sy");
 
     printf("HV: T8132: wireless PCIe + NWH2 v2 ready @ 0x%lx+0x%lx (ep0=0x%08x ep1=0x%08x dart0=0x%lx crc=0x%08x)\n",
            rsv_base, rsv_size, ep0_id, ep1_id, dart0_base, desc.desc_crc);
@@ -3055,8 +3092,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 }
             }
             /* Keep guest_adt/mu_base/guest_ba/nvstore_pa clear of live T8132 MTP DMA pool. */
-            if (hv_windows_mtp_enabled() && guest_phys_base < MTP_T8132_STANDALONE_STAGE_END)
-                guest_phys_base = ALIGN_UP(MTP_T8132_STANDALONE_STAGE_END, 16UL << 20);
+            if (hv_windows_mtp_enabled() && guest_phys_base < MTP_T8132_STAGE_END)
+                guest_phys_base = ALIGN_UP(MTP_T8132_STAGE_END, 16UL << 20);
             /*
              * Reserve the top 128 KiB of uncarved usable DRAM (64 KiB guard +
              * 64 KiB NWH2 v2 window at guest_top + 64 KiB) before any cursor,
@@ -3144,6 +3181,14 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     {
         u32 one = 1;
         if (chip_id == T8132) {
+            u32 pcie = HV_T8132_PCIE_STANDALONE;
+            int chosen = adt_path_offset(adt, "/chosen");
+            if (chosen < 0 || adt_getprop(adt, chosen, HV_T8132_PCIE_PROPERTY, NULL) ||
+                !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                               HV_T8132_PCIE_PROPERTY, &pcie, sizeof(pcie))) {
+                printf("HV: failed to publish the T8132 interrupt mode\n");
+                goto fail_post_init;
+            }
             /*
              * Publish MTP admission state based on whether MTP handoff succeeded.
              * Omit aura,windows-usb-disabled so Mu leaves XHC0/XHC1 enabled from ADT.
@@ -3279,8 +3324,9 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (chip_id == T8132) {
         if (ram_base && mem_size_actual && mem_size_actual <= UINT64_MAX - ram_base) {
             u64 dram_top = ALIGN_DOWN(ram_base + mem_size_actual, SZ_16K);
-            if (dram_top > mem_top)
-                hv_t8132_prepare_wireless_pcie(mem_top, dram_top);
+            u32 *pcie = hv_t8132_guest_pcie_flags(guest_adt, guest_adt_size);
+            if (dram_top > mem_top && pcie && *pcie == HV_T8132_PCIE_STANDALONE)
+                hv_t8132_prepare_wireless_pcie(mem_top, dram_top, pcie);
             else
                 pcie_shutdown();
         } else {

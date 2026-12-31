@@ -136,10 +136,9 @@ static u64 mtp_stage_pa_for_soc(u32 soc_chip_id)
         case T6021:
             return 0x10020000000ULL;
         case T8132:
-            /* On standalone T8132 (J713), 0x10100000000..0x1010d468000 holds iBoot carveouts
-             * (region-id-181..344); place standalone MTP staging cleanly above at 0x10110000000
-             * (matched by Mu PcdAppleMtpStagingBase) while leaving proxy-launched T8132 unchanged. */
-            return hv_standalone_mu_active() ? MTP_T8132_STANDALONE_STAGE_PA : 0x10100000000ULL;
+            /* Mu reserves one fixed address for both boot paths. The previous
+             * lower slot overlaps the J713 iBoot carveouts. */
+            return MTP_T8132_STAGE_PA;
         case T8122:
         case T6030:
         case T6031:

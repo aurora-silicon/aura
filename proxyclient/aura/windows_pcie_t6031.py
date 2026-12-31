@@ -18,6 +18,7 @@ _T6030_TEMPLATE = {
     "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 144,
 }
 _T8132_1PORT_TEMPLATE = {
+    "wireless_dart_base": 0x490000000,
     "apcie_path": "/arm-io/apcie", "handoff_ports": 1,
     "smc_writes": (("gP13", 0x00800001),), "v2m_spi_base": 160,
 }
@@ -227,7 +228,11 @@ def prepare_j516c_pcie_handoff(hv):
     port0_base, port0_phy = apcie.get_reg(port0_reg)[0], apcie.get_reg(port0_phy_reg)[0]
     port0_perst = bridge_perst_pin(adt, cfg["apcie_path"], port0_idx)
     dart0 = adt[f"/arm-io/dart-apcie{port0_idx}"]
-    dart0_base = dart0.get_reg(0)[0]
+    dart0_base, dart0_size = dart0.get_reg(0)
+    if "wireless_dart_base" in cfg:
+        # Mu validates this DART in PEI and Windows consumes its first 16 KiB.
+        require(dart0_base == cfg["wireless_dart_base"] and dart0_size >= 0x4000,
+                f"invalid {board_name} wireless DART: {dart0_base:#x}+{dart0_size:#x}")
     require(dart0_base and list(getattr(dart0, "compatible", [])),
             f"unexpected {board_name} dart0={dart0_base:#x} {list(getattr(dart0, 'compatible', []))}")
     if handoff_ports >= 2:

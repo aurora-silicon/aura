@@ -4,8 +4,8 @@
 
 #include "types.h"
 
-#define MTP_T8132_STANDALONE_STAGE_PA  0x10110000000ULL
-#define MTP_T8132_STANDALONE_STAGE_END (MTP_T8132_STANDALONE_STAGE_PA + 0x200000ULL)
+#define MTP_T8132_STAGE_PA  0x10110000000ULL
+#define MTP_T8132_STAGE_END (MTP_T8132_STAGE_PA + 0x200000ULL)
 
 void hv_windows_mtp_init(void);
 bool hv_windows_mtp_prepare(void);
