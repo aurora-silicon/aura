@@ -40,7 +40,8 @@ enum exc_guard_t { GUARD_OFF, GUARD_SKIP, GUARD_MARK, GUARD_RETURN, GUARD_SILENT
 volatile enum exc_guard_t exc_guard;
 volatile int exc_count;
 static u64 model_DAIF, model_ISR_EL1;
-#define mrs(reg) model_##reg
+#define mrs(reg)        model_##reg
+#define msr(reg, value) (model_##reg = (value))
 static bool fault_load, fault_barrier;
 static void model_sysop(const char *op)
 {
@@ -702,12 +703,13 @@ int j813_n1_finish_windows(bool *ready)
     return is("train") || is("clamp-fail") ? -1 : 0;
 }
 static unsigned relinks;
+static bool relink_broken;
 /* Guest relink re-runs the port sequence: PERST must be clamped first. */
 int j813_n1_relink_windows(bool *ready)
 {
     relinks++;
     assert(trained && held);
-    if (is("relink-train"))
+    if (is("relink-train") || relink_broken)
         return -1;
     *ready = true;
     held = false;
@@ -716,6 +718,13 @@ int j813_n1_relink_windows(bool *ready)
     put(0x1cb0100004ULL, 0);
     put(0x1cb0100010ULL, 4);
     put(0xb80008000ULL, 0);
+    return 0;
+}
+/* The shared PHY and root complex after a sleep of the SoC: only counted here. */
+static unsigned fabrics;
+int j813_n1_fabric_after_sleep_windows(void)
+{
+    fabrics++;
     return 0;
 }
 #include "../../../src/hv/windows/windows_n1.c"
@@ -802,6 +811,21 @@ static void census_scenario(void)
     printf("%s reads=%u writes=%u trains=%u PASS\n", scenario, reads, writes, trains);
 }
 
+/* The DART as the handoff finds it, and as a sleep of the SoC leaves it. */
+static void dart_untaken(void)
+{
+    acquiring = true;
+    global_enabled = false;
+    tlbis = 0;
+    put(0x488000008ULL, 0x2a2a0204);
+    put(0x48800000cULL, 0x11013);
+    put(0x488000104ULL, 0xffffffffU);
+    for (unsigned sid = 0; sid < 19; sid++) {
+        put(0x488001000ULL + 4 * sid, 1);
+        put(0x488001400ULL + 4 * sid, 0x1400e000 + sid * 4);
+    }
+}
+
 static void relink_request(u64 a1, u64 version, u64 reserved, long long status, u64 detail)
 {
     u64 regs[4] = {0x4e31524c4e4bULL, a1, version, reserved};
@@ -847,10 +871,38 @@ static void relink_scenario(void)
         relink_request(0, 1, 0, -5, 2);
         assert(relinks == 1 && held && (get(0x39a000300ULL) & 15) == 2);
     } else if (is("relink-exhausted")) {
-        for (u64 i = 1; i <= 8; i++)
-            relink_request(0, 1, 0, 0, i);
+        /* Seven failures and one that works leave eight new tries, and no more. */
+        relink_broken = true;
+        for (unsigned i = 0; i < 7; i++)
+            relink_request(0, 1, 0, -5, 2);
+        relink_broken = false;
+        relink_request(0, 1, 0, 0, 8);
+        relink_broken = true;
+        for (unsigned i = 0; i < 8; i++)
+            relink_request(0, 1, 0, -5, 2);
         relink_request(0, 1, 0, -4, 8);
-        assert(relinks == 8);
+        assert(relinks == 16 && held);
+        /* The refusal is about the count, not about the link. */
+        relink_broken = false;
+        relink_request(0, 1, 0, -4, 8);
+        assert(relinks == 16);
+        /* A sleep of the SoC gives the tries back. */
+        assert(!hv_windows_n1_after_sleep() && fabrics == 1);
+        dart_untaken();
+        relink_broken = true;
+        relink_request(0, 1, 0, -5, 2);
+        assert(relinks == 17 && held);
+        /* The count starts again as well, and the link comes back with the DART taken anew. */
+        relink_broken = false;
+        relink_request(0, 1, 0, 0, 2);
+        assert(relinks == 18 && !held && tlbis == 19 && !get(0x488001000ULL));
+        relink_request(0, 1, 0, 0, 3);
+        assert(tlbis == 19);
+    } else if (is("relink-many")) {
+        /* One relink per standby: a link that comes back is never refused. */
+        for (u64 i = 1; i <= 40; i++)
+            relink_request(0, 1, 0, 0, i);
+        assert(relinks == 40 && !held);
     } else {
         assert(is("relink-valid"));
         relink_request(0, 1, 0, 0, 1);
@@ -892,13 +944,7 @@ int main(int argc, char **argv)
         acquire_fixture();
         if (is("acquire-captured-params"))
             put(0x488000000ULL, 0x9e313020);
-        put(0x488000008ULL, 0x2a2a0204);
-        put(0x48800000cULL, 0x11013);
-        put(0x488000104ULL, 0xffffffffU);
-        for (unsigned sid = 0; sid < 19; sid++) {
-            put(0x488001000ULL + 4 * sid, 1);
-            put(0x488001400ULL + 4 * sid, 0x1400e000 + sid * 4);
-        }
+        dart_untaken();
         if (is("acquire-version"))
             put(0x488000008ULL, 0x2a2a0201);
         if (is("acquire-stream-count"))
