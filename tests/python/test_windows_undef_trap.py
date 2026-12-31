@@ -57,7 +57,7 @@ int main(void)
     assert(named == (3 + 8 + 1 + 1 + 8) * 8 * 2 * 32);
     assert(!hv_undef_trap_encode_site(0xd5380000)); /* MIDR_EL1 */
 
-    /* every first instruction the replay takes has an immediate, apart from a B */
+    /* all supported stack, fixed and register vector prologues */
     static const u32 top[] = {0x91, 0xd1, 0xd5};
     u32 vectors = 0;
     for (u32 t = 0; t < 3; t++)
@@ -72,9 +72,26 @@ int main(void)
             vectors++;
         }
     assert(vectors == 8 + 2 * 4096 + 4 * 32);
-    assert(hv_replay_vector_insn(NULL, 0, 0x14000010, false) && !hv_undef_trap_encode_vector(0x14000010));
+    /* Save and resume at a different VA with no vector table, as on S4.
+     * The last register group ends at 0xa9ff. A B stores its word offset. */
+    for (u32 delta = 0; delta < 0x1600; delta++) {
+        u32 branch = 0x14000000U | delta;
+        u32 imm = imm_of(hv_undef_trap_encode_vector(branch));
+        assert(imm == 0xaa00 + delta && !hv_undef_trap_site_insn(imm));
+        u32 restored = hv_undef_trap_vector_insn(imm);
+        assert(restored == branch);
+        struct exc_info ctx = {0};
+        u64 relocated = 0xfffff80010000200ULL;
+        assert(hv_replay_vector_insn(&ctx, relocated, restored, true));
+        assert(ctx.elr == relocated + 4 * delta);
+        vectors++;
+    }
+    assert(!hv_undef_trap_encode_vector(0x14001600)); /* too far */
+    assert(!hv_undef_trap_encode_vector(0x17ffffff)); /* B -4 */
+    assert(!hv_undef_trap_encode_vector(0x94000001)); /* BL */
+    assert(!hv_undef_trap_vector_insn(0x4d31)); /* still requires its record */
 
-    /* nothing else decodes: other callers' HVCs, a B's, and the indices older instances wrote */
+    /* No other callers' HVCs or indices written by older instances decode. */
     u32 sites = 0, firsts = 0;
     for (u32 imm = 0; imm <= 0xffff; imm++) {
         sites += !!hv_undef_trap_site_insn(imm);
@@ -99,6 +116,7 @@ int main(void)
         {0xd5384000, 0xf020}, {0xd5384020, 0xf000}, {0xd503201f, 0xc000}, {0xd503241f, 0xc001},
         {0xd503245f, 0xc002}, {0xd503249f, 0xc003}, {0xd50324df, 0xc004}, {0xd50040bf, 0xc005},
         {0xd518421f, 0xc006}, {0xd50041bf, 0xc007},
+        {0x1400019b, 0xab9b}, {0x14001400, 0xbe00}, /* Hyper-V and NT on J813 */
     };
     for (u32 i = 0; i < sizeof(vector) / sizeof(vector[0]); i++)
         if (imm_of(hv_undef_trap_encode_vector(vector[i][0])) != vector[i][1])
