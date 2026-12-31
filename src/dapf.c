@@ -708,6 +708,8 @@ struct entry dapf_entries[] = {
     /* T6050: the PMP's DART is dart-pmp0 (dart,t8110; DAPF aperture reg[1], live-verified on the
      * J714c). */
     {"/arm-io/dart-pmp0", 1, "pmp0", false},
+    /* The second die's PMP on the M5 Ultra */
+    {"/arm-io/dart-pmp1", 1, "pmp1", false},
     {"/arm-io/dart-isp", 5, "isp", false},
     {"/arm-io/dart-isp0", 5, "isp", false},
     {"/arm-io/dart-ave0", 3, "ave", true},
