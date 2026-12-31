@@ -71,7 +71,7 @@ static struct {
     u32 maximum[2];
     u32 poll;
     u64 relock_deadline;
-    u64 unlock_deadline, spin_deadline, cool_deadline, ramp_deadline;
+    u64 unlock_deadline, spin_deadline, confirm_deadline, cool_deadline, ramp_deadline;
 } boost;
 
 static bool command_ok(int ret)
@@ -169,7 +169,7 @@ static void release_fans(bool closing)
         if (failed || rejected)
             goto unconfirmed;
         boost.relock_deadline = timeout_calculate(6000000);
-        boost.unlock_deadline = boost.spin_deadline = 0;
+        boost.unlock_deadline = boost.spin_deadline = boost.confirm_deadline = 0;
         boost.cool_deadline = boost.ramp_deadline = 0;
         boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     }
@@ -200,7 +200,7 @@ unconfirmed:
     boost.disabled = true;
     boost.unconfirmed = true;
     boost.relock_deadline = boost.unlock_deadline = boost.spin_deadline = 0;
-    boost.cool_deadline = boost.ramp_deadline = 0;
+    boost.confirm_deadline = boost.cool_deadline = boost.ramp_deadline = 0;
     boost.owned = 0;
     boost.unlocked = boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     printf("HV: CSM fan release unconfirmed\n");
@@ -284,8 +284,10 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     bool stopped = !rpm0 && !rpm1 && mode0 == 3 && mode1 == 3;
     bool stable_stop = stopped && boost.stopped;
     boost.stopped = stopped;
-    if (rpm0 < 1000 || rpm1 < 1000)
+    if (rpm0 < 1000 || rpm1 < 1000) {
         boost.spinup = true;
+        boost.confirm_deadline = 0;
+    }
     /* Start at the stopped-rotor guard threshold. Finish a pending wake
      * across a small temperature dip, but cancel it after cooldown. */
     if (hot < (boost.unlocked ? 700 : stable_stop ? 740 : 750)) {
@@ -301,7 +303,10 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         goto abort;
 
     if (boost.unlocked) {
-        if (timeout_expired(boost.spin_deadline ? boost.spin_deadline : boost.unlock_deadline))
+        /* Both rotors must reach speed within the original spin window.
+         * Only the next consecutive good sample may cross its boundary. */
+        if (timeout_expired(boost.spin_deadline ? boost.spin_deadline : boost.unlock_deadline) &&
+            (!boost.confirm_deadline || timeout_expired(boost.confirm_deadline)))
             goto abort;
         if (!boost.saw_auto && (mode0 == 3 || mode1 == 3))
             return false;
@@ -343,6 +348,8 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         }
         if (boost.spinup) {
             boost.spinup = false;
+            if (boost.cold)
+                boost.confirm_deadline = timeout_calculate(2000000);
             printf("HV: CSM fans spinning, deferring acquisition for one poll\n");
             return false;
         }

@@ -45,7 +45,11 @@ mode or target until automatic mode (0/0) and `Ftst` have been read back
 and both tachometers have cleared 1,000 RPM on two consecutive polls.
 
 Allow up to 10 seconds for the mode change and a separate 10 seconds for
-the rotors to settle. Cancel a pending request below 70 °C. A canceled wake
+both rotors to reach 1,000 RPM. If the first qualifying pair arrives near
+the spin deadline, the very next poll may confirm it across that deadline
+within two seconds of the first pair. A drop below 1,000 RPM on either fan
+invalidates that pair. The original spin deadline never restarts.
+Cancel a pending request below 70 °C. A canceled wake
 must also show a verified release. The 16-second target check begins only
 after the writes. Keep policy unknown during the transition. Log the system
 request, automatic readback and manual acquisition with their poll numbers,

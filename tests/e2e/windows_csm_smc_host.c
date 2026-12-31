@@ -1055,6 +1055,58 @@ static void test_edge_case_regressions(void)
     hv_csm_power_close();
 }
 
+static void test_cold_wake_confirmation(void)
+{
+    /* J516c dual-CPU Win7: automatic at 122.977289, first fast pair at
+     * 132.472505, second at 133.527463. Only the confirmation may be late. */
+    static const struct {
+        u32 first_us, next_us, right_rpm;
+        bool acquire;
+    } cases[] = {
+        {9495216, 1054958, 1623, true},
+        {9495216, 1054958, 999, false},   /* one fan slowed down */
+        {9495216, 2000001, 1623, false},  /* stale pair after a stalled poller */
+        {10000001, 1054958, 1623, false}, /* first pair already late */
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        u64 out[3];
+        reset_env();
+        set_float("TVD0", 76.4f);
+        poll_step(1055000, out);
+        poll_step(1055000, out);
+        assert(mock.nwrites == 1 && mock.writes[0].key == fourcc("Ftst"));
+        set_key("Ftst", 1, 1);
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        poll_step(1055000, out);
+        set_float("F0Ac", 937.0f);
+        set_float("F1Ac", 914.0f);
+        poll_step(cases[i].first_us - 1055000, out);
+        set_float("F0Ac", 1631.0f);
+        set_float("F1Ac", 1583.0f);
+        poll_step(1055000, out);
+        if (cases[i].first_us <= 10000000) {
+            assert(mock.nwrites == 1 && fan_policy(out) == 0);
+            set_float("F0Ac", 1484.0f);
+            set_float("F1Ac", cases[i].right_rpm);
+            poll_step(cases[i].next_us, out);
+        }
+        if (cases[i].acquire) {
+            assert(mock.nwrites == 5 && fan_policy(out) == 0);
+            assert(mock.writes[2].val == f32_bits(5600.0f));
+            assert(mock.writes[4].val == f32_bits(6050.0f));
+            assert(strstr(log_buf, "HV: CSM wake manual") != NULL);
+        } else {
+            assert(mock.nwrites == 2 && mock.writes[1].key == fourcc("Ftst") &&
+                   mock.writes[1].val == 0);
+            assert(strstr(log_buf, "HV: CSM fan boost disarmed") != NULL);
+        }
+        set_key("Ftst", 1, 0);
+        hv_csm_power_close();
+        assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+    }
+}
+
 static void test_deadlines_and_transport_timeout(void)
 {
     u64 out[3];
@@ -1141,8 +1193,9 @@ int main(void)
     test_live_control_guards();
     test_preexisting_overrides_and_nonzero_targets();
     test_edge_case_regressions();
+    test_cold_wake_confirmation();
     test_deadlines_and_transport_timeout();
-    printf("{\"mode\":\"boost\",\"scenarios\":9,\"result\":\"passed\"}\n");
+    printf("{\"mode\":\"boost\",\"scenarios\":10,\"result\":\"passed\"}\n");
 #else
     printf("{\"mode\":\"readonly\",\"scenarios\":2,\"result\":\"passed\"}\n");
 #endif
