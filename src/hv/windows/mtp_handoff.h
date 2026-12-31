@@ -5,6 +5,7 @@
 #include "types.h"
 
 void hv_windows_mtp_init(void);
+bool hv_windows_mtp_reservation(u64 *base, u64 *size);
 bool hv_windows_mtp_prepare(void);
 bool hv_windows_mtp_map_guest(void);
 bool hv_windows_mtp_stop(void);

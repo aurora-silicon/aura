@@ -70,6 +70,11 @@ struct hv_soc_caps {
     bool hide_notch;                /* Give the guest only the rows below the camera notch */
     bool standalone_board_prep;     /* Standalone boot: power spi3, wake the USB-C HPMs (VBUS) */
     bool standalone_launcher_map;   /* Standalone boot maps MMIO and RAM as the launcher does */
+    bool standalone_no_tso;         /* Standalone boot leaves hardware TSO off */
+    bool standalone_guest_compat;   /* Standalone boot sets HV_WINDOWS_GUEST_COMPAT */
+    bool standalone_mtp;            /* Standalone boot hands the MTP keyboard/trackpad over */
+    bool standalone_n1;             /* Standalone boot hands the N1 radio over */
+    bool standalone_unified_display; /* Standalone boot asks Mu for the unified GPU+panel device */
     bool map_el2_adt_alias;         /* Map EL2 ADT alias for Mu */
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */
     bool init_t6031_dapf;           /* Program dart-aop and preloaded dart-ave0/1 DAPFs */

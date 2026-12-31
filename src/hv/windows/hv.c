@@ -54,6 +54,7 @@
 #include "utils.h"
 #include "wdt.h"
 #include "windows_gpu_fw.h"
+#include "windows_n1.h"
 #include "xnuboot.h"
 
 #define HV_SLOW_TICK_RATE         1
@@ -2605,13 +2606,18 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_standalone_prepare_board();
 
     const struct hv_soc_caps *caps = hv_soc_caps_get();
-    u64 flags = HV_WINDOWS_TSO;
+    u64 flags = caps->standalone_no_tso ? 0 : HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30)
         flags |= HV_WINDOWS_FB_SHADOW;
     if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
     if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
+    if (caps->standalone_guest_compat && hv_absent_pmuv3())
+        flags |= HV_WINDOWS_GUEST_COMPAT;
+    u64 mtp_stage = 0, mtp_stage_size = 0;
+    if (caps->standalone_mtp && hv_windows_mtp_reservation(&mtp_stage, &mtp_stage_size))
+        flags |= HV_WINDOWS_MTP;
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -2656,6 +2662,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             return -1;
         }
     }
+    u8 n1_desc[HV_WINDOWS_N1_DESCRIPTOR_SIZE];
+    bool n1_ok = false;
+    if (caps->standalone_n1) {
+        int n1_rc = hv_windows_n1_acquire(n1_desc, sizeof(n1_desc));
+        n1_ok = n1_rc == 0;
+        printf("HV: standalone N1 handoff %s (rc=%d)\n", n1_ok ? "acquired" : "skipped", n1_rc);
+    }
 #ifdef WINDOWS_AUDIO
     hv_start_step(PMU_WIN_START_AUDIO);
     /* J813 AOP audio (hv_audio_j813.c): DMA arena, dart-aop streams and handoff for AppleAopAudio. */
@@ -2676,7 +2689,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * mirroring proxyclient/aura/hv/__init__.py.
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
-    u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
+    u64 guest_phys_base = heapblock_high_water() + (64UL << 20);
+    if (flags & HV_WINDOWS_MTP) {
+        /* The staging pages are aura's: its heap ends below, guest RAM starts above them. */
+        if (guest_phys_base > mtp_stage) {
+            printf("HV: standalone heap end 0x%lx is past the MTP staging pages at 0x%lx\n",
+                   guest_phys_base, mtp_stage);
+            standalone_mu_active = false;
+            return -1;
+        }
+        if (guest_phys_base < mtp_stage + mtp_stage_size)
+            guest_phys_base = mtp_stage + mtp_stage_size;
+    }
+    guest_phys_base = ALIGN_UP(guest_phys_base, 16UL << 20);
     if (chip_id == T8152) {
         /*
          * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
@@ -2825,6 +2850,34 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (chip_id == T8142) {
         hv_soc_sleep_init();
         hv_s2r_init();
+    }
+    if (n1_ok && !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                               "aura,windows-n1-v1", n1_desc, sizeof(n1_desc)))
+        printf("HV: standalone failed to insert /chosen/aura,windows-n1-v1; no N1\n");
+    if (caps->standalone_unified_display) {
+        /*
+         * Mu publishes its device for the GPU and the panel together then: AURA8171, or AURA8174
+         * on J704.  A MacBook Air image built without it keeps the two separate ones.
+         */
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+    }
+    if (caps->standalone_mtp) {
+        /*
+         * 1 on a Mac without an MTP: Mu takes an absent property for a handoff and would publish
+         * MTP0 with nothing behind.  A handoff that failed has ended the boot in hv_init().
+         */
+        u32 mtp_disabled = (flags & HV_WINDOWS_MTP) ? 0 : 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-mtp-disabled", &mtp_disabled,
+                                          sizeof(mtp_disabled))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-mtp-disabled\n");
+            standalone_mu_active = false;
+            return -1;
+        }
     }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;

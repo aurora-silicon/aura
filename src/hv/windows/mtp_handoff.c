@@ -386,6 +386,16 @@ bool hv_windows_mtp_stop(void)
     return !__atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE);
 }
 
+/* The staging pages of a handoff on this Mac, or false where it has no MTP to hand over. */
+bool hv_windows_mtp_reservation(u64 *base, u64 *size)
+{
+    if (adt_path_offset(adt, MTP_PATH) < 0)
+        return false;
+    *base = mtp_stage_pa_for_soc(chip_id);
+    *size = MTP_RESERVE_SIZE;
+    return true;
+}
+
 bool hv_windows_mtp_prepare(void)
 {
     hv_windows_mtp_init();

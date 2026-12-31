@@ -47,6 +47,13 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
         .standalone_launcher_map = true,
+        .standalone_cpufreq_init = true,
+        .standalone_cpufreq_marker = true,
+        .standalone_no_tso = true,
+        .standalone_guest_compat = true,
+        .standalone_mtp = true,
+        .standalone_n1 = true,
+        .standalone_unified_display = true,
         .preferred_tick_cpu = -1,
     },
     {
