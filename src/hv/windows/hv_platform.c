@@ -46,6 +46,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
         .map_el2_adt_alias = true,
+        .standalone_ans_running = true,
         .standalone_launcher_map = true,
         .standalone_cpufreq_init = true,
         .standalone_cpufreq_marker = true,

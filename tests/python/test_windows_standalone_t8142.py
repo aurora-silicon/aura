@@ -9,7 +9,8 @@ Failure modes:
 3. RAM below aura shares a mapping with MMIO, so hv_map() builds it from blocks.
 4. No usable range, or a failed map: the boot must be refused, not go on with half a map.
 5. The hibernation layout puts the framebuffer or the guest over the MTP staging pages, or moves
-   on a chip without them.
+   on a chip without them; aura's heap grows into them.
+6. ANS is powered off before Mu, which can only wake a running one on this chip.
 """
 
 from pathlib import Path
@@ -37,10 +38,24 @@ def boot():
 
 def test_only_t8142_gets_the_new_set_up():
     rows = caps_rows((WIN / "hv_platform.c").read_text())
-    for name in ("standalone_launcher_map", "standalone_no_tso", "standalone_guest_compat",
+    for name in ("standalone_ans_running", "standalone_launcher_map", "standalone_no_tso", "standalone_guest_compat",
                  "standalone_mtp", "standalone_n1", "standalone_unified_display"):
         assert [field(r, "chip_id") for r in rows if field(r, name) == "true"] == ["T8142"], name
-        assert f"caps->{name}" in boot()
+        assert name == "standalone_ans_running" or f"caps->{name}" in boot()
+
+
+def test_ans_is_handed_on_running():
+    text = (REPO / "src/payload.c").read_text()
+    ask = text.index("if (hv_soc_caps_get()->standalone_ans_running) {")
+    block = text[ask:text.index("}", ask)]
+    assert "nvme_quiesce_for_next = true;" in block and "nvme_request_normal_shutdown();" in block
+    # after the last read from the ESP, and before the shutdown it is for
+    assert text.rindex("rust_load_image(", 0, ask) < ask < text.index("nvme_shutdown()", ask) < \
+        text.index("nvme_quiesce_for_next = false;", ask) < text.index("hv_boot_windows_mu_standalone(", ask)
+    # nvme_shutdown() leaves the CPU running then, instead of powering ANS off
+    nvme = function((REPO / "src/nvme.c").read_text(), "bool nvme_shutdown(void)")
+    off = nvme.index("nvme_ans_power_off()")
+    assert "!nvme_quiesce_for_next" in nvme[nvme.rindex("if (nvme_type == NVME_T8132", 0, off):off]
 
 
 def test_guest_ram_starts_above_the_staging_pages():

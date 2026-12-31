@@ -13,6 +13,7 @@
 #include "heapblock.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_platform.h"
 #include "hv/windows/hv_s2r.h"
 #include "hv/windows/hv_s2r_extoff.h"
 #include "hv/windows/hv_s2r_test.h"
@@ -952,10 +953,20 @@ int payload_run(void)
             printf("Payload: Touch ID xART snapshot unavailable (non-fatal)\n");
 #endif
 
+        /*
+         * Mu wakes ANS as iBoot hands it over: controller shut down, CPU running.  On T8142
+         * nvme_shutdown() would power it off, and hv_init() would have to start it again.
+         */
+        if (hv_soc_caps_get()->standalone_ans_running) {
+            nvme_quiesce_for_next = true;
+            nvme_request_normal_shutdown();
+        }
         hv_s2r_extoff_boot();
         /* From here the PMU note says how far the start got. */
         pmu_set_win_note(PMU_WIN_START_STORAGE);
-        if (!nvme_shutdown()) {
+        bool storage_down = nvme_shutdown();
+        nvme_quiesce_for_next = false;
+        if (!storage_down) {
             rust_free_image(mu_img, mu_alloc_size);
             return -1;
         }

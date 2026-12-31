@@ -69,6 +69,7 @@ struct hv_soc_caps {
     bool restore_proxy_hpm_irqs;    /* Also restore proxy port's HPM IRQs (shared with AppleTypeC) */
     bool hide_notch;                /* Give the guest only the rows below the camera notch */
     bool standalone_board_prep;     /* Standalone boot: power spi3, wake the USB-C HPMs (VBUS) */
+    bool standalone_ans_running;    /* Standalone boot hands ANS to Mu with its CPU running */
     bool standalone_launcher_map;   /* Standalone boot maps MMIO and RAM as the launcher does */
     bool standalone_no_tso;         /* Standalone boot leaves hardware TSO off */
     bool standalone_guest_compat;   /* Standalone boot sets HV_WINDOWS_GUEST_COMPAT */
