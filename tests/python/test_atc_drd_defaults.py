@@ -3,7 +3,9 @@
 lists or none, stale lists replaced, other controllers untouched. A usb-drdN that carries none of
 the lists (M1) leaves the device tree as it is. The PHY is found by its alias in
 an /aliases node that follows /soc, after the PHY node has grown (as the calibration copy does), so
-a path read before that would point at moved data. Synthetic tunable values."""
+a path read before that would point at moved data. The two host mode lists follow the defaults where
+the controller describes its configuration block (drd-cfg): both or neither, and never over a list
+the device tree already has. Synthetic tunable values."""
 from pathlib import Path
 import subprocess
 
@@ -21,8 +23,19 @@ CASES = {
     "no-lists": ("*", None, True, "untouched"),
 }
 
+# name: (ADT property left out, malformed property, drd-cfg described, list already in the DT, expected)
+HOST_CASES = {
+    "both": (None, None, True, False, "copied host"),
+    "no-block": (None, None, False, False, "copied"),
+    "gbl-host-missing": ("tunable_DRD_USB31_GBL_HOST", None, True, False, "copied"),
+    "cfg-host-missing": ("tunable_DRD_USB31_CFG_HOST", None, True, False, "copied"),
+    "cfg-host-out-of-range": (None, "tunable_DRD_USB31_CFG_HOST", True, False, "copied"),
+    "already-in-dt": (None, None, True, True, "copied kept"),
+    "defaults-incomplete": ("tunable_LINK_REGS_DEFAULT", None, True, False, "none"),
+}
 
-def _harness(omit, bad, controller):
+
+def _harness(omit, bad, controller, block_described=False, in_dt=False):
     source = (REPO / "src/kboot_atc.c").read_text()
     definitions = source[source.index("struct atc_tunable {"):source.index("struct atc_fuse_hw {")]
     start = source.index("static int dt_append_atc_tunable(")
@@ -47,6 +60,9 @@ static const u32 gbl[] = {0x20000010, 0x0000ff00, 0x00001200, 0x20000020, 0x1, 0
 static const u32 dbg[] = {0x20000004, 0x00000003, 0x00000002};
 static const u32 dbg_bad[] = {0x20000800, 0x1, 0x1};
 static const u32 link[] = {0x20000040, 0xffff0000, 0x00340000};
+static const u32 gbl_host[] = {0x20000030, 0x00000f00, 0x00000500};
+static const u32 cfg_host[] = {0x20000044, 0x000000ff, 0x00000021};
+static const u32 cfg_host_bad[] = {0x20004000, 0x1, 0x1};
 const void *adt_getprop(const void *tree, int node, const char *name, u32 *len)
 {
     const u32 *p = NULL;
@@ -59,6 +75,11 @@ const void *adt_getprop(const void *tree, int node, const char *name, u32 *len)
         n = bad && !strcmp(name, bad) ? sizeof(dbg_bad) : sizeof(dbg);
     }
     if (!strcmp(name, "tunable_LINK_REGS_DEFAULT")) { p = link; n = sizeof(link); }
+    if (!strcmp(name, "tunable_DRD_USB31_GBL_HOST")) { p = gbl_host; n = sizeof(gbl_host); }
+    if (!strcmp(name, "tunable_DRD_USB31_CFG_HOST")) {
+        p = bad && !strcmp(name, bad) ? cfg_host_bad : cfg_host;
+        n = sizeof(cfg_host);
+    }
     if (p && len) *len = n;
     return p;
 }
@@ -91,7 +112,7 @@ int main(void)
     assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/phy@0"), "phandle", 10));
     assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/phy@1"), "phandle", 11));
     /* usb@0 on phy@0, a non-dwc3 user of phy@1, then usb@1 on phy@1 if wanted */
-    const char names[] = "dwc3-core\0dwc3-apple";
+    const char names[] = "dwc3-core\0dwc3-apple", with_cfg[] = "dwc3-core\0dwc3-apple\0drd-cfg";
     u32 phys0[] = {cpu_to_fdt32(10), cpu_to_fdt32(3)}, phys1[] = {cpu_to_fdt32(11), cpu_to_fdt32(3)};
     int usb0 = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "usb@0");
     assert(!fdt_setprop(dt, usb0, "phys", phys0, sizeof(phys0)));
@@ -102,7 +123,11 @@ int main(void)
         int usb1 = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "usb@1");
         assert(!fdt_setprop(dt, usb1, "phys", phys1, sizeof(phys1)));
         usb1 = fdt_path_offset(dt, "/soc/usb@1");
-        assert(!fdt_setprop(dt, usb1, "reg-names", names, sizeof(names)));
+        assert(!fdt_setprop(dt, usb1, "reg-names", @BLOCK@ ? with_cfg : names,
+                            @BLOCK@ ? sizeof(with_cfg) : sizeof(names)));
+        if (@IN_DT@)
+            assert(!fdt_setprop_u32(dt, usb1, "apple,tunable-gbl-host", 0x77));
+        usb1 = fdt_path_offset(dt, "/soc/usb@1");
         /* a stale list from an earlier stage must not survive */
         assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/soc/usb@1"), "apple,tunable-dbg", 0x99));
     }
@@ -123,12 +148,29 @@ int main(void)
     const u32 want_gbl[] = {0x10, 0xff00, 0x1200, 0x20, 0x1, 0x1};
     const u32 want_dbg[] = {0x4, 0x3, 0x2};
     const u32 want_link[] = {0x40, 0xffff0000, 0x340000};
+    const u32 want_gbl_host[] = {0x30, 0xf00, 0x500}, want_cfg_host[] = {0x44, 0xff, 0x21};
+    const u32 own[] = {0x77};
+    const char *host = "";
+    for (size_t i = 0; i < ARRAY_SIZE(drd_host_tunables); i++) {
+        assert(!fdt_getprop(dt, u0, drd_host_tunables[i].fdt_name, NULL));
+        assert(!fdt_getprop(dt, d1, drd_host_tunables[i].fdt_name, NULL));
+    }
+    if (usb1 >= 0 && cells(dt, usb1, "apple,tunable-gbl-host", want_gbl_host, 3) &&
+        cells(dt, usb1, "apple,tunable-cfg-host", want_cfg_host, 3))
+        host = " host";
+    else if (usb1 >= 0 && cells(dt, usb1, "apple,tunable-gbl-host", own, 1) &&
+             !fdt_getprop(dt, usb1, "apple,tunable-cfg-host", NULL))
+        host = " kept";
+    else
+        for (size_t i = 0; usb1 >= 0 && i < ARRAY_SIZE(drd_host_tunables); i++)
+            assert(!fdt_getprop(dt, usb1, drd_host_tunables[i].fdt_name, NULL));
     if (usb1 >= 0 && cells(dt, usb1, "apple,tunable-gbl-default", want_gbl, 6) &&
         cells(dt, usb1, "apple,tunable-dbg", want_dbg, 3) &&
         cells(dt, usb1, "apple,tunable-link", want_link, 3)) {
-        printf("RESULT copied\n");
+        printf("RESULT copied%s\n", host);
         return 0;
     }
+    assert(!*host);
     const u32 stale[] = {0x99};
     if (usb1 >= 0 && cells(dt, usb1, "apple,tunable-dbg", stale, 1) &&
         !fdt_getprop(dt, usb1, "apple,tunable-gbl-default", NULL) &&
@@ -143,15 +185,14 @@ int main(void)
 }
 '''
     return text.replace("@OMIT@", f'"{omit}"' if omit else "NULL").replace(
-        "@BAD@", f'"{bad}"' if bad else "NULL").replace("@CONTROLLER@", "1" if controller else "0")
+        "@BAD@", f'"{bad}"' if bad else "NULL").replace("@CONTROLLER@", str(int(controller))).replace(
+        "@BLOCK@", str(int(block_described))).replace("@IN_DT@", str(int(in_dt)))
 
 
-@pytest.mark.parametrize("case", sorted(CASES))
-def test_atc_drd_defaults(tmp_path, case):
-    omit, bad, controller, expected = CASES[case]
+def _run(tmp_path, harness):
     cfile = tmp_path / "drd.c"
     binary = tmp_path / "drd"
-    cfile.write_text(_harness(omit, bad, controller))
+    cfile.write_text(harness)
     libfdt = REPO / "src/libfdt"
     sources = [str(libfdt / name) for name in (
         "fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_sw.c", "fdt_wip.c", "fdt_empty_tree.c",
@@ -160,4 +201,16 @@ def test_atc_drd_defaults(tmp_path, case):
     subprocess.run(["cc", "-D_GNU_SOURCE", "-Wall", "-Werror", "-Wno-unused-function", "-I",
                     str(libfdt), str(cfile), *sources, "-o", str(binary)], check=True)
     out = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
-    assert out.strip().splitlines()[-1] == f"RESULT {expected}"
+    return out.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_atc_drd_defaults(tmp_path, case):
+    omit, bad, controller, expected = CASES[case]
+    assert _run(tmp_path, _harness(omit, bad, controller)) == f"RESULT {expected}"
+
+
+@pytest.mark.parametrize("case", sorted(HOST_CASES))
+def test_atc_drd_host(tmp_path, case):
+    omit, bad, described, in_dt, expected = HOST_CASES[case]
+    assert _run(tmp_path, _harness(omit, bad, True, described, in_dt)) == f"RESULT {expected}"

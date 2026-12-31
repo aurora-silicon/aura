@@ -45,6 +45,13 @@ enum secboot_verdict secboot_payload_verdict(const void *src, size_t len);
 
 /* Whether a payload kind this stage cannot verify (ESP boot= files) may still run. */
 bool secboot_allow_unverified(const char *what);
+#ifndef STAGE1
+/*
+ * Read-only check: whether this stage or an earlier stage enforces verification, without mutating
+ * the measurement state (used before deciding whether to attempt optional ESP direct_boot=).
+ */
+bool secboot_refuses_unverified(void);
+#endif
 
 /*
  * A chosen. line from the payloads. An earlier stage that enforced passes that on in its

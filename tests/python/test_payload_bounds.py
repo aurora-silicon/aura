@@ -40,8 +40,11 @@ const char *adt_getprop(void *adt, int node, const char *name, u32 *len);
     "boot_options.h": "",
     "boot_storage.h": """
 #pragma once
+#include "types.h"
 struct kernel_header;
 int boot_storage_load(const char *spec, struct kernel_header **kernel, void **fdt);
+int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, void **fdt,
+                             bool *used_esp_dtb, const char **cmdline_out);
 void boot_storage_log_checkpoint(const char *tag);
 void boot_storage_clear_esp_log(void);
 void boot_storage_log_payload_rejection(const char *uuid);
@@ -97,6 +100,7 @@ void kboot_request_hibernate_layout(bool on);
 void kboot_request_hibernate_resume_boot(bool on);
 void kboot_delete_chosen(const char *name);
 int kboot_set_chosen(const char *name, const char *value);
+size_t kboot_chosen_free(void);
 void kboot_set_config_lost(void);
 int kboot_prepare_dt(void *fdt);
 int kboot_boot(struct kernel_header *kernel);
@@ -112,6 +116,7 @@ int mitigations_perform(void);
 extern bool nvme_keep_running_for_linux;
 bool nvme_set_sart_var(const char *val);
 bool nvme_post_m4_passed_off(void);
+bool nvme_keep_for_kboot(bool keep);
 bool nvme_init(void);
 bool nvme_shutdown(void);
 """,
@@ -145,6 +150,7 @@ extern int boot_cpu_idx;
 int smp_start_secondaries(void);
 bool smp_is_alive(int cpu);
 int smp_call_sync0(int cpu, void (*fn)(void));
+int smp_call_all_sync0(void *fn, int *errors);
 """,
     "stage1_config.h": """
 #pragma once
@@ -255,6 +261,9 @@ const char *adt_getprop(void *a, int node, const char *name, u32 *len)
 { (void)a; (void)node; (void)name; (void)len; return NULL; }
 int boot_storage_load(const char *s, struct kernel_header **k, void **f)
 { (void)s; (void)k; (void)f; return -1; }
+int boot_storage_load_direct(const char *s, struct kernel_header **k, void **f, bool *u,
+                             const char **c)
+{ (void)s; (void)k; (void)f; (void)u; (void)c; return -1; }
 int chainload_load(const char *s, char **v, size_t *c, size_t cap)
 { (void)s; (void)v; (void)c; (void)cap; return -1; }
 void cpufreq_init(void) {}
@@ -274,6 +283,7 @@ void kboot_request_hibernate_layout(bool on) { (void)on; }
 void kboot_request_hibernate_resume_boot(bool on) { (void)on; }
 void kboot_delete_chosen(const char *n) { (void)n; }
 int kboot_set_chosen(const char *n, const char *v) { (void)n; (void)v; return 0; }
+size_t kboot_chosen_free(void) { return 16; }
 void kboot_set_config_lost(void) {}
 int kboot_prepare_dt(void *f) { (void)f; return 0; }
 int kboot_boot(struct kernel_header *k) { (void)k; return 0; }
@@ -281,6 +291,7 @@ void mitigations_configure(const char *c) { (void)c; }
 int mitigations_perform(void) { return 0; }
 bool nvme_set_sart_var(const char *v) { (void)v; return false; }
 bool nvme_post_m4_passed_off(void) { return false; }
+bool nvme_keep_for_kboot(bool keep) { (void)keep; return false; }
 bool nvme_init(void) { return true; }
 bool nvme_shutdown(void) { return true; }
 void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
@@ -297,6 +308,7 @@ void secboot_measure(const char *c, const void *d, size_t l, enum secboot_verdic
 int smp_start_secondaries(void) { return 0; }
 bool smp_is_alive(int cpu) { (void)cpu; return false; }
 int smp_call_sync0(int cpu, void (*fn)(void)) { (void)cpu; (void)fn; return 0; }
+int smp_call_all_sync0(void *fn, int *errors) { (void)fn; (void)errors; return 0; }
 const char *stage1_config_target(void) { return NULL; }
 const char *stage1_config_esp_uuid(void) { return NULL; }
 

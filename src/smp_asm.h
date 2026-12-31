@@ -12,6 +12,12 @@
 #define SECONDARY_STACK_SIZE 0x10000
 
 /*
+ * Marker bit in smp_reset_stacks[].mpidr for pre-boot Aff1:Aff0 matching before a secondary
+ * reports its hardware Aff2 (start.S, smp.c). Cleared once the core writes its full 24-bit MPIDR.
+ */
+#define SMP_MPIDR_MATCH_AFF01_BIT 32
+
+/*
  * Stage 1 is the boot object iBoot places, and its raw image runs to the end of .bss, so it takes
  * the secondary stacks from the heap (smp.c). Every other build keeps them in .bss. Include
  * build_cfg.h before this header.

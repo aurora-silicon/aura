@@ -11,7 +11,7 @@ def test_uuid_forwarding_and_sep_entropy_policy(tmp_path):
     source = (REPO / "src/kboot.c").read_text()
     chosen = source.index("static int dt_set_chosen(void)")
     start = source.index("    if (adt) {", chosen)
-    end = source.index("static int dt_set_speaker_safety(", start)
+    end = source.index("static int dt_set_uboot_config(", start)
     tail = source[start:end]
     harness = r'''
 #include <assert.h>

@@ -186,18 +186,6 @@ static const struct adt_tunable_info atc_tunables_t8130[] = {
 };
 
 /*
- * A T6030 ATC PHY wired as a fixed DisplayPort transmitter (the J514S HDMI
- * port's): the calibration its power-up applies, in this order, in one list.
- */
-static const struct adt_tunable_info atc_tunables_t6030_dp[] = {
-    {"tunable_AUSCMN_DIG", "apple,tunable-dp-calibration", 0x800, 0x200, true},
-    {"tunable_AUSPLL_CORE", "apple,tunable-dp-calibration", 0x2200, 0x4000, true},
-    {"tunable_AUX_TOP", "apple,tunable-dp-calibration", 0x16000, 0x4000, true},
-    {"tunable_AUSCMN_SHM", "apple,tunable-dp-calibration", 0xa00, 0x200, true},
-    {"tunable_CLKMON_CFG", "apple,tunable-dp-calibration", 0x2600, 0x100, true},
-};
-
-/*
  * T8152 (J873g): the ADT's groups by name, at the PHY window offsets they apply to, in the order
  * the Linux PHY applies each list. A port that runs only USB3 on lane 0 (apple,fixed-usb3: the
  * front hub's) takes the USBC0 groups and lane 0's USB list; every other port runs both CIO
@@ -214,6 +202,7 @@ static const struct adt_tunable_info atc_tunables_t8152_cio[] = {
     {"tunable_DPPLL_TOP_DFLT", "apple,tunable-common-b", 0xe00, 0x100, true},
     {"tunable_CIOPLL_TOP_DFLT", "apple,tunable-common-b", 0x1400, 0x100, true},
     {"tunable_CIO_SHIM_CIO", "apple,tunable-common-b", 0x1a00, 0x100, true},
+    {"tunable_ASDC_AUX_SHM_DFLT", "apple,tunable-common-b", 0x2300, 0x100, true},
     {"tunable_LN0_ARBITER_REGS_DFLT", "apple,tunable-lane0-cio", 0x8280, 0x100, true},
     {"tunable_LN0_RX_TOP_REGS_DFLT", "apple,tunable-lane0-cio", 0x8cf0, 0x100, true},
     {"tunable_LN0_RX_DFE_REGS_DFLT", "apple,tunable-lane0-cio", 0x77c0, 0x100, true},
@@ -809,23 +798,6 @@ static void dt_export_j700_atc(void *dt, int adt_node, int fdt_node)
         free(output[i].data);
 }
 
-/* Only the DP calibration: this PHY has no USB, USB4 or Type-C side. */
-static void dt_copy_atc_t6030_dp_tunables(void *dt, int adt_node, int fdt_node,
-                                          const char *adt_path)
-{
-    const char *name = atc_tunables_t6030_dp[0].fdt_name;
-
-    fdt_delprop(dt, fdt_node, name);
-    for (size_t i = 0; i < ARRAY_SIZE(atc_tunables_t6030_dp); ++i) {
-        if (dt_append_atc_tunable(dt, adt_node, fdt_node, &atc_tunables_t6030_dp[i])) {
-            fdt_delprop(dt, fdt_node, name);
-            printf("FDT: Unable to copy the DP calibration for %s\n", adt_path);
-            return;
-        }
-    }
-    printf("FDT: Copied the DP calibration for %s\n", adt_path);
-}
-
 /*
  * T8152 Type-C ports run both CIO and USB3 (either lane by plug orientation). Publish both USB3
  * lane lists together from the shared T8152 USB3 group table so missing or malformed USB3
@@ -1017,6 +989,16 @@ static const struct adt_tunable_info drd_default_tunables[] = {
     {"tunable_LINK_REGS_DEFAULT", "apple,tunable-link", 0, 0x800, true},
 };
 
+/*
+ * The usb-drdN lists for a controller in host mode: the dwc3 globals and the configuration block
+ * next to the controller. They belong together, so only a controller whose device tree describes
+ * that block (drd-cfg) gets them.
+ */
+static const struct adt_tunable_info drd_host_tunables[] = {
+    {"tunable_DRD_USB31_GBL_HOST", "apple,tunable-gbl-host", 0, 0x600, true},
+    {"tunable_DRD_USB31_CFG_HOST", "apple,tunable-cfg-host", 0, 0x4000, true},
+};
+
 /* The dwc3 node whose first PHY is this ATC PHY node. */
 static int dt_find_atc_controller(void *dt, int phy_node)
 {
@@ -1033,6 +1015,29 @@ static int dt_find_atc_controller(void *dt, int phy_node)
             return node;
     }
     return -1;
+}
+
+/*
+ * Both host mode lists or neither. The controller works without them, as it did before, and one
+ * whose device tree already has either list keeps what it has.
+ */
+static void dt_copy_drd_host_tunables(void *dt, int adt_node, int node, const char *adt_path)
+{
+    if (fdt_stringlist_search(dt, node, "reg-names", "drd-cfg") < 0)
+        return;
+    for (size_t i = 0; i < ARRAY_SIZE(drd_host_tunables); i++)
+        if (fdt_getprop(dt, node, drd_host_tunables[i].fdt_name, NULL))
+            return;
+
+    for (size_t i = 0; i < ARRAY_SIZE(drd_host_tunables); i++) {
+        if (dt_append_atc_tunable(dt, adt_node, node, &drd_host_tunables[i])) {
+            for (size_t j = 0; j < ARRAY_SIZE(drd_host_tunables); j++)
+                fdt_delprop(dt, node, drd_host_tunables[j].fdt_name);
+            printf("FDT: %s host tunables incomplete; none passed\n", adt_path);
+            return;
+        }
+    }
+    printf("FDT: Copied %s host tunables\n", adt_path);
 }
 
 /*
@@ -1072,6 +1077,7 @@ static void dt_copy_drd_default_tunables(void *dt, int port, const char *phy_ali
         }
     }
     printf("FDT: Copied %s controller defaults\n", adt_path);
+    dt_copy_drd_host_tunables(dt, adt_node, node, adt_path);
 }
 
 /* Publish the complete USB3 bundle or none of it, preserving USB2 fallback. */
@@ -1150,12 +1156,6 @@ static void dt_copy_atc_tunables(void *dt, const char *adt_path, const char *dt_
         adt_is_compatible_at(adt, adt_node, "atc-phy,t8132", 0)) {
         dt_copy_t8132_usb3_tunables(dt, adt_node, fdt_node);
         dt_copy_drd_default_tunables(dt, port, dt_alias);
-        return;
-    }
-
-    if (!fdt_node_check_compatible(dt, fdt_node, "apple,t6030-atcphy-dp")) {
-        if (adt_is_compatible_at(adt, adt_node, "atc-phy,t8122", 0))
-            dt_copy_atc_t6030_dp_tunables(dt, adt_node, fdt_node, adt_path);
         return;
     }
 

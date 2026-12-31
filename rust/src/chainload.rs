@@ -70,7 +70,11 @@ impl From<gpt::Error<nvme::Error>> for Error {
 type Root<'a> =
     fatfs::Dir<'a, nvme::NVMEStorage, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>;
 
-fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
+/// The largest file any path here loads.
+const MAX_FILE_SIZE: usize = 256 * 1024 * 1024;
+
+/// Read `path`. One of more than `max_size` bytes is refused before anything is allocated for it.
+fn read_file(root: &Root, path: &str, max_size: usize) -> Result<Vec<u8>, Error> {
     let (parent, file_name) = path.rsplit_once('/').unwrap_or(("", path));
     let dir = if parent.is_empty() {
         root.clone()
@@ -92,7 +96,7 @@ fn read_file(root: &Root, path: &str) -> Result<Vec<u8>, Error> {
         return Err(Error::InvalidFile);
     }
     let size = entry.len() as usize;
-    if size == 0 || size > 256 * 1024 * 1024 {
+    if size == 0 || size > max_size {
         return Err(Error::InvalidFile);
     }
     let mut file = entry.to_file();
@@ -245,7 +249,7 @@ fn load_image(
         buf[0] = 0;
         if let Some(try_path) = taken {
             if try_path.len() < buf.len() {
-                match read_file(&root, &try_path) {
+                match read_file(&root, &try_path, MAX_FILE_SIZE) {
                     Ok(image) => {
                         buf[..try_path.len()].copy_from_slice(try_path.as_bytes());
                         buf[try_path.len()] = 0;
@@ -259,7 +263,7 @@ fn load_image(
         }
     }
 
-    read_file(&root, path)
+    read_file(&root, path, MAX_FILE_SIZE)
 }
 
 #[no_mangle]
@@ -610,5 +614,575 @@ mod esp_log_tests {
         assert!(write_extents_padded(&mut disk, 2, 6, &[], b"hi").is_err());
         assert!(write_extents_padded(&mut disk, 2, 6, &[(512, 4096)], b"hi").is_err());
         assert!(write_extents_padded(&mut disk, 2, 2, &[(4096, 8192)], b"hi").is_err());
+    }
+}
+
+/// Read the file `raw_spec` names (PARTUUID;path), of at most `max_size` bytes, for direct_boot=:
+/// a larger one is refused by its directory entry, with no buffer allocated. The caller frees the
+/// image with rust_free_image().
+#[cfg(feature = "direct_boot")]
+#[no_mangle]
+pub unsafe extern "C" fn rust_load_file(
+    raw_spec: *const c_char,
+    max_size: c_size_t,
+    image: *mut *mut c_void,
+    size: *mut c_size_t,
+) -> c_int {
+    if raw_spec.is_null() || image.is_null() || size.is_null() {
+        return -1;
+    }
+    let Ok(spec) = (unsafe { CStr::from_ptr(raw_spec).to_str() }) else {
+        return -1;
+    };
+    match load_file(spec, max_size) {
+        Ok(buf) => {
+            let buf = Box::leak(buf.into_boxed_slice());
+            unsafe {
+                *size = buf.len();
+                *image = buf.as_mut_ptr() as *mut c_void;
+            }
+            0
+        }
+        Err(err) => {
+            println!("direct-boot: load failed: {:?}", err);
+            -1
+        }
+    }
+}
+
+#[cfg(feature = "direct_boot")]
+fn load_file(spec: &str, max_size: usize) -> Result<Vec<u8>, Error> {
+    let (uuid, path) = spec.split_once(';').ok_or(Error::BadArgs)?;
+    let uuid = Uuid::parse_str(uuid).or(Err(Error::BadArgs))?;
+    if !valid_fat_path(path) {
+        return Err(Error::BadArgs);
+    }
+    let (fs, _, _) = open_esp(uuid)?;
+    let root = fs.root_dir();
+    read_file(&root, path, max_size.min(MAX_FILE_SIZE))
+}
+
+#[cfg(feature = "direct_boot")]
+fn normalize_fat_path(path: &str) -> Option<&str> {
+    let stripped = path.strip_prefix('/').unwrap_or(path);
+    valid_fat_path(stripped).then_some(stripped)
+}
+
+#[cfg(feature = "direct_boot")]
+fn open_esp_entry<'a>(
+    root: &'a Root<'a>,
+    path: &str,
+) -> Result<
+    Option<
+        fatfs::DirEntry<'a, nvme::NVMEStorage, fatfs::NullTimeProvider, fatfs::LossyOemCpConverter>,
+    >,
+    Error,
+> {
+    let (parent, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir = if parent.is_empty() {
+        root.clone()
+    } else {
+        match root.open_dir(parent) {
+            Ok(d) => d,
+            Err(fatfs::Error::NotFound) => return Ok(None),
+            Err(e) => return Err(Error::FATError(e)),
+        }
+    };
+    let mut matched = None;
+    for result in dir.iter() {
+        let entry = result?;
+        if entry.eq_name(file_name) {
+            if matched.is_some() {
+                return Err(Error::AmbiguousFile);
+            }
+            matched = Some(entry);
+        }
+    }
+    Ok(matched)
+}
+
+#[cfg(feature = "direct_boot")]
+#[derive(Debug, PartialEq, Eq)]
+enum SkipAction {
+    Proceed,
+    SkipPersistent,
+    SkipAndSpend,
+}
+
+#[cfg(feature = "direct_boot")]
+fn classify_skip_marker(contents: &[u8]) -> SkipAction {
+    if contents.starts_with(trial::SPENT) {
+        SkipAction::Proceed
+    } else if contents.starts_with(trial::ARMED) {
+        SkipAction::SkipAndSpend
+    } else {
+        SkipAction::SkipPersistent
+    }
+}
+
+#[cfg(feature = "direct_boot")]
+fn check_direct_skip(
+    root: &Root,
+    offset: u64,
+    sectors: u64,
+    skip_path: &str,
+) -> Result<bool, Error> {
+    let Some(entry) = open_esp_entry(root, skip_path)? else {
+        return Ok(false);
+    };
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    let len = entry.len() as usize;
+    if len == 0 || len > nvme::SECTOR_SIZE {
+        println!(
+            "direct-boot: persistent skip marker {} ({} bytes)",
+            skip_path, len
+        );
+        return Ok(true);
+    }
+    let mut contents = vec![0u8; len];
+    let mut file = entry.to_file();
+    let mut slice = &mut contents[..];
+    while !slice.is_empty() {
+        let n = file.read(slice)?;
+        if n == 0 {
+            return Err(Error::UnexpectedEof);
+        }
+        slice = &mut slice[n..];
+    }
+    match classify_skip_marker(&contents) {
+        SkipAction::Proceed => Ok(false),
+        SkipAction::SkipPersistent => {
+            println!("direct-boot: persistent skip marker {}", skip_path);
+            Ok(true)
+        }
+        SkipAction::SkipAndSpend => {
+            if let Some(Ok(first)) = file.extents().next() {
+                let block = first.offset / nvme::SECTOR_SIZE as u64;
+                if first.offset % nvme::SECTOR_SIZE as u64 == 0
+                    && block < sectors
+                    && trial::spend(&mut trial::Nvme(1), offset + block, &contents)
+                {
+                    println!("direct-boot: spent one-shot skip marker {}", skip_path);
+                    return Ok(true);
+                }
+            }
+            println!(
+                "direct-boot: could not spend skip marker {}; skipping direct boot anyway",
+                skip_path
+            );
+            Ok(true)
+        }
+    }
+}
+
+/// The config path an armed direct-once marker names, normalized, if it is valid and fits in a
+/// buffer of `capacity` bytes with its NUL.
+#[cfg(feature = "direct_boot")]
+fn direct_once_path(contents: &[u8], capacity: usize) -> Option<&str> {
+    let Some(path) = normalize_fat_path(trial::armed_path(contents)?) else {
+        println!("direct-once: ignoring an invalid config path");
+        return None;
+    };
+    if path.len() >= capacity {
+        println!(
+            "direct-once: ignoring a config path of {} bytes",
+            path.len()
+        );
+        return None;
+    }
+    Some(path)
+}
+
+/// Spend an armed direct-once marker and return the config path it names. A marker whose path
+/// cannot be used (`direct_once_path`) stays armed.
+#[cfg(feature = "direct_boot")]
+fn take_direct_once(
+    root: &Root,
+    offset: u64,
+    sectors: u64,
+    once_path: &str,
+    capacity: usize,
+) -> Option<String> {
+    let entry = open_esp_entry(root, once_path).ok()??;
+    if !entry.is_file() {
+        return None;
+    }
+    let len = entry.len() as usize;
+    if len < trial::ARMED.len() + 2 || len > nvme::SECTOR_SIZE {
+        println!("direct-once: ignoring a marker of {} bytes", len);
+        return None;
+    }
+    let mut contents = vec![0u8; len];
+    let mut file = entry.to_file();
+    let mut slice = &mut contents[..];
+    while !slice.is_empty() {
+        match file.read(slice) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => slice = &mut slice[n..],
+        }
+    }
+    let norm = direct_once_path(&contents, capacity)?;
+    let first = file.extents().next()?.ok()?;
+    let block = first.offset / nvme::SECTOR_SIZE as u64;
+    if first.offset % nvme::SECTOR_SIZE as u64 != 0 || block >= sectors {
+        println!("direct-once: marker data is not block aligned");
+        return None;
+    }
+    if !trial::spend(&mut trial::Nvme(1), offset + block, &contents) {
+        println!("direct-once: could not spend the marker, using configured direct.conf");
+        return None;
+    }
+    println!("direct-once: marker spent, trying {}", norm);
+    Some(String::from(norm))
+}
+
+/// Check direct-boot ESP markers in a single FAT open:
+/// - Returns `1` when `raw_skip_path` requests skipping direct boot (spending an `armed\n`
+///   one-shot skip in place, or honoring a persistent skip including a 0-byte file).
+/// - Returns `0` to proceed; if `raw_once_path` and `once_buf` are non-null and an armed
+///   `direct-once` marker is spent, copies its normalized config path into `once_buf` (otherwise
+///   sets `once_buf[0] = 0`).
+/// - Returns `-1` on invalid arguments or ESP/FAT error (caller falls back safely).
+#[cfg(feature = "direct_boot")]
+#[no_mangle]
+pub unsafe extern "C" fn rust_direct_prepare(
+    raw_uuid: *const c_char,
+    raw_skip_path: *const c_char,
+    raw_once_path: *const c_char,
+    once_buf: *mut c_char,
+    once_capacity: c_size_t,
+) -> c_int {
+    if raw_uuid.is_null() || raw_skip_path.is_null() {
+        return -1;
+    }
+    let Some(uuid) = (unsafe { CStr::from_ptr(raw_uuid).to_str() })
+        .ok()
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return -1;
+    };
+    let Ok(skip_path) = (unsafe { CStr::from_ptr(raw_skip_path).to_str() }) else {
+        return -1;
+    };
+    if !valid_fat_path(skip_path) {
+        return -1;
+    }
+    let once_path = if raw_once_path.is_null() {
+        None
+    } else {
+        let Ok(p) = (unsafe { CStr::from_ptr(raw_once_path).to_str() }) else {
+            return -1;
+        };
+        if !valid_fat_path(p) {
+            return -1;
+        }
+        Some(p)
+    };
+    let out = if once_buf.is_null() || once_capacity == 0 {
+        None
+    } else {
+        let s = unsafe { core::slice::from_raw_parts_mut(once_buf as *mut u8, once_capacity) };
+        s[0] = 0;
+        Some(s)
+    };
+
+    let (fs, offset, sectors) = match open_esp(uuid) {
+        Ok(esp) => esp,
+        Err(err) => {
+            println!("direct-boot: {:?}", err);
+            return -1;
+        }
+    };
+    let root = fs.root_dir();
+
+    match check_direct_skip(&root, offset, sectors, skip_path) {
+        Ok(true) => return 1,
+        Ok(false) => {}
+        Err(err) => {
+            println!("direct-boot: skip check failed: {:?}", err);
+            return -1;
+        }
+    }
+
+    if let (Some(once_path), Some(out)) = (once_path, out) {
+        if let Some(trial_conf) = take_direct_once(&root, offset, sectors, once_path, out.len()) {
+            out[..trial_conf.len()].copy_from_slice(trial_conf.as_bytes());
+            out[trial_conf.len()] = 0;
+        }
+    }
+    0
+}
+
+#[cfg(all(test, feature = "direct_boot"))]
+mod direct_boot_tests {
+    use super::*;
+    use crate::nvme::tests::{take_read_of, with_image, writes};
+    use crate::nvme::SECTOR_SIZE;
+    use fatfs::{FatType, FormatVolumeOptions, IoBase, Seek, SeekFrom, Write};
+    use std::ffi::CString;
+
+    /// A volume in memory.
+    struct Mem<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+
+    impl IoBase for Mem<'_> {
+        type Error = ();
+    }
+
+    impl Read for Mem<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let n = buf.len().min(self.buf.len() - self.pos);
+            buf[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Mem<'_> {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            let n = buf.len().min(self.buf.len() - self.pos);
+            self.buf[self.pos..self.pos + n].copy_from_slice(&buf[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Mem<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64, ()> {
+            self.pos = match pos {
+                SeekFrom::Start(n) => n as usize,
+                SeekFrom::End(n) => (self.buf.len() as i64 + n) as usize,
+                SeekFrom::Current(n) => (self.pos as i64 + n) as usize,
+            };
+            Ok(self.pos as u64)
+        }
+    }
+
+    const ESP: &str = "00112233-4455-6677-8899-aabbccddeeff";
+    /// The ESP's first block, after the GPT header at 1 and one block of entries.
+    const ESP_START: usize = 3;
+    const ESP_BLOCKS: usize = 128;
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |crc, &b| {
+            (0..8).fold(crc ^ b as u32, |c, _| {
+                (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        })
+    }
+
+    /// A disk with one partition, an ESP of 4 KiB clusters holding `files` in aurora/.
+    fn disk(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut disk = vec![0u8; (ESP_START + ESP_BLOCKS) * SECTOR_SIZE];
+        let (gpt, esp) = disk.split_at_mut(ESP_START * SECTOR_SIZE);
+        let last = (ESP_START + ESP_BLOCKS - 1) as u64;
+
+        let entry = &mut gpt[2 * SECTOR_SIZE..][..128];
+        entry[..16].fill(0x5a);
+        entry[16..32].copy_from_slice(&Uuid::parse_str(ESP).unwrap().to_bytes_le());
+        entry[32..40].copy_from_slice(&(ESP_START as u64).to_le_bytes());
+        entry[40..48].copy_from_slice(&last.to_le_bytes());
+        let table_crc = crc32(entry);
+
+        let header = &mut gpt[SECTOR_SIZE..][..92];
+        header[..8].copy_from_slice(b"EFI PART");
+        for (at, v) in [
+            (8, 0x0001_0000),
+            (12, 92),
+            (80, 1),
+            (84, 128),
+            (88, table_crc),
+        ] {
+            header[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+        for (at, v) in [
+            (24, 1),
+            (32, last + 1),
+            (40, ESP_START as u64),
+            (48, last),
+            (72, 2),
+        ] {
+            header[at..at + 8].copy_from_slice(&u64::to_le_bytes(v));
+        }
+        let crc = crc32(header);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+
+        let opts = FormatVolumeOptions::new()
+            .bytes_per_sector(SECTOR_SIZE as u16)
+            .bytes_per_cluster(SECTOR_SIZE as u32)
+            .total_sectors(ESP_BLOCKS as u32)
+            .fat_type(FatType::Fat12);
+        fatfs::format_volume(&mut Mem { buf: esp, pos: 0 }, opts).unwrap();
+        let fs = FileSystem::new(Mem { buf: esp, pos: 0 }, FsOptions::new()).unwrap();
+        let dir = fs.root_dir().create_dir("aurora").unwrap();
+        for (name, data) in files {
+            dir.create_file(name).unwrap().write_all(data).unwrap();
+        }
+        drop(dir);
+        fs.unmount().unwrap();
+        disk
+    }
+
+    /// The block of `disk` that starts with `start`.
+    fn block_of(disk: &[u8], start: &[u8]) -> u64 {
+        disk.chunks(SECTOR_SIZE)
+            .position(|b| b.starts_with(start))
+            .unwrap() as u64
+    }
+
+    fn load(path: &str, max_size: usize) -> Option<Vec<u8>> {
+        let spec = CString::new(format!("{ESP};{path}")).unwrap();
+        let (mut image, mut size) = (core::ptr::null_mut(), 0);
+        let ret = unsafe { rust_load_file(spec.as_ptr(), max_size, &mut image, &mut size) };
+        if ret != 0 {
+            assert!(image.is_null() && size == 0);
+            return None;
+        }
+        let data = unsafe { core::slice::from_raw_parts(image as *const u8, size) }.to_vec();
+        unsafe { rust_free_image(image, size) };
+        Some(data)
+    }
+
+    #[test]
+    fn a_file_over_the_callers_limit_is_refused_unread() {
+        let fits = vec![b'#'; 4096];
+        let over = [b"over", &[b'#'; 4093][..]].concat();
+        // The directories' read-ahead (nvme.rs, 64 blocks) must not reach the file by itself.
+        let gap = vec![b'.'; 70 * SECTOR_SIZE];
+        let mut disk = disk(&[("fits", &fits), ("gap", &gap), ("OVER", &over)]);
+        let data = block_of(&disk, b"over");
+        with_image(0, &disk, || {
+            assert_eq!(load("aurora/fits", 4096), Some(fits.clone()));
+            assert_eq!(load("aurora/fits", 4095), None);
+            take_read_of(data);
+            assert_eq!(load("aurora/OVER", 4096), None);
+            assert!(!take_read_of(data));
+            assert_eq!(load("aurora/OVER", 4097), Some(over.clone()));
+            assert!(take_read_of(data));
+            assert_eq!(load("aurora/fits", 0), None);
+            assert_eq!(load("aurora/absent", 4096), None);
+        });
+
+        // A damaged directory entry: just under and over what any load takes. Refused for its
+        // size, where a load that began would run off the end of the cluster chain instead.
+        let entry = disk.windows(11).position(|w| w == b"OVER       ").unwrap();
+        let spec = format!("{ESP};aurora/OVER");
+        for (size, limit) in [
+            (256 * 1024 * 1024, 4096),
+            (256 * 1024 * 1024 + 1, usize::MAX),
+            (u32::MAX, usize::MAX),
+        ] {
+            disk[entry + 28..entry + 32].copy_from_slice(&u32::to_le_bytes(size));
+            with_image(0, &disk, || {
+                assert!(matches!(load_file(&spec, limit), Err(Error::InvalidFile)));
+                assert!(!take_read_of(data));
+            });
+        }
+    }
+
+    /// rust_direct_prepare() with a `capacity`-byte buffer: its result and the config path given.
+    fn prepare(capacity: usize) -> (c_int, String) {
+        let [uuid, skip, once] =
+            [ESP, "aurora/direct-skip", "aurora/direct-once"].map(|s| CString::new(s).unwrap());
+        let mut buf = vec![0x55u8; capacity];
+        let ret = unsafe {
+            rust_direct_prepare(
+                uuid.as_ptr(),
+                skip.as_ptr(),
+                once.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                capacity,
+            )
+        };
+        let path = CStr::from_bytes_until_nul(&buf).unwrap().to_str().unwrap();
+        (ret, String::from(path))
+    }
+
+    #[test]
+    fn direct_once_is_spent_only_when_its_path_fits() {
+        // boot_storage.c's buffer: BOOT_SPEC_MAX + 1
+        const CAPACITY: usize = 1025;
+        let path = |len: usize| format!("aurora/{}", "x".repeat(len - 7));
+
+        for len in [CAPACITY, CAPACITY + 1, SECTOR_SIZE - 7] {
+            let marker = format!("armed\n{}\n", path(len));
+            let disk = disk(&[("direct-once", marker.as_bytes())]);
+            with_image(0, &disk, || {
+                assert_eq!(prepare(CAPACITY), (0, String::new()));
+                assert!(writes().is_empty(), "spent a marker of {len} bytes");
+            });
+        }
+
+        // The longest that fits, with the one leading slash that is dropped.
+        let marker = format!("armed\n/{}\n", path(CAPACITY - 1));
+        let disk = disk(&[("direct-once", marker.as_bytes())]);
+        let block = block_of(&disk, b"armed\n");
+        with_image(0, &disk, || {
+            assert_eq!(prepare(CAPACITY), (0, path(CAPACITY - 1)));
+            assert_eq!(writes(), [block]);
+            // Spent on the disk: not taken again.
+            assert_eq!(prepare(CAPACITY), (0, String::new()));
+            assert_eq!(writes(), [block]);
+        });
+    }
+
+    #[test]
+    fn a_skip_marker_leaves_direct_once_armed() {
+        let disk = disk(&[
+            ("direct-skip", b"armed\n"),
+            ("direct-once", b"armed\naurora/trial.conf\n"),
+        ]);
+        with_image(0, &disk, || {
+            assert_eq!(prepare(64), (1, String::new()));
+            assert_eq!(writes().len(), 1);
+            assert_eq!(prepare(64), (0, String::from("aurora/trial.conf")));
+            assert_eq!(writes().len(), 2);
+        });
+    }
+
+    #[test]
+    fn normalize_fat_path_allows_single_leading_slash_and_rejects_traversal() {
+        assert_eq!(
+            normalize_fat_path("/aurora/direct.conf"),
+            Some("aurora/direct.conf")
+        );
+        assert_eq!(
+            normalize_fat_path("aurora/direct.conf"),
+            Some("aurora/direct.conf")
+        );
+        for bad in [
+            "",
+            "/",
+            "//aurora/direct.conf",
+            "/aurora//direct.conf",
+            "/aurora/../direct.conf",
+            "/aurora/./direct.conf",
+            "aurora/direct.conf/",
+            "/aurora\\direct.conf",
+            "/aurora;direct.conf",
+        ] {
+            assert_eq!(normalize_fat_path(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn skip_marker_classification() {
+        assert_eq!(classify_skip_marker(b"spent\n"), SkipAction::Proceed);
+        assert_eq!(classify_skip_marker(b"spent\nmenu\n"), SkipAction::Proceed);
+        assert_eq!(classify_skip_marker(b"armed\n"), SkipAction::SkipAndSpend);
+        assert_eq!(
+            classify_skip_marker(b"armed\nmenu\n"),
+            SkipAction::SkipAndSpend
+        );
+        assert_eq!(classify_skip_marker(b""), SkipAction::SkipPersistent);
+        assert_eq!(classify_skip_marker(b"1\n"), SkipAction::SkipPersistent);
+        assert_eq!(classify_skip_marker(b"armed"), SkipAction::SkipPersistent);
     }
 }

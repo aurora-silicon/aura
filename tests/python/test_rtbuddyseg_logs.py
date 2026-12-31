@@ -526,7 +526,7 @@ static volatile int exc_guard;
 /* Six CPUs, one of them (dead_cpu) never started. */
 static const int boot_cpu_idx = 1;
 static int this_cpu = 1, dead_cpu = 3, busy_cpu = -1, stuck_cpu = -1, deaf_cpu = -1, fault_cpu = -1, asked;
-static u64 tag_offset[MAX_CPUS] = {TAG_OK, TAG_OK, TAG_OK, 0, TAG_OK, TAG_OK}, smp_ret;
+static u64 tag_offset[MAX_CPUS] = {TAG_OK, TAG_OK, TAG_OK, 0, TAG_OK, TAG_OK};
 static u64 mrs(int reg)
 {
     if (reg == SYS_ID_AA64PFR1_EL1)
@@ -534,26 +534,34 @@ static u64 mrs(int reg)
     return tag_offset[this_cpu];
 }
 static bool smp_is_alive(int cpu) { return cpu != dead_cpu; }
-static int smp_call0(int cpu, u64 (*func)(void))
+static int smp_call_all_sync0_timed(void *fn, bool run_on_boot, u32 ms, u64 *retvals, int *errors)
 {
-    assert(cpu != boot_cpu_idx && cpu != dead_cpu);
-    if (cpu == busy_cpu)
-        return -1;
-    if (cpu == deaf_cpu)
-        return SMP_TIMEOUT;
-    this_cpu = cpu;
-    smp_ret = cpu == fault_cpu ? 0xacce5515abad1deaUL : func();
-    this_cpu = boot_cpu_idx;
-    asked++;
-    return 0;
-}
-static int smp_wait_timed(int cpu, u64 *ret, u32 ms)
-{
+    u64 (*func)(void) = fn;
+    (void)run_on_boot;
     (void)ms;
-    if (cpu == stuck_cpu)
-        return SMP_TIMEOUT;
-    *ret = smp_ret;
-    return 0;
+    memset(retvals, 0, sizeof(*retvals) * MAX_CPUS);
+    memset(errors, 0, sizeof(*errors) * MAX_CPUS);
+    int ret = 0;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
+            continue;
+        if (cpu == busy_cpu) {
+            errors[cpu] = -1;
+            if (!ret)
+                ret = -1;
+            continue;
+        }
+        if (cpu == deaf_cpu || cpu == stuck_cpu) {
+            errors[cpu] = SMP_TIMEOUT;
+            ret = SMP_TIMEOUT;
+            continue;
+        }
+        this_cpu = cpu;
+        retvals[cpu] = cpu == fault_cpu ? 0xacce5515abad1deaUL : func();
+        this_cpu = boot_cpu_idx;
+        asked++;
+    }
+    return ret;
 }
 static bool ctxr_exec_window(u64 *base, u64 *size) { (void)base; (void)size; return false; }
 static bool in_exec_window(u64 start, u64 size) { (void)start; (void)size; return false; }

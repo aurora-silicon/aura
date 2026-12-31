@@ -274,7 +274,7 @@ CFG += STAGE1
 endif
 endif
 ifneq ($(STAGE1_BUILD),1)
-CARGO_FLAGS += --features esp_log
+CARGO_FLAGS += --features esp_log --features direct_boot
 endif
 endif
 
