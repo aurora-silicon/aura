@@ -112,7 +112,8 @@ static void *winmu_unpack(void *file, size_t *size, void **unpacked)
     *unpacked = NULL;
     if (*size < sizeof(gz_magic) || memcmp(file, gz_magic, sizeof(gz_magic)))
         return file;
-    if (*size < 18 || *size > WINMU_IMAGE_CAP) {
+    /* header, the shortest deflate stream, trailer */
+    if (*size < 10 + 2 + 8 || *size > WINMU_IMAGE_CAP) {
         printf("Payload: winmu: %lu bytes are no gzip file of an image\n", *size);
         return NULL;
     }
@@ -920,12 +921,16 @@ int payload_run(void)
             nvme_shutdown();
             return -1;
         }
-        hv_windows_secboot_set_mu_verdict((u32)mu_verdict);
         mu_img = winmu_unpack(mu_file, &mu_size, &mu_unpacked);
         if (!mu_img) {
             rust_free_image(mu_file, mu_alloc_size);
             nvme_shutdown();
             return -1;
+        }
+        hv_windows_secboot_set_mu_verdict((u32)mu_verdict);
+        if (mu_unpacked) {
+            rust_free_image(mu_file, mu_alloc_size);
+            mu_file = NULL;
         }
 
         /*
@@ -1001,7 +1006,8 @@ int payload_run(void)
         if (nvme_shutdown())
             hv_boot_windows_mu_standalone(mu_img, mu_size);
         free(mu_unpacked);
-        rust_free_image(mu_file, mu_alloc_size);
+        if (mu_file)
+            rust_free_image(mu_file, mu_alloc_size);
         return -1;
     }
 #endif

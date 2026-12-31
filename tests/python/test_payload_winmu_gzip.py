@@ -89,8 +89,26 @@ def test_gzip_is_unpacked(unpack, level):
 
 
 def test_a_file_too_short_for_gzip_never_runs(unpack):
-    for size in (2, 3, 17):
+    for size in (2, 3, 17, 18, 19):
         assert unpack(gzip.compress(b"")[:size]) == ("refused", None)
+
+
+# A stored block of 510 bytes that begins where the trailer is: with no data before the trailer the
+# decoder must not start, since it takes a length of 0 as "no limit".
+@pytest.mark.parametrize("flag,options", [
+    (0, b""), (4, struct.pack("<H", 0)), (4, struct.pack("<H", 6) + b"extra."), (8, b"mu.fd\0"),
+    (16, b"a comment\0"), (4 | 8 | 16, struct.pack("<H", 2) + b"ex" + b"mu.fd\0" + b"c\0")])
+@pytest.mark.parametrize("data", [b"", b"\x01"])
+def test_no_data_before_the_trailer_is_refused(unpack, flag, options, data):
+    header = b"\x1f\x8b\x08" + bytes([flag]) + bytes(6) + options
+    trailer = bytes.fromhex("01000100fffe010000")[-8:] if data else bytes.fromhex("010001fffe010000")
+    assert unpack(header + data + trailer) == ("refused", None)
+
+
+def test_header_options_are_skipped(unpack):
+    packed = gzip.compress(IMAGE)
+    options = struct.pack("<H", 6) + b"extra." + b"mu.fd\0" + b"a comment\0"
+    assert unpack(packed[:3] + bytes([4 | 8 | 16]) + packed[4:10] + options + packed[10:]) == ("unpacked", IMAGE)
 
 
 def test_no_room_in_the_heap_is_refused(unpack, monkeypatch):
@@ -117,6 +135,7 @@ def test_wrong_size_in_the_trailer_is_refused(unpack, size):
 def test_unpacked_after_the_signature_and_freed_on_every_way_out():
     body = PAYLOAD[PAYLOAD.index('printf("Payload: winmu=%s'):PAYLOAD.index("#ifdef SPTM_VIRT_ESP\n    if (macos_spec)")]
     assert body.index("secboot_check_windows_image(") < body.index("winmu_unpack(")
+    assert body.index("winmu_unpack(") < body.index("hv_windows_secboot_set_mu_verdict(")
     tail = body[body.index("hv_boot_windows_mu_standalone(mu_img, mu_size)"):]
     assert tail.index("free(mu_unpacked)") < tail.index("return -1")
     assert tail.index("rust_free_image(mu_file, mu_alloc_size)") < tail.index("return -1")
