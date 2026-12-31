@@ -87,6 +87,8 @@ def assemble(tmp_path):
 def ldflags():
     make = (REPO / "Makefile").read_text().replace("\\\n", " ")
     flags = re.search(r"^LDFLAGS := (.*)$", make, re.M).group(1).split()
+    # Set only for the Clang image that carries the GL2 monitor.
+    flags.remove("$(GL2_LOADER_LDFLAGS)")
     assert "-pie" in flags
     return flags
 

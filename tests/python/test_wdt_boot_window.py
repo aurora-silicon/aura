@@ -246,8 +246,10 @@ NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
 NOOP(t8152_usb_prep) NOOP(t8152_n1_power)
 NOOP(t8152_sdreader_power) NOOP(t8152_pcie_prep) NOOP(tps6598x_enable_debugusb)
 NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
-NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
-NOOP(stage1_log_flush)
+NOOP(usb_cdc_cleanup) NOOP(exception_shutdown)
+NOOP(stage1_log_flush) NOOP(gl2_ptmon_mark_handoff)
+static bool usb_iodev_shutdown(void) { return true; }
+static void gl2_ptmon_note_usb_retained(bool usb_stopped) { (void)usb_stopped; }
 
 static struct {
     void (*entry)(u64, u64, u64, u64, u64);

@@ -46,6 +46,7 @@ static void *dt = (void *)0x1000;
 static int dt_bufsize = 0x10000;
 static int chip_id, mode, hardware_calls;
 static int kboot_move_to_exec_window(void **kernel) { return 0; }
+static int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel) { return 0; }
 static void dt_add_legacy_aliases(void) {}
 /* Without hib=1 the tree is handed over where it is: test_t6040_hibernate_layout.py has the slot */
 static void *kboot_hibernate_handoff_dt(void) { return dt; }
