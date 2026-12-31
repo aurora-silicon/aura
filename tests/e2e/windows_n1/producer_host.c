@@ -40,7 +40,8 @@ enum exc_guard_t { GUARD_OFF, GUARD_SKIP, GUARD_MARK, GUARD_RETURN, GUARD_SILENT
 volatile enum exc_guard_t exc_guard;
 volatile int exc_count;
 static u64 model_DAIF, model_ISR_EL1;
-#define mrs(reg) model_##reg
+#define mrs(reg)        model_##reg
+#define msr(reg, value) (model_##reg = (value))
 static bool fault_load, fault_barrier;
 static void model_sysop(const char *op)
 {
@@ -716,6 +717,10 @@ int j813_n1_relink_windows(bool *ready)
     put(0x1cb0100004ULL, 0);
     put(0x1cb0100010ULL, 4);
     put(0xb80008000ULL, 0);
+    return 0;
+}
+int j813_n1_fabric_after_sleep_windows(void)
+{
     return 0;
 }
 #include "../../../src/hv/windows/windows_n1.c"
