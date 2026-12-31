@@ -138,7 +138,7 @@ def test_h1_fixed_addresses_or_an_ordinary_boot():
     assert "guest_phys_base =" not in falls_back
     assert "hv_windows_hib_fb =" not in falls_back
     # After the heap-based placement, before anything is laid out in the window.
-    assert fn.index("heapblock_high_water() + (64UL << 20)") < fn.index(block)
+    assert fn.index("heapblock_high_water() + HV_STANDALONE_HEAP_RESERVE") < fn.index(block)
     assert fn.index(block) < fn.index("u64 cursor = guest_phys_base")
     # Placement and unconditional 512 KiB nvstore_pa reservation; the marker needs the placement.
     assert fn.count("hv_windows_hib_requested") == 2

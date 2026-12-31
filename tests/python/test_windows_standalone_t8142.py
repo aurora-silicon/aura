@@ -11,6 +11,8 @@ Failure modes:
 5. The hibernation layout puts the framebuffer or the guest over the MTP staging pages, or moves
    on a chip without them; aura's heap grows into them.
 6. ANS is powered off before Mu, which can only wake a running one on this chip.
+7. A start that fails after hv_init() goes back to aura with the MTP still writing to memory, or
+   with a half-built stage 2 that a later guest entry would use.
 """
 
 from pathlib import Path
@@ -61,13 +63,46 @@ def test_ans_is_handed_on_running():
 def test_guest_ram_starts_above_the_staging_pages():
     fn = boot()
     # with the heap's reserve, not the heap as it is at that moment
-    assert fn.index("u64 guest_phys_base = heapblock_high_water() + (64UL << 20);") < \
+    assert fn.index("u64 guest_phys_base = heapblock_high_water() + HV_STANDALONE_HEAP_RESERVE;") < \
         fn.index("if (guest_phys_base > mtp_stage)")
     guard = fn.index("if (guest_phys_base > mtp_stage)")
     assert fn.index("hv_windows_mtp_reservation(") < fn.index("hv_windows_configure(flags)") < guard
     assert guard < fn.index("guest_phys_base = mtp_stage + mtp_stage_size;")
     assert fn.index("guest_phys_base = mtp_stage + mtp_stage_size;") < fn.index("u64 cursor =")
     assert fn.index("hv_windows_n1_acquire(") < fn.index("hv_audio_j813_prepare()")
+
+
+def test_the_heap_reserve_is_free_before_the_mtp_starts():
+    fn = boot()
+    ask = fn.index("if (heapblock_high_water() + HV_STANDALONE_HEAP_RESERVE > mtp_stage)")
+    assert fn.index("hv_windows_mtp_reservation(") < ask < fn.index("flags |= HV_WINDOWS_MTP;") < \
+        fn.index("if (hv_init() < 0)")
+    assert "return -1;" in fn[ask:fn.index("}", ask)]
+
+
+def test_a_failure_after_hv_init_stops_the_mtp_and_refuses_the_guest():
+    fn = re.sub(r"/\*.*?\*/", "", boot(), flags=re.S)
+    init = fn.index("if (hv_init() < 0)")
+    started = fn.index("}", init)
+    label = fn.index("\nfail:\n")
+    # every way out behind it goes through the label, except the one after the guest ran, which reboots
+    assert not re.search(r"return -1;|standalone_mu_active = false;", fn[started:label])
+    assert re.findall(r"\breturn\b[^;]*;", fn[started:label]) == ["return ret;"]
+    assert fn.index("hv_start(mu_base, regs)") < fn.rindex("flush_and_reboot();", 0, label) < \
+        fn.index("return ret;")
+    assert "goto fail;" not in fn[:started]
+    steps = ("hv_windows_mtp_stop();", "hv_windows_quarantine();", "standalone_mu_active = false;",
+             "return -1;")
+    at = [fn.index(s, label) for s in steps]
+    assert at == sorted(at)
+    messages = [m.start() for m in re.finditer(r'printf\("HV: failed to (un)?map ', fn)]
+    messages += [fn.index(m) for m in ("is past the MTP staging pages", "too small",
+                                       "aura,windows-mtp-disabled\\n",
+                                       "secboot handoff preparation failed")]
+    assert len(messages) > 8
+    for m in messages:
+        assert "goto fail;" in fn[m:].split("}", 1)[0], fn[m:m + 80]
+    assert "goto fail;" in fn[fn.index("if (!hv_standalone_map_low())"):].split("}", 1)[0]
 
 
 MAP_HOST = r"""

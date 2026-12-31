@@ -2532,6 +2532,9 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+/* How far aura's heap may still grow once a standalone boot has started hv_init(). */
+#define HV_STANDALONE_HEAP_RESERVE (64UL << 20)
+
 /*
  * What the launcher maps below the boot_args window: each /arm-io range on its own, so that an
  * access to a hole between two of them is a stage-2 fault and not an SError with no address, and
@@ -2616,8 +2619,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (caps->standalone_guest_compat && hv_absent_pmuv3())
         flags |= HV_WINDOWS_GUEST_COMPAT;
     u64 mtp_stage = 0, mtp_stage_size = 0;
-    if (caps->standalone_mtp && hv_windows_mtp_reservation(&mtp_stage, &mtp_stage_size))
+    if (caps->standalone_mtp && hv_windows_mtp_reservation(&mtp_stage, &mtp_stage_size)) {
+        /* hv_init() lets the MTP write there; later allocations come out of this reserve. */
+        if (heapblock_high_water() + HV_STANDALONE_HEAP_RESERVE > mtp_stage) {
+            printf("HV: standalone heap end 0x%lx is too close to the MTP staging pages at 0x%lx\n",
+                   (u64)heapblock_high_water(), mtp_stage);
+            standalone_mu_active = false;
+            return -1;
+        }
         flags |= HV_WINDOWS_MTP;
+    }
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -2644,13 +2655,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     if (caps->standalone_launcher_map) {
         if (!hv_standalone_map_low()) {
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
     } else if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
         printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
@@ -2658,8 +2667,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
          * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
         if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
             printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
     }
     u8 n1_desc[HV_WINDOWS_N1_DESCRIPTOR_SIZE];
@@ -2689,14 +2697,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * mirroring proxyclient/aura/hv/__init__.py.
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
-    u64 guest_phys_base = heapblock_high_water() + (64UL << 20);
+    u64 guest_phys_base = heapblock_high_water() + HV_STANDALONE_HEAP_RESERVE;
     if (flags & HV_WINDOWS_MTP) {
         /* The staging pages are aura's: its heap ends below, guest RAM starts above them. */
         if (guest_phys_base > mtp_stage) {
             printf("HV: standalone heap end 0x%lx is past the MTP staging pages at 0x%lx\n",
                    guest_phys_base, mtp_stage);
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
         if (guest_phys_base < mtp_stage + mtp_stage_size)
             guest_phys_base = mtp_stage + mtp_stage_size;
@@ -2733,7 +2740,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_windows_hib_fb = 0;
     if (hv_windows_hib_requested) {
         struct hv_hib_layout l = hv_hib_layout(ram_base, mtp_stage, mtp_stage_size);
-        u64 heap_end = heapblock_high_water() + (64UL << 20);
+        u64 heap_end = heapblock_high_water() + HV_STANDALONE_HEAP_RESERVE;
         u64 fb_size = (flags & HV_WINDOWS_FB_SHADOW)
                           ? hv_hib_fb_size(cur_boot_args.video.stride, cur_boot_args.video.height)
                           : 0;
@@ -2774,8 +2781,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (guest_phys_base >= mem_top || cursor >= mem_top) {
         printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
                mem_top);
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
 
     memset(guest_adt, 0, adt_cap);
@@ -2876,8 +2882,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                                           "aura,windows-mtp-disabled", &mtp_disabled,
                                           sizeof(mtp_disabled))) {
             printf("HV: standalone failed to insert /chosen/aura,windows-mtp-disabled\n");
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
     }
     struct hv_j313_gpu_regions j313_gpu;
@@ -2898,8 +2903,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (hv_windows_secboot_prepare(guest_adt, &guest_adt_size, adt_cap, mu_image, mu_size,
                                    guest_phys_base, mem_top - guest_phys_base, nvstore_pa) < 0) {
         printf("HV: standalone secboot handoff preparation failed\n");
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     memcpy(mu_base, mu_image, mu_size);
 
@@ -2922,8 +2926,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_start_step(PMU_WIN_START_RAM);
     if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
@@ -2935,8 +2938,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 if (hv_map_hw(rbase, rbase, rsize) < 0) {
                     printf("HV: failed to map J313 GPU carveout %d [0x%lx, +0x%lx)\n", i, rbase,
                            rsize);
-                    standalone_mu_active = false;
-                    return -1;
+                    goto fail;
                 }
             }
         }
@@ -2954,8 +2956,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (fb_base < guest_phys_base || fb_end > mem_top) {
             if (hv_map_hw(fb_base, fb_base, fb_end - fb_base) < 0) {
                 printf("HV: failed to map framebuffer [0x%lx, 0x%lx)\n", fb_base, fb_end);
-                standalone_mu_active = false;
-                return -1;
+                goto fail;
             }
         }
     }
@@ -2968,16 +2969,14 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (mem_size_actual <= UINT64_MAX - ram_base && ram_base + mem_size_actual > mem_top &&
             hv_map_hw(mem_top, mem_top, ram_base + mem_size_actual - mem_top) < 0) {
             printf("HV: failed to map DRAM [0x%lx, 0x%lx)\n", mem_top, ram_base + mem_size_actual);
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
         for (size_t i = 0; i < mcc_carveout_count; i++) {
             if (mcc_carveouts[i].size &&
                 hv_unmap(mcc_carveouts[i].base, mcc_carveouts[i].size) < 0) {
                 printf("HV: failed to unmap TZ carveout [0x%lx, +0x%lx)\n", mcc_carveouts[i].base,
                        mcc_carveouts[i].size);
-                standalone_mu_active = false;
-                return -1;
+                goto fail;
             }
         }
     }
@@ -3075,6 +3074,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     mdelay(3000);
     flush_and_reboot();
     return ret;
+
+fail:
+    /*
+     * As in hv_start_session(): hv_init() has started the MTP, which writes to its staging pages,
+     * and stage 2 may be half built.  Stop the one, and let nothing enter a guest on the other.
+     */
+    hv_windows_mtp_stop();
+    hv_windows_quarantine();
+    standalone_mu_active = false;
+    return -1;
 }
 
 static int hv_start_session(void *entry, u64 regs[4])
