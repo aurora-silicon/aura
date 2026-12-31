@@ -2375,9 +2375,8 @@ static int dt_set_smbios(void)
     const char *model = adt_string(adt_root, "model");
     if (!model)
         bail("ADT: failed to get model property\n");
+    /* Empty on a logic board that was never given one */
     const char *serial = adt_string(adt_root, "serial-number");
-    if (!serial)
-        bail("ADT: failed to get serial-number property\n");
     /* Apple's name for the product, e.g. "MacBook Pro (16-inch, 2024)" */
     const char *product_name = adt_product >= 0 ? adt_string(adt_product, "product-name") : NULL;
     /* The chip, e.g. "Apple M4 Pro" */
@@ -2425,7 +2424,8 @@ static int dt_set_smbios(void)
     fdt_setprop_string(dt, node, "manufacturer", manuf);
     fdt_setprop_string(dt, node, "product", name ? name : model);
     fdt_setprop_string(dt, node, "sku", model);
-    fdt_setprop_string(dt, node, "serial", serial);
+    if (serial)
+        fdt_setprop_string(dt, node, "serial", serial);
     /* Version: the regulatory model number, e.g. "A2681", the hardware revision Apple marks */
     char regulatory[16];
     if (adt_padded_string(adt_root, "regulatory-model-number", regulatory, sizeof(regulatory)))
@@ -2487,7 +2487,8 @@ static int dt_set_smbios(void)
     fdt_setprop_u32(dt, node, "chassis-type", enclosure);
     if (regulatory[0])
         fdt_setprop_string(dt, node, "version", regulatory);
-    fdt_setprop_string(dt, node, "serial", serial);
+    if (serial)
+        fdt_setprop_string(dt, node, "serial", serial);
     /* SKU Number: the part number Apple sells the machine as, e.g. "MLY13X/A" */
     char part[16], region[8];
     if (adt_padded_string(adt_root, "model-number", part, sizeof(part))) {
@@ -16429,8 +16430,9 @@ int kboot_prepare_dt(void *fdt)
         return -1;
     if (dt_set_cpus())
         return -1;
+    /* Only names and numbers for the OS to show: never a reason not to boot */
     if (dt_set_smbios())
-        return -1;
+        printf("FDT: SMBIOS values are incomplete\n");
     if (dt_set_mac_addresses())
         return -1;
     if (dt_set_wifi())
