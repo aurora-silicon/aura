@@ -99,6 +99,8 @@ static u64 ticks_to_msecs(u64 ticks) { return ticks; }
 /* Persistent hardware model surviving across simulated Aura stage transitions. */
 static bool hw_ans_powered = true;
 static bool hw_cpu_running = true;
+/* ANS's gate: forced on by iBoot, automatic after a power cycle or pcie_ans_power_auto(). */
+static bool hw_ans_auto = false;
 static bool hw_secure_reg_layout = false;
 static u32 hw_cc = 0;
 static u32 hw_csts = 0;
@@ -133,6 +135,7 @@ static void hw_reset(u32 chip)
     chip_id = chip;
     hw_ans_powered = true;
     hw_cpu_running = true;
+    hw_ans_auto = false;
     hw_secure_reg_layout = (chip == T8152);
     hw_cc = 0;
     hw_csts = 0;
@@ -300,9 +303,15 @@ static bool rtkit_can_recv(rtkit_dev_t *r) { (void)r; return false; }
 static int pmgr_power_is_on(int die, const char *name)
 {
     (void)die;
+    /* Under automatic power management ANS is idle, so not actually on, whenever it is asked. */
     if (!strcmp(name, "ANS"))
-        return hw_ans_powered ? 1 : 0;
+        return hw_ans_powered && !hw_ans_auto;
     return -1;
+}
+static int pmgr_power_is_requested(int die, const char *name)
+{
+    (void)die;
+    return !strcmp(name, "ANS") ? hw_ans_powered : -1;
 }
 static void pmgr_reset(u8 die, const char *name) { (void)die; (void)name; }
 static int pmgr_reset_held(int die, const char *name) { (void)die; (void)name; return 0; }
@@ -326,6 +335,14 @@ static int pcie_ans_power_on(void)
 {
     power_ons++;
     hw_ans_powered = true;
+    hw_ans_auto = true;
+    return 0;
+}
+static int pcie_ans_power_auto(void)
+{
+    assert(chip_id == T6050 || chip_id == T8142);
+    assert(hw_ans_powered && hw_cpu_running && (hw_csts & NVME_CSTS_RDY));
+    hw_ans_auto = true;
     return 0;
 }
 
@@ -514,6 +531,8 @@ static void test_stage1_stage2_uboot(u32 chip)
     assert(hw_ans_powered && hw_cpu_running && (hw_cc & NVME_CC_EN) && (hw_csts & NVME_CSTS_RDY));
     assert(hw_nvmmu_asq_base != 0 && hw_ioq_cmds == 0 && hw_ioq_cqes == 0);
     assert(nvme_sart_var() == NULL);
+    /* This stage may be the last to look at ANS, so its gate is already automatic. */
+    assert(hw_ans_auto);
 
     /* Stage 2 (embedded U-Boot): no nvme.sart= arrived -> skips nvme_init() completely! */
     enter_next_stage(NULL);
@@ -543,9 +562,12 @@ static void test_stage1_stage2_boot_linux(u32 chip)
     assert(nvme_shutdown());
     assert(power_offs == 0 && power_ons == 0);
 
-    /* Stage 2 (boot=): adopts the live session with zero power cycles and zero RTKit boots. */
+    /* Stage 2 (boot=): adopts the live session with zero power cycles and zero RTKit boots. A
+     * Stage 1 that left ANS's gate forced on, as iBoot does, is put right here. */
     enter_next_stage(NULL);
+    hw_ans_auto = false;
     assert(nvme_init());
+    assert(hw_ans_auto);
     assert(boots == 1 && warm_boots == 0 && power_offs == 0 && power_ons == 0);
     assert(nvme_rtkit == NULL && !nvme_session_from_off);
     assert(hw_ioq_cmds != 0 && hw_ioq_cqes != 0);

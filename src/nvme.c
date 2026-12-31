@@ -1258,6 +1258,14 @@ setup_controller:
         write64_lo_hi(nvme_qreg(NVME_IOQ_CMDS), (u64)ioq.cmds);
     }
 
+    /*
+     * iBoot leaves ANS's own gate forced on (T6050), and a session never powered off keeps it so.
+     * Linux's deep sleep on the M5 Ultra waits for storage to idle under automatic power
+     * management, which only a start from off used to set.
+     */
+    if (!from_off && nvme_ans_storage_gated() && pcie_ans_power_auto())
+        printf("nvme: ANS's gates aren't all under automatic power management\n");
+
     nvme_session_from_off = from_off;
     nvme_initialized = true;
     printf("nvme: initialized at 0x%lx\n", nvme_base);
@@ -1594,7 +1602,8 @@ static int nvme_ans_die(void)
 
 /*
  * Check whether ANS's PMGR power domain is active before touching /arm-io/sart-ans:
- * reading SART registers while ANS is power-gated faults the bus.
+ * reading SART registers while ANS is power-gated faults the bus. An idle ANS that the hardware
+ * gates by itself counts as active: the access wakes it.
  */
 static bool nvme_ans_is_powered(void)
 {
@@ -1602,9 +1611,9 @@ static bool nvme_ans_is_powered(void)
     if (die < 0)
         return false;
 
-    int on = pmgr_power_is_on(die, "ANS");
+    int on = pmgr_power_is_requested(die, "ANS");
     if (on < 0)
-        on = pmgr_power_is_on(die, "ANS2");
+        on = pmgr_power_is_requested(die, "ANS2");
     return on > 0;
 }
 

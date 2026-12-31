@@ -151,6 +151,17 @@ static int pmgr_power_steps(int die, const char *name, bool on)
     snprintf(steps + strlen(steps), sizeof(steps) - strlen(steps), "%s%c ", name, on ? '+' : '-');
     return fail_step && !strcmp(name, fail_step) ? -1 : 0;
 }
+static const char *gate_off, *gate_forced;
+static int pmgr_power_is_on(int die, const char *name)
+{
+    assert(die == 0);
+    return !gate_off || strcmp(name, gate_off);
+}
+static int pmgr_power_is_auto(int die, const char *name)
+{
+    assert(die == 0);
+    return !gate_forced || strcmp(name, gate_forced);
+}
 /*
  * pcie_fdt.c's answer for the tree kboot hands over: the ADT controller whose host the OS says it
  * brings back after a sleep (Linux's T6030 sleep controller, apple,pcie-host), and the paths asked.
@@ -468,6 +479,13 @@ int main(void)
     assert(pcie_ans_power_on() == 0);
     assert(!strcmp(steps, "ANS+ APCIE_ST+ APCIE_SYS_ST+ ST0_AUS5_AON+ ST0_AUS5+ "));
     assert(powered == 0 && accesses == 0);
+    /* With ANS running, only a forced-on gate is touched, and one that fails is reported. */
+    steps[0] = 0;
+    gate_forced = "APCIE_ST";
+    assert(pcie_ans_power_auto() == 0 && !strcmp(steps, "APCIE_ST+ "));
+    fail_step = "APCIE_ST";
+    assert(pcie_ans_power_auto() == -1);
+    fail_step = gate_forced = NULL;
     /* A gate that doesn't move stops the sequence there. */
     steps[0] = 0;
     fail_step = "APCIE_SYS_ST";
@@ -484,6 +502,16 @@ int main(void)
     assert(pcie_ans_power_on() == 0);
     assert(!strcmp(steps, "ANS+ APCIE_SYS_ST0+ APCIE_SYS_ST1+ APHY_ST0_AUS5_A+ APHY_ST1_AUS5_A+ "
                           "APHY_ST0_AUS5+ APHY_ST1_AUS5+ "));
+    assert(powered == 0 && accesses == 0);
+    /* With ANS running: only a gate that is on and not automatic is touched, as iBoot's ANS. */
+    steps[0] = 0;
+    assert(pcie_ans_power_auto() == 0 && !strcmp(steps, ""));
+    gate_forced = "ANS";
+    assert(pcie_ans_power_auto() == 0 && !strcmp(steps, "ANS+ "));
+    steps[0] = 0;
+    gate_off = "ANS";
+    assert(pcie_ans_power_auto() == 0 && !strcmp(steps, ""));
+    gate_off = gate_forced = NULL;
     assert(powered == 0 && accesses == 0);
 
     /*

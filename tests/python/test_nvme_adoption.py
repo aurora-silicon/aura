@@ -151,6 +151,7 @@ static int adt_path_offset(void *a, const char *p) { return 1; }
 static int pcie_init(void) { return 0; }
 /* The power steps succeed; T6050's controller suspend isn't modelled (nvme_ctrl_suspend()). */
 static int pcie_ans_power_on(void) { assert(chip_id != T6050); ans_ons++; return pcie_init(); }
+static int pcie_ans_power_auto(void) { return 0; }
 /* Shutdown faults 3 and 4: ANS doesn't power off. */
 static int pcie_ans_power_off(void)
 {
@@ -195,7 +196,7 @@ static u32 asc_cpu_status(asc_dev_t *a) { return 0x6a; }
 static bool rtkit_quiesce_timed(rtkit_dev_t *r, u32 us) { assert(r && us); quiesces++; return true; }
 static void rtkit_free(rtkit_dev_t *r) {}
 static void pmgr_reset(u8 die, const char *name) { resets++; event('R'); }
-static int pmgr_power_is_on(int die, const char *name) { return 1; }
+static int pmgr_power_is_requested(int die, const char *name) { return 1; }
 /* The post-M4 start from off always works here (rtkit_boot_warm()), so it is never retried. */
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { return false; }
 static int pmgr_reset_held(u8 die, const char *name) { assert(0); return -1; }
