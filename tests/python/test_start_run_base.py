@@ -10,6 +10,7 @@ never continue when run_base is unaligned, wraps, or does not leave the copy
 below the staged image.
 """
 import platform
+import struct
 import subprocess
 import sys
 
@@ -186,3 +187,18 @@ int main(void)
         input=harness, text=True, check=True,
     )
     subprocess.run([str(binary)], check=True, timeout=60)
+
+
+@pytest.mark.parametrize("stage, flags", [([], 7), (["-DESP_STAGE2"], 7 | 8)])
+def test_only_the_esp_stage_takes_ans_over(tmp_path, stage, flags):
+    """The load header start.S puts into the image. A stage 1 leaves the SSD of a T8152 running for
+    an image with flag 8 (CHAINLOAD_HDR_F_LIVE_ANS), and only ESP_STAGE2 builds of nvme.c take it."""
+    source = (REPO / "src/start.S").read_text()
+    header = source[source.index(".Lload_header:\n"):source.index(".Lload_header_end:\n")]
+    asm, obj = tmp_path / "header.S", tmp_path / "header.o"
+    asm.write_text('#include "chainload.h"\n.set _image_footprint, 0x5000\n' + header)
+    subprocess.run(["cc", "-x", "assembler-with-cpp", "-I", str(REPO / "src"), *stage, "-c",
+                    str(asm), "-o", str(obj)], check=True)
+    data = obj.read_bytes()
+    assert struct.unpack_from("<8sIIQQ", data, data.index(b"AURALOAD")) == (
+        b"AURALOAD", 1, flags, 0x5000, 0)

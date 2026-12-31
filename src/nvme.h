@@ -11,6 +11,10 @@ bool nvme_init(void);
 extern bool nvme_keep_running_for_linux;
 /* nvme_shutdown(): quiesce RTKit for an OS that wakes ANS as iBoot hands it over */
 extern bool nvme_quiesce_for_next;
+/* nvme_shutdown(), T8152: the next image takes over a running session (CHAINLOAD_HDR_F_LIVE_ANS) */
+extern bool nvme_next_takes_over;
+/* and iBoot counted no failed boot since an OS ran last (t8152_run_proxy()) */
+extern bool nvme_previous_boot_ok;
 bool nvme_shutdown(void);
 int nvme_cold_handoff(bool idle, bool no_probe);
 /* Post-M4: how a stage that powered ANS off tells the next one to start it again. */

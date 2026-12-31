@@ -92,7 +92,12 @@ _start:
 .Lload_header:
     .ascii "AURALOAD"
     .long CHAINLOAD_HDR_VERSION
+#ifdef ESP_STAGE2
+    .long CHAINLOAD_HDR_F_RUN_BASE | CHAINLOAD_HDR_F_LIVE_DCP | CHAINLOAD_HDR_F_LIVE_RTKIT | \
+          CHAINLOAD_HDR_F_LIVE_ANS
+#else
     .long CHAINLOAD_HDR_F_RUN_BASE | CHAINLOAD_HDR_F_LIVE_DCP | CHAINLOAD_HDR_F_LIVE_RTKIT
+#endif
     .quad _image_footprint
 .Lrun_base:
     .quad 0

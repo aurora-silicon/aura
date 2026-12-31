@@ -230,6 +230,9 @@ static int mcc_init(void) { return 0; }
 static int smp_init(void) { return 0; }
 static int pmgr_init(void) { return 0; }
 static bool nvme_shutdown(void) { return true; }
+typedef unsigned char u8;
+static bool nvme_previous_boot_ok;
+static int pmu_read_boot_record(u8 *counts, u8 *stage) { *counts = *stage = 0; return 0; }
 static int kboot_reserve_usb_dma(void) { return 0; }
 #define DCP_SLEEP_IF_EXTERNAL 0
 static int display_shutdown(int mode) { (void)mode; return 0; }

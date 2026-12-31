@@ -182,8 +182,18 @@ static struct sart_entry nvme_sart_saved[16];
 static int nvme_sart_saved_cnt;
 /* aura only reads the drive; only a proxy-issued flush means the drive has data to settle. */
 static bool nvme_wrote;
+/* Not known to be on flash: only a flush or a normal shutdown gets it out of the write cache. */
+static bool nvme_unflushed;
+/*
+ * A J873g's controller is ready within 4 ms. After a boot that no normal shutdown ended, as one
+ * that failed, its firmware recovers first: that took 1.2, 1.5 and about 3 s.
+ */
+#define NVME_SLOW_START_MS 100
+static bool nvme_slow_start;
 bool nvme_keep_running_for_linux = false;
 bool nvme_quiesce_for_next = false;
+bool nvme_next_takes_over = false;
+bool nvme_previous_boot_ok = false;
 static u8 nvme_die;
 /* When this stage started the ANS firmware, for the shutdown timing line. */
 static u64 nvme_boot_ticks;
@@ -327,9 +337,10 @@ static bool nvme_ctrl_enable(void)
         nvme_poll_syslog();
 
     bool ready = read32(nvme_base + NVME_CSTS) & NVME_CSTS_RDY;
+    u64 took = ticks_to_usecs(get_ticks() - start) / 1000;
+    nvme_slow_start |= took > NVME_SLOW_START_MS;
     printf("nvme: CAP.TO %u (%u ms): CSTS.RDY %s after %lu ms (wait up to %u ms)\n", cap_to,
-           cap_to * (NVME_CAP_TO_UNIT_US / 1000), ready ? "set" : "not set",
-           ticks_to_usecs(get_ticks() - start) / 1000, wait_us / 1000);
+           cap_to * (NVME_CAP_TO_UNIT_US / 1000), ready ? "set" : "not set", took, wait_us / 1000);
     return ready;
 }
 
@@ -511,8 +522,8 @@ static bool nvme_own_rtkit(void)
  * pcie_init(), J713 console on aura#406), whether it adopts the session or starts it again. The
  * power-off path is what every 1.0.0b13 stage does on T8132. T8152 stays quiesced: its Linux
  * driver wakes ANS with a fresh RTKit handshake and neither adopts a live session nor restarts a
- * stopped one. T8140 keeps the power-off path, which works there; live adoption by the next stage
- * is untested.
+ * stopped one; only a Stage 2 that says so takes it over live (nvme_next_takes_over). T8140 keeps
+ * the power-off path, which works there; live adoption by the next stage is untested.
  */
 static bool nvme_post_m4_keeps_live(void)
 {
@@ -525,14 +536,73 @@ static bool nvme_post_m4_hands_on_live(void)
 }
 
 /*
+ * T8152: the stage before left its session running for this one, which announced that it takes it
+ * over (CHAINLOAD_HDR_F_LIVE_ANS). iBoot and every other stage leave the controller disabled.
+ */
+static bool nvme_left_running(void)
+{
+#ifdef ESP_STAGE2
+    int path[8];
+    u64 base;
+    int node = adt_path_offset_trace(adt, "/arm-io/ans", path);
+
+    /* nvme_init() tells the layouts apart in this order too. */
+    return node >= 0 && !adt_get_property(adt, node, "nvme-secure-bar") &&
+           adt_get_property(adt, node, "nvme-secure-reg-layout") &&
+           adt_get_reg(adt, path, "reg", 3, &base, NULL) >= 0 &&
+           (read32(base + NVME_CC) & NVME_CC_EN);
+#else
+    return false;
+#endif
+}
+
+/*
+ * Go on in that session: a second HELLO never comes. The controller starts again as it does for
+ * Linux after every s2idle, disabled before a queue register changes. The firmware logs each start
+ * and stops taking commands with its log unread, so this stage needs an RTKit instance of its own.
+ */
+static bool nvme_take_over(void)
+{
+    u64 start = get_ticks();
+    u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+    bool disabled = false;
+
+    rtkit_inherit(nvme_rtkit);
+    nvme_poll_syslog(); /* what came since that stage left, a crash too */
+    u32 csts = read32(nvme_base + NVME_CSTS);
+    u32 boot_status = read32(nvme_base + NVME_BOOT_STATUS);
+    /* One try waits for 1 s, and the firmware may still be busy with its own start. */
+    if (boot_status == NVME_BOOT_STATUS_OK && !(csts & NVME_CSTS_CFS)) {
+        do {
+            disabled = nvme_ctrl_disable();
+        } while (!disabled && !timeout_expired(timeout));
+    }
+    printf("nvme: adopting the live ANS session: CSTS=0x%x BOOT_STATUS=0x%x, controller %s after "
+           "%lu ms\n",
+           csts, boot_status, disabled ? "disabled" : "NOT disabled",
+           ticks_to_msecs(get_ticks() - start));
+    return disabled;
+}
+
+/*
  * nvme_shutdown() will hand this stage's session on running to the next aura stage. Asked before
  * the handoff too: chainload_load() builds nvme.sart= after nvme_init() and before nvme_shutdown(),
  * and a session that goes on live must not be reported off there either.
  */
 static bool nvme_will_hand_on_live(void)
 {
-    return nvme_type == NVME_T8132 && nvme_post_m4_keeps_live() && !nvme_quiesce_for_next &&
-           !nvme_session_from_off && !nvme_keep_running_for_linux;
+    if (nvme_type != NVME_T8132 || nvme_quiesce_for_next || nvme_session_from_off ||
+        nvme_keep_running_for_linux)
+        return false;
+    /*
+     * T8152: only for an image that takes it over, and with every write flushed: the full close
+     * gets the others to flash. Not after a boot that failed, maybe because its next stage could
+     * not use the session it was left: no two boots in a row may fail like that. iBoot counts such
+     * boots, and the firmware has to recover from them. Each sign misses some.
+     */
+    if (nvme_secure_regs)
+        return nvme_next_takes_over && !nvme_unflushed && nvme_previous_boot_ok && !nvme_slow_start;
+    return nvme_post_m4_keeps_live();
 }
 
 /*
@@ -1106,13 +1176,15 @@ bool nvme_init(void)
             printf("nvme: ANS is off and no earlier stage passed its SART entries\n");
             goto out_asc;
         }
+    } else if (nvme_secure_regs) {
+        adopted = nvme_left_running();
     }
 
     nvme_sart = sart_init("/arm-io/sart-ans");
     if (!nvme_sart)
         goto out_asc;
 
-    if (adopted) {
+    if (adopted && !nvme_secure_regs) {
         printf("nvme: adopting the live post-M4 ANS session\n");
         goto setup_controller;
     }
@@ -1121,7 +1193,10 @@ bool nvme_init(void)
     if (!nvme_rtkit)
         goto out_sart;
 
-    if (from_off) {
+    if (adopted) {
+        if (!nvme_take_over())
+            goto out_preserve;
+    } else if (from_off) {
         /* An older stage's running session is shut down first, as that stage should have. */
         if ((earlier && !nvme_ans_power_off()) || !nvme_ans_power_on())
             goto out_preserve;
@@ -1247,7 +1322,12 @@ out_delete_cq:
     if (!nvme_exec_command(&adminq, &cmd, NULL))
         printf("nvme: delete cq command failed\n");
 out_disable_ctrl:
-    nvme_ctrl_shutdown();
+    /*
+     * No normal shutdown after a failed take-over: the firmware then has to recover in the next
+     * start, which tells the next Stage 1 that this one failed.
+     */
+    if (!(nvme_secure_regs && adopted))
+        nvme_ctrl_shutdown();
     nvme_ctrl_disable();
     nvme_poll_syslog();
 out_shutdown:
@@ -1340,11 +1420,11 @@ fail:
 
 /*
  * Post-M4: an earlier stage powered ANS off and passed its SART entries on (nvme.sart=), and this
- * stage hasn't started it again.
+ * stage hasn't started it again. Or, on T8152, it left ANS running for this stage alone.
  */
 bool nvme_post_m4_passed_off(void)
 {
-    return !nvme_initialized && nvme_sart_saved_cnt && nvme_post_m4();
+    return !nvme_initialized && ((nvme_sart_saved_cnt && nvme_post_m4()) || nvme_left_running());
 }
 
 /*
@@ -1390,8 +1470,19 @@ bool nvme_shutdown(void)
     }
     if (!nvme_initialized) {
         // nvme_ensure_shutdown();
-        return true;
+        if (!nvme_left_running())
+            return true;
+        /* This stage did not need the session it was left: take it over to close it. */
+        if (!nvme_init())
+            return false;
     }
+    /*
+     * T8152: the firmware may have work of its own for up to 0.7 s after its start, and quiesces
+     * only then (below). A stage on its way to a kernel has other things to do meanwhile:
+     * aura_main() calls here again right before the jump, with next_stage set.
+     */
+    if (nvme_secure_regs && nvme_keep_running_for_linux && !next_stage.entry)
+        return true;
     if (nvme_multi_fallback_reads)
         printf("nvme: %u multi-block reads were served one block per command\n",
                nvme_multi_fallback_reads);
@@ -1450,6 +1541,8 @@ bool nvme_shutdown(void)
      * it starts from off. On a J713, a 1.0.0b13 Stage 1 (ANS off, nvme.sart=) followed by a
      * Stage 1 that handed its from-off session on live reset the Mac at the handoff, whichever
      * Stage 2 came next.
+     *
+     * T8152: spares Stage 1 the wait for a firmware that is still busy with its own start (below).
      */
     if (nvme_will_hand_on_live()) {
         write64_lo_hi(nvme_qreg(NVME_IOQ_CMDS), 0);
@@ -1473,12 +1566,19 @@ bool nvme_shutdown(void)
         return true;
     }
 
+    if (nvme_secure_regs && nvme_next_takes_over)
+        printf("nvme: not leaving ANS running: previous boot ok %d, slow start %d, unflushed write "
+               "%d\n",
+               nvme_previous_boot_ok, nvme_slow_start, nvme_unflushed);
+
     u64 t_queues = get_ticks();
     /*
      * The M1-M3 firmware finishes its GC bitmap rebuild and saves its context before it stops,
      * for a normal shutdown or, without one, inside the RTKit sleep below. Skipping the shutdown
      * saves nothing there; it only moves that work (0.15 to 0.55 s, varying by boot) under the
-     * sleep handshake. T8152 keeps its session running, so only a stage that wrote pays there.
+     * sleep handshake. On T8152 it would also cost the next start: the firmware then works for up
+     * to 0.7 s before it quiesces, against 10 ms after a mere disable (J873g). So only a stage that
+     * wrote pays there.
      */
     bool normal_shutdown = nvme_wrote || nvme_type != NVME_T8132;
     if (normal_shutdown && !nvme_ctrl_shutdown()) {
@@ -1657,7 +1757,10 @@ bool nvme_flush(u32 nsid)
     cmd.nsid = nsid;
     nvme_wrote = true;
 
-    return nvme_exec_io_write(&cmd, "flush");
+    if (!nvme_exec_io_write(&cmd, "flush"))
+        return false;
+    nvme_unflushed = false;
+    return true;
 }
 
 static bool nvme_submit_read(u32 nsid, u64 lba, void *buffer, u32 count, u64 prp2)
@@ -1782,7 +1885,7 @@ bool nvme_write(u32 nsid, u64 lba, const void *buffer)
     cmd.cdw11 = lba >> 32;
     cmd.cdw12 = 0;
     /* Shut the controller down normally so it writes back its cache. */
-    nvme_wrote = true;
+    nvme_wrote = nvme_unflushed = true;
 
     return nvme_exec_io_write(&cmd, "write");
 }
