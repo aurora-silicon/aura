@@ -509,8 +509,9 @@ static bool nvme_own_rtkit(void)
 }
 
 /*
- * Post-M4 SoCs where a stage hands its live ANS session on to the next aura stage instead of
- * powering ANS off and passing nvme.sart=, and the next stage adopts it in nvme_init():
+ * Post-M4 SoCs whose live ANS session a stage adopts in nvme_init() when an earlier aura stage left
+ * it running. All but T8142 (nvme_will_hand_on_live()) also hand theirs on that way, instead of
+ * powering ANS off and passing nvme.sart=:
  *
  * - Storage-gated ANS (nvme_ans_storage_gated(): T6050, T8142): ANS drives its own AUS5 storage
  *   PHYs independently of the APCIe GP ports, so Stage 2's PCIe init never resets the storage
@@ -538,11 +539,16 @@ static bool nvme_post_m4_hands_on_live(void)
  * nvme_shutdown() will hand this stage's session on running to the next aura stage. Asked before
  * the handoff too: chainload_load() builds nvme.sart= after nvme_init() and before nvme_shutdown(),
  * and a session that goes on live must not be reported off there either.
+ *
+ * T8142 powers ANS off. On a J813 the next stage's enable of an adopted controller timed out after
+ * 60 s on both starts where Stage 1 had only read, and took 2 to 3 ms on the four where it had
+ * written and flushed. T6050 took 2 to 4 ms on the starts where Stage 1 had only read (J775d).
  */
 static bool nvme_will_hand_on_live(void)
 {
     return nvme_type == NVME_T8132 && !nvme_secure_regs && nvme_post_m4_hands_on_live() &&
-           !nvme_quiesce_for_next && !nvme_session_from_off && !nvme_keep_running_for_linux;
+           chip_id != T8142 && !nvme_quiesce_for_next && !nvme_session_from_off &&
+           !nvme_keep_running_for_linux;
 }
 
 /*
@@ -1486,8 +1492,8 @@ bool nvme_shutdown(void)
     }
 
     /*
-     * Storage-gated post-M4 SoCs (T6050, T8142) and T6040/T6041: hand a running session on with
-     * the controller enabled and RTKit untouched; only the I/O queue registers are cleared. The
+     * T6050 and T6040/T6041 (nvme_will_hand_on_live()): hand a running session on with the
+     * controller enabled and RTKit untouched; only the I/O queue registers are cleared. The
      * next aura stage adopts it in nvme_init() (or leaves it running for U-Boot without calling
      * nvme_init()). A next stage that asks for a quiesced ANS still gets one.
      *

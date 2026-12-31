@@ -343,10 +343,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (failure >= 30) {
-        /*
-         * T8142 (storage-gated ANS): iBoot and adopted sessions go on live between stages;
-         * a session started from off (32: after a failed enable recovery cycle) goes on off.
-         */
+        /* T8142: ANS is cycled through its storage gates (pcie_ans_power_off()). */
         chip_id = T8142;
         model_power = true;
         earlier_session = failure >= 31;
@@ -354,25 +351,8 @@ int main(int argc, char **argv)
         failure = 0;
         assert(nvme_init());
         if (!earlier_session) {
-            /* iBoot's session: this stage's handshake, handed on live without powering off. */
+            /* iBoot's session: this stage's handshake. */
             assert(boots == 1 && !warm_boots && !ans_offs && !ans_ons);
-            struct sart_entry e[4];
-            bool off = true;
-            assert(nvme_sart_entries(e, 4, &off) == 0 && !off);
-            assert(nvme_sart_var() == NULL);
-            assert(nvme_shutdown());
-            assert(!nvme_initialized && !nvme_reboot_required && !cpu_off);
-            assert(ans_offs == 0 && shutdown_calls == 0 && queue_frees == 0 && cleared_ioq == 2);
-            /* The next stage adopts the live session without powering off or warm-booting. */
-            earlier_session = true;
-            assert(nvme_init());
-            assert(boots == 1 && !warm_boots && !ans_offs && !ans_ons && !nvme_rtkit);
-            assert(nvme_shutdown());
-            assert(!nvme_initialized && !nvme_reboot_required && !cpu_off);
-            assert(ans_offs == 0 && shutdown_calls == 0 && queue_frees == 0 && cleared_ioq == 4);
-            for (unsigned i = 0; i < allocated; i++)
-                free(allocations[i]);
-            return 0;
         } else if (!enable_fails_once && ans_offs) {
             /* An adopted session that didn't come ready: off and started again, warm. */
             assert(boots == 0 && ans_offs == 1 && ans_ons == 1 && warm_boots == 1);
@@ -389,7 +369,7 @@ int main(int argc, char **argv)
                 free(allocations[i]);
             return 0;
         }
-        /* Recovery started ANS from off: goes on off with a normal shutdown and saved entries. */
+        /* Done with ANS: a normal shutdown even after only reads, then the power off. */
         int saved_shutdowns = shutdown_calls, saved_offs = ans_offs;
         assert(nvme_shutdown());
         assert(shutdown_calls == saved_shutdowns + 1 && ans_offs == saved_offs + 1);

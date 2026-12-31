@@ -11,7 +11,8 @@ Covers storage-gated post-M4 SoCs (T6050, T8142) alongside T6040, T8132, T8140, 
 - Older Stage 1 (nvme.sart=, ANS off) -> Stage 2: single pcie_ans_power_on() and
   nvme_session_from_off guard on stage-to-stage handoff vs U-Boot/Linux keep-running
 - Stage 1 aura-proxy window timeout -> same-stage live re-adoption
-- Quiesce handoff (nvme_quiesce_for_next) and non-live SoCs (T8132, T8140, T8152)
+- Quiesce handoff (nvme_quiesce_for_next) and non-live SoCs (T8132, T8140, T8142, T8152); T8142
+  still adopts a session that an older stage handed on live
 """
 
 import os
@@ -549,6 +550,16 @@ static void test_stage1_stage2_uboot(u32 chip)
     free_all_allocs();
 }
 
+/* A stage that hands its session on live. T8142's only did so before it went back to powering off. */
+static void stage_hands_on_live(u32 chip)
+{
+    chip_id = chip == T8142 ? T6050 : chip;
+    assert(nvme_init());
+    assert(nvme_shutdown());
+    assert(nvme_handed_on_live && hw_ans_powered);
+    chip_id = chip;
+}
+
 /* 2. Stage 1 -> Stage 2 (boot=) -> Linux on storage-gated SoCs. */
 static void test_stage1_stage2_boot_linux(u32 chip)
 {
@@ -596,8 +607,7 @@ static void test_adopted_recovery_and_from_off_guard(u32 chip, enum setup_step s
         enter_next_stage(NULL);
 
         /* Stage 1 hands ANS on live. */
-        assert(nvme_init());
-        assert(nvme_shutdown());
+        stage_hands_on_live(chip);
 
         /* Stage 2 adopts, but one step of its setup fails once -> cycles off & warm-boots. */
         enter_next_stage(NULL);
@@ -650,8 +660,7 @@ static void test_adopted_setup_failure_preserved(u32 chip, enum setup_step step)
     for (int kind = 0; kind < 3; kind++) {
         hw_reset(kind == 2 ? T6040 : chip);
         enter_next_stage(NULL);
-        assert(nvme_init());
-        assert(nvme_shutdown());
+        stage_hands_on_live(chip_id);
 
         enter_next_stage(NULL);
         fail_step = step;
@@ -695,6 +704,28 @@ static void test_older_stage1_passed_off(u32 chip)
     free_all_allocs();
 }
 
+/* 4b. A live T8142 session from an older stage: adopted, then left to Linux or powered off. */
+static void test_older_live_stage_t8142(void)
+{
+    for (int to_linux = 0; to_linux < 2; to_linux++) {
+        hw_reset(T8142);
+        enter_next_stage(NULL);
+        stage_hands_on_live(T8142);
+
+        enter_next_stage(NULL);
+        hw_ans_auto = false;
+        assert(nvme_init());
+        assert(hw_ans_auto && !nvme_session_from_off && !power_offs && !power_ons && boots == 1);
+        nvme_keep_running_for_linux = to_linux;
+        char *sart_var = nvme_sart_var();
+        assert((sart_var == NULL) == to_linux);
+        assert(nvme_shutdown());
+        assert(!nvme_handed_on_live && !nvme_reboot_required);
+        assert(power_offs == !to_linux && hw_ans_powered == to_linux);
+        free_all_allocs();
+    }
+}
+
 /* 5. Stage 1 aura-proxy window timeout: live shutdown -> re-init adopts live -> live to Stage 2. */
 static void test_stage1_aura_proxy_reinit(u32 chip)
 {
@@ -722,8 +753,7 @@ static void test_quiesce_overrides_live_handoff(u32 chip)
     hw_reset(chip);
     enter_next_stage(NULL);
 
-    assert(nvme_init());
-    assert(nvme_shutdown());
+    stage_hands_on_live(chip);
     enter_next_stage(NULL);
     assert(nvme_init());
     assert(nvme_rtkit == NULL);
@@ -735,10 +765,10 @@ static void test_quiesce_overrides_live_handoff(u32 chip)
     free_all_allocs();
 }
 
-/* 7. Non-live post-M4 SoCs (T8132, T8140) keep power-off; T8152 keeps quiesce. */
+/* 7. Non-live post-M4 SoCs (T8132, T8140, T8142) keep power-off; T8152 keeps quiesce. */
 static void test_non_live_socs_unchanged(void)
 {
-    const u32 power_off_chips[] = {T8132, T8140};
+    const u32 power_off_chips[] = {T8132, T8140, T8142};
     for (size_t i = 0; i < ARRAY_SIZE(power_off_chips); i++) {
         hw_reset(power_off_chips[i]);
         enter_next_stage(NULL);
@@ -764,9 +794,10 @@ static void test_non_live_socs_unchanged(void)
 int main(void)
 {
     const u32 storage_gated[] = {T6050, T8142};
+    test_stage1_stage2_uboot(T6050);
+    test_stage1_stage2_boot_linux(T6050);
+    test_stage1_aura_proxy_reinit(T6050);
     for (size_t i = 0; i < ARRAY_SIZE(storage_gated); i++) {
-        test_stage1_stage2_uboot(storage_gated[i]);
-        test_stage1_stage2_boot_linux(storage_gated[i]);
         for (enum setup_step step = STEP_DISABLE; step < STEP_CNT; step++) {
             test_adopted_recovery_and_from_off_guard(storage_gated[i], step, false);
             if (step >= STEP_CREATE_CQ)
@@ -774,9 +805,9 @@ int main(void)
             test_adopted_setup_failure_preserved(storage_gated[i], step);
         }
         test_older_stage1_passed_off(storage_gated[i]);
-        test_stage1_aura_proxy_reinit(storage_gated[i]);
         test_quiesce_overrides_live_handoff(storage_gated[i]);
     }
+    test_older_live_stage_t8142();
     test_non_live_socs_unchanged();
     return 0;
 }
