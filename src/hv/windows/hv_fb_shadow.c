@@ -7,6 +7,7 @@
 #include "guest_diag.h"
 #include "hv_logstrip.h"
 #include "hv_platform.h"
+#include "hv_s2r_soc.h"
 #include "hv_sleep.h"
 #include "malloc.h"
 #include "memory.h"
@@ -479,6 +480,8 @@ u64 hv_fb_shadow_ctl(u64 action)
             out_caps |= HV_AURA_CAP_SOC_SLEEP;
         if (usb_proxy_phy_supported())
             out_caps |= HV_AURA_CAP_USB_PROXY_CTL;
+        if (hv_s2r_soc_can_commit())
+            out_caps |= HV_AURA_CAP_STANDBY_SLEEP;
         return out_caps;
     }
     return prev;

@@ -312,6 +312,9 @@ void hv_standby_pacing_exit(u32 client);
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
 #define HV_AURA_CAP_SOC_SLEEP       BIT(2)
 #define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
+/* BIT(4) meant something else before; an older aura may still set it. */
+/* Set up to let the SoC sleep in Modern Standby (winsleep=5, HV_STANDBY_CTL_SOC_ALLOW). */
+#define HV_AURA_CAP_STANDBY_SLEEP   BIT(5)
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
