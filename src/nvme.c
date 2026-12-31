@@ -1478,14 +1478,13 @@ bool nvme_shutdown_for_reset(bool mailbox)
     return done;
 }
 
-
 /*
  * A guest that drives ANS itself (Windows on J514s, where /arm-io is the guest's) leaves aura no
  * NVMe session, so nvme_shutdown_for_reset() has nothing to close. Ask the controller for a normal
- * shutdown through CC.SHN and wait for CSTS.SHST: CSTS only, the guest's queues and RTKit mailbox
- * are not touched. M1-M3 layout (the NVMe registers in /arm-io/ans reg[3]) only. True when nothing
- * can be in flight (ANS powered off, the controller disabled or already shut down) or once the
- * controller confirms; false otherwise, and the caller must not reset.
+ * shutdown through CC.SHN and wait for CSTS.SHST, then clear CC.EN and wait for CSTS.RDY = 0, also
+ * when the guest did only the first half. CC and CSTS only: the guest's queues and RTKit mailbox
+ * are not touched. True when nothing can be in flight (ANS powered off, the controller disabled) or
+ * once the controller confirms both; false otherwise, and the caller must not reset.
  */
 bool nvme_guest_controller_shutdown(void)
 {
@@ -1524,25 +1523,33 @@ bool nvme_guest_controller_shutdown(void)
     }
 
     u32 cc = read32(base + NVME_CC), csts = read32(base + NVME_CSTS);
-    if (FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE) {
-        printf("nvme: guest controller shutdown: already shut down (CSTS 0x%x)\n", csts);
-        return true;
-    }
-    if (!(cc & NVME_CC_EN) || !(csts & NVME_CSTS_RDY)) {
-        printf("nvme: guest controller shutdown: controller not running (CC 0x%x, CSTS 0x%x)\n",
-               cc, csts);
+    bool shst_done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    if (!(cc & NVME_CC_EN) && !(csts & NVME_CSTS_RDY)) {
+        printf("nvme: guest controller shutdown: %s (CC 0x%x, CSTS 0x%x)\n",
+               shst_done ? "already shut down" : "controller not running", cc, csts);
         return true;
     }
 
-    u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
-    mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
-    while (FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
-           !timeout_expired(timeout))
-        ;
-    csts = read32(base + NVME_CSTS);
-    bool done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
-    printf("nvme: guest controller shutdown: CC.SHN normal, SHST %s (CSTS 0x%x)\n",
-           done ? "done" : "NOT done", csts);
+    /* Not ready, or disabled already (stopping): there is nothing to shut down, only EN and RDY. */
+    bool done = shst_done || !(cc & NVME_CC_EN) || !(csts & NVME_CSTS_RDY);
+    if (!done) {
+        u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+        mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
+        while (FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
+               !timeout_expired(timeout))
+            ;
+        done = FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) == NVME_CSTS_SHST_DONE;
+    }
+    if (done) {
+        /* A controller left enabled across the reset can keep the next boot stage from starting. */
+        u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+        clear32(base + NVME_CC, NVME_CC_EN);
+        while ((read32(base + NVME_CSTS) & NVME_CSTS_RDY) && !timeout_expired(timeout))
+            ;
+        done = !(read32(base + NVME_CSTS) & NVME_CSTS_RDY);
+    }
+    printf("nvme: guest controller shutdown: %s (CC 0x%x, CSTS 0x%x)\n", done ? "done" : "NOT done",
+           read32(base + NVME_CC), read32(base + NVME_CSTS));
     return done;
 }
 
