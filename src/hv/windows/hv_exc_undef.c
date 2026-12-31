@@ -595,8 +595,7 @@ static bool hv_patch_undef_vector_in(u64 vbar, u64 slot)
         u32 trap = hv_t8142_vector_trap(orig);
         if (live_pa && live == trap) {
             u64 old_pa = t8142_undef_vec[i].pa;
-            if (old_pa && old_pa != live_pa) {
-                /* Do not unpatch old_pa: sibling CPUs may still translate va -> old_pa. */
+            if (!old_pa) {
                 __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
                 __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
             }
@@ -604,26 +603,18 @@ static bool hv_patch_undef_vector_in(u64 vbar, u64 slot)
             return true;
         }
         if (live_pa && live == orig) {
+            u64 old_pa = t8142_undef_vec[i].pa;
             hv_write_guest_insn(live_pa, trap);
             if (read32(live_pa) != trap) {
                 spin_unlock(&t8142_vec_lock);
                 return false;
             }
-            __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
-            __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
-            spin_unlock(&t8142_vec_lock);
-            return true;
-        }
-        if (live_pa && hv_can_displace_vector_insn(live)) {
-            u32 new_trap = hv_t8142_vector_trap(live);
-            hv_write_guest_insn(live_pa, new_trap);
-            if (read32(live_pa) != new_trap) {
-                spin_unlock(&t8142_vec_lock);
-                return false;
+            /* If live_pa != old_pa, leave .pa pointing at old_pa so
+             * hv_verify_t8142_undef_vectors() restores old_pa cleanly. */
+            if (!old_pa || old_pa == live_pa) {
+                __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
+                __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
             }
-            t8142_undef_vec[i].orig = live;
-            __atomic_store_n(&t8142_undef_vec[i].pa, live_pa, __ATOMIC_RELEASE);
-            __atomic_store_n(&t8142_undef_vec[i].published_ticks, 0, __ATOMIC_RELEASE);
             spin_unlock(&t8142_vec_lock);
             return true;
         }
@@ -2580,33 +2571,42 @@ void hv_recheck_t8142_undef_vector(struct exc_info *ctx)
     if (!live_pa)
         return;
 
-    /* Fast-path: if (vttbr, vbar, live_pa) was already verified on this CPU, avoid PE/variant walks. */
+    /* Cache PE/non-PE classification per-CPU for (vttbr, vbar) to avoid repeated PE walks. */
     static u64 recheck_vbar[MAX_CPUS];
     static u64 recheck_vttbr[MAX_CPUS];
     static u64 recheck_pa[MAX_CPUS];
+    static bool recheck_is_nt[MAX_CPUS];
+    static bool recheck_ok[MAX_CPUS];
     u64 cur_vttbr = hv_nv2_current_vttbr();
     u32 cpu = smp_id();
-    if (cpu < MAX_CPUS && recheck_vbar[cpu] == vbar && recheck_vttbr[cpu] == cur_vttbr &&
-        recheck_pa[cpu] == live_pa)
+    bool same_vbar = cpu < MAX_CPUS && recheck_vbar[cpu] == vbar && recheck_vttbr[cpu] == cur_vttbr;
+    if (same_vbar && recheck_ok[cpu] && recheck_pa[cpu] == live_pa && !recheck_is_nt[cpu])
         return;
 
+    bool ok = true;
+    bool is_nt = false;
     if (hv_nv2_cpu_in_vel2() || vbar < 0xffff000000000000UL) {
-        hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SP0);
-        hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
+        ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SP0);
+        ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
     } else {
-        u64 pe_base = hv_find_guest_pe_base(vbar);
-        u32 arm64_magic = 0;
-        bool is_linux = pe_base && hv_read_guest32(pe_base + 0x38, &arm64_magic) &&
-                        arm64_magic == 0x644d5241U;
-        hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SP0);
-        if (pe_base && !is_linux) {
+        if (same_vbar) {
+            is_nt = recheck_is_nt[cpu];
+        } else {
+            u64 pe_base = hv_find_guest_pe_base(vbar);
+            u32 arm64_magic = 0;
+            bool is_linux = pe_base && hv_read_guest32(pe_base + 0x38, &arm64_magic) &&
+                            arm64_magic == 0x644d5241U;
+            is_nt = pe_base && !is_linux;
+        }
+        ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SP0);
+        if (is_nt) {
             if (chip_id == T8132)
-                hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
-            hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_LOWER_A64);
+                ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
+            ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_LOWER_A64);
             hv_patch_nt_vector_variants(vbar);
         } else {
-            hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
-            hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_LOWER_A64);
+            ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_CURRENT_SPX);
+            ok &= hv_patch_undef_vector_in(vbar, HV_VECTOR_SYNC_LOWER_A64);
         }
     }
 
@@ -2614,6 +2614,8 @@ void hv_recheck_t8142_undef_vector(struct exc_info *ctx)
         recheck_vbar[cpu] = vbar;
         recheck_vttbr[cpu] = cur_vttbr;
         recheck_pa[cpu] = live_pa;
+        recheck_is_nt[cpu] = is_nt;
+        recheck_ok[cpu] = ok;
     }
 }
 

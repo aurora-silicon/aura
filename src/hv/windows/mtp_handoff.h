@@ -9,6 +9,7 @@
 
 void hv_windows_mtp_init(void);
 bool hv_windows_mtp_prepare(void);
+void hv_windows_mtp_disable(void);
 bool hv_windows_mtp_map_guest(void);
 bool hv_windows_mtp_stop(void);
 void hv_windows_mtp_poll(void);

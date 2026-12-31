@@ -431,6 +431,14 @@ void hv_windows_mtp_init(void)
 }
 #endif
 
+void hv_windows_mtp_disable(void)
+{
+    if (mtp.ready || mtp.owned)
+        hv_windows_mtp_stop();
+    mtp.failed = false;
+    mtp.ready = false;
+}
+
 bool hv_windows_mtp_map_guest(void)
 {
     if (!hv_windows_mtp_enabled())

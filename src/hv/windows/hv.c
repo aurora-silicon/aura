@@ -1315,6 +1315,8 @@ int hv_init(void)
     if (!hv_windows_mtp_prepare()) {
         if (hv_standalone_mu_active() && chip_id == T8132) {
             printf("HV: T8132 standalone MTP handoff unavailable; continuing with aura,windows-mtp-disabled=1\n");
+            hv_windows_mtp_disable();
+            hv_windows_flags &= ~HV_WINDOWS_MTP;
         } else {
             hv_windows_quarantine();
             return -1;
@@ -3092,7 +3094,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 }
             }
             /* Keep guest_adt/mu_base/guest_ba/nvstore_pa clear of live T8132 MTP DMA pool. */
-            if (hv_windows_mtp_enabled() && guest_phys_base < MTP_T8132_STAGE_END)
+            if (hv_windows_mtp_active() && guest_phys_base < MTP_T8132_STAGE_END)
                 guest_phys_base = ALIGN_UP(MTP_T8132_STAGE_END, 16UL << 20);
             /*
              * Reserve the top 128 KiB of uncarved usable DRAM (64 KiB guard +

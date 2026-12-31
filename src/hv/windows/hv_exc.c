@@ -3586,14 +3586,11 @@ void hv_exc_serr(struct exc_info *ctx)
         static u32 standalone_t8132_serr_count;
         static u32 standalone_t8132_same_elr;
         static u64 standalone_t8132_last_elr;
-        u64 sts = 0, adr = 0, inf = 0;
-        bool l2c_ok = cpu_features->apple_sysregs_unlocked;
-        if (l2c_ok) {
-            sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
-            adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
-            inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
-            sysop("isb");
-        }
+        u64 sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        u64 adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
+        u64 inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
+        sysop("isb");
+        bool l2c_ok = true;
         if (ctx->elr == standalone_t8132_last_elr)
             standalone_t8132_same_elr++;
         else {
