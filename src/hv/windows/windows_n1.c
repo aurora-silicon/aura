@@ -572,13 +572,18 @@ int hv_windows_n1_acquire(void *descriptor, size_t size)
  * is not repeated: the N1-09 snapshot shows it retained, and after a sleep of
  * the SoC hv_windows_n1_after_sleep() has run it. */
 static unsigned n1_relinks;
+/* Failed ones in a row. Only these are bounded: a link that came back needs no more retries, and
+ * Windows asks for a relink after every standby, however often that is. */
+static unsigned n1_relink_fails;
+#define N1_RELINK_MAX_FAILS 8
 /* A sleep of the SoC took the DART's state: the next relink takes it again as the handoff did. */
 static bool n1_dart_lost;
 
 int hv_windows_n1_after_sleep(void)
 {
-    /* The bound is on retries of a broken link; a link the sleep took is not one. */
+    /* A link the sleep took is not a broken one. */
     n1_relinks = 0;
+    n1_relink_fails = 0;
     n1_dart_lost = true;
     if (j813_n1_fabric_after_sleep_windows()) {
         printf("Windows N1: shared PCIe block did not come back after the sleep\n");
@@ -629,8 +634,8 @@ static int n1_relink(u32 *detail)
 {
     u32 value;
     bool port_ready = false;
-    if (n1_relinks >= 8) {
-        *detail = n1_relinks;
+    if (n1_relink_fails >= N1_RELINK_MAX_FAILS) {
+        *detail = n1_relink_fails;
         return HV_WINDOWS_N1_RELINK_EXHAUSTED;
     }
     n1_relinks++;
@@ -654,10 +659,12 @@ static int n1_relink(u32 *detail)
     *detail = 6;
     if (n1_read(BAR + 0x8000, 4, &value) || value != 0)
         goto fail;
+    n1_relink_fails = 0;
     *detail = n1_relinks;
     printf("Windows N1: guest relink %u complete; cold ROM, SID0 disabled, BME off\n", n1_relinks);
     return HV_WINDOWS_N1_RELINK_OK;
 fail:
+    n1_relink_fails++;
     printf("Windows N1: guest relink %u failed at phase %u (port_ready=%d); holding PERST\n",
            n1_relinks, *detail, port_ready);
     (void)n1_gpio_hold();
@@ -744,6 +751,7 @@ struct n1_gen3_hw {
 static struct n1_gen3_hw n1_gen3_hw;
 static bool n1_gen3_attempted;
 static unsigned n1_gen3_relinks;
+static unsigned n1_gen3_relink_fails; /* in a row, bounded like n1_relink_fails */
 static DECLARE_SPINLOCK(n1_gen3_tlbi_lock);
 
 static int n1_gen3_reg_get(const char *path, int index, u64 min_size, u64 *base_out)
@@ -1272,8 +1280,8 @@ static int n1_gen3_relink(u32 *detail)
 {
     u32 value = 0;
     bool port_ready = false;
-    if (n1_gen3_relinks >= 8) {
-        *detail = n1_gen3_relinks;
+    if (n1_gen3_relink_fails >= N1_RELINK_MAX_FAILS) {
+        *detail = n1_gen3_relink_fails;
         return HV_WINDOWS_N1_RELINK_EXHAUSTED;
     }
     n1_gen3_relinks++;
@@ -1305,10 +1313,12 @@ static int n1_gen3_relink(u32 *detail)
     *detail = 6;
     if (n1_read(n1_gen3_hw.bar + 0x8000, 4, &value) || value != 0)
         goto fail;
+    n1_gen3_relink_fails = 0;
     *detail = n1_gen3_relinks;
     printf("Windows N1 (apcie,t8152): guest relink %u complete\n", n1_gen3_relinks);
     return HV_WINDOWS_N1_RELINK_OK;
 fail:
+    n1_gen3_relink_fails++;
     printf("Windows N1 (apcie,t8152): guest relink %u failed at phase %u (port_ready=%d)\n",
            n1_gen3_relinks, *detail, port_ready);
     (void)n1_gen3_gpio_hold();
