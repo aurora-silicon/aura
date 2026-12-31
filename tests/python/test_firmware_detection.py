@@ -79,7 +79,7 @@ def test_unlisted_os_firmware_goes_by_its_iboot(tmp_path):
     start = source.index("const struct fw_version_info fw_versions[")
     table = source[start:source.index("\n};", start) + len("\n};")]
     start = source.index("void firmware_parse_version(")
-    functions = source[start:source.index("// Note: semi-open range", start)]
+    functions = source[start:source.index("// clang-format off", start)]
     # The tree choice itself, as load_fdt() makes it in the ESP's Stage 2.
     start = payload.index("enum fw_version os_fw = firmware_os_components();")
     choice = payload[start:payload.index("#else", start)]
@@ -96,7 +96,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #include "firmware.h"
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-struct fw_version_info os_firmware;
+struct fw_version_info os_firmware, system_firmware;
 """ + table + "\n" + functions + """
 static int payload_profile_rank_fw(const void *p, bool os_26_6_2, bool os_27)
 {
