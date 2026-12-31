@@ -167,7 +167,9 @@ failure), `x1 = aux` (`0` unless noted); preserves `x19..x30`, scrubs `x2..x18`.
 Every `0x0100..0x011F` call updates the calling CPU's liveness breadcrumb
 (`last_op_entered` on entry, `last_op_completed` on exit) and increments its
 per-op counter in `RO_VIEW + 0x4000`; every negative return (except
-`GET_LAST_ERR` itself) records `(rc, op, arg0, arg1, ++seq)` for that CPU.
+`GET_LAST_ERR` itself and benign `GL2_PT_ERR_AGAIN` retries on retryable ops
+when `GL2_PT_FEAT_DIAG_NO_EAGAIN` (bit 34) is advertised) records
+`(rc, op, arg0, arg1, ++seq)` for that CPU.
 
 | Op | Name | Arguments (`x1..x5`) | Return (`x0`, `x1`) | Behavior in `REGS` mode | Behavior in `FULL` mode |
 | --- | --- | --- | --- | --- | --- |
@@ -450,7 +452,7 @@ renumbered or changed incompatibly within a major ABI version.
 | `GL2_PT_OK` | `0` | Operation succeeded |
 | `GL2_PT_ERR_PERM` | `-1` | Not in GL2, `HCR_EL2.E2H == 0`, SPRR EL1 not locked, or CPU not armed |
 | `GL2_PT_ERR_IO` | `-5` | Monitor state uninitialized, layout not set, or monitor not active |
-| `GL2_PT_ERR_AGAIN` | `-11` | `CMPXCHG_ENTRY` observed slot value != expected, or `PARK` aborted |
+| `GL2_PT_ERR_AGAIN` | `-11` | Retryable contention: `CMPXCHG_ENTRY`/`DART_CMPXCHG_ENTRY` CAS mismatch, `PARK` aborted, DART TLBI quarantine full, or DART busy (excluded from `last_err_seq` when `GL2_PT_FEAT_DIAG_NO_EAGAIN` is set) |
 | `GL2_PT_ERR_ACCES` | `-13` | Validation rule violation, policy mismatch, frozen slot, or scanner rejection |
 | `GL2_PT_ERR_FAULT` | `-14` | Hardware abort or physical address outside managed RAM |
 | `GL2_PT_ERR_BUSY` | `-16` | Frame referenced/non-empty/already typed, CPUs unparked, already active/armed, or in guest ctx |

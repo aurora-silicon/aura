@@ -2418,6 +2418,7 @@ static void test_regs_mode_lifecycle_and_structural_checks(void)
 	assert((feats & GL2_PT_FEAT_READY) != 0);
 	assert((feats & GL2_PT_FEAT_REGS_MODE) != 0);
 	assert((feats & GL2_PT_FEAT_DIAG) != 0);
+	assert((feats & GL2_PT_FEAT_DIAG_NO_EAGAIN) != 0);
 	assert((feats & GL2_PT_FEAT_REG_OPS) != 0);
 	assert((feats & GL2_PT_FEAT_ACTIVE) == 0);
 	assert((feats & (GL2_PT_FEAT_L2_BLOCKS | GL2_PT_FEAT_BATCH | GL2_PT_FEAT_XCHG |
@@ -2708,6 +2709,83 @@ static void test_per_cpu_diag_counters_and_last_err(void)
 	       GL2_PT_OK && val == 0);
 	assert(gl2_pt_get_stats(&env.pt, &diag, 0, 0, GL2_PT_OP_SWITCH_USER_ROOT, 0, &val) ==
 	       GL2_PT_OK && val == 0);
+
+	env_destroy(&env);
+}
+
+static void test_diag_excludes_benign_eagain(void)
+{
+	struct test_env env;
+	struct gl2_pt_diag_view diag;
+	uint64_t val = 0, feats = 0;
+
+	env_init(&env);
+	gl2_pt_diag_init(&diag, GL2_PT_MODE_FULL);
+
+	/* FULL mode VERSION advertises GL2_PT_FEAT_DIAG_NO_EAGAIN */
+	assert(gl2_pt_version(&env.pt, 0, &feats) == (int64_t)GL2_PT_ABI_VERSION);
+	assert((feats & GL2_PT_FEAT_DIAG) != 0ULL);
+	assert((feats & GL2_PT_FEAT_DIAG_NO_EAGAIN) != 0ULL);
+
+	/* Benign -EAGAIN returns on retryable ops must NOT increment last_err_seq / TOTAL_ERRORS */
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_CMPXCHG_ENTRY, 0x1000, 1, GL2_PT_ERR_AGAIN);
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_PARK, 0, 0, GL2_PT_ERR_AGAIN);
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_DART_WRITE_ENTRY, 0x2000, 2, GL2_PT_ERR_AGAIN);
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_DART_CMPXCHG_ENTRY, 0x3000, 3, GL2_PT_ERR_AGAIN);
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_DART_WRITE_RANGE, 0x4000, 4, GL2_PT_ERR_AGAIN);
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_DART_WRITE_MMIO32, 0x5000, 5, GL2_PT_ERR_AGAIN);
+
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_CALLS, 0, &val) == GL2_PT_OK && val == 6);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_OP_CMPXCHG_ENTRY, 0, &val) == GL2_PT_OK && val == 1);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_OP_PARK, 0, &val) == GL2_PT_OK && val == 1);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_ERRORS, 0, &val) == GL2_PT_OK && val == 0);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_SEQ, 0, &val) == GL2_PT_OK && val == 0);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_CODE, 0, &val) == GL2_PT_OK && val == 0);
+
+	/* Real refusals on the same retryable ops MUST still increment last_err_seq / TOTAL_ERRORS */
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_CMPXCHG_ENTRY, 0xA000, 10, GL2_PT_ERR_ACCES);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_ERRORS, 0, &val) == GL2_PT_OK && val == 1);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_CODE, 0, &val) == GL2_PT_OK &&
+	       (int64_t)val == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_OP, 0, &val) == GL2_PT_OK &&
+	       val == GL2_PT_OP_CMPXCHG_ENTRY);
+
+	/* Subsequent benign -EAGAIN must NOT overwrite last_err or bump seq */
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_DART_WRITE_RANGE, 0xB000, 11, GL2_PT_ERR_AGAIN);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_ERRORS, 0, &val) == GL2_PT_OK && val == 1);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_OP, 0, &val) == GL2_PT_OK &&
+	       val == GL2_PT_OP_CMPXCHG_ENTRY);
+
+	/* Real ERR_INVAL on DART_WRITE_RANGE and ERR_BUSY on PARK must still increment */
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_DART_WRITE_RANGE, 0xC000, 12, GL2_PT_ERR_INVAL);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_ERRORS, 0, &val) == GL2_PT_OK && val == 2);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_CODE, 0, &val) == GL2_PT_OK &&
+	       (int64_t)val == GL2_PT_ERR_INVAL);
+
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_PARK, 0xD000, 13, GL2_PT_ERR_BUSY);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_ERRORS, 0, &val) == GL2_PT_OK && val == 3);
+	assert(gl2_pt_get_last_err(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_CODE, 0, &val) == GL2_PT_OK &&
+	       (int64_t)val == GL2_PT_ERR_BUSY);
+
+	/* Unexpected -EAGAIN on a non-retryable op MUST still be counted */
+	gl2_pt_diag_record(&diag, 0, GL2_PT_OP_WRITE_ENTRY, 0xE000, 14, GL2_PT_ERR_AGAIN);
+	assert(gl2_pt_get_stats(&env.pt, &diag, 0, GL2_PT_CPU_SELF,
+				GL2_PT_STAT_TOTAL_ERRORS, 0, &val) == GL2_PT_OK && val == 4);
 
 	env_destroy(&env);
 }
@@ -14205,6 +14283,7 @@ int main(void)
 	test_regs_mode_lifecycle_and_structural_checks();
 	test_switch_user_root_tcr_mask_and_cnp();
 	test_per_cpu_diag_counters_and_last_err();
+	test_diag_excludes_benign_eagain();
 	test_nonvital_blob_verify_and_fallback();
 	test_ptmon_mode_parser_and_precedence();
 	test_concatenated_stage2_roots_and_sctlr_late_bits();
