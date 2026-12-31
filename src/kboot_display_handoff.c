@@ -5,8 +5,8 @@
  * iBoot starts the internal DCP, lights the panel and leaves the coprocessor running. aura does
  * not restart, reconfigure or stop it here (display.c refuses its own DCP modeset path on T6030).
  * This file only describes the state iBoot left, for the next stage. Everything that differs
- * between SoCs (addresses, firmware image, boards, device-tree names, which steps run) is in
- * struct dcp_soc.
+ * between SoCs (addresses, firmware image, device-tree names, which steps run) is in struct
+ * dcp_soc.
  *
  * T6030 (M3 Pro), always, on every boot and for every kernel:
  *  - Reserve (no-map, by physical address only) the __OS_LOG buffers of dcp, dcpext0 and
@@ -258,12 +258,10 @@ struct dcp_fw {
 
 /* One SoC's internal display handoff */
 struct dcp_soc {
-    const char *name;          /* log prefix */
-    u32 chip;                  /* chip_id */
-    const char *compat;        /* root compatible of the device trees this entry serves */
-    const char *const *boards; /* root compatibles the handoff is written for, NULL-terminated;
-                                  NULL: every board of the SoC, admitted by the ADT checks */
-    const char *boards_desc;
+    const char *name;        /* log prefix */
+    u32 chip;                /* chip_id */
+    const char *compat;      /* root compatible of the device trees this entry serves */
+    const char *boards_desc; /* the chip, as the log names it when nothing is done */
     const char *dcp_compat;
     const char *disp_compat;
     const char *marker; /* set to <1> on dcp, display and piodma by the handoff */
@@ -673,6 +671,12 @@ static struct {
 
 static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
 {
+    static const char *const ext_nubs[] = {
+        "/arm-io/dcpext0/iop-dcpext0-nub",
+        "/arm-io/dcpext1/iop-dcpext1-nub",
+        "/arm-io/dcpext2/iop-dcpext2-nub",
+        "/arm-io/dcpext3/iop-dcpext3-nub",
+    };
     u32 cur = firmware_os_components();
     if (cur == V_UNKNOWN)
         return NULL;
@@ -689,6 +693,25 @@ static const struct dcp_fw *dcp6_select_fw(const struct dcp_soc *soc)
                 fallback = fw;
             if (fw->uuid && uuid && len == strlen(fw->uuid) + 1 && !memcmp(uuid, fw->uuid, len))
                 return fw;
+        }
+        if (nub < 0 && adt_path_offset(adt, "/arm-io/dcp") < 0 &&
+            adt_path_offset(adt, "/arm-io/disp0") < 0) {
+            for (size_t e = 0; e < ARRAY_SIZE(ext_nubs); e++) {
+                int enub = adt_path_offset(adt, ext_nubs[e]);
+                if (enub < 0)
+                    continue;
+                u32 elen = 0;
+                const char *euuid = adt_getprop(adt, enub, "uuid", &elen);
+                if (!euuid)
+                    continue;
+                for (int i = 0; i < soc->nfws; i++) {
+                    const struct dcp_fw *fw = &soc->fws[i];
+                    if (fw->os_fw == V_UNKNOWN || fw->os_fw != cur || !fw->uuid)
+                        continue;
+                    if (elen == strlen(fw->uuid) + 1 && !memcmp(euuid, fw->uuid, elen))
+                        return fw;
+                }
+            }
         }
         return fallback;
     }
@@ -2377,24 +2400,11 @@ static bool dcp6_adt_describes(void)
            adt_path_offset(adt, "/arm-io/disp0") >= 0;
 }
 
-/* No board list (.boards NULL): every board of the SoC, admitted by the ADT checks */
-static bool dcp6_board_ok(void *dt)
-{
-    if (!dcp6.soc->boards)
-        return true;
-    for (const char *const *b = dcp6.soc->boards; *b; b++)
-        if (!fdt_node_check_compatible(dt, 0, *b))
-            return true;
-    return false;
-}
-
 /* The DT side of the gates: nodes, aliases, cells, iommus, DARTs, status, nothing published yet */
 static int dcp6_check_dt(void *dt, struct dcp6_dt *n)
 {
     const struct dcp_soc *soc = dcp6.soc;
 
-    if ((!dcp6.fw || dcp6.fw->os_fw != V27_2) && !dcp6_board_ok(dt))
-        bail("not a %s device tree\n", soc->boards_desc);
     if (soc->fw25 && !t8122_25g83_board(dt))
         bail("25G83 is experimental on this Mac: no display handoff without "
              "chosen." T8122_25G83_J615_OPT_IN "=1\n");
@@ -3517,7 +3527,7 @@ static bool t6041_headless(void *dt)
  */
 static bool t6041_headless_sleep_host(void *dt)
 {
-    if (!t6041_headless(dt))
+    if (t6041_dcpext_only() || !t6041_headless(dt))
         return false;
     int dcp = fdt_path_offset(dt, "dcp");
     return dcp >= 0 && fdt_getprop(dt, dcp, "apple,sleep-host-stop", NULL);
@@ -7289,7 +7299,7 @@ int dt_set_display_handoff(void *dt)
         return 0;
     }
 
-    if (dcp6.fw && dcp6.fw->disp0_clocks && !dcp6_disp0_profile_ok())
+    if (dcp6.fw && dcp6.fw->disp0_clocks && !t6041_dcpext_only() && !dcp6_disp0_profile_ok())
         return 0;
 
     bool armed = dcp6_armed(dt);

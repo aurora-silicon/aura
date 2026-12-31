@@ -256,7 +256,17 @@ static int prepare_dt(void)
     return 0;
 }
 
-static bool window(u64 *base, u64 *size) { *base = *size = 0; return ctxr_exec_window(base, size); }
+/* ctxr_exec_max_kernel_span(), asked first, agrees with the window decided on, fixed or moving. */
+static bool window(u64 *base, u64 *size)
+{
+    u64 span = 0;
+    bool first = !window_checked, fits = ctxr_exec_max_kernel_span(&span);
+    *base = *size = 0;
+    bool found = ctxr_exec_window(base, size);
+    if (first && confined)
+        assert(fits == found && (!fits || span == *size));
+    return found;
+}
 
 /* The window above aura's slot, as without hib=1 */
 static void moving(u64 load, u64 *start, u64 *end)
@@ -673,6 +683,7 @@ def test_fixed_window_is_asked_for_before_the_window_is_found():
     assert refused.index("ctxr_exec_window(&win, &win_size)") < \
         refused.index("!ctxr_exec_window_is_fixed()")
     ctxr = (REPO / "src/ctxr_exec.c").read_text()
-    # Only the window search reads the request; nothing else changes the window it gives.
-    assert ctxr.count("fixed_requested") == 3
+    # Only the window search and ctxr_exec_max_kernel_span(), which foretells its answer, read the
+    # request; nothing else changes the window it gives.
+    assert ctxr.count("fixed_requested") == 4
     assert ctxr.count("window_fixed = true;") == 1

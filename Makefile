@@ -275,6 +275,15 @@ endif
 endif
 ifneq ($(STAGE1_BUILD),1)
 CARGO_FLAGS += --features esp_log
+# direct_boot= loads a kernel from the ESP. The image with the GL2 monitor and a
+# secure-boot policy has no room for it below _file_limit; such an image falls
+# back to its embedded payload. Enforce refuses these unsigned files in any case.
+DIRECT_BOOT ?= $(if $(and $(filter 1,$(GL2_PTMON)),$(filter audit enforce,$(SECBOOT))),0,1)
+ifeq ($(DIRECT_BOOT),1)
+CARGO_FLAGS += --features direct_boot
+else
+CFG += NO_DIRECT_BOOT
+endif
 endif
 endif
 

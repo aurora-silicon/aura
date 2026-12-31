@@ -60,6 +60,7 @@ def runner(tmp_path):
     script.write_bytes(RUNNER.read_bytes())
     (tree / "src/kboot_gpu.c").write_text("/* g15_soc_t8122 */\n")
     (tree / "src/firmware.c").write_text("/* synthetic input */\n")
+    (tree / "src/kboot.h").write_text("/* synthetic header */\n")
     (tree / "tests/g15_host/stub.h").write_text("/* synthetic header */\n")
     fixture = tree / "tests/kboot_gpu_g15_host.c"
     fixture.write_text("/* synthetic fixture */\n")

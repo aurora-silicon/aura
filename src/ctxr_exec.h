@@ -38,5 +38,12 @@ bool ctxr_exec_request_fixed_window(bool on);
 bool ctxr_exec_window_is_fixed(void);
 /* False on a confined machine with no window, or with a probe still pending, having said why. */
 bool ctxr_exec_os_may_start(void);
+/*
+ * Pre-check of the window ctxr_exec_window() will settle on, the fixed one when that was asked
+ * for: *span is the largest kernel (text_offset + image_size) it holds, or UINT64_MAX with CTXR_D
+ * not armed. False when CTXR_D is armed but has no usable window: no kernel may be placed. Latches
+ * nothing and asks no secondary, so callers may use it before smp_start_secondaries().
+ */
+bool ctxr_exec_max_kernel_span(u64 *span);
 
 #endif

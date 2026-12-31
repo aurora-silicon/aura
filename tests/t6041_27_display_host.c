@@ -201,14 +201,16 @@ int main(int argc, char **argv)
     static u8 dt[DT_SIZE], in[DT_SIZE];
     const char *board = (is(s, "j614c-publish") || is(s, "alternate-clock-ids"))  ? J614C
                         : (is(s, "wrong-board-j616s") || is(s, "t6040-j616s-27")) ? J616S
+                        : is(s, "t6040-j614s-27")                                 ? J614S
                                                                                   : J616C;
     build_dt(dt, board, sizeof(J616C));
 
     if (is(s, "publish-static-clock") || is(s, "desktop26-preserved"))
         add_static_disp0_clock(dt);
     if (is(s, "external-handoff") || is(s, "external-uuid-mismatch") || is(s, "j614c-publish") ||
-        is(s, "publish-26b131") || is(s, "external-uuid-mismatch-26b131")) {
-        for (int i = 0; i < 3; i++) {
+        is(s, "publish-26b131") || is(s, "external-uuid-mismatch-26b131") ||
+        is(s, "t6040-j614s-27")) {
+        for (int i = is(s, "t6040-j614s-27") ? 1 : 0; i < 3; i++) {
             char nub[96];
             build_ext27(dt, i);
             world_ext27(i);
@@ -223,7 +225,7 @@ int main(int argc, char **argv)
                 prop_str(nub, "uuid", want_uuid);
         }
     }
-    if (is(s, "wrong-chip") || is(s, "t6040-j616s-27"))
+    if (is(s, "wrong-chip") || is(s, "t6040-j616s-27") || is(s, "t6040-j614s-27"))
         chip_id = T6040;
     if (is(s, "wrong-os"))
         os_firmware = (struct fw_version_info){V27_0, "27.0", {27, 0, 0}, 3, "mBoot-20457.1.29"};
@@ -293,7 +295,8 @@ int main(int argc, char **argv)
     if (is(s, "publish") || is(s, "publish-26b131") || is(s, "j614c-publish") ||
         is(s, "alternate-clock-ids") || is(s, "publish-static-clock") ||
         is(s, "external-handoff") || is(s, "external-uuid-mismatch") ||
-        is(s, "external-uuid-mismatch-26b131") || is(s, "repeat") || is(s, "t6040-j616s-27")) {
+        is(s, "external-uuid-mismatch-26b131") || is(s, "repeat") || is(s, "t6040-j616s-27") ||
+        is(s, "t6040-j614s-27")) {
         contract_check(dt);
         oslog_check(dt, true);
         check_clocks_27(dt, want_id0, want_hz0, want_id1, want_hz1, want_uuid);
@@ -301,6 +304,10 @@ int main(int argc, char **argv)
               "the only MMIO write is the dart-dcp lock");
         if (is(s, "external-handoff") || is(s, "j614c-publish") || is(s, "publish-26b131")) {
             for (int i = 0; i < 3; i++)
+                check_ext_27(dt, i, true, want_uuid);
+        }
+        if (is(s, "t6040-j614s-27")) {
+            for (int i = 1; i < 3; i++)
                 check_ext_27(dt, i, true, want_uuid);
         }
         if (is(s, "external-uuid-mismatch") || is(s, "external-uuid-mismatch-26b131")) {

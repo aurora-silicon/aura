@@ -471,18 +471,21 @@ cpu_reset:
     // check if there's already an entry in the stack table for our MPIDR
     mrs x3, mpidr_el1
     and x3, x3, #0xffffff
+    and x9, x3, #0xffff
+    orr x9, x9, #(1 << SMP_MPIDR_MATCH_AFF01_BIT)
     adrp x4, smp_reset_stacks
     add x4, x4, :lo12:smp_reset_stacks
     ldr x5, =MAX_CPUS
 1:
-    cbz x5, 2f // end if table, MPIDR not found -> use shared reset stack
+    cbz x5, 2f // end of table, MPIDR not found -> use shared reset stack
     sub x5, x5, #1
 
     // x6 = MPIDR, x7 = stack
     ldp x6, x7, [x4], #16
 
-    // check if the current entry's MPIDR matches ours
+    // check if the current entry's MPIDR matches ours (exact 24-bit or pre-boot Aff1:Aff0)
     cmp x6, x3
+    ccmp x6, x9, #4, ne
     bne 1b
 
     // entry is valid
