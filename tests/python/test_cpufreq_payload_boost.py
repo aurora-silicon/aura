@@ -584,7 +584,7 @@ def test_payload_run_boost_lifecycle_and_error_paths(tmp_path):
         'int display_configure(const char *c);\nint display_configure_second(const char *c);\n'
         'int display_shutdown(dcp_shutdown_mode mode);\n'
     )
-    (inc / 'firmware.h').write_text('enum fw_version { V26_6_2 = 1, V27_0 = 2 };\nenum fw_version firmware_os_components(void);\n')
+    (inc / 'firmware.h').write_text('enum fw_version { V26_6_2 = 1, V27_0 = 2 };\nenum fw_version firmware_os_components(void);\nbool firmware_os_at_least(enum fw_version version);\n')
     (inc / 'heapblock.h').write_text('void *heapblock_alloc_aligned(size_t size, size_t align);\n')
     (inc / 'kboot.h').write_text(
         '#include "types.h"\n'
@@ -701,6 +701,7 @@ int display_configure(const char *c) { (void)c; return 0; }
 int display_configure_second(const char *c) { (void)c; return 0; }
 int display_shutdown(int mode) { (void)mode; return 0; }
 int firmware_os_components(void) { return 2; }
+bool firmware_os_at_least(int version) { return firmware_os_components() >= version; }
 void *heapblock_alloc_aligned(size_t s, size_t a) { (void)s; (void)a; return NULL; }
 void kboot_set_initrd(void *s, size_t sz) { (void)s; (void)sz; }
 int kboot_set_chosen(const char *n, const char *v) { (void)n; (void)v; return 0; }
