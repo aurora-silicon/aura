@@ -19,6 +19,8 @@ def test_adopted_queue_lifetime(tmp_path):
             "static ", "static __attribute__((unused)) ", 1))
     # The queue register helpers, which place the registers for the secure layout too.
     qregs = source[source.index("static u64 nvme_qreg(u32 reg)"):source.index("static void nvme_log_entry_state")]
+    # What a queue looks like to a controller that was just enabled.
+    reset_queue = source[source.index("/* Empty, as a controller that was just enabled"):source.index("static bool alloc_queue(")]
     # The post-M4 power off and power on around a stage's use of ANS.
     power = source[source.index("/* The ADT describes a post-M4 ANS"):source.index("/* A write or flush, timed:")]
     # nvme_init(), with the handshake with an ANS running from iBoot just before it.
@@ -64,7 +66,7 @@ static u32 chip_id = T8140;
 static void *adt;
 static u64 get_ticks(void) { return 0; }
 static u64 ticks_to_msecs(u64 ticks) { return ticks; }
-''' + declarations + r'''
+''' + declarations + reset_queue + r'''
 static int failure, queue_frees, asc_frees, publications, commands;
 static int shutdown_fault, disable_calls, shutdown_calls, cleared_ioq;
 static void *allocations[12];
@@ -73,9 +75,10 @@ static int asc, rtkit, sart, resets, boots;
 static bool started;
 static bool alloc_queue(struct nvme_queue *q)
 {
-    q->tcbs = allocations[allocated++] = calloc(1, sizeof(*q->tcbs));
-    q->cmds = allocations[allocated++] = calloc(1, sizeof(*q->cmds));
-    q->cqes = allocations[allocated++] = calloc(1, sizeof(*q->cqes));
+    q->tcbs = allocations[allocated++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->tcbs));
+    q->cmds = allocations[allocated++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->cmds));
+    q->cqes = allocations[allocated++] = calloc(NVME_QUEUE_SIZE, sizeof(*q->cqes));
+    reset_queue(q);
     return true;
 }
 static void free_queue(struct nvme_queue *q) { queue_frees++; }
@@ -148,6 +151,7 @@ static int adt_path_offset(void *a, const char *p) { return 1; }
 static int pcie_init(void) { return 0; }
 /* The power steps succeed; T6050's controller suspend isn't modelled (nvme_ctrl_suspend()). */
 static int pcie_ans_power_on(void) { assert(chip_id != T6050); ans_ons++; return pcie_init(); }
+static int pcie_ans_power_auto(void) { return 0; }
 /* Shutdown faults 3 and 4: ANS doesn't power off. */
 static int pcie_ans_power_off(void)
 {
@@ -192,7 +196,7 @@ static u32 asc_cpu_status(asc_dev_t *a) { return 0x6a; }
 static bool rtkit_quiesce_timed(rtkit_dev_t *r, u32 us) { assert(r && us); quiesces++; return true; }
 static void rtkit_free(rtkit_dev_t *r) {}
 static void pmgr_reset(u8 die, const char *name) { resets++; event('R'); }
-static int pmgr_power_is_on(int die, const char *name) { return 1; }
+static int pmgr_power_is_requested(int die, const char *name) { return 1; }
 /* The post-M4 start from off always works here (rtkit_boot_warm()), so it is never retried. */
 static bool rtkit_has_owned_buffers(const rtkit_dev_t *r) { return false; }
 static int pmgr_reset_held(u8 die, const char *name) { assert(0); return -1; }
@@ -348,7 +352,7 @@ int main(int argc, char **argv)
         assert(nvme_init());
         if (!earlier_session) {
             /* iBoot's session: this stage's handshake. */
-            assert(boots == 1 && !warm_boots && !ans_offs);
+            assert(boots == 1 && !warm_boots && !ans_offs && !ans_ons);
         } else if (!enable_fails_once && ans_offs) {
             /* An adopted session that didn't come ready: off and started again, warm. */
             assert(boots == 0 && ans_offs == 1 && ans_ons == 1 && warm_boots == 1);
@@ -370,10 +374,11 @@ int main(int argc, char **argv)
         assert(nvme_shutdown());
         assert(shutdown_calls == saved_shutdowns + 1 && ans_offs == saved_offs + 1);
         assert(!nvme_initialized && !nvme_reboot_required && cpu_off);
-        /* The next owner starts it from off with the SART entries kept. */
-        int saved_boots = boots, saved_warm = warm_boots;
+        /* The next owner powers ANS on once (no redundant second power-on) and warm-boots. */
+        int saved_boots = boots, saved_warm = warm_boots, saved_ons = ans_ons;
         assert(nvme_init());
-        assert(boots == saved_boots && warm_boots == saved_warm + 1 && !cpu_off);
+        assert(boots == saved_boots && warm_boots == saved_warm + 1 && ans_ons == saved_ons + 1 &&
+               !cpu_off);
         assert(nvme_shutdown());
         for (unsigned i = 0; i < allocated; i++)
             free(allocations[i]);

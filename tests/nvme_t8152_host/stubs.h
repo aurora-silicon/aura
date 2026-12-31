@@ -91,9 +91,10 @@ bool sart_set_allowed(sart_dev_t *sart, int index, u64 paddr, size_t sz);
 bool sart_clear_entry(sart_dev_t *sart, int index);
 int pmgr_reset(int die, const char *name);
 int pmgr_reset_held(int die, const char *name);
-int pmgr_power_is_on(int die, const char *name);
+int pmgr_power_is_requested(int die, const char *name);
 int pcie_init(void);
 int pcie_ans_power_on(void);
 int pcie_ans_power_off(void);
+int pcie_ans_power_auto(void);
 
 #endif
