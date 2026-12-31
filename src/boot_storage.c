@@ -337,6 +337,8 @@ none:
 
 static char esp_log_uuid[48];
 static bool esp_log_in_progress;
+
+#ifndef NO_DIRECT_BOOT
 static char direct_cmdline_buf[DIRECT_CMDLINE_MAX + 1];
 
 /*
@@ -532,6 +534,7 @@ out:
     free(file_spec);
     return ret;
 }
+#endif /* !NO_DIRECT_BOOT */
 #endif
 
 void boot_storage_clear_esp_log(void)
@@ -635,7 +638,7 @@ fail_specs:
 int boot_storage_load_direct(const char *spec, struct kernel_header **kernel, void **fdt,
                              bool *used_esp_dtb, const char **cmdline_out)
 {
-#ifndef CHAINLOADING
+#if !defined(CHAINLOADING) || defined(NO_DIRECT_BOOT)
     UNUSED(spec);
     UNUSED(kernel);
     UNUSED(fdt);
