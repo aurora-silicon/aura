@@ -2531,6 +2531,45 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+/*
+ * What the launcher maps below the boot_args window: each /arm-io range on its own, so that an
+ * access to a hole between two of them is a stage-2 fault and not an SError with no address, and
+ * RAM-LOW [ram_base, phys_base) in a call of its own, so that hv_map() builds it from pages.  A
+ * secondary CPU takes an address size fault on a block that holds an armed CTRR range.
+ */
+static bool hv_standalone_map_low(void)
+{
+    int arm_io = adt_path_offset(adt, "/arm-io");
+    u32 ranges_len = 0;
+    const u32 *ranges = arm_io >= 0 ? adt_getprop(adt, arm_io, "ranges", &ranges_len) : NULL;
+    u32 mapped = 0;
+    for (u32 i = 0; ranges && i + 6 <= ranges_len / 4; i += 6) {
+        u64 base = ranges[i + 2] | ((u64)ranges[i + 3] << 32);
+        u64 size = ranges[i + 4] | ((u64)ranges[i + 5] << 32);
+        if (!size || base < 0x4000 || size > ram_base || base > ram_base - size)
+            continue;
+        u64 start = ALIGN_DOWN(base, SZ_16K), end = ALIGN_UP(base + size, SZ_16K);
+        if (hv_map_hw(start, start, end - start) < 0) {
+            printf("HV: failed to map MMIO range [0x%lx, 0x%lx)\n", start, end);
+            return false;
+        }
+        printf("HV: standalone MMIO range [0x%lx, 0x%lx)\n", start, end);
+        mapped++;
+    }
+    if (!mapped) {
+        printf("HV: standalone: no /arm-io ranges to map\n");
+        return false;
+    }
+    if (ram_base < cur_boot_args.phys_base) {
+        if (hv_map_hw(ram_base, ram_base, cur_boot_args.phys_base - ram_base) < 0) {
+            printf("HV: failed to map RAM-LOW [0x%lx, 0x%lx)\n", ram_base, cur_boot_args.phys_base);
+            return false;
+        }
+        printf("HV: standalone RAM-LOW [0x%lx, 0x%lx) mapped\n", ram_base, cur_boot_args.phys_base);
+    }
+    return true;
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -2597,7 +2636,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
      * below the guest RAM window computed next.
      */
-    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+    if (caps->standalone_launcher_map) {
+        if (!hv_standalone_map_low()) {
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
         printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
         standalone_mu_active = false;
         return -1;
@@ -2856,6 +2900,28 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (fb_base < guest_phys_base || fb_end > mem_top) {
             if (hv_map_hw(fb_base, fb_base, fb_end - fb_base) < 0) {
                 printf("HV: failed to map framebuffer [0x%lx, 0x%lx)\n", fb_base, fb_end);
+                standalone_mu_active = false;
+                return -1;
+            }
+        }
+    }
+
+    if (caps->standalone_launcher_map) {
+        /*
+         * RAM-HIGH: iBoot's buffers above the boot_args window, the GPU's and the display
+         * firmware's among them.  Then take the TZ carveouts back out of both RAM mappings.
+         */
+        if (mem_size_actual <= UINT64_MAX - ram_base && ram_base + mem_size_actual > mem_top &&
+            hv_map_hw(mem_top, mem_top, ram_base + mem_size_actual - mem_top) < 0) {
+            printf("HV: failed to map DRAM [0x%lx, 0x%lx)\n", mem_top, ram_base + mem_size_actual);
+            standalone_mu_active = false;
+            return -1;
+        }
+        for (size_t i = 0; i < mcc_carveout_count; i++) {
+            if (mcc_carveouts[i].size &&
+                hv_unmap(mcc_carveouts[i].base, mcc_carveouts[i].size) < 0) {
+                printf("HV: failed to unmap TZ carveout [0x%lx, +0x%lx)\n", mcc_carveouts[i].base,
+                       mcc_carveouts[i].size);
                 standalone_mu_active = false;
                 return -1;
             }
