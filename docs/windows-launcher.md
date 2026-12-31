@@ -316,6 +316,13 @@ The same lifecycle artifact exercises the real `HardwareSession.prepare` and
 target mutation, allocator drift cannot install a new heap limit, a changed
 raw layout cannot upload, and default profiles issue no heap-query opcode.
 
+On a J813 with the Windows `AppleCpuFreqJ813Pep` boot driver, select
+`"cpufreq": "boot-dvfs"` and use Mu with the CPUF release fix (`05cc3f7`
+or later). This keeps Aura's boot clock setup and ownership latch while
+omitting the manual `AURA8142` device. A raised `ecpu_boot_state` such as
+`6` can stay in the profile. Verify that the PEP is running and both
+domains have registered before relying on Windows for frequency control.
+
 `cpufreq` defaults to `disabled`. The explicit `j813-manual-v1` mode validates
 chip, board, model and both complete firmware frequency ladders, then grants
 the matching Mu `AURA8142` device access to its two controller pages. The guest

@@ -620,9 +620,8 @@ def plan_profile(filename):
                 f"{ECPU_HANDOFF_STATE}..{ECPU_LAST_STATE}")
         require(chip == 0x8142 and model in ("Mac17,3", "Mac17,4"),
                 "ecpu_boot_state requires chip 0x8142 and model Mac17,3 or Mac17,4")
-        # Either cpufreq policy may accompany it. Mu 45087b59 double-frees the CPUF
-        # SSDT when the j813-manual-v1 marker is absent (boot 145), so keep the marker;
-        # AppleCpuFreq 0.2.0.3 then fails D0 on a raised E state after reads alone.
+        # J813 with the Windows PEP uses boot-dvfs. The legacy manual driver
+        # only accepts E1..E2. Omitting CPUF requires Mu's 05cc3f7 release fix.
     unified_display = "disabled"
     if "unified_display" in profile:
         # Explicit profile name for on, none for off: absent is the only way to keep the legacy pair.
