@@ -3,7 +3,7 @@
 
 Verifies:
 1. Capability bit layout keeps Deep WFI at BIT(0), Standby Wake at BIT(1),
-   SoC Sleep at BIT(2), and USB Proxy Ctl at BIT(3), with separate query
+   SoC Sleep at BIT(2), USB Proxy Ctl at BIT(3) and Standby Sleep at BIT(5), with separate query
    predicates in hv_fb_shadow.c and separate HVC handlers in hv_exc_sysreg.c
    plus NV2 passthrough in hv_nv2.c.
 2. Compiling and executing the real production usb_proxy_ctl_request(),
@@ -64,6 +64,7 @@ def test_capability_bits_and_dispatch():
     assert define(hv_h, "HV_AURA_CAP_STANDBY_WAKE") == "BIT(1)"
     assert define(hv_h, "HV_AURA_CAP_SOC_SLEEP") == "BIT(2)"
     assert define(hv_h, "HV_AURA_CAP_USB_PROXY_CTL") == "BIT(3)"
+    assert define(hv_h, "HV_AURA_CAP_STANDBY_SLEEP") == "BIT(5)"
 
     magic = int(define(hv_h, "HV_USB_PROXY_CTL_MAGIC").rstrip("ULul"), 16)
     assert magic.to_bytes(8, "big") == b"AURAUSBP"
@@ -76,6 +77,9 @@ def test_capability_bits_and_dispatch():
     assert re.search(r"if\s*\(hv_sleep_supported\(\)\)\s*out_caps\s*\|=\s*HV_AURA_CAP_SOC_SLEEP;", fb)
     assert re.search(
         r"if\s*\(usb_proxy_phy_supported\(\)\)\s*out_caps\s*\|=\s*HV_AURA_CAP_USB_PROXY_CTL;", fb
+    )
+    assert re.search(
+        r"if\s*\(hv_s2r_soc_can_commit\(\)\)\s*out_caps\s*\|=\s*HV_AURA_CAP_STANDBY_SLEEP;", fb
     )
 
     sysreg = no_comments((WIN / "hv_exc_sysreg.c").read_text())
