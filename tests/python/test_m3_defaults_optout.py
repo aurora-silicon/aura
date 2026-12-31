@@ -516,7 +516,7 @@ def stage1(tools, config, configured=False):
 
 
 def first_chosen(build):
-    return 0 if build == "plain" else 1
+    return 1 if build == "stage1" else 0
 
 
 def fill(build, keep=0):
@@ -870,14 +870,22 @@ def test_a_configured_stage_1_with_a_full_chosen_buffer_still_refuses_as_before(
 
 
 @pytest.mark.parametrize("board", ["j613", "j516s", "j516c", "j293"])
-def test_fourteen_owner_lines_overflow_stage_2_after_a_configured_stage_1(tools, board):
-    """Stage 2 keeps its own tag, then 14 owner lines, then stage 1's tag and ESP line: the last
-    one does not fit. The M3 default boards drop graphics and boot; other Macs boot as before."""
+def test_fifteen_owner_lines_overflow_stage_2_after_a_configured_stage_1(tools, board):
+    """Stage 2 does not seed aurora,aura-stage1-version itself, so 14 owner lines plus stage 1's
+    tag and ESP line fit (16 slots), while 15 owner lines overflow the last stage 1 line. The M3
+    default boards drop graphics and boot; other Macs boot as before."""
     gpu = {"j613": b"chosen.aurora,t8122-gpu=1\n", "j516s": b"chosen.aurora,t6030-gpu=1\n",
            "j516c": b"chosen.aurora,t6031-gpu=1\n", "j293": b"chosen.test,switch=1\n"}[board]
-    owner = gpu + b"".join(b"chosen.test,owner-%d=1\n" % i for i in range(13))
     forwarded = stage1(tools, b"", configured=True)
     assert forwarded.count(b"\n") == 2 and b"config-lost" not in forwarded
+
+    fit_owner = gpu + b"".join(b"chosen.test,owner-%d=1\n" % i for i in range(13))
+    fit = boot(tools, "stage2", fit_owner, board=board, trailer=forwarded)
+    booted(fit)
+    assert fit.chosen["aurora,efi-system-partition"] == "ESP-UUID"
+    assert fit.chosen["aurora,aura-stage1-version"] == "host-test"
+
+    owner = gpu + b"".join(b"chosen.test,owner-%d=1\n" % i for i in range(14))
     b = boot(tools, "stage2", owner, board=board, trailer=forwarded)
     if board == "j293":
         booted(b)
@@ -1003,7 +1011,7 @@ def test_updater_gpu_on_then_off_keeps_the_gpu_off(tools):
 
 
 def test_updater_many_owner_lines_overflow_stage_2_and_keep_graphics_off(tools):
-    """About 14 owner lines already fill stage 2 once stage 1's own lines come after them"""
+    """15 owner lines overflow stage 2 once stage 1's own two lines come after them"""
     conf = GPU_ON + b"".join(b"chosen.test,owner-%d=1\n" % i for i in range(13)) + GPU_OFF
     image = run_updater(tools, conf)
     assert image.endswith(GPU_OFF)
