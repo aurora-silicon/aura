@@ -1099,6 +1099,10 @@ int hv_init(void)
         usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     hv_windows_log_boot_ctxr();
     hv_sleep_init();
+    /* Both the USB launcher and standalone Mu can resume a Windows image.
+     * Drivers compare this boot tag even when standby is disabled. */
+    if (chip_id == T8142)
+        hv_s2r_soc_tag_init();
     hv_start_step(PMU_WIN_START_CPUS);
     if (smp_start_secondaries() < 0)
         return -1;
@@ -2775,7 +2779,6 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         }
     }
     if (chip_id == T8142) {
-        hv_s2r_soc_tag_init(); /* hv_s2r_soc.h 17: hibernation needs it, winsleep or not */
         hv_soc_sleep_init();
         hv_s2r_init();
     }
