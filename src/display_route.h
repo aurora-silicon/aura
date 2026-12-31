@@ -24,7 +24,7 @@ struct display_route {
 
 enum display_route_result {
     DISPLAY_ROUTE_FOUND = 0,
-    DISPLAY_ROUTE_NONE = -1,      /* no HDMI PHY it drives, or the internal engine has a panel */
+    DISPLAY_ROUTE_NONE = -1,      /* no HDMI PHY it drives on die 0, or an internal panel */
     DISPLAY_ROUTE_MALFORMED = -2, /* the ADT's description is incomplete or too long */
     DISPLAY_ROUTE_AMBIGUOUS = -4, /* more than one HDMI PHY, or DCP on the lowest input */
     DISPLAY_ROUTE_UNROUTED = -5,  /* no DCP on any of the crossbar's inputs */
@@ -39,7 +39,7 @@ enum display_route_result {
  * that input plus the PHY's source-select-offset; the PHY driver selects it when it brings the
  * link up. Nothing the boot loader left (the PHY's source select, which engines are on) is used.
  * Only machines without an internal panel (/arm-io/disp0 absent or carrying "external") are
- * routed this way.
+ * routed this way, and only a port on the first die.
  */
 int display_route_hdmi(struct display_route *route);
 
