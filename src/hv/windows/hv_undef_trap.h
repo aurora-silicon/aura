@@ -16,15 +16,17 @@
  * resume has never seen that code. The values below are therefore a format stored on disk: do not
  * give one a new meaning.
  *
- *   0x4d31            a vector's B: its offset does not fit, the displaced word is in
+ *   0x4d31            table-backed vector branch: the displaced word is in
  *                     t8142_undef_vec[] of the instance that wrote it
  *   0x4e00 .. 0x7fff  reserved: older instances put an index into a table of their own here
- *   0x8000 .. 0xbfff  a register access: register << 6 | read << 5 | Rt
+ *   0x8000 .. 0xa9ff  a register access: register << 6 | read << 5 | Rt
+ *   0xaa00 .. 0xbfff  a short forward B in a vector: 0xaa00 + word offset
  *   0xc000 .. 0xffff  a vector's first instruction: form << 12 | operand
  */
 #define HV_UNDEF_TRAP_IMM_TABLE  0x4d31
 #define HV_UNDEF_TRAP_IMM_OLD    0x4e00
 #define HV_UNDEF_TRAP_IMM_SITE   0x8000
+#define HV_UNDEF_TRAP_IMM_BRANCH 0xaa00
 #define HV_UNDEF_TRAP_IMM_VECTOR 0xc000
 
 #define HV_UNDEF_TRAP_HVC(imm) (0xd4000002U | ((u32)(imm) << 5))
@@ -97,7 +99,7 @@ static inline u32 hv_undef_trap_encode_site(u32 insn)
 /* The MRS or MSR an immediate stands for, 0 if it stands for none. */
 static inline u32 hv_undef_trap_site_insn(u32 imm)
 {
-    if (imm < HV_UNDEF_TRAP_IMM_SITE || imm >= HV_UNDEF_TRAP_IMM_VECTOR)
+    if (imm < HV_UNDEF_TRAP_IMM_SITE || imm >= HV_UNDEF_TRAP_IMM_BRANCH)
         return 0;
 
     u32 reg = (imm >> 6) & 0xff;
@@ -120,6 +122,16 @@ static inline u32 hv_undef_trap_encode_vector(u32 insn)
 {
     u32 form, operand;
 
+    /* Register IDs end at 167, leaving 0x1600 immediates for branches.
+     * Keep the relative offset so moving a vector preserves its target.
+     * Negative and longer displacements still need a table entry. */
+    if ((insn & 0xfc000000U) == 0x14000000U) {
+        u32 words = insn & 0x03ffffffU;
+        if (words < HV_UNDEF_TRAP_IMM_VECTOR - HV_UNDEF_TRAP_IMM_BRANCH)
+            return HV_UNDEF_TRAP_HVC(HV_UNDEF_TRAP_IMM_BRANCH + words);
+        return 0;
+    }
+
     if ((insn & 0xffc003ffU) == 0xd10003ffU || (insn & 0xffc003ffU) == 0x910003ffU) {
         form = (insn >> 30) & 1 ? HV_UNDEF_TRAP_SUB_SP : HV_UNDEF_TRAP_ADD_SP;
         operand = (insn >> 10) & 0xfff;
@@ -138,6 +150,8 @@ static inline u32 hv_undef_trap_encode_vector(u32 insn)
 /* The vector instruction an immediate stands for, 0 if it stands for none. */
 static inline u32 hv_undef_trap_vector_insn(u32 imm)
 {
+    if (imm >= HV_UNDEF_TRAP_IMM_BRANCH && imm < HV_UNDEF_TRAP_IMM_VECTOR)
+        return 0x14000000U | (imm - HV_UNDEF_TRAP_IMM_BRANCH);
     if (imm < HV_UNDEF_TRAP_IMM_VECTOR || imm > 0xffff)
         return 0;
 

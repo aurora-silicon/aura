@@ -185,7 +185,7 @@ static bool hv_t8142_insn_is_absent_reg(u32 instruction)
  * different one, and a vector without a record has lost its first instruction.
  *
  * So nothing in guest memory may need state of this instance to be served. The one exception is a
- * vector that opens with a B, see hv_t8142_vector_trap(). The immediates do not collide with Mu's
+ * vector with an out-of-range branch (hv_t8142_vector_trap). The immediates do not collide with Mu's
  * forwarding calls, which are identified by a magic in a register (HV_SYSREG_ASSIST_CALL_MAGIC).
  */
 
@@ -484,7 +484,7 @@ static bool hv_can_displace_vector_insn(u32 insn)
     return hv_replay_vector_insn(NULL, 0, insn, false);
 }
 
-/* What goes in place of a displaced vector instruction. Only a B does not name itself. */
+/* What goes in place of a displaced vector instruction. Only out-of-range branches need a record. */
 static u32 hv_t8142_vector_trap(u32 orig)
 {
     u32 trap = hv_undef_trap_encode_vector(orig);
@@ -1361,7 +1361,7 @@ bool hv_handle_t8142_undef_trampoline(struct exc_info *ctx)
     if (hv_undef_trap_site_insn(imm))
         return hv_handle_t8142_pmu_site(ctx, imm);
 
-    /* Neither does a vector's trap need a record, except the one of a B. */
+    /* Only table-backed branches need a record from the instance that wrote them. */
     u32 orig = hv_undef_trap_vector_insn(imm);
     if (!orig && imm != HV_UNDEF_TRAP_IMM_TABLE)
         return false;
