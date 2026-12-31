@@ -2732,21 +2732,22 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
     hv_windows_hib_fb = 0;
     if (hv_windows_hib_requested) {
-        struct hv_hib_layout l = hv_hib_layout(ram_base);
+        struct hv_hib_layout l = hv_hib_layout(ram_base, mtp_stage, mtp_stage_size);
+        u64 heap_end = heapblock_high_water() + (64UL << 20);
         u64 fb_size = (flags & HV_WINDOWS_FB_SHADOW)
                           ? hv_hib_fb_size(cur_boot_args.video.stride, cur_boot_args.video.height)
                           : 0;
         /* guest_phys_base is past aura's heap and any reserved range below it. */
-        if (guest_phys_base <= l.fb_slot && l.fb_slot >= cur_boot_args.phys_base &&
-            l.guest_base < mem_top && adt_cap <= HV_WINDOWS_HIB_ADT_CAP &&
-            fb_size <= HV_WINDOWS_HIB_FB_SLOT) {
+        if (guest_phys_base <= l.fb_slot && heap_end <= l.heap_limit &&
+            l.fb_slot >= cur_boot_args.phys_base && l.guest_base < mem_top &&
+            adt_cap <= HV_WINDOWS_HIB_ADT_CAP && fb_size <= HV_WINDOWS_HIB_FB_SLOT) {
             guest_phys_base = l.guest_base;
             hv_windows_hib_fb = l.fb_slot;
             adt_cap = HV_WINDOWS_HIB_ADT_CAP;
         } else {
-            printf("HV: winhib: no hibernation on this boot (guest RAM could start at 0x%lx, "
+            printf("HV: winhib: no hibernation on this boot (heap end 0x%lx, limit 0x%lx, "
                    "framebuffer slot 0x%lx, framebuffer size 0x%lx, device tree 0x%lx)\n",
-                   guest_phys_base, l.fb_slot, fb_size, adt_cap);
+                   heap_end, l.heap_limit, l.fb_slot, fb_size, adt_cap);
         }
         printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
                mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
