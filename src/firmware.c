@@ -310,7 +310,6 @@ bool firmware_iboot_in_range(u32 min[IBOOT_VER_COMP], u32 max[IBOOT_VER_COMP],
     return lower >= 0 && upper < 0;
 }
 
-#ifdef ESP_STAGE2
 /* Whether the OS firmware is `version` or later. One missing from the table goes by its iBoot. */
 bool firmware_os_at_least(enum fw_version version)
 {
@@ -325,7 +324,6 @@ bool firmware_os_at_least(enum fw_version version)
     firmware_parse_version(os_firmware.iboot, this);
     return firmware_iboot_in_range(min, max, this);
 }
-#endif
 
 // Note: semi-open range
 bool firmware_sfw_in_range(enum fw_version lower_bound, enum fw_version upper_bound)

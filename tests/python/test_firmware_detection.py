@@ -91,7 +91,6 @@ def test_unlisted_os_firmware_goes_by_its_iboot(tmp_path):
 #include <stdlib.h>
 #include <string.h>
 #define TYPES_H
-#define ESP_STAGE2
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
