@@ -69,7 +69,16 @@ struct hv_soc_caps {
     bool restore_hpm_irqs;          /* Re-enable USB-C HPM IRQs for guest */
     bool restore_proxy_hpm_irqs;    /* Also restore proxy port's HPM IRQs (shared with AppleTypeC) */
     bool hide_notch;                /* Give the guest only the rows below the camera notch */
-    bool standalone_board_prep;     /* Standalone boot: power spi3, wake the USB-C HPMs (VBUS) */
+    bool standalone_board_prep;     /* Standalone boot: power spi3 (if present), wake USB-C HPMs */
+    bool standalone_launcher_map;   /* Standalone boot: map /arm-io, RAM-LOW, RAM-HIGH less MCC */
+    bool standalone_no_tso;         /* Standalone boot: leave hardware TSO off */
+    bool standalone_guest_compat;   /* Standalone boot: set HV_WINDOWS_GUEST_COMPAT */
+    bool standalone_mtp;            /* Standalone boot: enable MTP handoff and publish marker */
+    bool standalone_n1;             /* Standalone boot: acquire N1 radio handoff */
+    bool standalone_unified_display; /* Standalone boot: publish unified GPU+panel marker */
+    bool standalone_hide_logstrip; /* Standalone boot: hide AURA HV LOG on normal boot/clean exit */
+    bool standalone_nested_el2;    /* Standalone boot: enable HV_WINDOWS_NESTED_EL2 */
+    u32 standalone_mu_slot_min_mb; /* Standalone boot: minimum Mu FD slot reservation in MiB */
     bool map_el2_adt_alias;         /* Map EL2 ADT alias for Mu */
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */
     bool init_t6031_dapf;           /* Program dart-aop and preloaded dart-ave0/1 DAPFs */

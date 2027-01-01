@@ -446,6 +446,7 @@ bool hv_mtp_t8152_unified_prepare(u64 area_base)
         printf("mtp-handoff: ascwrap-v8 SCM bring-up failed (state=0x%x reason=%u)\n", mb.state,
                mb.reason);
         __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        hv_mtp_t8152_unified_stop();
         return false;
     }
 
@@ -453,6 +454,7 @@ bool hv_mtp_t8152_unified_prepare(u64 area_base)
     if (!hv_mtp_t8152_unified_map_guest()) {
         __atomic_store_n(&unified_ready, false, __ATOMIC_RELEASE);
         __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        hv_mtp_t8152_unified_stop();
         return false;
     }
 
@@ -464,20 +466,22 @@ bool hv_mtp_t8152_unified_prepare(u64 area_base)
 
 bool hv_mtp_t8152_unified_stop(void)
 {
-    if (!__atomic_load_n(&unified_ready, __ATOMIC_ACQUIRE) && !unified_stopped)
-        return !__atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);
     __atomic_store_n(&unified_ready, false, __ATOMIC_RELEASE);
-    if (unified_stopped)
+    if (!asc || unified_stopped)
         return !__atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);
-    if (asc) {
-        int before = exc_count;
-        enum exc_guard_t saved = exc_guard;
-        exc_guard = GUARD_MARK | GUARD_SILENT;
-        asc_cpu_stop(asc);
-        sysop("dsb sy");
-        exc_guard = saved;
-        if (exc_count != before || asc_cpu_running(asc))
-            __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+    int before = exc_count;
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    asc_cpu_stop(asc);
+    for (int i = 0; i < 100 && asc_cpu_running(asc); i++)
+        udelay(10);
+    bool still_running = asc_cpu_running(asc);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    if (exc_count != before || still_running) {
+        __atomic_store_n(&unified_failed, true, __ATOMIC_RELEASE);
+        return false;
     }
     unified_stopped = true;
     return !__atomic_load_n(&unified_failed, __ATOMIC_ACQUIRE);

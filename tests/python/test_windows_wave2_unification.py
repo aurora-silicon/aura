@@ -117,6 +117,13 @@ typedef uint64_t u64;
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 
+struct mcc_carveout {
+    u64 base;
+    u64 size;
+};
+static struct mcc_carveout mcc_carveouts[16];
+static size_t mcc_carveout_count;
+
 struct adt_property {
     const char *name;
     const void *value;
@@ -151,6 +158,7 @@ static void reset_props(bool present)
 {
     mock_prop_count = 0;
     mock_has_cnode = present;
+    mcc_carveout_count = 0;
 }
 
 static void add_region(const char *name, u64 base, u64 size)
@@ -208,19 +216,34 @@ int main(void)
     assert(gpb == 0x1000c000000ULL);
     assert(mt == 0x105af000000ULL); /* strictly below MTE region-id-218 */
 
-    /* 1b. Same J873 layout when Aura's heap pushes guest_phys_base into region-id-46:
-     *     bottom trim must advance cleanly past 46..186..167..77 into free gap! */
+    /* 1b. Interior XNU/Exclave software sub-regions (region-id-46..186) are usable OS RAM
+     *     under Aura and must NEVER cascade guest_phys_base upward! Only hardware-off-limits
+     *     carveouts (region-id-2/4/218 and mcc_carveouts[]) trim guest RAM. */
     gpb = 0x10025000000ULL;
     mt = pb + ms;
     hv_windows_trim_carveouts(pb, ms, BOOT_SPAN, &gpb, &mt);
-    assert(gpb == 0x10080000000ULL);
+    assert(gpb == 0x10025000000ULL);
     assert(mt == 0x105af000000ULL);
 
-    /* 1c. winhib=1 slot [DRAM+480M, DRAM+512M+32M) lies inside region-id-45 below region-id-46:
-     *     must NOT report false overlap with region-id-24/45/353! */
-    assert(!hv_windows_carveout_overlaps(pb, ms, DRAM + (480UL << 20), DRAM + (544UL << 20)));
-    /* A window reaching into region-id-46 MUST report overlap. */
-    assert(hv_windows_carveout_overlaps(pb, ms, DRAM + (480UL << 20), 0x10024004000ULL));
+    /* 1c. winhib=1 slot [DRAM+480M, DRAM+576M+hib_span) crosses region-id-46 at +576 MiB on
+     *     J813/J873: must NOT report false overlap with XNU software sub-regions! */
+    assert(!hv_windows_carveout_overlaps(pb, ms, DRAM + (480UL << 20), DRAM + (640UL << 20)));
+    /* Real hardware carveouts (region-id-218, region-id-2/4, mcc_carveouts[]) MUST report overlap. */
+    assert(hv_windows_carveout_overlaps(pb, ms, 0x105ae000000ULL, 0x105b0000000ULL));
+    mcc_carveouts[0] = (struct mcc_carveout){ DRAM + (544UL << 20), 0x100000ULL };
+    mcc_carveout_count = 1;
+    assert(hv_windows_carveout_overlaps(pb, ms, DRAM + (544UL << 20), DRAM + (608UL << 20)));
+    mcc_carveout_count = 0;
+
+    /* 1d. Bottom hardware carveout (region-id-4 / mcc_carveouts[]) DOES advance guest_phys_base. */
+    reset_props(true);
+    add_region("region-id-24",  DRAM, 0x400000000ULL);
+    add_region("region-id-4",   DRAM + (128UL << 20), 0x02000000ULL);
+    gpb = DRAM + (128UL << 20);
+    mt = DRAM + 0x400000000ULL;
+    hv_windows_trim_carveouts(DRAM, 0x400000000ULL, BOOT_SPAN, &gpb, &mt);
+    assert(gpb == DRAM + (160UL << 20));
+    assert(mt == DRAM + 0x400000000ULL);
 
     /* 2. Realistic J700 (T8140 8 GiB) layout: no MTE tag storage inside region-id-24,
      *    region-id-4 begins right at mem_top -> must keep full ~7.4 GiB window. */
@@ -280,9 +303,9 @@ int main(void)
     hv_windows_trim_carveouts(DRAM, 0x400000000ULL, BOOT_SPAN, &gpb, &mt);
     assert(gpb == DRAM + (128UL << 20) && mt == DRAM + 0x400000000ULL);
 
-    /* 5b. Bottom carveout whose ALIGN_UP(r_end, 16M) would wrap u64 fails closed cleanly. */
+    /* 5b. Bottom hardware carveout whose ALIGN_UP(r_end, 16M) would wrap u64 fails closed. */
     reset_props(true);
-    add_region("region-id-96", UINT64_MAX - 0x200000ULL, 0x180000ULL);
+    add_region("region-id-2", UINT64_MAX - 0x200000ULL, 0x180000ULL);
     gpb = UINT64_MAX - 0x300000ULL;
     mt = UINT64_MAX - 0x10000ULL;
     hv_windows_trim_carveouts(UINT64_MAX - 0x400000ULL, 0x3f0000ULL, 0x200000ULL, &gpb, &mt);

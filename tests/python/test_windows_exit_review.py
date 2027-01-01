@@ -51,7 +51,7 @@ def test_every_exit_step_has_its_own_note():
     assert len({v for _, v in steps}) == len(steps) >= 13
     for name, _ in steps:
         if name == "PMU_WIN_START_STORAGE":
-            in_order(code("src/payload.c"), [name, "nvme_shutdown()",
+            in_order(code("src/payload.c"), [name, "hv_nvme_shutdown_for_guest()",
                                              "hv_boot_windows_mu_standalone(mu_img,"])
             continue
         assert HV.count(name) >= 1, name

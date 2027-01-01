@@ -1402,11 +1402,12 @@ void usb_release_non_proxy_for_guest(iodev_id_t keep)
          * usb_phy_bringup() with M1 constants (MISCTUNE=0x008c0813, SIG=0x01c1000f) before
          * chainloading us, and atc-phy,t8122 has no tunable_USB2PHY_DFLT to restore them. Both
          * clock-gates on /arm-io/atc-phyN are virtual wrappers, so reset the dedicated real PMGR
-         * domains ATC<N>_USB and ATC<N>_USB_AON (disjoint from ATC0_*) to restore POR
-         * defaults before configuring HOST role. pmgr_reset() looks each name up in the
-         * ADT's PMGR device table. A port whose reset or re-power fails stays clamped
-         * and parked on the dummy PHY and is not configured for the guest. */
-        if (usb_windows_proxy_usb0_only() && idx != 0) {
+         * domains ATC<N>_USB and ATC<N>_USB_AON to restore POR defaults before configuring HOST
+         * role (the active proxy port was already skipped at the top of the loop; standalone
+         * winmu= boots release port 0 too). pmgr_reset() looks each name up in the ADT's PMGR
+         * device table. A port whose reset or re-power fails stays clamped and parked on the
+         * dummy PHY and is not configured for the guest. */
+        if (usb_windows_proxy_usb0_only()) {
             char dev_usb[24], dev_aon[24];
             snprintf(dev_usb, sizeof(dev_usb), "ATC%u_USB", idx);
             snprintf(dev_aon, sizeof(dev_aon), "ATC%u_USB_AON", idx);
