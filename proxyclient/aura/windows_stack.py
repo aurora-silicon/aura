@@ -4,6 +4,7 @@ import struct
 import time
 
 KERNEL = 0xffff800000000000
+KERNEL_LR_BITS = (1 << 55) | (1 << 47)
 
 
 def _image(read, base, pc):
@@ -19,6 +20,11 @@ def _image(read, base, pc):
     size, = struct.unpack_from('<I', head, pe + 0x50)
     if pc - base >= size:
         return None
+    # PE32+ debug directory (entry 6) must be declared and fit in the
+    # optional header, not just in the bytes we happened to read.
+    optional_size, = struct.unpack_from('<H', head, pe + 0x14)
+    if optional_size < 0xa8 or struct.unpack_from('<I', head, pe + 0x84)[0] <= 6:
+        return base + size, '?'
     debug, length = struct.unpack_from('<II', head, pe + 0xb8)
     if debug and debug + length <= size:
         for i in range(min(length // 28, 8)):
@@ -38,7 +44,7 @@ def _image(read, base, pc):
 
 def log_stack(hv, ctx):
     """Read frames first so symbol lookup cannot starve the walk or delay exit indefinitely."""
-    if ctx.elr < KERNEL:
+    if ctx.elr < KERNEL or getattr(hv, 'guest_base', None) is None:
         return
     deadline = time.monotonic() + 2
     top = hv.u.ba.phys_base + hv.u.ba.mem_size
@@ -63,15 +69,16 @@ def log_stack(hv, ctx):
     pcs = [ctx.elr]
     frame = ctx.regs[29]
     lr = ctx.regs[30]
-    if lr & (1 << 47):
+    # PAC may change the high bits, but bit 55 must still select the
+    # upper translation range and bit 47 must be in Windows kernel space.
+    if lr & KERNEL_LR_BITS == KERNEL_LR_BITS:
         pcs.append(lr | 0xffff000000000000)
     while len(pcs) < 32 and frame >= KERNEL and not frame & 15:
         pair = read(frame, 16)
         if not pair:
             break
         next_frame, lr = struct.unpack('<QQ', pair)
-        # Strip the return address signature only for kernel addresses.
-        if not lr & (1 << 47):
+        if lr & KERNEL_LR_BITS != KERNEL_LR_BITS:
             break
         pcs.append(lr | 0xffff000000000000)
         if next_frame <= frame:

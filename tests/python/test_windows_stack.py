@@ -16,11 +16,18 @@ BASE = stack.KERNEL + 0x10000
 RAM = 0x800000000
 
 
-def test_signed_frames_and_split_debug_record():
+@pytest.mark.parametrize('directories, optional_size, symbol', [
+    (7, 0xf0, 'driver.pdb'),
+    (6, 0xf0, '?'),
+    (7, 0xa0, '?'),
+])
+def test_signed_frames_and_split_debug_record(directories, optional_size, symbol):
     image = bytearray(0x4000)
     image[:2] = b'MZ'
     struct.pack_into('<I', image, 0x3c, 0x80)
     image[0x80:0x84] = b'PE\0\0'
+    struct.pack_into('<H', image, 0x94, optional_size)
+    struct.pack_into('<I', image, 0x104, directories)
     struct.pack_into('<H', image, 0x98, 0x20b)
     struct.pack_into('<I', image, 0xd0, len(image))
     struct.pack_into('<II', image, 0x138, 0x600, 28)
@@ -34,6 +41,8 @@ def test_signed_frames_and_split_debug_record():
 
     def read(pa, size):
         assert (pa & 0xfff) + size <= 4096
+        if symbol == '?':
+            assert pa - RAM in (0, 0x3000)
         return image[pa - RAM:pa - RAM + size]
 
     hv = SimpleNamespace(guest_base=RAM, log=lines.append, iface=SimpleNamespace(readmem=read),
@@ -42,11 +51,29 @@ def test_signed_frames_and_split_debug_record():
     ctx = SimpleNamespace(elr=BASE + 0x400, regs=[0] * 29 + [BASE + 0x3000, BASE + 0x410])
     stack.log_stack(hv, ctx)
     assert [line.split()[-1] for line in lines] == [
-        'driver.pdb+0x400', 'driver.pdb+0x410', 'driver.pdb+0x420']
+        f'{symbol}+0x400', f'{symbol}+0x410', f'{symbol}+0x420']
     assert 'private' not in ''.join(lines)
 
 
-@pytest.mark.parametrize('mode', ['off', 'mmio', 'timeout', 'user', 'deadline'])
+@pytest.mark.parametrize('lr', [0x0000800000010420, 0x0080000000010420])
+def test_non_kernel_return_addresses_are_not_sign_extended(lr):
+    lines = []
+    frame = BASE + 0x3000
+    reads = []
+
+    def translate(va, *_):
+        reads.append(va)
+        return RAM if va == frame else 0
+
+    hv = SimpleNamespace(guest_base=RAM, log=lines.append, p=SimpleNamespace(hv_translate=translate),
+                         iface=SimpleNamespace(readmem=lambda *_: struct.pack('<QQ', frame + 16, lr)),
+                         u=SimpleNamespace(ba=SimpleNamespace(phys_base=RAM, mem_size=4096)))
+    stack.log_stack(hv, SimpleNamespace(elr=BASE, regs=[0] * 29 + [frame, lr]))
+    assert len(lines) == 1
+    assert reads == [frame, BASE, stack.KERNEL]
+
+
+@pytest.mark.parametrize('mode', ['off', 'mmio', 'timeout', 'user', 'deadline', 'missing-base', 'unexpected'])
 def test_forwarded_exception_still_exits(monkeypatch, mode):
     monkeypatch.setenv('AURA_WINDOWS_STACK', '0' if mode == 'off' else '1')
     if mode == 'deadline':
@@ -60,6 +87,8 @@ def test_forwarded_exception_still_exits(monkeypatch, mode):
         translated.append(va)
         if mode == 'timeout':
             raise TimeoutError('no reply')
+        if mode == 'unexpected':
+            raise RuntimeError('unexpected translation failure')
         return RAM - 0x4000
 
     def read(pa, size):
@@ -68,10 +97,11 @@ def test_forwarded_exception_still_exits(monkeypatch, mode):
 
     hv = HV(SimpleNamespace(readmem=read), SimpleNamespace(hv_translate=translate, exit=exits.append),
             SimpleNamespace(ba=SimpleNamespace(phys_base=RAM, mem_size=0x10000)), windows=True)
-    hv.guest_base = RAM
+    if mode != 'missing-base':
+        hv.guest_base = RAM
     hv.log = log.append
     hv._abort_windows_guest(START.EXCEPTION_LOWER, 0, 0x1234)
     assert exits == [EXC_RET.EXIT_GUEST]
     assert reads == [(0x1234, len(frame))]
-    assert bool(translated) == (mode in ('mmio', 'timeout'))
-    assert any('Guest stack' in line for line in log) == (mode not in ('off', 'user'))
+    assert bool(translated) == (mode in ('mmio', 'timeout', 'unexpected'))
+    assert any('Guest stack' in line for line in log) == (mode not in ('off', 'user', 'missing-base'))

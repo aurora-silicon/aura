@@ -5,7 +5,7 @@ from construct import *
 from ..asm import ARMAsm
 from ..tgtypes import *
 from ..proxy import (IODEV, START, EVENT, EXC, EXC_RET, ExcInfo, UartTimeout, UartError,
-                     ProxyError, ProxyReplyError)
+                     ProxyReplyError)
 from ..utils import *
 from ..sysreg import *
 from ..macho import MachO
@@ -1209,10 +1209,10 @@ class HV(Reloadable):
             return
 
         if os.environ.get("AURA_WINDOWS_STACK") == "1":
-            from ..windows_stack import log_stack
             try:
+                from ..windows_stack import log_stack
                 log_stack(self, ctx)
-            except (UartError, ProxyError, OSError) as exc:
+            except Exception as exc:  # Diagnostics must not prevent EXIT_GUEST.
                 self.log(f"Guest stack: read failed: {exc!r}")
 
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
