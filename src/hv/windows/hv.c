@@ -2145,6 +2145,63 @@ bool hv_windows_rtc_hvc(u64 *regs)
     return true;
 }
 
+#define HV_AFE_RESET_NODE     "/arm-io/dockchannel-mtp/mtp-transport/multi-touch"
+#define HV_AFE_SMC_TIMEOUT_US (300 * 1000)
+
+static bool hv_windows_afe_reset_get(struct smc_adt_function *fn)
+{
+    return smc_adt_function_get(HV_AFE_RESET_NODE, "function-afe-reset", fn) == 0;
+}
+
+static bool hv_windows_afe_reset_offered(void)
+{
+    struct smc_adt_function fn;
+    return hv_windows_afe_reset_get(&fn);
+}
+
+bool hv_windows_afe_reset_hvc(u64 *regs)
+{
+    if (!regs || regs[0] != AURA_WIN_AFE_RESET_HVC_CALL)
+        return false;
+
+    u64 assert_reset = regs[1];
+    struct smc_adt_function fn;
+
+    regs[0] = AURA_WIN_AFE_RESET_HVC_ACK;
+    regs[1] = (u64)-19;
+    regs[2] = 0;
+    regs[3] = 0;
+
+    if (!hv_standalone_mu_active() || !hv_windows_afe_reset_get(&fn))
+        return true;
+    if (assert_reset > 1) {
+        regs[1] = (u64)-22;
+        return true;
+    }
+
+    /* The firmware runs no SMC driver, so this opens a session and leaves the SMC quiesced again,
+     * as at guest entry. If a session is live after all, use it and leave it running. Either call
+     * may adopt or open a session, so ask the handle which it was. */
+    smc_dev_t *smc = smc_init_timed(HV_AFE_SMC_TIMEOUT_US);
+    if (!smc)
+        smc = smc_init_adopt_timed(HV_AFE_SMC_TIMEOUT_US);
+    if (!smc) {
+        regs[1] = (u64)-5;
+        return true;
+    }
+    smc_set_timeout(smc, HV_AFE_SMC_TIMEOUT_US);
+    /* The function's level is logical: 1 asserts the reset. */
+    int ret = smc_adt_function_write(smc, &fn, assert_reset);
+    if (smc_is_adopted(smc))
+        smc_detach(smc);
+    else
+        smc_shutdown_timed(smc, HV_AFE_SMC_TIMEOUT_US);
+    if (ret)
+        printf("HV: trackpad AFE reset %s failed: %d\n", assert_reset ? "assert" : "release", ret);
+    regs[1] = ret ? (u64)-5 : 0;
+    return true;
+}
+
 /*
  * ACPI 6.5 Time and Alarm Device (ACPI000E) EL2 MMIO backend at HV_RTC_BASE (0xF70044000).
  *   +0x00 RTCL (R/W): read -> "RTC1"; write 1 = latch PMU RTC into W0..W3; write 2 = commit W0..W3
@@ -3270,6 +3327,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                     printf("HV: standalone failed to insert /chosen/aura,rtc-tad-v1\n");
             }
         }
+    }
+    if (hv_windows_afe_reset_offered()) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,mtp-afe-reset-hvc-v1", &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/aura,mtp-afe-reset-hvc-v1\n");
     }
     if (chip_id == T8142) {
         hv_soc_sleep_init();

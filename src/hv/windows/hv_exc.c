@@ -2941,7 +2941,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
                  ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL ||
-                 ctx->regs[0] == AURA_WIN_RTC_HVC_CALL))
+                 ctx->regs[0] == AURA_WIN_RTC_HVC_CALL ||
+                 ctx->regs[0] == AURA_WIN_AFE_RESET_HVC_CALL))
                 break;
             /*
              * One of aura's own traps that cannot be served stands for a guest instruction nobody
@@ -3068,7 +3069,8 @@ void hv_exc_sync(struct exc_info *ctx)
                       (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs) ||
                        hv_windows_n1_tlbi_hvc(ctx->regs) || hv_dart_gen3_tlbi_hvc(ctx->regs) ||
                        hv_windows_media_caps_hvc(ctx->regs) || hv_sep_j804_xart_hvc(ctx->regs) ||
-                       hv_windows_secboot_hvc(ctx->regs) || hv_windows_rtc_hvc(ctx->regs));
+                       hv_windows_secboot_hvc(ctx->regs) || hv_windows_rtc_hvc(ctx->regs) ||
+                       hv_windows_afe_reset_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');

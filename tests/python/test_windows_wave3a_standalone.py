@@ -1248,11 +1248,14 @@ static bool hv_windows_gpu_fw_measure(struct windows_gpu_fw *fw)
     memset(fw, 0x11, sizeof(*fw));
     return mock_gpu_fw_ok;
 }}
+static bool mock_afe_reset;
+static int afe_prop_inserts;
 static bool hv_windows_adt_set_or_insert(void *t, size_t *sz, size_t cap, const char *p,
                                          const char *name, const void *val, size_t vlen)
 {{
     (void)t; (void)sz; (void)cap; (void)p;
     if (!strcmp(name, "aura,windows-n1-v1")) n1_prop_inserts++;
+    if (!strcmp(name, "aura,mtp-afe-reset-hvc-v1")) afe_prop_inserts++;
     if (!strcmp(name, "aura,windows-mtp-disabled") && vlen == 4) {{
         mtp_prop_inserts++;
         memcpy(&mtp_prop_val, val, 4);
@@ -1261,6 +1264,7 @@ static bool hv_windows_adt_set_or_insert(void *t, size_t *sz, size_t cap, const 
     return true;
 }}
 static bool hv_s2r_standby_wanted(void) {{ return false; }}
+static bool hv_windows_afe_reset_offered(void) {{ return mock_afe_reset; }}
 static int pmu_rtc_init(void) {{ return -1; }}
 static int pmu_read_rtc_epoch(u64 *e) {{ (void)e; return -1; }}
 static bool hv_rtc_ensure_hooked(u64 b, u64 s) {{ (void)b; (void)s; return false; }}
@@ -1413,7 +1417,8 @@ static void reset_case(void)
     s2_op_count = 0;
     mtp_clear_calls = mtp_stop_calls = quarantine_calls = hv_start_calls = 0;
     usb_release_calls = hpm_restore_calls = logstrip_start_calls = reboot_calls = 0;
-    n1_prop_inserts = mtp_prop_inserts = unified_prop_inserts = 0;
+    n1_prop_inserts = mtp_prop_inserts = unified_prop_inserts = afe_prop_inserts = 0;
+    mock_afe_reset = false;
     mtp_prop_val = 99;
     seen_guest_ba_phys = seen_guest_ba_mem_size = seen_mu_base = seen_mu_clean_size = 0;
 }}
@@ -1447,6 +1452,7 @@ int main(void)
     assert(hv_boot_windows_mu_standalone(mu_img, sizeof(mu_img)) == 0);
     assert(hv_start_calls == 1 && usb_release_calls == 1 && hpm_restore_calls == 1);
     assert(quarantine_calls == 0 && n1_prop_inserts == 0 && unified_prop_inserts == 0);
+    assert(afe_prop_inserts == 0);
     assert(seen_guest_ba_phys == ram_base + (528UL << 20)); /* NO cascade to +656M! */
     assert(seen_guest_ba_phys + seen_guest_ba_mem_size == ram_base + (688UL << 20));
     /* Stage-2 checks: region-id-218 [+688M, +720M) MUST NOT be mapped! */
@@ -1470,8 +1476,10 @@ int main(void)
      *         unmapped, and publish aura,windows-unified-display-v1 when gpu_fw succeeds! */
     reset_case();
     hv_windows_hib_requested = true;
+    mock_afe_reset = true;
     assert(hv_boot_windows_mu_standalone(mu_img, sizeof(mu_img)) == 0);
     assert(hv_start_calls == 1 && n1_prop_inserts == 1 && unified_prop_inserts == 1);
+    assert(afe_prop_inserts == 1);
     assert(seen_guest_ba_phys == ram_base + (576UL << 20));
     assert(hv_windows_hib_fb == ram_base + (544UL << 20));
     assert(seen_guest_ba_phys + seen_guest_ba_mem_size == ram_base + (688UL << 20));
