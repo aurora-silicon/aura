@@ -2575,8 +2575,13 @@ static int hv_standalone_map_armio_and_low_ram(void)
         u64 pa = 0, size = 0;
         memcpy(&pa, r + i + 4U * ac, 4U * pac);
         memcpy(&size, r + i + 4U * (ac + pac), 4U * sc);
-        if (!size || pa > UINT64_MAX - size)
+        if (!size)
             continue;
+        if (pa > UINT64_MAX - size || pa + size > cur_boot_args.phys_base) {
+            printf("HV: /arm-io MMIO 0x%lx+0x%lx exceeds phys_base 0x%lx\n", pa, size,
+                   cur_boot_args.phys_base);
+            return -1;
+        }
         /* Keep the zero-page read hook at [0, SZ_16K) intact. */
         if (pa < SZ_16K) {
             if (pa + size <= SZ_16K)
@@ -2725,8 +2730,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     u64 phys_top = (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual)
                        ? (ram_base + mem_size_actual)
                        : 0;
+    bool t6030_pcie_handed_off = false;
     if (chip_id == T6030 && t6030_pcie_powered && phys_top) {
-        if (hv_pcie_t6030_handoff(mem_top, phys_top) < 0)
+        if (hv_pcie_t6030_handoff(mem_top, phys_top) == 0)
+            t6030_pcie_handed_off = true;
+        else
             printf("HV: T6030 standalone PCIe handoff failed; continuing without PCIe\n");
     }
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
@@ -2807,8 +2815,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (guest_phys_base >= mem_top || cursor >= mem_top) {
         printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
                mem_top);
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     if (flags & HV_WINDOWS_MTP) {
         u64 mtp_pa = hv_windows_mtp_stage_pa();
@@ -2816,8 +2823,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (mtp_pa < cursor && guest_phys_base < mtp_end) {
             printf("HV: standalone guest payload [0x%lx, 0x%lx) overlaps MTP pool [0x%lx, 0x%lx)\n",
                    guest_phys_base, cursor, mtp_pa, mtp_end);
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
     }
 
@@ -2941,8 +2947,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (hv_windows_secboot_prepare(guest_adt, &guest_adt_size, adt_cap, mu_image, mu_size,
                                    guest_phys_base, mem_top - guest_phys_base, nvstore_pa) < 0) {
         printf("HV: standalone secboot handoff preparation failed\n");
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     memcpy(mu_base, mu_image, mu_size);
     if (mu_slot > mu_size)
@@ -2967,22 +2972,34 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_start_step(PMU_WIN_START_RAM);
     if (hv_map_hw(guest_phys_base, guest_phys_base, guest_ba->mem_size) < 0) {
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     if (caps->standalone_map_top_dram) {
         u64 top_start = ALIGN_DOWN(mem_top, SZ_16K);
         u64 top_end = ALIGN_DOWN(phys_top, SZ_16K);
         if (top_end > top_start && hv_map_hw(top_start, top_start, top_end - top_start) < 0) {
             printf("HV: failed to map top-of-DRAM carveouts [0x%lx, 0x%lx)\n", top_start, top_end);
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
         }
         for (size_t i = 0; i < mcc_carveout_count; i++) {
-            if (mcc_carveouts[i].base && mcc_carveouts[i].size) {
-                printf("HV: unmap MCC carveout 0x%lx..0x%lx\n", mcc_carveouts[i].base,
-                       mcc_carveouts[i].base + mcc_carveouts[i].size - 1);
-                hv_unmap(mcc_carveouts[i].base, mcc_carveouts[i].size);
+            u64 cb = mcc_carveouts[i].base;
+            u64 cs = mcc_carveouts[i].size;
+            if (!cs)
+                continue;
+            if (cb > UINT64_MAX - cs) {
+                printf("HV: invalid MCC carveout 0x%lx+0x%lx\n", cb, cs);
+                goto fail;
+            }
+            u64 ustart = ALIGN_DOWN(cb, SZ_16K);
+            u64 uend = ALIGN_UP(cb + cs, SZ_16K);
+            if (uend < ustart) {
+                printf("HV: invalid MCC carveout alignment 0x%lx+0x%lx\n", cb, cs);
+                goto fail;
+            }
+            printf("HV: unmap MCC carveout 0x%lx..0x%lx\n", ustart, uend - 1);
+            if (hv_unmap(ustart, uend - ustart) < 0) {
+                printf("HV: failed to unmap MCC carveout [0x%lx, 0x%lx)\n", ustart, uend);
+                goto fail;
             }
         }
     }
@@ -2996,8 +3013,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 if (hv_map_hw(rbase, rbase, rsize) < 0) {
                     printf("HV: failed to map J313 GPU carveout %d [0x%lx, +0x%lx)\n", i, rbase,
                            rsize);
-                    standalone_mu_active = false;
-                    return -1;
+                    goto fail;
                 }
             }
         }
@@ -3015,8 +3031,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (fb_base < guest_phys_base || fb_end > mem_top) {
             if (hv_map_hw(fb_base, fb_base, fb_end - fb_base) < 0) {
                 printf("HV: failed to map framebuffer [0x%lx, 0x%lx)\n", fb_base, fb_end);
-                standalone_mu_active = false;
-                return -1;
+                goto fail;
             }
         }
     }
@@ -3115,6 +3130,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     mdelay(3000);
     flush_and_reboot();
     return ret;
+
+fail:
+    if (t6030_pcie_handed_off)
+        hv_pcie_t6030_teardown();
+    standalone_mu_active = false;
+    return -1;
 }
 
 static int hv_start_session(void *entry, u64 regs[4])

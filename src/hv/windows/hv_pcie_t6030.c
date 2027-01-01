@@ -51,7 +51,7 @@ bool hv_apcie_port_regs_from_geometry(u32 shared_regs, u32 total_regs, u32 num_p
 {
     if (!port_reg_out || !phy_reg_out || num_ports < 2 || num_ports > 8 || port_idx >= num_ports)
         return false;
-    if (total_regs < shared_regs + 3U * num_ports)
+    if (total_regs < shared_regs || total_regs - shared_regs < 3U * num_ports)
         return false;
     u32 rem = total_regs - shared_regs;
     if (rem % num_ports != 0)
@@ -82,6 +82,8 @@ bool hv_nwh2_derive_reservation(u64 guest_top, u64 phys_top, const u8 *pmap_io_r
 {
     if (!rsv_base_out || !pmap_io_ranges || phys_top <= HV_NWH2_RSV_SIZE)
         return false;
+    if (!carveouts && carveout_count > 0)
+        return false;
     if (guest_top > UINT64_MAX - HV_NWH2_PAGE_SIZE)
         return false;
 
@@ -89,8 +91,11 @@ bool hv_nwh2_derive_reservation(u64 guest_top, u64 phys_top, const u8 *pmap_io_r
     u64 rsv_end = rsv + HV_NWH2_RSV_SIZE;
     if (rsv < guest_top + HV_NWH2_PAGE_SIZE || rsv_end < rsv || rsv_end > phys_top)
         return false;
+    /* dart,t8110 TTBR encodes a 28-bit 16 KiB PFN in bits [29:2]. */
+    if ((rsv >> HV_NWH2_PAGE_SHIFT) > 0xfffffffUL)
+        return false;
 
-    for (u32 off = 0; off + 24U <= pmap_len; off += 24U) {
+    for (u32 off = 0; pmap_len - off >= 24U; off += 24U) {
         u64 rb = le64_rd(pmap_io_ranges + off);
         u64 rs = le64_rd(pmap_io_ranges + off + 8U);
         if (!rs || rb > UINT64_MAX - rs)
@@ -156,14 +161,55 @@ void hv_nwh2_build_carveout(u8 *rsv_buf, u64 rsv_base, u64 guest_top, u64 phys_t
 
 #define SMC_KEY(a, b, c, d) (((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | (u32)(d))
 
-static int pcie_reg(const char *path, int idx, u64 *base)
+#define HV_PCIE_T6030_ECAM_MIN_SIZE ((1UL << 20) + 0x2000UL)
+#define HV_PCIE_T6030_PORT_MIN_SIZE (0x3800UL + 4UL * (HV_PCIE_T6030_V2M_SPI + HV_PCIE_T6030_V2M_COUNT))
+#define HV_PCIE_T6030_PHY_MIN_SIZE  0x4UL
+#define HV_PCIE_T6030_DART_MIN_SIZE 0x1408UL
+#define HV_PCIE_T6030_TLBI_TIMEOUT  10000U
+
+static bool t6030_handoff_active;
+static u64 t6030_handoff_dart0;
+static u64 t6030_handoff_rsv;
+
+static int pcie_reg(const char *path, int idx, u64 min_size, u64 *base)
 {
     int trace[8];
     u64 size = 0;
     if (adt_path_offset_trace(adt, path, trace) < 0 ||
-        adt_get_reg(adt, trace, "reg", idx, base, &size) < 0 || !size)
+        adt_get_reg(adt, trace, "reg", idx, base, &size) < 0 || size < min_size)
         return -1;
     return 0;
+}
+
+static int pcie_dart_quiesce_sid1(u64 dart_base)
+{
+    write32(dart_base + 0xc20, BIT(1));
+    write32(dart_base + 0x1004, 0);
+    write32(dart_base + 0x1404, 0);
+    write32(dart_base + 0x80, 0x101U);
+    if (poll32(dart_base + 0x80, 0x80000000U, 0, HV_PCIE_T6030_TLBI_TIMEOUT) < 0)
+        return -1;
+    if (read32(dart_base + 0x1004) || read32(dart_base + 0x1404) ||
+        (read32(dart_base + 0xc00) & BIT(1)))
+        return -1;
+    return 0;
+}
+
+void hv_pcie_t6030_teardown(void)
+{
+    if (!t6030_handoff_active)
+        return;
+    if (t6030_handoff_dart0)
+        (void)pcie_dart_quiesce_sid1(t6030_handoff_dart0);
+    if (t6030_handoff_rsv) {
+        memset((void *)t6030_handoff_rsv, 0, HV_NWH2_RSV_SIZE);
+        dc_civac_range((void *)t6030_handoff_rsv, HV_NWH2_RSV_SIZE);
+        sysop("dsb sy");
+    }
+    pcie_shutdown();
+    t6030_handoff_active = false;
+    t6030_handoff_dart0 = 0;
+    t6030_handoff_rsv = 0;
 }
 
 static void pcie_gpio_set_out(u64 gpio0, u32 pin, bool level)
@@ -259,15 +305,18 @@ int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)
         return -1;
     }
 
+    u64 gpio_min = 4UL * ((perst0 > perst1 ? perst0 : perst1) + 1U);
     u64 ecam = 0, gpio0 = 0, p0 = 0, p0phy = 0, p1 = 0, p1phy = 0, dart0 = 0, dart1 = 0;
-    if (pcie_reg("/arm-io/apcie", 0, &ecam) || pcie_reg("/arm-io/gpio0", 0, &gpio0) ||
-        pcie_reg("/arm-io/apcie", (int)p0_reg, &p0) ||
-        pcie_reg("/arm-io/apcie", (int)p0_phy_reg, &p0phy) ||
-        pcie_reg("/arm-io/apcie", (int)p1_reg, &p1) ||
-        pcie_reg("/arm-io/apcie", (int)p1_phy_reg, &p1phy) ||
-        pcie_reg("/arm-io/dart-apcie0", 0, &dart0) || pcie_reg("/arm-io/dart-apcie1", 0, &dart1) ||
+    if (pcie_reg("/arm-io/apcie", 0, HV_PCIE_T6030_ECAM_MIN_SIZE, &ecam) ||
+        pcie_reg("/arm-io/gpio0", 0, gpio_min, &gpio0) ||
+        pcie_reg("/arm-io/apcie", (int)p0_reg, HV_PCIE_T6030_PORT_MIN_SIZE, &p0) ||
+        pcie_reg("/arm-io/apcie", (int)p0_phy_reg, HV_PCIE_T6030_PHY_MIN_SIZE, &p0phy) ||
+        pcie_reg("/arm-io/apcie", (int)p1_reg, HV_PCIE_T6030_PORT_MIN_SIZE, &p1) ||
+        pcie_reg("/arm-io/apcie", (int)p1_phy_reg, HV_PCIE_T6030_PHY_MIN_SIZE, &p1phy) ||
+        pcie_reg("/arm-io/dart-apcie0", 0, HV_PCIE_T6030_DART_MIN_SIZE, &dart0) ||
+        pcie_reg("/arm-io/dart-apcie1", 0, HV_PCIE_T6030_DART_MIN_SIZE, &dart1) ||
         dart0 == dart1) {
-        printf("HV: T6030 PCIe: missing apcie, gpio0, or dart-apcie register windows\n");
+        printf("HV: T6030 PCIe: missing or undersized apcie/gpio0/dart-apcie register windows\n");
         return -1;
     }
 
@@ -290,6 +339,7 @@ int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)
     }
 
     bool rsv_written = false;
+    bool dart0_armed = false;
 
     /* 2. PERST#, LTSSM train, and secondary bus routing for ports 0 (BCM4388) and 1 (GL9755). */
     const struct {
@@ -343,14 +393,7 @@ int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)
     }
 
     /* 3. Port 1 (GL9755 SDXC): quiesce dart-apcie1 SID 1, program RID2SID & MSI. */
-    write32(dart1 + 0xc20, BIT(1));
-    write32(dart1 + 0x1004, 0);
-    write32(dart1 + 0x1404, 0);
-    write32(dart1 + 0x80, 0x101U);
-    for (int i = 0; i < 1000; i++)
-        if (!(read32(dart1 + 0x80) & 0x80000000U))
-            break;
-    if (read32(dart1 + 0x1004) || read32(dart1 + 0x1404)) {
+    if (pcie_dart_quiesce_sid1(dart1) < 0) {
         printf("HV: T6030 PCIe: dart-apcie1 SID 1 failed to quiesce\n");
         goto fail;
     }
@@ -385,7 +428,13 @@ int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)
         goto fail;
     }
 
-    u32 ttbr = 1U | (u32)(((rsv >> HV_NWH2_PAGE_SHIFT) & 0xfffffffUL) << 2);
+    u64 rsv_pfn = rsv >> HV_NWH2_PAGE_SHIFT;
+    if (rsv_pfn > 0xfffffffUL) {
+        printf("HV: T6030 PCIe: NWH2 reservation PFN 0x%lx exceeds 28-bit TTBR\n", rsv_pfn);
+        goto fail;
+    }
+    u32 ttbr = 1U | (u32)(rsv_pfn << 2);
+    dart0_armed = true;
     write32(dart0 + 0x1004, 0);
     write32(dart0 + 0x1404, 0);
     write32(dart0 + 0xc00, BIT(1));
@@ -396,10 +445,7 @@ int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)
         goto fail;
     }
     write32(dart0 + 0x80, 0x101U);
-    bool tlb_ok = false;
-    for (int i = 0; i < 1000 && !tlb_ok; i++)
-        tlb_ok = !(read32(dart0 + 0x80) & 0x80000000U);
-    if (!tlb_ok) {
+    if (poll32(dart0 + 0x80, 0x80000000U, 0, HV_PCIE_T6030_TLBI_TIMEOUT) < 0) {
         printf("HV: T6030 PCIe: dart-apcie0 TLB flush timed out\n");
         goto fail;
     }
@@ -412,12 +458,18 @@ int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)
         goto fail;
     }
 
+    t6030_handoff_dart0 = dart0;
+    t6030_handoff_rsv = rsv;
+    t6030_handoff_active = true;
+
     printf("HV: T6030 PCIe handoff: NWH2 v2 @ 0x%lx+0x%lx (crc 0x%x, regs %u/%u & %u/%u, "
            "perst 0x%x/0x%x)\n",
            rsv, HV_NWH2_RSV_SIZE, desc_crc, p0_reg, p0_phy_reg, p1_reg, p1_phy_reg, perst0, perst1);
     return 0;
 
 fail:
+    if (dart0_armed)
+        (void)pcie_dart_quiesce_sid1(dart0);
     if (rsv_written) {
         memset((void *)rsv, 0, HV_NWH2_RSV_SIZE);
         dc_civac_range((void *)rsv, HV_NWH2_RSV_SIZE);

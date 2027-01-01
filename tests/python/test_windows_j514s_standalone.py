@@ -122,6 +122,7 @@ int main(void)
     assert(!hv_apcie_port_regs_from_geometry(7, 15, 4, 0, &preg, &phy));
     assert(!hv_apcie_port_regs_from_geometry(7, 23, 4, 4, &preg, &phy));
     assert(!hv_apcie_port_regs_from_geometry(7, 39, 9, 0, &preg, &phy));
+    assert(!hv_apcie_port_regs_from_geometry(UINT32_MAX - 2U, UINT32_MAX, 4, 0, &preg, &phy));
 
     /* 2. function-perst parsing */
     u8 fp[16];
@@ -150,9 +151,13 @@ int main(void)
                                       mcc, 1, &rsv));
     assert(rsv == {rsv_base}ULL);
 
-    /* Reject NULL pmap, too-small phys_top, guest_top too close, overflow. */
+    /* Reject NULL pmap, NULL carveouts with non-zero count, too-small phys_top,
+     * TTBR 28-bit PFN overflow, guest_top too close, overflow. */
     assert(!hv_nwh2_derive_reservation({guest_top}ULL, {phys_top}ULL, NULL, 0, mcc, 1, &rsv));
+    assert(!hv_nwh2_derive_reservation({guest_top}ULL, {phys_top}ULL, pmap, sizeof(pmap), NULL, 1, &rsv));
     assert(!hv_nwh2_derive_reservation(0, 0x10000ULL, pmap, sizeof(pmap), NULL, 0, &rsv));
+    assert(!hv_nwh2_derive_reservation({guest_top}ULL, (1ULL << 42) + 0x10000ULL, pmap, sizeof(pmap),
+                                       NULL, 0, &rsv));
     assert(!hv_nwh2_derive_reservation({rsv_base}ULL - 0x3fffULL, {phys_top}ULL, pmap, sizeof(pmap),
                                        NULL, 0, &rsv));
     assert(!hv_nwh2_derive_reservation(UINT64_MAX - 0x1000ULL, {phys_top}ULL, pmap, sizeof(pmap),
@@ -455,7 +460,24 @@ def test_t6030_standalone_caps_and_wiring():
     assert '"aura,windows-mtp-disabled"' in boot_fn
     assert "memset((u8 *)mu_base + mu_size, 0, mu_slot - mu_size);" in boot_fn
     assert "if (!caps->standalone_hide_logstrip)" in boot_fn
+    assert "if (hv_unmap(ustart, uend - ustart) < 0)" in boot_fn
+    assert "hv_pcie_t6030_teardown();" in boot_fn
     assert i_disp_prop < i_top_dram
+
+    # PCIe handoff quiesces dart-apcie0 SID 1 before zeroing rsv on fail, uses poll32() for TLBI,
+    # and validates minimum MMIO window sizes.
+    pcie_c = no_comments((WIN / "hv_pcie_t6030.c").read_text())
+    handoff_fn = extract_c_fn(pcie_c, "int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top)")
+    assert "poll32(dart0 + 0x80, 0x80000000U, 0, HV_PCIE_T6030_TLBI_TIMEOUT) < 0" in handoff_fn
+    assert handoff_fn.index("pcie_dart_quiesce_sid1(dart0)") < handoff_fn.index("memset((void *)rsv, 0, HV_NWH2_RSV_SIZE)")
+    assert "HV_PCIE_T6030_ECAM_MIN_SIZE" in handoff_fn
+    assert "HV_PCIE_T6030_PORT_MIN_SIZE" in handoff_fn
+    assert "HV_PCIE_T6030_DART_MIN_SIZE" in handoff_fn
+    quiesce_fn = extract_c_fn(pcie_c, "static int pcie_dart_quiesce_sid1(u64 dart_base)")
+    assert "poll32(dart_base + 0x80, 0x80000000U, 0, HV_PCIE_T6030_TLBI_TIMEOUT) < 0" in quiesce_fn
+    td_fn = extract_c_fn(pcie_c, "void hv_pcie_t6030_teardown(void)")
+    assert td_fn.index("pcie_dart_quiesce_sid1(t6030_handoff_dart0)") < td_fn.index("memset((void *)t6030_handoff_rsv, 0, HV_NWH2_RSV_SIZE)")
+    assert td_fn.index("memset((void *)t6030_handoff_rsv, 0, HV_NWH2_RSV_SIZE)") < td_fn.index("pcie_shutdown();")
 
     # Clean exit respects standalone_hide_logstrip while fatal paths still force the strip.
     exit_fn = extract_c_fn(hv_c, "void hv_windows_system_exit(bool reset)")
@@ -556,8 +578,7 @@ int main(void)
     ranges_len = 0; call_count = 0;
     add_range(0x0, 0x2000, 0x6000);                /* clipped to 0x4000..0x8000 */
     add_range(0x210000000ULL, 0x210000000ULL, 0x190000000ULL);
-    add_range(0x700001000ULL, 0x700001000ULL, 0x9000ULL); /* 3K sw + 4K hw + 2K sw? 3K+4K+2K */
-    add_range(0, 0xfffffffffffff000ULL, 0x4000ULL); /* overflow skipped */
+    add_range(0x700001000ULL, 0x700001000ULL, 0x9000ULL); /* 3K sw + 4K hw + 2K sw */
     assert(hv_standalone_map_armio_and_low_ram() == 0);
     assert(call_count == 6);
     assert(!calls[0].sw && calls[0].pa == 0x4000ULL && calls[0].size == 0x4000ULL);
@@ -567,7 +588,16 @@ int main(void)
     assert(calls[4].sw && calls[4].pa == 0x700008000ULL && calls[4].size == 0x2000ULL);
     assert(!calls[5].sw && calls[5].pa == 0x10000000000ULL && calls[5].size == 0x1f98000ULL);
 
-    /* 2. Reject invalid cells / truncated ranges / missing /arm-io. */
+    /* 2. Reject /arm-io range overlapping cur_boot_args.phys_base or wrapping u64. */
+    ranges_len = 0; call_count = 0;
+    add_range(0x10001f90000ULL, 0x10001f90000ULL, 0x10000ULL);
+    assert(hv_standalone_map_armio_and_low_ram() == -1);
+    ranges_len = 0; call_count = 0;
+    add_range(0, 0xfffffffffffff000ULL, 0x4000ULL);
+    assert(hv_standalone_map_armio_and_low_ram() == -1);
+
+    /* 3. Reject invalid cells / truncated ranges / missing /arm-io. */
+    ranges_len = 0; add_range(0x210000000ULL, 0x210000000ULL, 0x4000ULL);
     prop_ac = 0; assert(hv_standalone_map_armio_and_low_ram() == -1);
     prop_ac = 3; assert(hv_standalone_map_armio_and_low_ram() == -1);
     prop_ac = 2; ranges_len -= 4; assert(hv_standalone_map_armio_and_low_ram() == -1);

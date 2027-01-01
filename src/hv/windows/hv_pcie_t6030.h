@@ -60,6 +60,8 @@ void hv_nwh2_build_carveout(u8 *rsv_buf, u64 rsv_base, u64 guest_top, u64 phys_t
 int hv_pcie_t6030_power_rails(void);
 /* Bring up apcie ports 0/1 and install NWH2 v2 handoff after hv_init(). */
 int hv_pcie_t6030_handoff(u64 guest_top, u64 phys_top);
+/* Roll back an installed PCIe/NWH2 v2 handoff (quiesce dart-apcie0, zero carveout, pcie_shutdown). */
+void hv_pcie_t6030_teardown(void);
 #endif
 
 #endif /* HV_WINDOWS_PCIE_T6030_H */
