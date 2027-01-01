@@ -405,7 +405,7 @@ def j416s_usb_guest(tmp_path):
     arm.create_node("atc-phy1").reg = [
         Container(addr=addr, size=size) for addr, size in (
             (0xb02a90000, 0x4000), (0xb00000000, 0x4000), (0, 0),
-            (0xb03000000, 0x4c000))]
+            (0xb03000000, 0x4000))]
     for name in ("usb-drd2", "dart-usb2", "atc-phy2", "acio2"):
         arm.create_node(name)
     hv.iodev = IODEV.USB0
@@ -425,7 +425,6 @@ def test_j416s_xhc1_is_explicit_and_exclusive(tmp_path):
     with pytest.raises(ValueError, match="requires T6020"):
         windows.plan_profile(write_profile(tmp_path, "0x6020", "Mac14,9", usb="j416s-xhc1-v1"))
     hv = j416s_usb_guest(tmp_path)
-    hv.adt["/arm-io/usb-drd1"].interrupts = (1274,)
     hv.setup_adt()
     guest = load_adt(hv.adt.build())
     for name in ("usb-drd", "dart-usb", "atc-phy"):
