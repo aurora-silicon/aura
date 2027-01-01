@@ -152,16 +152,29 @@ class Usb3Setup(unittest.TestCase):
                 port.read32 = mock.Mock(side_effect=AssertionError("unexpected MMIO"))
                 u = SimpleNamespace(proxy=port, adt=nodes(adt()[0], regs))
                 self.assertIn("PIPE handler", usb.prepare_j416s_usb3(u))
-                self.assertEqual((port.power, port.writes), (DOMAINS, []))
+                self.assertEqual((port.power, port.writes), ([], []))
 
-    def test_power_failure_prevents_even_the_first_phy_read(self):
+    def test_power_failure_stops_the_boot_before_the_port_is_mapped(self):
         for failed in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
             with self.subTest(failed=failed):
                 port = FakePort()
                 port.pmgr_adt_power_enable = lambda path: (1 << 64) - 1 if path == failed else 0
                 port.read32 = mock.Mock(side_effect=AssertionError("unpowered MMIO"))
-                result, _ = run(1, port)
-                self.assertIn("left on USB 2", result)
+                hv = mock.Mock()
+                hv.u.proxy = port
+                with self.assertRaisesRegex(RuntimeError, failed):
+                    usb.prepare_j416s_usb_handoff(hv)
+                hv.map_hw.assert_not_called()
+                hv.add_tracer.assert_not_called()
+
+    def test_port_is_powered_before_it_is_mapped(self):
+        port, order = FakePort(), []
+        hv = mock.Mock()
+        hv.u.proxy = port
+        hv.map_hw.side_effect = lambda *a: order.extend([*port.power, ("map", a[1])])
+        with mock.patch.object(usb, "prepare_j416s_usb3", return_value="ok"):
+            usb.prepare_j416s_usb_handoff(hv)
+        self.assertEqual(order, [*DOMAINS, ("map", usb.XHC1)])
 
     def test_short_axi_window_rejected_at_setup(self):
         phy, _ = adt()
@@ -170,7 +183,7 @@ class Usb3Setup(unittest.TestCase):
         u = SimpleNamespace(adt=nodes(phy), proxy=port)
         with mock.patch.object(usb, "plug_status", return_value=1):
             self.assertIn("left on USB 2", usb.prepare_j416s_usb3(u))
-        self.assertEqual((port.power, port.writes), (DOMAINS, []))
+        self.assertEqual((port.power, port.writes), ([], []))
 
     def test_nothing_is_written_without_a_plug_or_a_table(self):
         for kwargs in ({"status": 0}, {"status": 1, "missing": "tunable_AUSPLL_CORE"},
@@ -181,7 +194,7 @@ class Usb3Setup(unittest.TestCase):
                 self.assertIn("left on USB 2", result)
                 self.assertEqual(port.writes, [])
                 # Mu still brings the port up at USB 2 speed.
-                self.assertEqual(port.power, DOMAINS)
+                self.assertEqual(port.power, [])
 
     def test_decoded_scalar_is_not_a_tunable_table(self):
         for value in (0x20000700, "text", None):
@@ -246,13 +259,32 @@ class PlugStatus(unittest.TestCase):
         # Never switched off: Aura's own USB-C code shares the bus.
         self.assertEqual(self.port.power, [("on", self.bus)] * 5)
 
+    def test_bus_control_register_is_restored(self):
+        for reply in (b"\x04\x11\0\0\0", Exception("timeout")):
+            with self.subTest(reply=reply), mock.patch("aura.hw.i2c.I2C") as bus:
+                ctl = bus.return_value.regs.CTL
+                ctl.val = 0x1234
+
+                def read(*_):
+                    ctl.val = 0x4
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply
+
+                bus.return_value.read_reg.side_effect = read
+                try:
+                    usb.plug_status(self.u)
+                except usb.Usb3SetupError:
+                    pass
+                self.assertEqual(ctl.val, 0x1234)
+
     def test_i2c_timeout_falls_back(self):
         with mock.patch("aura.hw.i2c.I2C") as bus:
             bus.return_value.read_reg.side_effect = Exception("timeout")
             result = usb.prepare_j416s_usb3(self.u)
         self.assertIn("timeout", result)
         self.assertIn("left on USB 2", result)
-        self.assertEqual(self.port.power, [*DOMAINS, ("on", self.bus)])
+        self.assertEqual(self.port.power, [("on", self.bus)])
         self.assertEqual(self.port.writes, [])
 
 

@@ -206,7 +206,7 @@ reads plug orientation and prepares the PHY; Mu completes the PIPE switch.
 The launcher rejects an unexpected PHY or AXI2AF register window before
 setup. It resets an already active PHY before switching lanes. An empty
 port, unreadable plug orientation, missing tunables or a PHY timeout
-leaves USB 2 only.
+leaves USB 2 only. A port that cannot be powered stops the boot.
 Generic `passthrough-adt` does not request this initialization.
 
 `serial` defaults to `disabled`. Set `"serial": "capture"` to collect outbound

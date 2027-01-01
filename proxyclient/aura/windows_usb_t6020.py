@@ -127,10 +127,20 @@ def validate_j416s_xhc1(adt, iodev):
         raise ValueError("J416s XHC1 requires AIC 1274")
 
 
+def power_j416s_xhc1(p):
+    """Mu needs these domains for USB 2 as well, so there is no fallback without them."""
+    # Same order as src/usb.c. PMGR's negative error return is decoded as an
+    # unsigned proxy result.
+    for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
+        if p.pmgr_adt_power_enable(path) != 0:
+            raise RuntimeError(f"J416s XHC1: no power for {path}")
+
+
 def prepare_j416s_usb_handoff(hv):
     """The J41x XHC1 resource is a low IPA, GSIV 37 aliases AIC 1274."""
     from .hv.types import TraceMode
     from .utils import irange
+    power_j416s_xhc1(hv.u.proxy)
     hv.map_hw(XHC1_ALIAS, XHC1, XHC1_SIZE)
     hv.add_tracer(irange(XHC1_ALIAS, XHC1_SIZE), "J416s XHC1", TraceMode.RESERVED)
     print(f"J416s USB 3: {prepare_j416s_usb3(hv.u)}", flush=True)
@@ -247,7 +257,14 @@ def plug_status(u):
     if u.proxy.pmgr_adt_power_enable(bus) != 0:
         raise Usb3SetupError("no power for i2c0")
     try:
-        data = bytes(I2C(u, bus).read_reg(addr, 0x1a, 5))
+        i2c = I2C(u, bus)
+        # read_reg() sets its own clock and leaves the controller off. Aura's
+        # C driver, which uses this bus too, relies on the value from iBoot.
+        ctl = i2c.regs.CTL.val
+        try:
+            data = bytes(i2c.read_reg(addr, 0x1a, 5))
+        finally:
+            i2c.regs.CTL.val = ctl
     except Exception as exc:  # I2C._fifo_read raises plain Exception on timeout.
         raise Usb3SetupError(f"USB-C status read failed: {exc}") from exc
     # The first byte is the register's length, at most 64. A floating bus reads 0xff.
@@ -257,16 +274,11 @@ def plug_status(u):
 
 
 def prepare_j416s_usb3(u):
-    """Returns a one-line result. The port keeps USB 2 whenever this does not work out."""
+    """Returns a one-line result. The port keeps USB 2 whenever this does not work out.
+    The caller has powered the port with power_j416s_xhc1()."""
     p = u.proxy
     phy = u.adt[f"/arm-io/atc-phy{PORT}"]
     try:
-        # Same order as src/usb.c, and before anything else can fall back: Mu
-        # needs these domains for USB 2 as well. PMGR's negative error return
-        # is decoded as an unsigned proxy result.
-        for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
-            if p.pmgr_adt_power_enable(path) != 0:
-                raise Usb3SetupError(f"no power for {path}")
         core, axi2af = _phy_windows(phy)
         pipe = _pipe_handler(u.adt[f"/arm-io/usb-drd{PORT}"])
         status = plug_status(u)
