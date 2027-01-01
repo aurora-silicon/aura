@@ -12,9 +12,11 @@
 #include "gl2_ftpm_loader.h"
 #include "gl2_ftpm_abi.h"
 #include "gl2_ptmon_abi.h"
-#include "gl2_ftpm_ak.h"
+#define GL2_FTPM_USE_AURA_SHA256 1
+#include "gl2_ftpm_sha256.h"
 #include "gl2_ftpm_log.h"
 #include "gl2_ftpm_nv_load.h"
+#include "minilzlib/minlzma.h"
 #include "secboot.h"
 #ifdef ESP_STAGE2
 #include "sep_csr.h"
@@ -49,7 +51,6 @@
 #include "xnuboot.h"
 
 #include "libfdt/libfdt.h"
-#include "tinf/tinf.h"
 
 extern const u8 gl2_ftpm_blob_start[];
 extern const u8 gl2_ftpm_blob_end[];
@@ -63,6 +64,14 @@ extern u64 relocated_from;
 
 #define SYS_ID_AA64MMFR3_EL1_REG sys_reg(3, 0, 0, 7, 3)
 #define SYS_RNDR_REG             sys_reg(3, 3, 2, 4, 0)
+
+static void p256_wipe(volatile void *p, size_t n)
+{
+	volatile u8 *v = (volatile u8 *)p;
+
+	while (n--)
+		*v++ = 0;
+}
 #define ARM64_IMAGE_MAGIC        0x644d5241U /* "ARM\x64" */
 #define MAX_OS_SEED_SIZE         256
 
@@ -124,7 +133,7 @@ static int gl2_ftpm_take_boot_entropy(void *fdt, u8 key[32])
 	static const char os_rng[] = "Aurora/GL2-fTPM/OS-rng-seed/v1";
 	static const char os_kaslr[] = "Aurora/GL2-fTPM/OS-kaslr-seed/v1";
 	static const char os_adt[] = "Aurora/GL2-fTPM/OS-adt-seed/v1";
-	struct ftpm_sha256_ctx ctx;
+	u8 in[sizeof(dom) + 2 * MAX_OS_SEED_SIZE];
 	u8 out[MAX_OS_SEED_SIZE];
 	u8 msg[sizeof(os_kaslr) + 4];
 	u8 blk[32];
@@ -139,15 +148,16 @@ static int gl2_ftpm_take_boot_entropy(void *fdt, u8 key[32])
 	if (!seed || len < 32 || len > MAX_OS_SEED_SIZE)
 		return -1;
 	const void *kaslr = fdt_getprop(fdt, chosen, "kaslr-seed", &klen);
+	size_t in_len = sizeof(dom) + (size_t)len;
 
-	ftpm_sha256_init(&ctx);
-	ftpm_sha256_update(&ctx, dom, sizeof(dom));
-	ftpm_sha256_update(&ctx, seed, len);
-	if (kaslr && klen > 0)
-		ftpm_sha256_update(&ctx, kaslr, klen);
-	ftpm_sha256_final(&ctx, key);
-	for (size_t i = 0; i < sizeof(ctx); i++)
-		((volatile u8 *)&ctx)[i] = 0;
+	memcpy(in, dom, sizeof(dom));
+	memcpy(in + sizeof(dom), seed, (size_t)len);
+	if (kaslr && klen > 0 && klen <= MAX_OS_SEED_SIZE) {
+		memcpy(in + in_len, kaslr, (size_t)klen);
+		in_len += (size_t)klen;
+	}
+	ftpm_sha256_once(in, in_len, key);
+	p256_wipe(in, in_len);
 
 	memcpy(msg, os_rng, sizeof(os_rng));
 	for (int off = 0; off < len; off += 32) {
@@ -180,17 +190,15 @@ static int gl2_ftpm_take_boot_entropy(void *fdt, u8 key[32])
 	}
 	ret = 0;
 out:
-	for (size_t i = 0; i < sizeof(out); i++)
-		((volatile u8 *)out)[i] = 0;
-	for (size_t i = 0; i < sizeof(blk); i++)
-		((volatile u8 *)blk)[i] = 0;
+	p256_wipe(out, sizeof(out));
+	p256_wipe(blk, sizeof(blk));
 	if (ret)
-		for (int i = 0; i < 32; i++)
-			((volatile u8 *)key)[i] = 0;
+		p256_wipe(key, 32);
 	return ret;
 }
 
-static bool gl2_adt_read_u64_or_u32(int node, const char *prop, u64 *out)
+static __attribute__((noinline)) bool
+gl2_adt_read_u64_or_u32(int node, const char *prop, u64 *out)
 {
 	u32 len = 0;
 	const void *p = adt_getprop(adt, node, prop, &len);
@@ -393,12 +401,21 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 			set32(aes_pa + SIO_AES_REG_CONTROL, SIO_AES_CTRL_RESET);
 			set32(aes_pa + SIO_AES_REG_CONTROL, SIO_AES_CTRL_START);
 
-			bool pushed = gl2_sio_aes_push(aes_pa, SIO_AES_CMD_SET_KEY_UID1_ENC) &&
-				      gl2_sio_aes_push(aes_pa, SIO_AES_CMD_CRYPT_32B) &&
-				      gl2_sio_aes_push(aes_pa, 0U) &&
-				      gl2_sio_aes_push(aes_pa, (u32)SIO_AES_STAGE2_IOVA) &&
-				      gl2_sio_aes_push(aes_pa, (u32)SIO_AES_STAGE2_IOVA) &&
-				      gl2_sio_aes_push(aes_pa, SIO_AES_CMD_BARRIER_IRQ);
+			static const u32 aes_cmds[6] = {
+				SIO_AES_CMD_SET_KEY_UID1_ENC,
+				SIO_AES_CMD_CRYPT_32B, 0U,
+				(u32)SIO_AES_STAGE2_IOVA,
+				(u32)SIO_AES_STAGE2_IOVA,
+				SIO_AES_CMD_BARRIER_IRQ,
+			};
+			bool pushed = true;
+
+			for (size_t ci = 0; ci < 6U; ci++) {
+				if (!gl2_sio_aes_push(aes_pa, aes_cmds[ci])) {
+					pushed = false;
+					break;
+				}
+			}
 
 			if (pushed) {
 				for (u32 t = 0; t < 50000U; t++) {
@@ -483,32 +500,21 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 		pmgr_restore_modes(&saved_dart_pmgr);
 	pmgr_restore_modes(&saved_aes_pmgr);
 
-	u64 fp = 0;
 	bool ok = st && isolate_full && !faulted && aes_ok && locked;
 	if (ok) {
-		struct ftpm_sha256_ctx ctx;
-		u8 fp_digest[32];
+		u8 uid1_in[30 + sizeof(ct)];
 
-		ftpm_sha256_init(&ctx);
-		ftpm_sha256_update(&ctx, "Aurora/GL2/HwRoot/UID1/FULL/v2", 30);
-		ftpm_sha256_update(&ctx, ct, sizeof(ct));
-		ftpm_sha256_final(&ctx, st->hw_root_key);
-
-		ftpm_hmac_sha256(st->hw_root_key, "FP-PUBLIC-v1", 12, fp_digest);
-		memcpy(&fp, fp_digest, sizeof(fp));
-
+		memcpy(uid1_in, uid1_tag, 30);
+		memcpy(uid1_in + 30, ct, sizeof(ct));
+		ftpm_sha256_once(uid1_in, sizeof(uid1_in), st->hw_root_key);
+		p256_wipe(uid1_in, sizeof(uid1_in));
 		st->hw_root_flags |= GL2_FTPM_HW_FLAG_UID1_LOCKED;
-		p256_wipe(&ctx, sizeof(ctx));
-		p256_wipe(fp_digest, sizeof(fp_digest));
 	}
 	p256_wipe(ct, sizeof(ct));
 
-	printf("GL2-fTPM: hw-uid1 @0x%lx mode=%s fault=%d ready=0x%x irq=0x%x derr=0x%x ok=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
-	       (unsigned long)aes_pa, isolate_full ? "full" : "lock-only",
-	       faulted ? 1 : 0, readiness, irq, dart_err,
-	       ok ? 1 : 0, dis_before, dis_after,
-	       st ? st->hw_root_flags : 0U, (unsigned long)fp);
-
+	printf("GL2-fTPM: hw-uid1 @0x%lx ok=%d dis=0x%x->0x%x flags=0x%x\n",
+	       (unsigned long)aes_pa, ok ? 1 : 0, dis_before, dis_after,
+	       st ? st->hw_root_flags : 0U);
 	return ok;
 }
 
@@ -566,18 +572,13 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
 	u32 cap = 0;
 	u32 dis_before = 0, dis_after = 0;
 	bool s1_ok = false, s0_ok = false;
-	u8 d1[48], d0[48];
-	static const u32 tag1[8] = {
+	u8 d[48];
+	u32 tag[8] = {
 		0x4175726fU, 0x7261474cU, 0x32487752U, 0x6f6f7453U,
 		0x6c6f7431U, 0x2f763100U, 0x484d4143U, 0x00000001U,
 	};
-	static const u32 tag0[8] = {
-		0x4175726fU, 0x7261474cU, 0x32487752U, 0x6f6f7453U,
-		0x6c6f7430U, 0x2f763100U, 0x484d4143U, 0x00000000U,
-	};
 
-	memset(d1, 0, sizeof(d1));
-	memset(d0, 0, sizeof(d0));
+	memset(d, 0, sizeof(d));
 
 	exc_guard = GUARD_MARK | GUARD_SILENT;
 	sysop("dsb sy");
@@ -602,9 +603,16 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
 		cap = read32(hmac_pa + 0x34U);
 		if (exc_count == prev_exc && (cap & (1U << 9))) {
 			if (cap & (1U << 13))
-				s1_ok = gl2_hw_hmac_run(hmac_pa, 0x445U, tag1, 8U, d1);
-			if (cap & (1U << 12))
-				s0_ok = gl2_hw_hmac_run(hmac_pa, 0x045U, tag0, 8U, d0);
+				s1_ok = gl2_hw_hmac_run(hmac_pa, 0x445U, tag, 8U, d);
+			if (s1_ok && st && session_hmac && have_session_hmac) {
+				memcpy(session_hmac, d, sizeof(d));
+				*have_session_hmac = true;
+			}
+			if (cap & (1U << 12)) {
+				tag[4] = 0x6c6f7430U;
+				tag[7] = 0x00000000U;
+				s0_ok = gl2_hw_hmac_run(hmac_pa, 0x045U, tag, 8U, d);
+			}
 		}
 	}
 
@@ -620,27 +628,22 @@ static u64 gl2_ftpm_probe_hw_hmac(struct gl2_ftpm_state *st,
 	bool faulted = (exc_count != prev_exc);
 	exc_guard = prev_guard;
 
-	u32 flags = 0;
-	u64 fp = 0;
-
-	if (st && !faulted && (s1_ok || s0_ok)) {
+	if (faulted && have_session_hmac) {
+		*have_session_hmac = false;
+		if (session_hmac)
+			p256_wipe(session_hmac, 48);
+	} else if (st && !faulted && (s1_ok || s0_ok)) {
 		if (s1_ok && (!dis_reg_pa || (dis_after & (u32)dis_mask)))
-			flags |= GL2_FTPM_HW_FLAG_SLOT1_LOCKED;
+			st->hw_root_flags |= GL2_FTPM_HW_FLAG_SLOT1_LOCKED;
 		if (s0_ok)
-			flags |= GL2_FTPM_HW_FLAG_SLOT0_ACTIVE;
-		st->hw_root_flags |= flags;
-		if (s1_ok && session_hmac && have_session_hmac) {
-			memcpy(session_hmac, d1, sizeof(d1));
-			*have_session_hmac = true;
-		}
+			st->hw_root_flags |= GL2_FTPM_HW_FLAG_SLOT0_ACTIVE;
 	}
 
-	p256_wipe(d1, sizeof(d1));
-	p256_wipe(d0, sizeof(d0));
+	p256_wipe(d, sizeof(d));
 
-	printf("GL2-fTPM: hw-hmac @0x%lx fault=%d cap=0x%x s1=%d s0=%d dis=0x%x->0x%x flags=0x%x fp=%016lx\n",
-	       (unsigned long)hmac_pa, faulted ? 1 : 0, cap, s1_ok ? 1 : 0, s0_ok ? 1 : 0,
-	       dis_before, dis_after, st ? st->hw_root_flags : 0U, (unsigned long)fp);
+	printf("GL2-fTPM: hw-hmac @0x%lx s1=%d s0=%d dis=0x%x->0x%x\n",
+	       (unsigned long)hmac_pa, s1_ok ? 1 : 0, s0_ok ? 1 : 0,
+	       dis_before, dis_after);
 
 	return faulted ? 0ULL : (hmac_pa & ~(u64)0x3fffULL);
 }
@@ -657,6 +660,14 @@ static bool gl2_ftpm_parse_uuid_prop(const void *prop, int len, u8 out[16])
 			nz |= out[i];
 		return nz != 0;
 	}
+#ifdef ESP_STAGE2
+	u8 tmp[16];
+
+	if (sep_xarm_parse_uuid((const char *)prop, len, tmp) != 0)
+		return false;
+	memcpy(out, tmp, 16);
+	return true;
+#else
 	const char *text = (const char *)prop;
 
 	if (len < 36 || (len > 36 && text[36] != '\0'))
@@ -692,6 +703,7 @@ static bool gl2_ftpm_parse_uuid_prop(const void *prop, int len, u8 out[16])
 		return false;
 	memcpy(out, tmp, 16);
 	return true;
+#endif
 }
 
 static void gl2_ftpm_resolve_fdt_os_uuid(const void *fdt, u8 out[16])
@@ -710,7 +722,8 @@ static void gl2_ftpm_resolve_fdt_os_uuid(const void *fdt, u8 out[16])
 	(void)gl2_ftpm_parse_uuid_prop(prop, ulen, out);
 }
 
-static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
+static int gl2_ftpm_seed_keys(const u8 *base,
+			       struct gl2_ftpm_state *st,
 			       struct gl2_ftpm_ro_view *ro,
 			       const u8 entropy[32],
 			       const u8 *session_hmac, bool have_session_hmac,
@@ -718,7 +731,8 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			       u64 carveout_pa, const void *fdt,
 			       const void *kernel)
 {
-	struct ftpm_sha256_ctx ctx;
+	u8 seed_buf[512];
+	size_t spos = 0;
 	u8 master[32];
 	u64 vals[12];
 	int i;
@@ -739,19 +753,33 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 			vals[6 + i] = mrs(CNTPCT_EL0) ^ ((u64)(i + 1) * 0x9e3779b97f4a7c15ULL);
 	}
 
-	ftpm_sha256_init(&ctx);
-	ftpm_sha256_update(&ctx, "Aurora/GL2-fTPM/MasterSeed/v2", 30);
-	ftpm_sha256_update(&ctx, &eff_mode, sizeof(eff_mode));
-	ftpm_sha256_update(&ctx, entropy, 32);
+	memcpy(seed_buf + spos, "Aurora/GL2-fTPM/MasterSeed/v2", 30);
+	spos += 30;
+	memcpy(seed_buf + spos, &eff_mode, sizeof(eff_mode));
+	spos += sizeof(eff_mode);
+	memcpy(seed_buf + spos, entropy, 32);
+	spos += 32;
 	if (eff_mode == GL2_PT_MODE_FULL &&
-	    (st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED))
-		ftpm_sha256_update(&ctx, st->hw_root_key, 32);
-	if (have_session_hmac && session_hmac)
-		ftpm_sha256_update(&ctx, session_hmac, 48);
-	ftpm_sha256_update(&ctx, vals, sizeof(vals));
-	if (aura_version)
-		ftpm_sha256_update(&ctx, aura_version, strlen(aura_version));
-	ftpm_sha256_final(&ctx, master);
+	    (st->hw_root_flags & GL2_FTPM_HW_FLAG_UID1_LOCKED)) {
+		memcpy(seed_buf + spos, st->hw_root_key, 32);
+		spos += 32;
+	}
+	if (have_session_hmac && session_hmac) {
+		memcpy(seed_buf + spos, session_hmac, 48);
+		spos += 48;
+	}
+	memcpy(seed_buf + spos, vals, sizeof(vals));
+	spos += sizeof(vals);
+	if (aura_version) {
+		size_t vlen = strlen(aura_version);
+
+		if (vlen > sizeof(seed_buf) - spos)
+			vlen = sizeof(seed_buf) - spos;
+		memcpy(seed_buf + spos, aura_version, vlen);
+		spos += vlen;
+	}
+	ftpm_sha256_once(seed_buf, spos, master);
+	p256_wipe(seed_buf, spos);
 
 	/*
 	 * Derive isolated private keys kept strictly in G:RW, N:-- STATE.
@@ -780,18 +808,18 @@ static int gl2_ftpm_seed_keys(struct gl2_ftpm_state *st,
 	ftpm_hmac_sha256(master, "DRBG", 4, st->drbg_key);
 
 	u8 ak_seed[32];
+	int64_t (*ak_init_fn)(const u8 *) =
+		(int64_t (*)(const u8 *))(uintptr_t)(base + GL2_FTPM_CODE_OFF +
+						     GL2_FTPM_AKINIT_OFF);
 	ftpm_hmac_sha256(master, "AK-P256", 7, ak_seed);
-	int rc = ftpm_init_ak(st, ro, ak_seed);
+	int rc = (int)ak_init_fn(ak_seed);
 	p256_wipe(ak_seed, sizeof(ak_seed));
-	p256_wipe(&ctx, sizeof(ctx));
 
 	st->boot_epoch = vals[0];
 	ro->boot_epoch = vals[0];
 
-	for (i = 0; i < 32; i++)
-		((volatile u8 *)master)[i] = 0;
-	for (i = 0; i < 12; i++)
-		((volatile u64 *)vals)[i] = 0;
+	p256_wipe(master, sizeof(master));
+	p256_wipe(vals, sizeof(vals));
 	return rc;
 }
 
@@ -1023,51 +1051,42 @@ static void gl2_ptmon_record_reset_crash(u64 carveout_pa, int cpu_slot,
 	sysop("dsb sy");
 }
 
-static void __attribute__((noreturn)) gl2_ptmon_park_forever(void)
+static void __attribute__((noreturn))
+gl2_ptmon_fail_common(u32 check_failed, u64 op_stage, u64 status_stage,
+		      u32 detail32, u64 detail_arg, bool use_slot_arg,
+		      u64 esr, u64 elr, u64 far, u64 spsr, u64 sp_val)
 {
 	msr(DAIF, 0xf << 6);
+	u64 carveout_pa = gl2_ptmon_carveout_shared;
+	u64 mpidr = mrs(MPIDR_EL1);
+	sysop("dmb ld");
+	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
+						 GL2_PT_MAX_CPUS, mpidr);
+	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (status_stage & 0x7FULL) |
+		 ((u64)(check_failed & 0xFFU) << GL2_PT_RESET_REASON_SHIFT) |
+		 (((u64)detail32) << GL2_PT_RESET_DETAIL_SHIFT);
+	u64 d_arg = use_slot_arg ? ((cpu_slot >= 0) ? (u64)cpu_slot : ~0ULL) : detail_arg;
+
+	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
+	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, check_failed,
+				     op_stage, mpidr, d_arg,
+				     esr, elr, far, spsr, sp_val);
 	for (;;)
 		sysop("wfe");
 }
 
 void gl2_ptmon_reset_fail_and_park(u32 check_failed, u64 stage, u64 detail)
 {
-	msr(DAIF, 0xf << 6);
-	u64 carveout_pa = gl2_ptmon_carveout_shared;
-	u64 mpidr = mrs(MPIDR_EL1);
-	sysop("dmb ld");
-	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
-						 GL2_PT_MAX_CPUS, mpidr);
-	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (stage & 0x7FULL) |
-		 ((u64)(check_failed & 0xFFU) << GL2_PT_RESET_REASON_SHIFT) |
-		 (((u64)(u32)detail) << GL2_PT_RESET_DETAIL_SHIFT);
-
-	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
-	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, check_failed,
-				     stage, mpidr, detail,
-				     0, 0, 0, 0, 0);
-	gl2_ptmon_park_forever();
+	gl2_ptmon_fail_common(check_failed, stage, stage, (u32)detail, detail,
+			      false, 0, 0, 0, 0, 0);
 }
 
 void gl2_ptmon_secondary_exc_park(u64 esr, u64 elr, u64 far, u64 spsr,
 				  u64 sp_val, u32 kind)
 {
-	msr(DAIF, 0xf << 6);
-	u64 carveout_pa = gl2_ptmon_carveout_shared;
-	u64 mpidr = mrs(MPIDR_EL1);
-	sysop("dmb ld");
-	int cpu_slot = gl2_ptmon_lookup_cpu_slot(gl2_ptmon_cpu_mpidr,
-						 GL2_PT_MAX_CPUS, mpidr);
-	u64 st = (u64)GL2_PT_RESET_ST_FAILED | (u64)GL2_PT_RESET_ST_PREP_MMU |
-		 ((u64)GL2_PT_ABORT_RESET_EXC << GL2_PT_RESET_REASON_SHIFT) |
-		 (((u64)(u32)esr) << GL2_PT_RESET_DETAIL_SHIFT);
-
-	gl2_ptmon_write_reset_status(carveout_pa, cpu_slot, st, mpidr);
-	gl2_ptmon_record_reset_crash(carveout_pa, cpu_slot, GL2_PT_ABORT_RESET_EXC,
-				     (u64)kind, mpidr,
-				     (cpu_slot >= 0) ? (u64)cpu_slot : ~0ULL,
-				     esr, elr, far, spsr, sp_val);
-	gl2_ptmon_park_forever();
+	gl2_ptmon_fail_common(GL2_PT_ABORT_RESET_EXC, (u64)kind,
+			      GL2_PT_RESET_ST_PREP_MMU, (u32)esr, 0,
+			      true, esr, elr, far, spsr, sp_val);
 }
 
 /*
@@ -1326,7 +1345,8 @@ static size_t gl2_pt_collect_no_block_ranges(u64 dram_base, u64 ctxr_base,
 	return n;
 }
 
-static bool gl2_pt_loader_poll_clear(u64 reg_pa, u32 mask, int faults)
+static __attribute__((noinline)) bool
+gl2_pt_loader_poll_clear(u64 reg_pa, u32 mask, int faults)
 {
 	for (u32 i = 0; i < 100000U; i++) {
 		u32 v = read32(reg_pa);
@@ -1341,46 +1361,27 @@ static bool gl2_pt_loader_poll_clear(u64 reg_pa, u32 mask, int faults)
 	return false;
 }
 
-static const char *gl2_pt_dma_reason_name(uint8_t reason)
+static __attribute__((noinline)) void
+gl2_pt_log_dart_unmed(const char *node_name, uint64_t pa, const char *why)
 {
-	switch (reason) {
-	case GL2_DMA_INV_REASON_MEDIATED:
-		return "mediated";
-	case GL2_DMA_INV_REASON_MEDIATED_QUIESCED:
-		return "quiesced";
-	case GL2_DMA_INV_REASON_UNMED_COMPAT:
-		return "compat";
-	case GL2_DMA_INV_REASON_UNMED_GEOMETRY:
-		return "geometry";
-	case GL2_DMA_INV_REASON_UNMED_DT_PROP:
-		return "dt-prop";
-	case GL2_DMA_INV_REASON_UNMED_CONSUMER:
-		return "exempt-consumer";
-	case GL2_DMA_INV_REASON_UNMED_LOCKED:
-		return "hw-locked";
-	case GL2_DMA_INV_REASON_UNMED_LIVE_USB:
-		return "live-usb";
-	case GL2_DMA_INV_REASON_UNMED_POWER_FAIL:
-		return "power-fail";
-	case GL2_DMA_INV_REASON_UNMED_FAULT:
-		return "fault";
-	case GL2_DMA_INV_REASON_UNMED_LOCKED_CLAIM:
-		return "hw-locked-claim";
-	case GL2_DMA_INV_REASON_RO_SEALED:
-		return "ro-sealed";
-	case GL2_DMA_INV_REASON_RESET_VECTOR:
-		return "reset-vector";
-	case GL2_DMA_INV_REASON_SEP_MBOX:
-		return "sep-mbox";
-	default:
-		return "unknown";
-	}
+	printf("GL2-PTMon: DART %s (0x%lx) %s; unmediated\n",
+	       node_name, (unsigned long)pa, why);
+}
+
+static __attribute__((noinline)) bool
+gl2_pt_mark_mon_range(struct gl2_pt_state *pt, struct gl2_pt_pa_range *mon_ranges,
+		      size_t *mon_range_cnt, u64 pa, u64 sz)
+{
+	if (gl2_pt_mark_and_record_monitor(pt, mon_ranges, mon_range_cnt,
+					   GL2_PT_MAX_MONITOR_NOMAP, pa, sz) == 0)
+		return true;
+	printf("GL2-PTMon: failed to mark monitor range 0x%lx +0x%lx\n",
+	       (unsigned long)pa, (unsigned long)sz);
+	return false;
 }
 
 struct gl2_pt_probe_log_entry {
 	u64 pa_base;
-	u32 usb_words[GL2_PT_PROBE_MAX_PDS];
-	bool usb_fabric;
 	u8 pre_ps[GL2_PT_PROBE_MAX_PDS];
 	u8 n_pds;
 	bool did_power;
@@ -1395,7 +1396,8 @@ struct gl2_pt_probe_log {
 	u64 serr_isr;
 };
 
-static int gl2_pt_probe_guard_begin(enum exc_guard_t *prev_out, bool *saved_a_out)
+static __attribute__((noinline)) int
+gl2_pt_probe_guard_begin(enum exc_guard_t *prev_out, bool *saved_a_out)
 {
 	*prev_out = exc_guard;
 	*saved_a_out = (mrs(DAIF) & GL2_PT_DAIF_A) != 0ULL;
@@ -1419,8 +1421,9 @@ static int gl2_pt_probe_guard_begin(enum exc_guard_t *prev_out, bool *saved_a_ou
 	return exc_count;
 }
 
-static bool gl2_pt_probe_guard_end(enum exc_guard_t prev, bool saved_a, int faults,
-				   struct gl2_pt_probe_log *plog, u64 pa)
+static __attribute__((noinline)) bool
+gl2_pt_probe_guard_end(enum exc_guard_t prev, bool saved_a, int faults,
+		       struct gl2_pt_probe_log *plog, u64 pa)
 {
 	/* Drain any in-flight asynchronous SError while the guard is still armed. */
 	sysop("dsb sy");
@@ -1485,12 +1488,10 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 	for (uint32_t i = 0; i < cnt; i++) {
 		const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 		struct gl2_pt_dma_inv_entry *e = &view->entries[i];
-		char ps_buf[64];
 		uint8_t pflags = 0U;
 		uint8_t pre_ps_packed = (uint8_t)GL2_DMA_PRE_PS_NONE;
 		uint8_t pd_cnt = r->pd_count;
 
-		ps_buf[0] = '\0';
 		if (plog && r->kind == GL2_PT_DMA_MMIO_KIND_DART) {
 			for (size_t k = 0; k < plog->count; k++) {
 				const struct gl2_pt_probe_log_entry *pe = &plog->entries[k];
@@ -1500,31 +1501,18 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 				pd_cnt = pe->n_pds;
 				if (pe->did_power)
 					pflags |= (uint8_t)GL2_DMA_PROBE_F_DID_POWER;
-				if (pe->n_pds == 0U) {
-					snprintf(ps_buf, sizeof(ps_buf), " pre_ps=none");
-				} else {
+				if (pe->n_pds > 0U) {
 					u8 min_ps = pe->pre_ps[0];
 					u8 max_ps = pe->pre_ps[0];
-					int pos = snprintf(ps_buf, sizeof(ps_buf), " pre_ps=");
 
 					for (u8 p = 0; p < pe->n_pds; p++) {
 						if (pe->pre_ps[p] < min_ps)
 							min_ps = pe->pre_ps[p];
 						if (pe->pre_ps[p] > max_ps)
 							max_ps = pe->pre_ps[p];
-						if (pos > 0 && (size_t)pos < sizeof(ps_buf))
-							pos += snprintf(ps_buf + pos,
-									sizeof(ps_buf) - (size_t)pos,
-									"%s0x%x", p ? "," : "",
-									(unsigned int)pe->pre_ps[p]);
 					}
 					pre_ps_packed = (uint8_t)(((max_ps & 0xFU) << 4) |
 								  (min_ps & 0xFU));
-					if (pe->did_power && pos > 0 &&
-					    (size_t)pos < sizeof(ps_buf))
-						snprintf(ps_buf + pos,
-							 sizeof(ps_buf) - (size_t)pos,
-							 "(powered)");
 				}
 				break;
 			}
@@ -1542,31 +1530,6 @@ static void gl2_pt_dma_inv_publish(const struct gl2_pt_state *pt,
 		e->probe_flags = pflags;
 		e->pre_ps = pre_ps_packed;
 		e->pd_count = pd_cnt;
-		printf("GL2-PTMon: DMA[%02u] %s 0x%09lx+0x%x %s reason=%s(%u) tun=%u pflags=0x%x%s\n",
-		       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
-			  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" :
-			  (r->kind == GL2_PT_DMA_MMIO_KIND_CPU_RESET) ? "cpu-reset" :
-			  (r->kind == GL2_PT_DMA_MMIO_KIND_SEP_MBOX) ? "sep-mbox" : "dart",
-		       (unsigned long)r->pa_base, r->size,
-		       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
-		       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",
-		       (r->state & GL2_DMA_MMIO_S_DEFER_USB) && !r->reason ?
-			       "deferred-usb" : gl2_pt_dma_reason_name(r->reason),
-		       (unsigned int)r->reason,
-		       (unsigned int)r->tun_count, (unsigned int)pflags, ps_buf);
-	}
-	/* Print after the inventory so the samples stay together in the
-	 * circular Stage 2 console log. Never delay an active probe to log.
-	 */
-	for (size_t k = 0; plog && k < plog->count; k++) {
-		const struct gl2_pt_probe_log_entry *pe = &plog->entries[k];
-
-		if (!pe->usb_fabric)
-			continue;
-		printf("GL2-PTMon: DART 0x%09lx install PMGR", (unsigned long)pe->pa_base);
-		for (u8 n = 0; n < pe->n_pds; n++)
-			printf(" %08x", pe->usb_words[n]);
-		printf("\n");
 	}
 	__atomic_store_n(&view->magic, GL2_PT_DMA_INV_MAGIC, __ATOMIC_RELEASE);
 }
@@ -1583,44 +1546,20 @@ static void gl2_pt_dma_leaf_publish(const struct gl2_pt_state *pt,
 	view->version = GL2_PT_DMA_LEAF_VERSION;
 	view->count = cnt;
 
-	uint32_t pd_total = pt->dma.pd_psreg_count;
-
-	if (pd_total > GL2_PT_MAX_DMA_PD_REGS)
-		pd_total = GL2_PT_MAX_DMA_PD_REGS;
 	for (uint32_t i = 0; i < cnt; i++) {
-		uint64_t lbase = pt->dma.leaf_mmio[i].pa_base;
-		uint64_t lsize = pt->dma.leaf_mmio[i].size;
-
-		view->entries[i].pa_base = lbase;
-		view->entries[i].size = lsize;
-		printf("GL2-PTMon: DMA leaf_mmio[%02u] 0x%09lx+0x%lx\n",
-		       i, (unsigned long)lbase, (unsigned long)lsize);
-		for (uint32_t k = 0; k < pd_total; k++) {
-			uint64_t ps_pg = pt->dma.pd_psregs[k] & ~GL2_PT_PAGE_MASK;
-
-			if (ps_pg >= lbase && ps_pg - lbase < lsize)
-				printf("GL2-PTMon: WARNING: leaf_mmio[%02u] 0x%09lx+0x%lx overlaps monitor-read pd_psreg[%u] 0x%09lx\n",
-				       i, (unsigned long)lbase, (unsigned long)lsize,
-				       k, (unsigned long)pt->dma.pd_psregs[k]);
-		}
+		view->entries[i].pa_base = pt->dma.leaf_mmio[i].pa_base;
+		view->entries[i].size = pt->dma.leaf_mmio[i].size;
 	}
 	__atomic_store_n(&view->magic, GL2_PT_DMA_LEAF_MAGIC, __ATOMIC_RELEASE);
 }
 
 static enum gl2_pt_dart_probe_result
 gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
-			      u32 dart_flags, bool may_inherit_live,
-			      bool defer_live, bool *saw_tcr_out,
-			      bool *saw_ttbr_out)
+			      u32 dart_flags, bool may_inherit_live)
 {
 	int faults = exc_count;
 	bool is_t8110 = (dart_flags & GL2_PT_DART_MMIO_F_T8110) != 0U;
 	bool is_usb4 = (dart_flags & GL2_PT_DART_MMIO_F_T8020_USB4) != 0U;
-
-	if (saw_tcr_out)
-		*saw_tcr_out = false;
-	if (saw_ttbr_out)
-		*saw_ttbr_out = false;
 
 	if (is_t8110) {
 		if (size < 0x1800ULL)
@@ -1660,26 +1599,13 @@ gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
 				return GL2_DART_PROBE_UNMEDIATED_FAULT;
 			if (tcr != 0U || (ttbr & 1U) != 0U)
 				any_live = true;
-			if ((tcr & 1U) != 0U) {
+			if (((tcr | ttbr) & 1U) != 0U)
 				any_active_xlat = true;
-				if (saw_tcr_out)
-					*saw_tcr_out = true;
-			}
-			if ((ttbr & 1U) != 0U) {
-				any_active_xlat = true;
-				if (saw_ttbr_out)
-					*saw_ttbr_out = true;
-			}
 		}
 		if (!any_live)
 			return GL2_DART_PROBE_MEDIATED;
-		if (may_inherit_live && any_active_xlat) {
-			if (defer_live)
-				return GL2_DART_PROBE_DEFER_USB;
-			printf("GL2-PTMon: DART %s (0x%lx) still has active live USB translation; keeping unmediated\n",
-			       node_name, (unsigned long)pa);
-			return GL2_DART_PROBE_UNMEDIATED_LIVE;
-		}
+		if (may_inherit_live && any_active_xlat)
+			return GL2_DART_PROBE_DEFER_USB;
 		for (u32 sid = 0; sid < num_sids; sid++) {
 			u64 tcr_pa = pa + 0x1000ULL + ((u64)sid << 2);
 			u64 ttbr_pa = pa + 0x1400ULL + ((u64)sid << 2);
@@ -1692,8 +1618,7 @@ gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
 
 			sysop("dsb sy");
 			if (exc_count != faults || rb_tcr != 0U || (rb_ttbr & 1U) != 0U) {
-				printf("GL2-PTMon: DART %s (0x%lx) failed to quiesce SID %u; marking unmediated\n",
-				       node_name, (unsigned long)pa, sid);
+				gl2_pt_log_dart_unmed(node_name, pa, "quiesce failed");
 				return GL2_DART_PROBE_UNMEDIATED_FAULT;
 			}
 		}
@@ -1740,11 +1665,8 @@ gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
 			return GL2_DART_PROBE_UNMEDIATED_FAULT;
 		if (tcr != 0U)
 			any_live = true;
-		if ((tcr & (1U << 7)) != 0U) {
+		if ((tcr & (1U << 7)) != 0U)
 			any_active_xlat = true;
-			if (saw_tcr_out)
-				*saw_tcr_out = true;
-		}
 		for (u32 idx = 0; idx < 4U; idx++) {
 			u32 ttbr = read32(pa + ttbr_base + ((u64)sid << 4) + ((u64)idx << 2));
 
@@ -1754,20 +1676,13 @@ gl2_pt_loader_probe_dart_mmio(const char *node_name, u64 pa, u64 size,
 			if ((ttbr & (1U << 31)) != 0U) {
 				any_live = true;
 				any_active_xlat = true;
-				if (saw_ttbr_out)
-					*saw_ttbr_out = true;
 			}
 		}
 	}
 	if (!any_live)
 		return GL2_DART_PROBE_MEDIATED;
-	if (may_inherit_live && any_active_xlat) {
-		if (defer_live)
-			return GL2_DART_PROBE_DEFER_USB;
-		printf("GL2-PTMon: DART %s (0x%lx) still has active live USB translation; keeping unmediated\n",
-		       node_name, (unsigned long)pa);
-		return GL2_DART_PROBE_UNMEDIATED_LIVE;
-	}
+	if (may_inherit_live && any_active_xlat)
+		return GL2_DART_PROBE_DEFER_USB;
 	for (u32 sid = 0; sid < num_sids; sid++) {
 		u64 tcr_pa = pa + 0x100ULL + ((u64)sid << 2);
 
@@ -1861,12 +1776,11 @@ void gl2_ptmon_note_usb_retained(bool usb_stopped)
 static int gl2_pt_loader_collect_pd(const void *fdt, const char *node_name,
 				    uint64_t pa, int ps, bool is_ancestor,
 				    unsigned int depth, u64 *ps_addrs,
-				    const char **ps_names, bool *ps_inherited,
-				    bool *ps_needs_on, u32 *n_pds)
+				    bool *ps_inherited, bool *ps_needs_on,
+				    u32 *n_pds)
 {
 	if (ps < 0 || depth > 16U) {
-		printf("GL2-PTMon: DART %s (0x%lx) unsupported power-domain; marking unmediated\n",
-		       node_name, (unsigned long)pa);
+		gl2_pt_log_dart_unmed(node_name, pa, "unsupported power-domain");
 		return -1;
 	}
 	if (is_ancestor && fdt_getprop(fdt, ps, "apple,always-on", NULL))
@@ -1877,29 +1791,21 @@ static int gl2_pt_loader_collect_pd(const void *fdt, const char *node_name,
 
 	if ((cells && (clen != 4 || fdt32_ld(cells) != 0U)) ||
 	    !gl2_dt_is_pmgr_pwrstate(fdt, ps)) {
-		printf("GL2-PTMon: DART %s (0x%lx) unsupported power-domain; marking unmediated\n",
-		       node_name, (unsigned long)pa);
+		gl2_pt_log_dart_unmed(node_name, pa, "unsupported power-domain");
 		return -1;
 	}
-
-	const char *pname = fdt_get_name(fdt, ps, NULL);
-
-	if (!pname)
-		pname = "<unnamed>";
 
 	bool inherited = false;
 
 	if (gl2_dt_pmgr_domain_is_protected(fdt, ps, &inherited)) {
-		printf("GL2-PTMon: DART %s (0x%lx) power-domain %s (or ancestor) is firmware/consumer-owned; marking unmediated\n",
-		       node_name, (unsigned long)pa, pname);
+		gl2_pt_log_dart_unmed(node_name, pa, "protected power-domain");
 		return -1;
 	}
 
 	uint64_t ps_pa = 0ULL;
 
 	if (!gl2_dt_read_pmgr_psreg(fdt, ps, &ps_pa)) {
-		printf("GL2-PTMon: DART %s (0x%lx) invalid power-domain %s reg; marking unmediated\n",
-		       node_name, (unsigned long)pa, pname);
+		gl2_pt_log_dart_unmed(node_name, pa, "invalid power-domain reg");
 		return -1;
 	}
 
@@ -1917,8 +1823,8 @@ static int gl2_pt_loader_collect_pd(const void *fdt, const char *node_name,
 
 			if (gl2_pt_loader_collect_pd(fdt, node_name, pa, par,
 						     true, depth + 1U, ps_addrs,
-						     ps_names, ps_inherited,
-						     ps_needs_on, n_pds) != 0)
+						     ps_inherited, ps_needs_on,
+						     n_pds) != 0)
 				return -1;
 		}
 	}
@@ -1928,12 +1834,10 @@ static int gl2_pt_loader_collect_pd(const void *fdt, const char *node_name,
 			return 0;
 	}
 	if (*n_pds >= GL2_PT_PROBE_MAX_PDS) {
-		printf("GL2-PTMon: DART %s (0x%lx) has >%u power-domains; marking unmediated\n",
-		       node_name, (unsigned long)pa, GL2_PT_PROBE_MAX_PDS);
+		gl2_pt_log_dart_unmed(node_name, pa, "too many power-domains");
 		return -1;
 	}
 	ps_addrs[*n_pds] = ps_pa;
-	ps_names[*n_pds] = pname;
 	ps_inherited[*n_pds] = inherited;
 	ps_needs_on[*n_pds] = false;
 	(*n_pds)++;
@@ -2026,19 +1930,17 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	int len = 0;
 	const fdt32_t *pd = fdt_getprop(fdt, node, "power-domains", &len);
 	u64 ps_addrs[GL2_PT_PROBE_MAX_PDS];
-	const char *ps_names[GL2_PT_PROBE_MAX_PDS];
 	bool ps_inherited[GL2_PT_PROBE_MAX_PDS];
 	bool ps_needs_on[GL2_PT_PROBE_MAX_PDS];
 	struct gl2_usb_pd policy = { 0 };
 	u32 words[GL2_PT_PROBE_MAX_PDS];
 	u32 n_pds = may_inherit_live ?
-		gl2_dt_usb_fabric_psregs(fdt, node, ps_addrs, ps_names, &policy) : 0U;
+		gl2_dt_usb_fabric_psregs(fdt, node, ps_addrs, NULL, &policy) : 0U;
 	bool usb_fabric = n_pds != 0U;
 
 	if (!usb_fabric && pd) {
 		if (len <= 0 || (len % 4) != 0) {
-			printf("GL2-PTMon: DART %s (0x%lx) malformed power-domains; marking unmediated\n",
-			       node_name, (unsigned long)pa);
+			gl2_pt_log_dart_unmed(node_name, pa, "malformed power-domains");
 			return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 		}
 		int nwords = len / 4;
@@ -2048,8 +1950,8 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 
 			if (gl2_pt_loader_collect_pd(fdt, node_name, pa, ps,
 						     false, 0U, ps_addrs,
-						     ps_names, ps_inherited,
-						     ps_needs_on, &n_pds) != 0)
+						     ps_inherited, ps_needs_on,
+						     &n_pds) != 0)
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 		}
 	}
@@ -2074,9 +1976,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			sysop("isb");
 			if (exc_count != faults) {
 				gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
-				printf("GL2-PTMon: DART %s (0x%lx) fault reading power-domain %s (0x%lx); marking unmediated\n",
-				       node_name, (unsigned long)pa, ps_names[i],
-				       (unsigned long)ps_addrs[i]);
+				gl2_pt_log_dart_unmed(node_name, pa, "PMGR read fault");
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 			}
 			words[i] = pwr;
@@ -2084,8 +1984,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 			if (!usb_fabric && pre_ps[i] != 0xFU) {
 				if (ps_inherited[i]) {
 					gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
-					printf("GL2-PTMon: DART %s (0x%lx) inherited-on domain %s is off (0x%x); marking unmediated\n",
-					       node_name, (unsigned long)pa, ps_names[i], pwr);
+					gl2_pt_log_dart_unmed(node_name, pa, "inherited domain off");
 					return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 				}
 				ps_needs_on[i] = true;
@@ -2103,9 +2002,6 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		pe->n_pds = (u8)n_pds;
 		pe->did_power = need_power;
 		memcpy(pe->pre_ps, pre_ps, sizeof(pre_ps));
-		pe->usb_fabric = usb_fabric;
-		if (usb_fabric)
-			memcpy(pe->usb_words, words, n_pds * sizeof(*words));
 	} else if (usb_fabric) {
 		return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 	}
@@ -2115,9 +2011,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 		enum gl2_usb_power power = gl2_pt_usb_power(words, n_pds, policy, &bad);
 
 		if (power == GL2_USB_UNSAFE) {
-			printf("GL2-PTMon: DART %s (0x%lx) domain %s (0x%lx) PMGR=0x%x; marking unmediated\n",
-			       node_name, (unsigned long)pa, ps_names[bad],
-			       (unsigned long)ps_addrs[bad], words[bad]);
+			gl2_pt_log_dart_unmed(node_name, pa, "unsafe USB PMGR state");
 			return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 		}
 		if (power == GL2_USB_GATED)
@@ -2137,9 +2031,7 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 				continue;
 			if (pmgr_psreg_power_enable_saved((uintptr_t)ps_addrs[i], &saved) < 0) {
 				pmgr_restore_modes(&saved);
-				printf("GL2-PTMon: DART %s (0x%lx) failed to power on %s (0x%lx); marking unmediated\n",
-				       node_name, (unsigned long)pa, ps_names[i],
-				       (unsigned long)ps_addrs[i]);
+				gl2_pt_log_dart_unmed(node_name, pa, "power enable failed");
 				return GL2_DART_PROBE_UNMEDIATED_POWER_FAIL;
 			}
 		}
@@ -2149,14 +2041,14 @@ gl2_pt_loader_probe_dart(const void *fdt, int node, uint64_t pa,
 	enum gl2_pt_dart_probe_result res = exc_guard_serr_latched ?
 		GL2_DART_PROBE_UNMEDIATED_FAULT :
 		gl2_pt_loader_probe_dart_mmio(node_name, pa, size, dart_flags,
-					      may_inherit_live, true, NULL, NULL);
+					      may_inherit_live);
 	bool faulted = gl2_pt_probe_guard_end(prev, saved_a, faults, plog, pa);
 
 	if (faulted) {
 		res = GL2_DART_PROBE_UNMEDIATED_FAULT;
-		printf("GL2-PTMon: DART %s (0x%lx) faulted during probe%s; marking unmediated\n",
-		       node_name, (unsigned long)pa,
-		       (plog && plog->serr_latched) ? " (SError latched)" : "");
+		gl2_pt_log_dart_unmed(node_name, pa,
+				      (plog && plog->serr_latched) ?
+				      "probe fault (SError)" : "probe fault");
 	}
 	if (did_power)
 		pmgr_restore_modes(&saved);
@@ -2479,12 +2371,8 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 		 */
 #define MARK_MON_RANGE(pa, sz)                                                                     \
 	do {                                                                                       \
-		if (gl2_pt_mark_and_record_monitor(pt, mon_ranges, &mon_range_cnt,                 \
-						   ARRAY_SIZE(mon_ranges), (pa), (sz)) != 0) {     \
-			printf("GL2-PTMon: failed to mark monitor address range 0x%lx +0x%lx\n",   \
-			       (unsigned long)(pa), (unsigned long)(sz));                          \
+		if (!gl2_pt_mark_mon_range(pt, mon_ranges, &mon_range_cnt, (pa), (sz)))            \
 			goto fail;                                                                 \
-		}                                                                                  \
 	} while (0)
 
 		/* 1. Monitor 336 KiB carveout (CODE, STATE, RO_VIEW, STACKS; MAILBOX stays ORDINARY) */
@@ -2712,6 +2600,18 @@ static void gl2_ftpm_abort_hw_lockout(bool hmac_done)
 	(void)gl2_ftpm_probe_hw_uid1(NULL, false);
 }
 
+static bool gl2_arm64_image_size(const void *kernel, u64 *sz_out)
+{
+	const u8 *kp = (const u8 *)kernel;
+	u32 magic = 0;
+
+	if (!kp)
+		return false;
+	memcpy(&magic, kp + 56, 4);
+	memcpy(sz_out, kp + 16, 8);
+	return magic == ARM64_IMAGE_MAGIC;
+}
+
 int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 {
 	if (!cpu_supports_gl2_ftpm()) {
@@ -2729,6 +2629,7 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	u8 *base = NULL;
 	u64 phys = 0;
 	u64 ctxr_base = 0, ctxr_size = 0;
+	u64 img_sz = 0;
 	u8 entropy[32];
 
 	if (gl2_ftpm_take_boot_entropy(fdt, entropy)) {
@@ -2757,22 +2658,16 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 		 * the next stage at the bottom of the window, and an image
 		 * that reaches up here (its BSS included) would share it.
 		 */
-		if (kernel) {
-			const u8 *kp = (const u8 *)kernel;
+		if (gl2_arm64_image_size(kernel, &img_sz)) {
 			u64 kstart = (u64)(uintptr_t)kernel;
-			u32 magic = 0;
-			u64 img_sz = 0;
 
-			memcpy(&magic, kp + 56, 4);
-			memcpy(&img_sz, kp + 16, 8);
-			if (magic == ARM64_IMAGE_MAGIC && kstart < phys + GL2_FTPM_TOTAL_SIZE &&
+			if (kstart < phys + GL2_FTPM_TOTAL_SIZE &&
 			    (img_sz == 0ULL || img_sz > UINT64_MAX - kstart ||
 			     kstart + img_sz > phys)) {
 				printf("GL2-fTPM: next stage [0x%lx, +0x%lx) reaches the carveout at 0x%lx\n",
 				       kstart, img_sz, phys);
 				gl2_ftpm_abort_hw_lockout(false);
-				for (int i = 0; i < 32; i++)
-					((volatile u8 *)entropy)[i] = 0;
+				p256_wipe(entropy, sizeof(entropy));
 				return -1;
 			}
 		}
@@ -2799,13 +2694,8 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	(void)hmac_mmio_pa;
 
 	if (gl2_ftpm_add_dt_nodes(fdt, fdt_bufsize, phys)) {
-		gl2_ftpm_abort_hw_lockout(true);
-		p256_wipe(session_hmac, sizeof(session_hmac));
-		for (int i = 0; i < 32; i++)
-			((volatile u8 *)entropy)[i] = 0;
-		p256_wipe(st, sizeof(*st));
 		printf("GL2-fTPM: failed to publish DT nodes\n");
-		return -1;
+		goto fail_post_hmac;
 	}
 
 	bool use_ptmon = false;
@@ -2917,22 +2807,22 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 #endif
 
 	if (!use_ptmon) {
-		unsigned int dec_size = GL2_FTPM_CODE_SIZE;
-		unsigned int src_len = (unsigned int)gz_size;
+		uint32_t dec_size = GL2_FTPM_CODE_SIZE;
+		uint32_t src_len = (uint32_t)gz_size;
 
-		if (tinf_gzip_uncompress(base + GL2_FTPM_CODE_OFF, &dec_size,
-					 gl2_ftpm_blob_start, &src_len) != TINF_OK ||
+		if (!XzDecode((void *)gl2_ftpm_blob_start, &src_len,
+			      base + GL2_FTPM_CODE_OFF, &dec_size) ||
 		    dec_size == 0 || dec_size > GL2_FTPM_CODE_SIZE) {
-			gl2_ftpm_abort_hw_lockout(true);
-			p256_wipe(session_hmac, sizeof(session_hmac));
-			for (int i = 0; i < 32; i++)
-				((volatile u8 *)entropy)[i] = 0;
 			printf("GL2-fTPM: failed to decompress resident blob\n");
-			p256_wipe(st, sizeof(*st));
-			return -1;
+			goto fail_post_hmac;
 		}
 		blob_size = dec_size;
 	}
+
+	dc_cvac_range(base + GL2_FTPM_CODE_OFF, GL2_FTPM_CODE_SIZE);
+	sysop("dsb sy");
+	ic_ialluis();
+	sysop("isb");
 
 	/*
 	 * Resolve the bound OS identity UUID before deriving st->hib_key so
@@ -2953,25 +2843,17 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	gl2_ftpm_resolve_fdt_os_uuid(fdt, os_uuid);
 #endif
 	memcpy(st->os_uuid, os_uuid, sizeof(st->os_uuid));
-#ifdef GL2_PTMON
-	if (use_ptmon) {
-		struct gl2_pt_state *pt =
-			(struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
-		memcpy(pt->hib.os_uuid, st->os_uuid, sizeof(pt->hib.os_uuid));
-	}
-#endif
 
 	/*
 	 * Always disable hardware UID1 before OS handoff, and derive durable
 	 * UID1-backed keys strictly when full GL2 isolation is active.
 	 */
 	(void)gl2_ftpm_probe_hw_uid1(st, eff_mode == GL2_PT_MODE_FULL);
-	int key_rc = gl2_ftpm_seed_keys(st, ro, entropy,
+	int key_rc = gl2_ftpm_seed_keys(base, st, ro, entropy,
 					session_hmac, have_session_hmac,
 					eff_mode, phys, fdt, kernel);
 	p256_wipe(session_hmac, sizeof(session_hmac));
-	for (int i = 0; i < 32; i++)
-		((volatile u8 *)entropy)[i] = 0;
+	p256_wipe(entropy, sizeof(entropy));
 	if (key_rc) {
 #ifdef ESP_STAGE2
 		sep_csr_stage2_wipe_nv_blob();
@@ -3002,9 +2884,25 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 				(struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
 			pt->nv_seq_floor = st->nv_seq;
 			pt->sep_rev_floor = st->sep_rev_floor;
-			memcpy(pt->hib.os_uuid, st->os_uuid, sizeof(pt->hib.os_uuid));
+			if ((st->hw_root_flags & GL2_FTPM_HW_FLAG_XART_READY) && sinfo) {
+				u64 k1 = sinfo->xart_kind1_rev;
+				u64 smax = sinfo->xart_max_rev >= k1 ?
+					   sinfo->xart_max_rev : k1;
+
+				pt->dma.sep_xart_store_min = smax;
+				pt->dma.sep_xart_store_max = smax;
+				pt->dma.sep_xart_kind1_min = k1;
+				pt->dma.sep_xart_kind1_max = k1;
+			}
 		}
 #endif
+	}
+#endif
+#ifdef GL2_PTMON
+	if (use_ptmon) {
+		struct gl2_pt_state *pt =
+			(struct gl2_pt_state *)(base + GL2_PT_STATE_OFF);
+		memcpy(pt->hib.os_uuid, st->os_uuid, sizeof(pt->hib.os_uuid));
 	}
 #endif
 
@@ -3015,34 +2913,23 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	if (aura_version && aura_version[0])
 		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_VER,
 				     aura_version, strlen(aura_version), "aura:version");
-	if (mode_desc)
-		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
-				     mode_desc, strlen(mode_desc), mode_desc);
-	if (rv_desc)
-		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
-				     rv_desc, strlen(rv_desc), rv_desc);
-	if (fallback_desc)
-		gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
-				     fallback_desc, strlen(fallback_desc), fallback_desc);
+	const char *const pcr0_tags[3] = { mode_desc, rv_desc, fallback_desc };
+	for (size_t i = 0; i < 3; i++) {
+		if (pcr0_tags[i])
+			gl2_ftpm_boot_extend(st, ro, 0, GL2_FTPM_EV_AURA_CODE,
+					     pcr0_tags[i], strlen(pcr0_tags[i]), pcr0_tags[i]);
+	}
 
 	/* PCR 1: Final packed FDT handed to next stage */
 	gl2_ftpm_boot_extend(st, ro, 1, GL2_FTPM_EV_LINUX_FDT,
 			     fdt, fdt_totalsize(fdt), "aura:handoff-fdt");
 
 	/* PCR 4: Next-stage ARM64 Image (Linux kernel or U-Boot) */
-	if (kernel) {
-		const u8 *kp = (const u8 *)kernel;
-		u32 magic = 0;
-		u64 img_sz = 0;
-
-		memcpy(&magic, kp + 56, 4);
-		memcpy(&img_sz, kp + 16, 8);
-		if (magic == ARM64_IMAGE_MAGIC && img_sz >= 0x1000 &&
-		    img_sz <= 0x20000000ULL) {
-			/* All of it: an unmeasured tail could hold anything. */
-			gl2_ftpm_boot_extend(st, ro, 4, GL2_FTPM_EV_KERNEL_IMG,
-					     kp, (size_t)img_sz, "aura:next-stage-image");
-		}
+	if (gl2_arm64_image_size(kernel, &img_sz) &&
+	    img_sz >= 0x1000 && img_sz <= 0x20000000ULL) {
+		/* All of it: an unmeasured tail could hold anything. */
+		gl2_ftpm_boot_extend(st, ro, 4, GL2_FTPM_EV_KERNEL_IMG,
+				     kernel, (size_t)img_sz, "aura:next-stage-image");
 	}
 
 	/* PCR 7 records this stage's policy, independently of earlier stages. */
@@ -3087,4 +2974,11 @@ int gl2_ftpm_install(void *fdt, int fdt_bufsize, const void *kernel)
 	       phys, GL2_FTPM_TOTAL_SIZE >> 10, blob_size,
 	       ro->boot_measured_mask, ro->event_count);
 	return 0;
+
+fail_post_hmac:
+	gl2_ftpm_abort_hw_lockout(true);
+	p256_wipe(session_hmac, sizeof(session_hmac));
+	p256_wipe(entropy, sizeof(entropy));
+	p256_wipe(st, sizeof(*st));
+	return -1;
 }

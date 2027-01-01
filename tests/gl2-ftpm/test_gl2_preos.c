@@ -87,6 +87,25 @@ int main(void)
 		assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, op, 0) == -1);
 	assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, UINT64_MAX, 0) == -1);
 
+	/* Write-once Stage 2 AK derivation helper requires SPRR == 0, non-NULL seed, and unset AK. */
+	{
+		static const uint8_t ak_seed[32] = {
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+			0x12, 0x23, 0x34, 0x45, 0x56, 0x67, 0x78, 0x89,
+			0x9a, 0xab, 0xbc, 0xcd, 0xde, 0xef, 0xf0, 0x02,
+		};
+
+		assert(gl2_ftpm_ak_init_dispatch((uintptr_t)carveout, NULL) == -1);
+		ftpm_host_sprr_config = 1ULL;
+		assert(gl2_ftpm_ak_init_dispatch((uintptr_t)carveout, ak_seed) == -1);
+		ftpm_host_sprr_config = 0ULL;
+		assert(gl2_ftpm_ak_init_dispatch((uintptr_t)carveout, ak_seed) == 0);
+		assert(st->ak_spki[0] == 0x30U);
+		assert(!ftpm_is_all_zero(ro->ak_id, sizeof(ro->ak_id)));
+		assert(gl2_ftpm_ak_init_dispatch((uintptr_t)carveout, ak_seed) == -1);
+	}
+
 	/* Bad magic returns -EIO (-5). */
 	ro->magic = 0;
 	assert(gl2_ftpm_preos_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0) == -5);
@@ -141,8 +160,13 @@ int main(void)
 		assert(vr.rc > 0 &&
 		       (vr.val & (GL2_PT_FEAT_HIBERNATE | GL2_PT_FEAT_FTPM_NV)) == 0ULL);
 
-		/* With non-zero os_uuid + UID1_LOCKED + XART_READY, VERSION advertises both */
+		/* With non-zero os_uuid + UID1_LOCKED + XART_READY + SEP_MBOX, VERSION advertises both */
 		st->os_uuid[0] = 0x10U;
+		pt->dma.sep_flags = 0U;
+		vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
+				       0, 0, 0, 0, 0, ctx);
+		assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_FTPM_NV) == 0ULL);
+		pt->dma.sep_flags = GL2_SEP_F_MBOX_PRESENT;
 		vr = gl2_ftpm_dispatch((uintptr_t)carveout, GL2_PT_OP_VERSION,
 				       0, 0, 0, 0, 0, ctx);
 		assert(vr.rc > 0 && (vr.val & GL2_PT_FEAT_HIBERNATE) != 0ULL);
@@ -188,6 +212,10 @@ int main(void)
 			st->sep_rev_floor = 40ULL;
 			pt->nv_seq_floor = 0ULL;
 			pt->sep_rev_floor = 40ULL;
+			pt->dma.sep_xart_store_min = 40ULL;
+			pt->dma.sep_xart_store_max = 40ULL;
+			pt->dma.sep_xart_kind1_min = 40ULL;
+			pt->dma.sep_xart_kind1_max = 40ULL;
 
 			/* Gate checks: UID1 unlocked, XART unready, all-zero os_uuid, or REGS mode must refuse EXPORT_NV (-EOPNOTSUPP) */
 			st->hw_root_flags = 0U;
@@ -250,6 +278,15 @@ int main(void)
 						 sizeof(evict_cmd), 0, 0, 0, 0, ctx).rc >= 19);
 			assert(ftpm_get_be32(mb->resp_buf + 6) == 0U);
 
+			/* Reserved non-zero x2..x5 rejected (-EINVAL); unratcheted floor rejected (-EACCES) */
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 42ULL, 1ULL, 0, 0, 0, ctx).rc == GL2_PT_ERR_INVAL);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 42ULL, 0, 1ULL, 0, 0, ctx).rc == GL2_PT_ERR_INVAL);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 42ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(st->nv_seq == 0ULL && st->sep_rev_floor == 40ULL);
+
 			/* Anti-rollback on export: x1 <= st->sep_rev_floor (0, 39, and equal 40) rejected */
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 0ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
@@ -259,7 +296,13 @@ int main(void)
 						 40ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(st->nv_seq == 0ULL);
 
-			/* Valid export at sep_xart_rev_floor = 42 */
+			/* Valid export at sep_xart_rev_floor = 42 once mediated SEP xART observed rev 42 */
+			pt->dma.sep_xart_store_min = 42ULL;
+			pt->dma.sep_xart_store_max = 42ULL;
+			pt->dma.sep_xart_kind1_min = 42ULL;
+			pt->dma.sep_xart_kind1_max = 42ULL;
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 43ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 42ULL, 0, 0, 0, 0, ctx).rc == 0);
 			assert(mb->resp_len == GL2_FTPM_NV_BLOB_SIZE);
@@ -275,13 +318,19 @@ int main(void)
 			assert(cap_seq.rc == 0 && cap_seq.val == 1ULL);
 			assert(cap_rev.rc == 0 && cap_rev.val == 42ULL);
 
-			/* Export at 41 < 42 or equal 42 fails; UINT64_MAX fails; export at 44 succeeds (nv_seq == 2) */
+			/* Export at 41 < 42 or equal 42 fails; UINT64_MAX fails; unratcheted 44 fails; ratcheted 44 succeeds (nv_seq == 2) */
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 41ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 42ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 UINT64_MAX, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
+						 44ULL, 0, 0, 0, 0, ctx).rc == GL2_PT_ERR_ACCES);
+			pt->dma.sep_xart_store_min = 44ULL;
+			pt->dma.sep_xart_store_max = 44ULL;
+			pt->dma.sep_xart_kind1_min = 44ULL;
+			pt->dma.sep_xart_kind1_max = 44ULL;
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 44ULL, 0, 0, 0, 0, ctx).rc == 0);
 			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 44ULL);
@@ -293,6 +342,10 @@ int main(void)
 			assert(pt->hib.in_progress == 0U);
 			/* Advancing sep_xart_rev_floor to 45 succeeds and invalidates prior rev 44 blob */
 			st->nv_seq = 1ULL;
+			pt->dma.sep_xart_store_min = 45ULL;
+			pt->dma.sep_xart_store_max = 45ULL;
+			pt->dma.sep_xart_kind1_min = 45ULL;
+			pt->dma.sep_xart_kind1_max = 45ULL;
 			assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV,
 						 45ULL, 0, 0, 0, 0, ctx).rc == 0);
 			assert(st->nv_seq == 2ULL && st->sep_rev_floor == 45ULL);

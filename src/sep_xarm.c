@@ -496,6 +496,8 @@ SEP_CSR_EXPORT int sep_xarm_load(sep_xarm_read_fn read_blocks, void *read_ctx,
                 len > SEP_XARM_MAX_VALUE ||
                 crc32_ieee(raw + GL_HEADER_SIZE, len) != unaligned_le32(raw + GL_CRC))
                 continue;
+            if (rev > store->max_revision)
+                store->max_revision = rev;
 
             int idx = find_record_idx(store, kind, uuid);
             if (idx >= 0 && rev < store->records[idx].revision)
@@ -532,6 +534,11 @@ u64 sep_xarm_kind1_revision(const struct sep_xarm_store *store)
         return 0;
     int idx = find_record_idx(store, 1, zero_uuid);
     return idx >= 0 ? store->records[idx].revision : 0;
+}
+
+u64 sep_xarm_max_revision(const struct sep_xarm_store *store)
+{
+    return store ? store->max_revision : 0;
 }
 
 /* ---- Layer 4: Read-only EP_XARM (0x13) mailbox service ---- */

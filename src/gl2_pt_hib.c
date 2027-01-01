@@ -59,7 +59,7 @@ void gl2_hib_hmac_sha256(const uint8_t key[32], const void *data, size_t len, ui
 #endif
 
 #ifdef GL2_PTMON_UNITY
-static __attribute__((noreturn)) GL2_VCAVE(12) void hib_fatal_halt(void)
+static __attribute__((noreturn, noinline)) void hib_fatal_halt(void)
 #else
 static __attribute__((noreturn, noinline)) void hib_fatal_halt(void)
 #endif
@@ -356,7 +356,7 @@ static __attribute__((noinline)) int hib_snap_io(struct hib_snap_stream *s, void
 	return GL2_PT_OK;
 }
 
-static __attribute__((noinline)) void hib_uat_io(struct hib_snap_stream *s,
+static GL2_VCAVE(12) void hib_uat_io(struct hib_snap_stream *s,
 						 struct gl2_pt_dma_state *d,
 						 bool apply)
 {
@@ -653,7 +653,7 @@ static __attribute__((noinline)) int hib_check_ready(const struct gl2_pt_state *
 	return GL2_PT_OK;
 }
 
-static GL2_VCAVE(4) uint64_t hib_ft_norm_snap(const uint64_t *snap_pages,
+static __attribute__((noinline)) uint64_t hib_ft_norm_snap(const uint64_t *snap_pages,
 				 uint32_t npages, uint64_t pa, uint64_t raw)
 {
 	uint32_t t = gl2_fr_type(raw);
@@ -673,11 +673,7 @@ static GL2_VCAVE(4) uint64_t hib_ft_norm_snap(const uint64_t *snap_pages,
 }
 
 #ifndef GL2_CLANG_SINGLE
-#ifdef __clang__
 #define GL2_CLANG_SINGLE
-#else
-#define GL2_CLANG_SINGLE __attribute__((noinline))
-#endif
 #endif
 
 GL2_CLANG_HELPER int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_id,
@@ -1255,7 +1251,9 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 		void *slot_dst = NULL;
 		uint16_t midx = hib_find_mmio_idx(d, nh.mmio_pa,
 						  GL2_PT_DMA_MMIO_KIND_NVMMU, 0U);
-		if (midx != 0xFFFFU) {
+		if (midx == 0xFFFFU)
+			return (s->err = GL2_PT_ERR_ACCES);
+		{
 			uint8_t coh = 0U;
 			uint64_t st_pa = 0ULL;
 			uint32_t soff = 0U;

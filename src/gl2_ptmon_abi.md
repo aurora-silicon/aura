@@ -897,7 +897,7 @@ its choosing with the monitor's protections off. One of two things has to hold:
   * The Stage 2 linker script (`aura-raw.ld`) keeps the `_file_limit = 0x120000`
     vital ceiling unchanged (protecting vital code/data from the panel DCP
     `__OS_LOG` buffer on unlocked-RVBAR machines).
-  * **Vital blob (`gl2_ftpm_blob.bin.gz` in `.rodata`, below `_file_vital_end`):**
+  * **Vital blob (`gl2_ftpm_blob.bin.xz` in `.rodata`, below `_file_vital_end`):**
     A strictly fTPM-only resident monitor compiled identically whether
     `GL2_PTMON` is enabled or disabled. Used on every machine when
     `aura-ptmon` is off or refused.

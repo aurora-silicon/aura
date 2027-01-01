@@ -177,6 +177,8 @@ GL2_UNITY_LOCAL int64_t gl2_pt_dma_sep_mbox_send(struct gl2_pt_state *pt, uint32
 GL2_UNITY_LOCAL int64_t gl2_pt_dma_sep_mbox_recv(struct gl2_pt_state *pt, uint32_t cpu_id,
 				 uint64_t mmio_pa, uint64_t flags,
 				 uint64_t *val_out);
+GL2_UNITY_HELPER int gl2_pt_dma_sep_xart_verify_floor(struct gl2_pt_state *pt,
+				     uint32_t cpu_id, uint64_t floor);
 
 struct gl2_pt_dma_adopt_err {
 	uint64_t pa_base; /* Failing IOMMU reg[0] PA (0 if global) */

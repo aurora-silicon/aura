@@ -36,11 +36,7 @@ void *memset(void *dst, int c, size_t n);
 #define GL2_UNITY_LOCAL static __attribute__((noinline, unused))
 #define GL2_LEAN_LOCAL static __attribute__((noinline, unused)) GL2_LEAN_NOOUTLINE
 #define GL2_UNITY_HELPER static __attribute__((unused))
-#ifdef __clang__
 #define GL2_CLANG_HELPER static __attribute__((unused))
-#else
-#define GL2_CLANG_HELPER static __attribute__((noinline, unused))
-#endif
 #else
 #define GL2_UNITY_LOCAL
 #define GL2_LEAN_LOCAL GL2_LEAN_NOOUTLINE
@@ -49,16 +45,16 @@ void *memset(void *dst, int c, size_t n);
 #endif
 
 #ifndef GL2_CLANG_SINGLE
-#ifdef __clang__
 #define GL2_CLANG_SINGLE inline __attribute__((always_inline))
-#else
-#define GL2_CLANG_SINGLE __attribute__((noinline))
-#endif
 #endif
 
 #ifndef GL2_VCAVE
-#if defined(__clang__) && defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+#ifdef __clang__
 #define GL2_VCAVE(n) __attribute__((noinline, section(".text.vcave" #n)))
+#else
+#define GL2_VCAVE(n) __attribute__((noinline, noclone, section(".text.vcave" #n)))
+#endif
 #else
 #define GL2_VCAVE(n) __attribute__((noinline))
 #endif
@@ -731,6 +727,13 @@ struct gl2_pt_dma_state {
 	uint8_t sep_sks_inflight;
 	uint8_t sep_sks_inflight_sel;
 	uint8_t sep_sks_inflight_seq;
+	uint8_t sep_xarm_wr_inflight;
+	uint8_t sep_xarm_wr_tag;
+	uint8_t sep_pad[6];
+	uint64_t sep_xart_store_min;
+	uint64_t sep_xart_store_max;
+	uint64_t sep_xart_kind1_min;
+	uint64_t sep_xart_kind1_max;
 	uint64_t sep_mbox_pa;
 	uint64_t sep_dart_pa;
 	uint64_t sep_sks_stage_pa;

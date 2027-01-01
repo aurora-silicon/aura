@@ -306,6 +306,7 @@ struct sep_stage2_gl2_info {
     bool nv_blob_present;
     bool sks_ool_live;
     u64 xart_kind1_rev;
+    u64 xart_max_rev;
     u8 os_uuid[16];
     u64 sep_dart_pa;
     u64 sks_stage_pa;

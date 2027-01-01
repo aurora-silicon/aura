@@ -1005,7 +1005,9 @@ static inline __attribute__((always_inline)) uint64_t gl2_pt_lock_type_frame(str
 	}
 }
 
-#ifdef GL2_PTMON_BLOB
+#ifdef GL2_PTMON_UNITY
+static GL2_VCAVE(9) void
+#elif defined(GL2_PTMON_BLOB)
 static __attribute__((noinline)) void
 #else
 static inline void
@@ -3456,8 +3458,13 @@ gl2_pt_adopt_stage1_tree(struct gl2_pt_state *pt, struct gl2_pt_cpu_state *cpu,
 	return GL2_PT_OK;
 }
 
+#ifdef GL2_PTMON_UNITY
+static GL2_VCAVE(18) int64_t gl2_pt_fail_adopt_precond(struct gl2_pt_state *pt,
+							int64_t err, uint64_t root_pa)
+#else
 GL2_PT_NOINLINE int64_t gl2_pt_fail_adopt_precond(struct gl2_pt_state *pt,
 						  int64_t err, uint64_t root_pa)
+#endif
 {
 	gl2_pt_record_adopt_precond_fail(pt, err, root_pa);
 	return err;

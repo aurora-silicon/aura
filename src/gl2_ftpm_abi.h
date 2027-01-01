@@ -67,13 +67,18 @@
  *   - MMU must be on with the entire 464 KiB carveout mapped as normal
  *     cacheable memory at contiguous VAs.
  *   - Masks DAIF for the duration of the call and restores caller DAIF on
- *     return; preserves SP, x18, and x19..x30; scrubs x1..x17 on return.
+ *     return; temporarily enables FP/SIMD for hardware SHA-256 via
+ *     CPTR_EL2.TFP (non-VHE EL2, HCR_EL2.E2H == 0) or CPACR_EL1.FPEN (VHE /
+ *     EL1) and restores both the trap control and q0..q9; preserves SP, x18,
+ *     and x19..x30; scrubs x1..x17 on return.
  *   - Fault hazard: no GL2 abort frame is armed for pre-OS calls. If a call
  *     faults while holding st->lock (e.g. during SUBMIT_TPM2), the lock stays
  *     held and subsequent OS calls that acquire it will hang.
  */
 #define GL2_FTPM_PREOS_OFF	_GL2_U(0x0600)
 #define GL2_FTPM_VECTORS_OFF	_GL2_U(0x0800)
+/* Stage-2-only write-once AK derivation stub (requires SPRR_CONFIG_EL1 == 0). */
+#define GL2_FTPM_AKINIT_OFF	_GL2_U(0x1000)
 
 /* Magics */
 #define GL2_FTPM_STATE_MAGIC	0x474c3253U /* "GL2S" */

@@ -34,13 +34,28 @@ direct_boot = ["chainload"]
 # build, and the same tree gives a different image.
 [profile.release]
 codegen-units = 1
+opt-level = "z"
 
 # Signature checks run once per boot: size matters more than speed (aura-raw.ld file limit).
 [profile.release.package.ed25519-compact]
 opt-level = "z"
 
 # So is aura's own Rust: setup code (ADT lookups, GPU init data, the ESP and chainload paths),
-# none of it in an exception or I/O path. sha2 keeps the default: it hashes every kernel that
-# aura measures.
+# none of it in an exception or I/O path, and the one-shot boot hashes in sha2.
 [profile.release.package.rust]
+opt-level = "z"
+
+[profile.release.package.sha2]
+opt-level = "z"
+
+[profile.release.package.fatfs]
+opt-level = "z"
+
+[profile.release.package.sha1_smol]
+opt-level = "z"
+
+[profile.release.package.uuid]
+opt-level = "z"
+
+[profile.release.package.versions]
 opt-level = "z"

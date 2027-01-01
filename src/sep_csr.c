@@ -1570,8 +1570,9 @@ SEP_CSR_EXPORT int sep_csr_export_xarm_log(void *dt, const struct sep_xarm_ctx *
  * The reservations move every node stored after /reserved-memory, and creating /reserved-memory
  * moves all of the root's children, so /chosen is looked up only once they are in place.
  */
-SEP_CSR_EXPORT int sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
-                                                  struct sep_xarm_ctx *xc)
+SEP_CSR_EXPORT __attribute__((noinline)) int
+sep_csr_reserve_dart_read_uuid(void *dt, const u64 *pages, size_t count,
+                               struct sep_xarm_ctx *xc)
 {
 #ifdef SEP_CSR_HOST
     if (!dt || (count && !pages) || !xc)
@@ -1700,16 +1701,27 @@ const struct sep_stage2_gl2_info *sep_csr_stage2_gl2_info(const u8 **nv_blob_out
     return &stage2_gl2_info;
 }
 
-static void stage2_esp_try_load_ftpm_nv(const char *esp)
+static void *stage2_esp_load(const char *esp, const char *rel, size_t *size_out)
 {
     char spec[64];
     void *data = NULL;
+
+    *size_out = 0;
+    if (!esp || snprintf(spec, sizeof(spec), "%s;aurora/%s", esp, rel) >= (int)sizeof(spec))
+        return NULL;
+    if (rust_load_image(spec, &data, size_out, NULL, NULL, 0))
+        return NULL;
+    return data;
+}
+
+static void stage2_esp_try_load_ftpm_nv(const char *esp)
+{
     size_t size = 0;
+    void *data;
 
     sep_csr_stage2_wipe_nv_blob();
-    if (!esp || snprintf(spec, sizeof(spec), "%s;aurora/gl2-ftpm-nv.bin", esp) >= (int)sizeof(spec))
-        return;
-    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data)
+    data = stage2_esp_load(esp, "gl2-ftpm-nv.bin", &size);
+    if (!data)
         return;
     if (size == sizeof(stage2_ftpm_nv_buf)) {
         memcpy(stage2_ftpm_nv_buf, data, sizeof(stage2_ftpm_nv_buf));
@@ -1736,17 +1748,16 @@ static const char *stage2_esp(const void *dt)
 
 static int stage2_esp_os_identity(const char *esp, u8 uuid[16], bool *found)
 {
-    char spec[64];
-    void *data = NULL;
     size_t size = 0;
+    void *data;
 
     *found = false;
-    if (!esp ||
-        snprintf(spec, sizeof(spec), "%s;aurora/sep-os-identity", esp) >= (int)sizeof(spec)) {
+    if (!esp) {
         printf("SEP CSR: no Stage 1 ESP in /chosen; OS identity from apfs-preboot-uuid\n");
         return 0;
     }
-    if (rust_load_image(spec, &data, &size, NULL, NULL, 0) || !data) {
+    data = stage2_esp_load(esp, "sep-os-identity", &size);
+    if (!data) {
         printf("SEP CSR: no ESP OS identity file; OS identity from apfs-preboot-uuid\n");
         return 0;
     }
@@ -1951,6 +1962,7 @@ static int stage2_try_attach_sep(void *dt, const struct stage2_sep_inputs *in,
 
     stage2_gl2_info.xart_attached = true;
     stage2_gl2_info.xart_kind1_rev = sep_xarm_kind1_revision(&stage2_sep.store);
+    stage2_gl2_info.xart_max_rev = sep_xarm_max_revision(&stage2_sep.store);
 
     int ret = stage2_setup_sep(in, fw_pa, fw_size, fw_iova);
     if (ret)
@@ -2127,6 +2139,7 @@ void sep_csr_stage2_start(const void *fdt, const char *esp)
     stage2_early.started = true;
     stage2_gl2_info.xart_attached = true;
     stage2_gl2_info.xart_kind1_rev = sep_xarm_kind1_revision(&stage2_sep.store);
+    stage2_gl2_info.xart_max_rev = sep_xarm_max_revision(&stage2_sep.store);
     stage2_gl2_info.has_os_uuid = true;
     memcpy(stage2_gl2_info.os_uuid, uuid, sizeof(uuid));
     strcpy(stage2_early.esp, esp);
@@ -2212,21 +2225,49 @@ void sep_csr_stage2_reserve(const void *dt)
 }
 
 #ifdef GL2_PTMON
+static int stage2_find_sks_resv_node(const void *dt, int resv, u64 want_pa)
+{
+    for (int sub = fdt_first_subnode(dt, resv); sub >= 0; sub = fdt_next_subnode(dt, sub)) {
+        int rlen = 0;
+        const fdt64_t *reg = fdt_getprop(dt, sub, "reg", &rlen);
+        if (reg && rlen == 16 && get_be64((const u8 *)&reg[0]) == want_pa &&
+            get_be64((const u8 *)&reg[1]) == SEP_HANDOFF_SKS_SIZE &&
+            fdt_getprop(dt, sub, "iommu-addresses", NULL) != NULL)
+            return sub;
+    }
+    return -1;
+}
+
+static bool stage2_sks_info_ready(void)
+{
+    return stage2_gl2_info.sks_ool_live && stage2_sep_dart && stage2_gl2_info.sks_hw_in_pa &&
+           stage2_gl2_info.sks_stage_pa;
+}
+
+static bool stage2_sks_rebind_dart(u64 target_pa)
+{
+    u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
+
+    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
+    return !dart_has_failed(stage2_sep_dart) &&
+           !dart_map(stage2_sep_dart, dart_iova, (void *)target_pa, SEP_HANDOFF_SKS_SIZE);
+}
+
+static int stage2_sks_set_reg(void *dt, int node, u64 pa)
+{
+    fdt64_t reg[2] = {cpu_to_fdt64(pa), cpu_to_fdt64(SEP_HANDOFF_SKS_SIZE)};
+
+    return fdt_setprop(dt, node, "reg", reg, sizeof(reg));
+}
+
 int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize)
 {
-    if (!stage2_gl2_info.sks_ool_live || !stage2_sep_dart || !stage2_gl2_info.sks_hw_in_pa ||
-        !stage2_gl2_info.sks_stage_pa)
+    if (!stage2_sks_info_ready())
         return -1;
 
     u64 hw_pa = stage2_gl2_info.sks_hw_in_pa;
     u64 stg_pa = stage2_gl2_info.sks_stage_pa;
-    u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
-    int rc = 0;
-
-    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
-    if (dart_has_failed(stage2_sep_dart) ||
-        dart_map(stage2_sep_dart, dart_iova, (void *)stg_pa, SEP_HANDOFF_SKS_SIZE))
-        rc = -1;
+    int rc = stage2_sks_rebind_dart(stg_pa) ? 0 : -1;
 
     if (!dt || dt_bufsize <= 0 || fdt_open_into(dt, dt, dt_bufsize))
         return -1;
@@ -2234,27 +2275,11 @@ int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize)
     if (resv < 0)
         return -1;
 
-    int sks_node = -1;
-    bool sks_restored = false;
-    for (int sub = fdt_first_subnode(dt, resv); sub >= 0; sub = fdt_next_subnode(dt, sub)) {
-        int rlen = 0;
-        const fdt64_t *reg = fdt_getprop(dt, sub, "reg", &rlen);
-        if (!reg || rlen != 16 || get_be64((const u8 *)&reg[1]) != SEP_HANDOFF_SKS_SIZE ||
-            fdt_getprop(dt, sub, "iommu-addresses", NULL) == NULL)
-            continue;
-        u64 pa = get_be64((const u8 *)&reg[0]);
-        if (pa == hw_pa) {
-            sks_node = sub;
-            break;
-        }
-        if (pa == stg_pa)
-            sks_restored = true;
-    }
+    int sks_node = stage2_find_sks_resv_node(dt, resv, hw_pa);
     if (sks_node >= 0) {
-        fdt64_t stg_reg[2] = {cpu_to_fdt64(stg_pa), cpu_to_fdt64(SEP_HANDOFF_SKS_SIZE)};
-        if (fdt_setprop(dt, sks_node, "reg", stg_reg, sizeof(stg_reg)))
+        if (stage2_sks_set_reg(dt, sks_node, stg_pa))
             rc = -1;
-    } else if (!sks_restored) {
+    } else if (stage2_find_sks_resv_node(dt, resv, stg_pa) < 0) {
         rc = -1;
     }
 
@@ -2271,48 +2296,28 @@ int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize)
 
 int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize)
 {
-    if (!dt || dt_bufsize <= 0 || !stage2_gl2_info.sks_ool_live || !stage2_sep_dart ||
-        !stage2_gl2_info.sks_hw_in_pa || !stage2_gl2_info.sks_stage_pa)
+    if (!dt || dt_bufsize <= 0 || !stage2_sks_info_ready())
         return -1;
 
     u64 hw_pa = stage2_gl2_info.sks_hw_in_pa;
     u64 stg_pa = stage2_gl2_info.sks_stage_pa;
-    u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
 
-    /* Validate and open the FDT before touching live SEP DART mappings. */
     if (fdt_open_into(dt, dt, dt_bufsize))
         return -1;
     int resv = fdt_path_offset(dt, "/reserved-memory");
-    if (resv < 0)
-        goto err_pack;
-
-    int sks_node = -1;
-    for (int sub = fdt_first_subnode(dt, resv); sub >= 0; sub = fdt_next_subnode(dt, sub)) {
-        int rlen = 0;
-        const fdt64_t *reg = fdt_getprop(dt, sub, "reg", &rlen);
-        if (reg && rlen == 16 && get_be64((const u8 *)&reg[0]) == stg_pa &&
-            get_be64((const u8 *)&reg[1]) == SEP_HANDOFF_SKS_SIZE &&
-            fdt_getprop(dt, sub, "iommu-addresses", NULL) != NULL) {
-            sks_node = sub;
-            break;
-        }
-    }
+    int sks_node = (resv >= 0) ? stage2_find_sks_resv_node(dt, resv, stg_pa) : -1;
     if (sks_node < 0)
         goto err_pack;
 
     memset((void *)hw_pa, 0, SEP_HANDOFF_SKS_SIZE);
     dc_cvac_range((void *)hw_pa, SEP_HANDOFF_SKS_SIZE);
 
-    dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
-    if (dart_has_failed(stage2_sep_dart) ||
-        dart_map(stage2_sep_dart, dart_iova, (void *)hw_pa, SEP_HANDOFF_SKS_SIZE)) {
-        dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
-        (void)dart_map(stage2_sep_dart, dart_iova, (void *)stg_pa, SEP_HANDOFF_SKS_SIZE);
+    if (!stage2_sks_rebind_dart(hw_pa)) {
+        (void)stage2_sks_rebind_dart(stg_pa);
         goto err_pack;
     }
 
-    fdt64_t hw_reg[2] = {cpu_to_fdt64(hw_pa), cpu_to_fdt64(SEP_HANDOFF_SKS_SIZE)};
-    if (fdt_setprop(dt, sks_node, "reg", hw_reg, sizeof(hw_reg)) ||
+    if (stage2_sks_set_reg(dt, sks_node, hw_pa) ||
         add_nomap_resv(dt, resv, "sks-stage", stg_pa, SEP_HANDOFF_SKS_SIZE) < 0 ||
         fdt_pack(dt)) {
         (void)sep_csr_stage2_restore_sks_stage(dt, dt_bufsize);

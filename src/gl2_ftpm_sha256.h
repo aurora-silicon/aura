@@ -6,17 +6,19 @@
 #include <stdint.h>
 
 #ifndef GL2_VCAVE
-#if defined(__clang__) && defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+#if defined(GL2_PTMON_BLOB) && defined(__aarch64__) && !defined(GL2_PT_HOST) && !defined(GL2_FTPM_HOST_TEST)
+#ifdef __clang__
 #define GL2_VCAVE(n) __attribute__((noinline, section(".text.vcave" #n)))
+#else
+#define GL2_VCAVE(n) __attribute__((noinline, noclone, section(".text.vcave" #n)))
+#endif
 #else
 #define GL2_VCAVE(n) __attribute__((noinline))
 #endif
 #endif
 
-#ifdef __clang__
+#ifndef GL2_CLANG_SINGLE
 #define GL2_CLANG_SINGLE inline __attribute__((always_inline))
-#else
-#define GL2_CLANG_SINGLE __attribute__((noinline))
 #endif
 
 struct ftpm_sha256_ctx {
@@ -80,6 +82,7 @@ struct gl2_simd_abort_save {
 	uint8_t q[160] __attribute__((aligned(16)));
 	uint64_t saved_cpacr;
 	uint64_t active;
+	uint64_t non_vhe_el2;
 };
 
 void gl2_hib_sha256_hw_blocks(uint32_t state[8], const uint8_t *data,
@@ -99,21 +102,38 @@ ftpm_sha256_hw_blocks(uint32_t h[8], const void *data, uint64_t blocks, uint64_t
 {
 	struct gl2_simd_abort_save *sv;
 	uintptr_t sp_now;
-	uint64_t cpacr;
+	uint64_t cpacr, cur_el, hcr = 0ULL;
+	bool non_vhe_el2;
 
 	if (!blocks)
 		return;
 	asm volatile("mov %0, sp" : "=r"(sp_now));
 	sv = (struct gl2_simd_abort_save *)(sp_now & ~(uintptr_t)0xFFFU);
-	asm volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
+	asm volatile("mrs %0, CurrentEL" : "=r"(cur_el));
+	if (((cur_el >> 2) & 3ULL) == 2ULL)
+		asm volatile("mrs %0, hcr_el2" : "=r"(hcr));
+	non_vhe_el2 = (((cur_el >> 2) & 3ULL) == 2ULL) && !(hcr & (1ULL << 34));
+	if (non_vhe_el2)
+		asm volatile("mrs %0, cptr_el2" : "=r"(cpacr));
+	else
+		asm volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
 	sv->saved_cpacr = cpacr;
+	sv->non_vhe_el2 = non_vhe_el2 ? 1ULL : 0ULL;
 	sv->active = 0ULL;
-	if ((cpacr & (3ULL << 20)) != (3ULL << 20))
+	if (non_vhe_el2) {
+		if (cpacr & (1ULL << 10))
+			asm volatile("msr cptr_el2, %0\n\tisb" :: "r"(cpacr & ~(1ULL << 10)) : "memory");
+	} else if ((cpacr & (3ULL << 20)) != (3ULL << 20)) {
 		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr | (3ULL << 20)) : "memory");
+	}
 	gl2_hib_sha256_hw_blocks(h, (const uint8_t *)data, blocks, ftpm_sha256_k, stride, sv);
 	ftpm_zero_words((volatile uint64_t *)sv->q, sizeof(sv->q) / sizeof(uint64_t));
-	if ((cpacr & (3ULL << 20)) != (3ULL << 20))
+	if (non_vhe_el2) {
+		if (cpacr & (1ULL << 10))
+			asm volatile("msr cptr_el2, %0\n\tisb" :: "r"(cpacr) : "memory");
+	} else if ((cpacr & (3ULL << 20)) != (3ULL << 20)) {
 		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(cpacr) : "memory");
+	}
 }
 
 static __attribute__((noinline)) void
@@ -127,11 +147,18 @@ gl2_ftpm_simd_abort_restore(void)
 	if (!sv->active)
 		return;
 	uint64_t saved = sv->saved_cpacr;
+	bool non_vhe = sv->non_vhe_el2 != 0ULL;
 
-	asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved | (3ULL << 20)) : "memory");
+	if (non_vhe)
+		asm volatile("msr cptr_el2, %0\n\tisb" :: "r"(saved & ~(1ULL << 10)) : "memory");
+	else
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved | (3ULL << 20)) : "memory");
 	gl2_hib_sha256_simd_restore(sv);
 	ftpm_zero_words((volatile uint64_t *)sv, sizeof(*sv) / sizeof(uint64_t));
-	asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved) : "memory");
+	if (non_vhe)
+		asm volatile("msr cptr_el2, %0\n\tisb" :: "r"(saved) : "memory");
+	else
+		asm volatile("msr cpacr_el1, %0\n\tisb" :: "r"(saved) : "memory");
 }
 
 static inline void ftpm_sha256_compress(uint32_t h[8], const uint8_t block[64])
@@ -270,6 +297,47 @@ ftpm_sha256_final(struct ftpm_sha256_ctx *ctx, uint8_t out[32])
 		ftpm_put_be32(out + 4 * i, ctx->h[i]);
 }
 
+#ifdef GL2_FTPM_USE_AURA_SHA256
+#include <string.h>
+
+void aura_sha256(const void *data, size_t size, uint8_t digest[32]);
+
+static __attribute__((unused)) void
+ftpm_sha256_once(const void *data, size_t len, uint8_t out[32])
+{
+	aura_sha256(data, len, out);
+}
+
+static __attribute__((noinline)) void
+ftpm_hmac_sha256_var(const uint8_t *key, size_t key_len,
+		     const void *msg, size_t msg_len,
+		     uint8_t out[32])
+{
+	static uint8_t hmac_in[64 + 1280];
+	uint8_t outer[96];
+
+	memset(hmac_in, 0, 64);
+	if (key_len > 64)
+		aura_sha256(key, key_len, hmac_in);
+	else
+		memcpy(hmac_in, key, key_len);
+	for (size_t i = 0; i < 64; i++) {
+		outer[i] = (uint8_t)(hmac_in[i] ^ 0x5cU);
+		hmac_in[i] ^= 0x36U;
+	}
+	if (msg_len <= sizeof(hmac_in) - 64) {
+		memcpy(hmac_in + 64, msg, msg_len);
+		aura_sha256(hmac_in, 64 + msg_len, outer + 64);
+		aura_sha256(outer, sizeof(outer), out);
+	} else {
+		memset(out, 0, 32);
+	}
+	for (size_t i = 0; i < 64 + (msg_len <= sizeof(hmac_in) - 64 ? msg_len : 0); i++)
+		((volatile uint8_t *)hmac_in)[i] = 0;
+	for (size_t i = 0; i < sizeof(outer); i++)
+		((volatile uint8_t *)outer)[i] = 0;
+}
+#else
 static GL2_VCAVE(17) __attribute__((unused)) void
 ftpm_sha256_once(const void *data, size_t len, uint8_t out[32])
 {
@@ -319,6 +387,7 @@ ftpm_hmac_sha256_var(const uint8_t *key, size_t key_len,
 	for (i = 0; i < sizeof(w); i++)
 		((volatile uint8_t *)&w)[i] = 0;
 }
+#endif
 
 static inline void ftpm_hmac_sha256(const uint8_t key[32], const void *msg, size_t msg_len,
 				    uint8_t out[32])

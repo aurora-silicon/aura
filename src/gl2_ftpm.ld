@@ -50,7 +50,9 @@ SECTIONS {
 	}
 
 	. = ALIGN(0x1000);
+	ASSERT(. == 0x1000, "gl2_ftpm_ak_init_entry must sit at 0x1000")
 	.text : {
+		KEEP(*(.entry.akinit))
 		*(.text .text.*)
 	}
 

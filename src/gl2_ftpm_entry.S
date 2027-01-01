@@ -728,6 +728,7 @@ gl2_ftpm_preos_entry:
 	mov	x0, x9
 	bl	gl2_ftpm_preos_dispatch
 
+.Lpreos_restore:
 	ldr	x12, [sp, #0x70]
 	ldp	x11, x18, [sp, #0x60]
 	ldp	x29, x30, [sp, #0x50]
@@ -761,6 +762,46 @@ gl2_ftpm_preos_entry:
 .Lpreos_eperm:
 	mov	x0, #-1
 	ret
+
+/*
+ * Offset 0x1000: Stage-2-only write-once AK derivation stub.
+ * Requires SPRR_CONFIG_EL1 == 0 and non-NULL 32-byte seed in x0.
+ */
+.section .entry.akinit, "ax"
+.globl gl2_ftpm_ak_init_entry
+gl2_ftpm_ak_init_entry:
+	cbz	x0, .Lpreos_eperm
+	mrs	x9, s3_6_c15_c1_0	/* SPRR_CONFIG_EL1 */
+	cbnz	x9, .Lpreos_eperm
+
+	mrs	x12, daif
+	msr	daifset, #0xf
+
+	adrp	x9, gl2_ftpm_code_base
+	movz	x10, #(GL2_FTPM_STACKS_OFF & 0xffff)
+	movk	x10, #(GL2_FTPM_STACKS_OFF >> 16), lsl #16
+	add	x10, x9, x10
+	add	x10, x10, #GL2_FTPM_CPU_STACK_SIZE
+
+	mov	x11, sp
+	mov	sp, x10
+	sub	sp, sp, #128
+	stp	x19, x20, [sp, #0x00]
+	stp	x21, x22, [sp, #0x10]
+	stp	x23, x24, [sp, #0x20]
+	stp	x25, x26, [sp, #0x30]
+	stp	x27, x28, [sp, #0x40]
+	stp	x29, x30, [sp, #0x50]
+	stp	x11, x18, [sp, #0x60]
+	stp	x12, xzr, [sp, #0x70]
+
+	/* (base_va, seed_ptr) */
+	mov	x1, x0
+	mov	x0, x9
+	bl	gl2_ftpm_ak_init_dispatch
+	b	.Lpreos_restore
+
+.section .entry.preos, "ax"
 
 #ifdef GL2_PTMON_BLOB
 gl2_ptmon_return_epilogue:

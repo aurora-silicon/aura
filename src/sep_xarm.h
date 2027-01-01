@@ -38,6 +38,7 @@ struct sep_xarm_record {
 
 struct sep_xarm_store {
     struct sep_xarm_record records[SEP_XARM_MAX_SLOTS];
+    u64 max_revision;
     u32 count;
 };
 
@@ -78,6 +79,7 @@ int sep_xarm_load(sep_xarm_read_fn read_blocks, void *read_ctx, struct sep_xarm_
 #endif
 void sep_xarm_free(struct sep_xarm_store *store);
 u64 sep_xarm_kind1_revision(const struct sep_xarm_store *store);
+u64 sep_xarm_max_revision(const struct sep_xarm_store *store);
 int sep_xarm_service(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h, u64 msg0,
                      u32 msg1);
 int sep_xarm_release_query(const struct sep_csr_transport *tp, const struct sep_csr_handoff *h);

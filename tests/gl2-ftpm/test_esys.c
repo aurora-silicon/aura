@@ -187,6 +187,12 @@ static void exercise_sso_signing_certify(ESYS_CONTEXT *ctx, ESYS_TR primary,
 	TPM2B_ATTEST *cert_info = NULL;
 	TPMT_SIGNATURE *cert_sig = NULL;
 
+	/* Duplicate HMAC session handle across objectHandle and signHandle must
+	 * fail closed without wiping or corrupting hmac_sess.
+	 */
+	assert(Esys_Certify(ctx, sign_key, cert_key, hmac_sess, hmac_sess, NONE,
+			    &qdata, &null_scheme, &cert_info, &cert_sig) != 0);
+
 	CHECK(Esys_Certify(ctx, sign_key, cert_key, hmac_sess, ESYS_TR_PASSWORD, NONE,
 			   &qdata, &null_scheme, &cert_info, &cert_sig));
 	assert(cert_info->size > 140 &&

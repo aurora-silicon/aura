@@ -279,7 +279,7 @@ p256_to_mont(struct p256_fe *out, const struct p256_fe *a,
 	p256_mont_mul(out, a, &mod->r2, mod);
 }
 
-static GL2_VCAVE(9) __attribute__((unused)) void
+static __attribute__((noinline, unused)) void
 p256_from_mont(struct p256_fe *out, const struct p256_fe *a,
 	       const struct p256_mod *mod)
 {
@@ -317,13 +317,13 @@ static void p256_mont_inv(struct p256_fe *out, const struct p256_fe *base_m,
 	p256_wipe(&w, sizeof(w));
 }
 
-static GL2_VCAVE(4) __attribute__((unused)) void
+static __attribute__((noinline, unused)) void
 p256_fp_add(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mod_add(o, a, b, &ftpm_p256_mod_p);
 }
 
-static GL2_VCAVE(0) __attribute__((unused)) void
+static __attribute__((noinline, unused)) void
 p256_fp_sub(struct p256_fe *o, const struct p256_fe *a, const struct p256_fe *b)
 {
 	p256_mod_sub(o, a, b, &ftpm_p256_mod_p);

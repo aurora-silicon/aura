@@ -15514,6 +15514,42 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 					MK_SKS_MSG0(0x22U | 0x80U, seq, 0U), 0ULL,
 					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
 
+	/* When GL2_SEP_F_SKS_OOL_LIVE is clear, EP_SKS (including 0x22) and EP_CONTROL SKS IN_ADDR/IN_SIZE fail closed! */
+	pt->dma.sep_flags &= ~GL2_SEP_F_SKS_OOL_LIVE;
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, ctrl_in_addr_sks, 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, ctrl_in_size_sks, 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_PERFORM_MSG0(0U), 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, MK_SKS_MSG0(0x12U, seq, 0U), 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_ERR_ACCES);
+	pt->dma.sep_flags |= GL2_SEP_F_SKS_OOL_LIVE;
+
+	/* EP_XARM (0x13) mediated write tracking for Key::root(1) anti-rollback floor */
+	pt->dma.sep_xart_store_min = 105ULL;
+	pt->dma.sep_xart_store_max = 105ULL;
+	pt->dma.sep_xart_kind1_min = 100ULL;
+	pt->dma.sep_xart_kind1_max = 100ULL;
+	assert(gl2_pt_dma_sep_xart_verify_floor(pt, 0, 101ULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_xart_verify_floor(pt, 0, 106ULL) == GL2_PT_ERR_ACCES);
+	/* Session write (op=0x06) advances store_min/max to 106, NOT kind1_min/max */
+	sep_test_queue_rx(&smmio, 0x13ULL | (0x31ULL << 8) | (0x06ULL << 16), 0U);
+	assert((gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL, &rx_val) &
+		GL2_PT_SEP_RECV_POPPED) != 0ULL);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, 0x13ULL | (0x31ULL << 8), 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_OK);
+	assert(gl2_pt_dma_sep_xart_verify_floor(pt, 0, 106ULL) == GL2_PT_ERR_ACCES);
+	/* Key::root(1) write (op=0x01, arg0 bit 0 == 0) + STATUS_OK advances kind1_min/max to 107 */
+	sep_test_queue_rx(&smmio, 0x13ULL | (0x32ULL << 8) | (0x01ULL << 16) | (0x00ULL << 40), 0U);
+	assert((gl2_pt_dma_sep_mbox_recv(pt, 0, mbox_recv0_pa, 0ULL, &rx_val) &
+		GL2_PT_SEP_RECV_POPPED) != 0ULL);
+	assert(gl2_pt_dma_sep_mbox_send(pt, 0, mbox_send0_pa, 0x13ULL | (0x32ULL << 8), 0ULL,
+					attest_digest, &attest_valid) == GL2_PT_OK);
+	assert(gl2_pt_dma_sep_xart_verify_floor(pt, 0, 106ULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_xart_verify_floor(pt, 0, 108ULL) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_sep_xart_verify_floor(pt, 0, 107ULL) == GL2_PT_OK);
+
 	/* Forbidden ops: osko, osks, oa, osc — refused request MUST NEVER touch hw_in or arm inflight! */
 	uint8_t *mon_in = (uint8_t *)pfn_va(env, 344);
 	const char *bad_ops[] = { "osko", "osks", "oa", "osc" };
@@ -16637,6 +16673,20 @@ test_review_1018_regressions(void)
 			pt->dma.mmio[2].state = GL2_DMA_MMIO_S_BOOT_INV;
 			pt->dma.mmio[2].mon_va_off = 0U;
 			pt->dma.mon_mmio_next_slot = 16U;
+		}
+
+		/* Active NVMMU missing from resuming inventory MUST fail Phase 1 with GL2_PT_ERR_ACCES! */
+		{
+			struct gl2_pt_dma_mmio_range saved_nvmmu = pt->dma.mmio[1];
+			pt->dma.mmio[1] = pt->dma.mmio[2];
+			pt->dma.mmio_count = 2U;
+			assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+						  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
+			/* Phase 1 failed before Phase 2 memory overwrite */
+			assert(((uint8_t *)pfn_va(env, data0_pfn))[0] != 0x6BU);
+			pt->dma.mmio[2] = pt->dma.mmio[1];
+			pt->dma.mmio[1] = saved_nvmmu;
+			pt->dma.mmio_count = 3U;
 		}
 
 		/* Fix 4e: Valid permuted Boot B restore remaps ttbr_pins, tlbi_pins, sart_pins, nvmmu! */

@@ -29,6 +29,7 @@ KNOWN_INDIRECT_EDGES = {
 ENTRY_FRAMES = {
     "gl2_ftpm_dispatch": ("gl2_ftpm_entry", 208),
     "gl2_ftpm_preos_dispatch": ("gl2_ftpm_preos_entry", 128),
+    "gl2_ftpm_ak_init_dispatch": ("gl2_ftpm_ak_init_entry", 128),
     "gl2_ftpm_reset_dispatch": ("gl2_ftpm_reset_entry", 128),
     "gl2_ftpm_abort_cleanup": ("gl2_ftpm_abort", 208),
 }
