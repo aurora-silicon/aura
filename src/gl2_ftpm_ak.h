@@ -23,24 +23,19 @@
  */
 static inline size_t ftpm_encode_ak_public(const struct gl2_ftpm_state *st, uint8_t out[96])
 {
-	size_t pos = 0;
+	/* ECC/SHA256, TPM2_AK_OBJECT_ATTRS, empty authPolicy, NULL/ECDSA-SHA256/P256/NULL */
+	static const uint8_t ak_pub_hdr[20] = {
+		0x00, 0x23, 0x00, 0x0b, 0x00, 0x05, 0x00, 0x72,
+		0x00, 0x00, 0x00, 0x10, 0x00, 0x18, 0x00, 0x0b,
+		0x00, 0x03, 0x00, 0x10,
+	};
 
-	ftpm_put_be16(out + pos, TPM2_ALG_ECC);		pos += 2;
-	ftpm_put_be16(out + pos, TPM2_ALG_SHA256);	pos += 2;
-	ftpm_put_be32(out + pos, TPM2_AK_OBJECT_ATTRS);	pos += 4;
-	ftpm_put_be16(out + pos, 0);			pos += 2; /* authPolicy len */
-	/* TPMS_ECC_PARMS */
-	ftpm_put_be16(out + pos, TPM2_ALG_NULL);	pos += 2; /* symmetric */
-	ftpm_put_be16(out + pos, TPM2_ALG_ECDSA);	pos += 2; /* scheme */
-	ftpm_put_be16(out + pos, TPM2_ALG_SHA256);	pos += 2; /* scheme.hashAlg */
-	ftpm_put_be16(out + pos, TPM2_ECC_NIST_P256);	pos += 2; /* curveID */
-	ftpm_put_be16(out + pos, TPM2_ALG_NULL);	pos += 2; /* kdf */
-	/* TPMS_ECC_POINT */
-	ftpm_put_be16(out + pos, 32);			pos += 2;
-	memcpy(out + pos, st->ak_pub_x, 32);	pos += 32;
-	ftpm_put_be16(out + pos, 32);			pos += 2;
-	memcpy(out + pos, st->ak_pub_y, 32);	pos += 32;
-	return pos; /* 88 bytes */
+	memcpy(out, ak_pub_hdr, sizeof(ak_pub_hdr));
+	ftpm_put_be16(out + 20, 32);
+	memcpy(out + 22, st->ak_pub_x, 32);
+	ftpm_put_be16(out + 54, 32);
+	memcpy(out + 56, st->ak_pub_y, 32);
+	return 88;
 }
 
 static inline int ftpm_init_ak(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,

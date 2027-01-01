@@ -15,9 +15,9 @@ _Static_assert(offsetof(struct gl2_pt_state, guest_vbar_el1) == 0x90, "BinVerify
 _Static_assert(offsetof(struct gl2_pt_state, mode) == 0xc0, "BinVerify mode offset");
 _Static_assert(offsetof(struct gl2_pt_state, hcr_guest_must_set) == 0xf8, "BinVerify must_set offset");
 _Static_assert(offsetof(struct gl2_pt_state, hcr_guest_must_clr) == 0x100, "BinVerify must_clr offset");
-_Static_assert(offsetof(struct gl2_pt_state, sprr_perm_el1) == 0x180, "BinVerify sprr_perm_el1 offset");
+_Static_assert(offsetof(struct gl2_pt_state, sprr_perm_el1) == 0x190, "BinVerify sprr_perm_el1 offset");
 /* In GL2_PT_HOST builds, host_ops and host_opaque (2 pointers) precede cpus[]. */
-_Static_assert(offsetof(struct gl2_pt_state, cpus) == 0x258 + 2 * sizeof(void *), "BinVerify cpus offset");
+_Static_assert(offsetof(struct gl2_pt_state, cpus) == 0x278 + 2 * sizeof(void *), "BinVerify cpus offset");
 _Static_assert(sizeof(struct gl2_pt_cpu_state) == 0x618, "BinVerify cpu_state stride");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, active_s2_root_pa) == 0x8, "BinVerify active_s2 offset");
 _Static_assert(offsetof(struct gl2_pt_cpu_state, cpu_state) == 0x2a, "BinVerify cpu_state offset");

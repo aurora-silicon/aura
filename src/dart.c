@@ -1419,6 +1419,13 @@ int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
     return dart_map_flags(dart, iova, bfr, len, 0);
 }
 
+int dart_map_ro(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
+{
+    u32 ro_flag = (dart->type == DART_T8110 || dart->type == DART_GEN3) ? BIT(2) : BIT(7);
+
+    return dart_map_flags(dart, iova, bfr, len, ro_flag);
+}
+
 static void dart_unmap_page(dart_dev_t *dart, uintptr_t iova)
 {
     u32 ttbr;
@@ -1938,6 +1945,21 @@ int dart_collect_tables(dart_dev_t *dart, u64 *pages, size_t capacity, size_t *c
             if (used == capacity)
                 return -1;
             pages[used++] = (u64)l2;
+            if (dart->three_tables) {
+                const u64 *l2_tbl = (const u64 *)l2;
+                for (int j = 0; j < SZ_16K / 8; ++j) {
+                    u64 e2 = l2_tbl[j];
+                    if (!(e2 & DART_PTE_VALID))
+                        continue;
+                    void *l3 = (void *)(FIELD_GET(dart->params->offset_mask, e2)
+                                        << DART_PTE_OFFSET_SHIFT);
+                    if (!is_heap(l3))
+                        continue;
+                    if (used == capacity)
+                        return -1;
+                    pages[used++] = (u64)l3;
+                }
+            }
         }
     }
     *count = used;

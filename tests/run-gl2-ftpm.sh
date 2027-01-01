@@ -22,5 +22,10 @@ ${CC:-cc} -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 ${CC:-cc} -std=gnu11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=all -fno-omit-frame-pointer -DGL2_PTMON_BLOB -DGL2_PT_HOST -Isrc \
-    tests/gl2-ftpm/test_gl2_preos.c src/gl2_pt_core.c src/gl2_pt_dma.c src/gl2_pt_insn_scan.c -o "$tmp/preos-ptmon"
+    tests/gl2-ftpm/test_gl2_preos.c src/gl2_pt_core.c src/gl2_pt_dma.c src/gl2_pt_hib.c src/gl2_pt_insn_scan.c -o "$tmp/preos-ptmon"
 "$tmp/preos-ptmon"
+
+${CC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Werror -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -fno-omit-frame-pointer -DGL2_PTMON_BLOB -DGL2_PTMON_UNITY -DGL2_PT_HOST -Isrc \
+    tests/gl2-ftpm/test_gl2_preos.c -o "$tmp/preos-unity"
+"$tmp/preos-unity"

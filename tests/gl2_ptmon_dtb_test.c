@@ -41,14 +41,15 @@ static uint32_t dtb_mmio_read32(uint64_t mmio_va, uint64_t pa, void *opaque)
 			const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
 			struct gl2_usb_pd policy = pt->dma.usb_pd[i];
 
-			if (!policy.firmware)
+			if (!gl2_usb_pd_tracked(&policy))
 				continue;
 			for (uint32_t k = 0; k < r->pd_count; k++)
 				if (pa == pt->dma.pd_psregs[r->pd_start + k])
 					return (policy.firmware & (1U << k)) ? 0x1000030f :
 					       (policy.always_on & (1U << k)) ? 0x2ff :
 					       pt->active ? 0x3ff : 0x300;
-			if (pa >= r->pa_base && pa - r->pa_base < r->size) {
+			if ((r->flags & GL2_PT_DART_MMIO_F_T8110) &&
+			    pa >= r->pa_base && pa - r->pa_base < r->size) {
 				assert(pt->active);
 				switch (pa - r->pa_base) {
 				case 0: return 14U << 24;
@@ -253,7 +254,6 @@ static bool consumer_is_exempt(const void *fdt, int node)
 			if (strcmp(c, "apple,display-subsystem") == 0 ||
 			    strcmp(c, "apple,dcp") == 0 || strcmp(c, "apple,dcpext") == 0 ||
 			    str_ends_with(c, "-dcp") || str_ends_with(c, "-dcpext") ||
-			    strcmp(c, "apple,sep") == 0 || str_ends_with(c, "-sep") ||
 			    strcmp(c, "apple,mtp") == 0 || str_ends_with(c, "-mtp"))
 				return true;
 			pos += (int)strlen(c) + 1;
@@ -280,6 +280,11 @@ static bool dart_expected_exempt(const void *fdt, int node,
 	    fdt_getprop(fdt, node, "apple,retain-translation", NULL) ||
 	    fdt_getprop(fdt, node, "apple,managed-sids", NULL) ||
 	    fdt_getprop(fdt, node, "apple,clock-protection", NULL))
+		return true;
+
+	int dart_par = fdt_parent_offset(fdt, node);
+
+	if (dart_par > 0 && consumer_is_exempt(fdt, dart_par))
 		return true;
 
 	uint32_t ph = fdt_get_phandle(fdt, node);
@@ -381,6 +386,8 @@ static const char *reason_name(uint8_t reason)
 		return "hw-locked-claim";
 	case GL2_DMA_INV_REASON_RO_SEALED:
 		return "ro-sealed";
+	case GL2_DMA_INV_REASON_SEP_MBOX:
+		return "sep-mbox";
 	default:
 		return "unknown";
 	}
@@ -463,6 +470,24 @@ sim_live_probe(const void *fdt, int node, uint64_t pa, uint64_t size,
 				(slen == 3 && memcmp(st, "ok", 3) == 0));
 		int pd_len = 0;
 		bool has_pd = fdt_getprop(fdt, node, "power-domains", &pd_len) && pd_len > 0;
+		uint32_t dph = fdt_get_phandle(fdt, node);
+
+		if (!has_pd && dph != 0U && dph != UINT32_MAX) {
+			for (int sn = fdt_node_offset_by_compatible(fdt, -1, "apple,sep");
+			     sn >= 0;
+			     sn = fdt_node_offset_by_compatible(fdt, sn, "apple,sep")) {
+				int ilen = 0;
+				const fdt32_t *iom = fdt_getprop(fdt, sn, "iommus", &ilen);
+
+				if (iom && ilen >= 8 && fdt32_to_cpu(iom[0]) == dph) {
+					int splen = 0;
+					has_pd = node_okay(fdt, sn) ||
+						 (fdt_getprop(fdt, sn, "power-domains", &splen) &&
+						  splen > 0);
+					break;
+				}
+			}
+		}
 
 		assert(!(!enabled && !has_pd));
 	}
@@ -831,6 +856,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 
 	assert(gl2_pt_init_boot(pt, &boot) == GL2_PT_OK);
 	pt->host_ops = &DTB_HOST_OPS;
+	pt->host_opaque = pt;
 
 	struct sim_probe_ctx sctx;
 	size_t inv_total = 0, inv_unmed = 0;
@@ -852,7 +878,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		size_t promoted = 0;
 
 		for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
-			if (!pt->dma.usb_pd[i].firmware)
+			if (!gl2_usb_pd_tracked(&pt->dma.usb_pd[i]))
 				continue;
 			assert(pt->dma.mmio[i].state == GL2_DMA_MMIO_S_BOOT_INV);
 			assert(pt->dma.mmio_probe_flags[i] ==
@@ -868,11 +894,11 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			0x402f00000ULL, 0x402f80000ULL, 0x40af00000ULL, 0x40af80000ULL,
 		};
 
-		/* Pre-ADOPT: 16 mediated + 6 ro-sealed / 18 unmediated; deferred USB ranges are NOT RO. */
-		assert(inv_total == 41U && inv_total - inv_unmed == 23U && inv_unmed == 18U);
+		/* Pre-ADOPT: 17 mediated + 1 sep_mbox + 8 ro-sealed / 17 unmediated; deferred USB ranges are NOT RO. */
+		assert(inv_total == 44U && inv_total - inv_unmed == 27U && inv_unmed == 17U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(!gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
-		/* Run ADOPT: all 4 deferred USB DARTs promote -> 26 protected (20 mediated + 6 ro-sealed) / 14 unmediated. */
+		/* Run ADOPT: all 4 deferred USB DARTs promote -> 31 protected (23 mediated + 8 ro-sealed) / 13 unmediated. */
 		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
 		size_t post_unmed = 0U;
 
@@ -880,11 +906,13 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 			if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_UNMEDIATED)
 				post_unmed++;
 		}
-		assert(post_unmed == 14U && inv_total - post_unmed == 27U);
+		assert(post_unmed == 13U && inv_total - post_unmed == 31U);
 		for (size_t u = 0; u < 4U; u++)
 			assert(gl2_pt_dma_mmio_overlaps(pt, usb_pas[u], 0xc000ULL));
 		inv_unmed = post_unmed;
 	}
+	if (mode == SIM_CLEAN || mode == SIM_LIVE)
+		assert(gl2_pt_dma_adopt_finalize(pt) == GL2_PT_OK);
 	pt->active = 1U;
 
 	size_t claimed_ok = 0, claimed_unmed = 0, skipped_small = 0, sart_ok = 0;
@@ -1011,7 +1039,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 	if (mode == SIM_OFF_J713) {
 		assert(sctx.expected_quiesced_cnt == 7U);
 		assert(sctx.forced_cnt == 1U);
-		assert(inv_total == 41U && inv_total - inv_unmed == 27U && inv_unmed == 14U);
+		assert(inv_total == 44U && inv_total - inv_unmed == 31U && inv_unmed == 13U);
 	}
 
 	const char *mode_str = (mode == SIM_CLEAN) ? "clean" :
@@ -1072,21 +1100,64 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 
 		base = base ? base + 1 : path;
 		bool is_j313 = strstr(base, "j313") != NULL;
+		bool is_j616s = strstr(base, "j616s") != NULL;
 		bool is_j713 = strstr(base, "j713") != NULL;
 		bool is_j716c = strstr(base, "j716c") != NULL;
 		bool is_j716s = strstr(base, "j716s") != NULL;
 		bool is_k114c = strstr(base, "k114c") != NULL;
 
 		if (is_j313)
-			assert(inv_total == 34U && inv_total - inv_unmed == 29U && inv_unmed == 5U);
+			assert(inv_total == 37U && inv_total - inv_unmed == 33U && inv_unmed == 4U);
+		if (is_j616s) {
+			static const uint64_t j616s_usb_darts[] = {
+				0x382f00000ULL, 0x382f80000ULL,
+				0x38af00000ULL, 0x38af80000ULL,
+				0x392f00000ULL, 0x392f80000ULL,
+			};
+			static const uint64_t j616s_usb4_darts[] = {
+				0x381a80000ULL, 0x389a80000ULL, 0x391a80000ULL,
+			};
+			assert(inv_total == 43U && inv_total - inv_unmed == 33U && inv_unmed == 10U);
+			for (size_t k = 0; k < sizeof(j616s_usb_darts) / sizeof(j616s_usb_darts[0]); k++) {
+				bool found = false;
+
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->pa_base != j616s_usb_darts[k])
+						continue;
+					assert(!(r->state & GL2_DMA_MMIO_S_UNMEDIATED));
+					assert(r->pd_count == 2U);
+					found = true;
+					break;
+				}
+				assert(found);
+			}
+			for (size_t k = 0; k < sizeof(j616s_usb4_darts) / sizeof(j616s_usb4_darts[0]); k++) {
+				bool found = false;
+
+				for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
+					const struct gl2_pt_dma_mmio_range *r = &pt->dma.mmio[i];
+
+					if (r->pa_base != j616s_usb4_darts[k])
+						continue;
+					assert((r->state & GL2_DMA_MMIO_S_UNMEDIATED) == 0U);
+					assert(r->reason == GL2_DMA_INV_REASON_MEDIATED);
+					assert(pt->dma.usb_pd[i].cio_gated == 1U);
+					found = true;
+					break;
+				}
+				assert(found);
+			}
+		}
 		if (is_j713)
-			assert(inv_total == 41U && inv_total - inv_unmed == 28U && inv_unmed == 13U);
+			assert(inv_total == 44U && inv_total - inv_unmed == 32U && inv_unmed == 12U);
 		if (is_j716c) {
 			static const uint64_t j716c_dis_nopd[] = {
 				0x412000000ULL, 0x410000000ULL,
 				0x413000000ULL, 0x48a180000ULL,
 			};
-			assert(inv_total == 59U && inv_total - inv_unmed == 30U && inv_unmed == 29U);
+			assert(inv_total == 62U && inv_total - inv_unmed == 34U && inv_unmed == 28U);
 			for (size_t k = 0; k < sizeof(j716c_dis_nopd) / sizeof(j716c_dis_nopd[0]); k++) {
 				bool found = false;
 
@@ -1224,7 +1295,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		}
 		struct exp_reg_ov *exp_reg = is_j716c ? j716c_exp : NULL;
 		size_t exp_reg_cnt = is_j716c ? (sizeof(j716c_exp) / sizeof(j716c_exp[0])) : 0U;
-		size_t exp_leaf_pd_cnt = is_j713 ? 15U : 0U;
+		size_t exp_leaf_pd_cnt = is_j713 ? 19U : 0U;
 		size_t got_leaf_pd_cnt = 0U;
 		int off = -1, depth = 0;
 
@@ -1254,7 +1325,11 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 								       strncmp(nm, "nvme@", 5) == 0 &&
 								       npa + 0x28000ULL == r->pa_base &&
 								       r->size == GL2_PT_PAGE_SIZE);
-						if (!exact && !contained && !is_nvmmu_slice) {
+						bool is_sep_slice = (r->kind == GL2_PT_DMA_MMIO_KIND_SEP_MBOX &&
+								     strncmp(nm, "sep@", 4) == 0 &&
+								     npa <= r->pa_base &&
+								     npa + nsz >= r->pa_base + r->size);
+						if (!exact && !contained && !is_nvmmu_slice && !is_sep_slice) {
 							bool matched = false;
 
 							for (size_t e = 0; e < exp_reg_cnt; e++) {
@@ -1338,7 +1413,7 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 		}
 		if (is_j313 || is_j713 || is_j716c) {
 			size_t got_ro_cnt = 0U;
-			size_t exp_ro_cnt = is_j713 ? 6U : 0U;
+			size_t exp_ro_cnt = is_j713 ? 8U : 2U;
 
 			for (uint32_t i = 0; i < pt->dma.mmio_count; i++) {
 				if (pt->dma.mmio[i].state & GL2_DMA_MMIO_S_RO_ONLY)
@@ -1360,7 +1435,8 @@ static int check_dtb_pass(const char *path, const void *fdt, enum sim_mode mode,
 
 			printf("  [%02u] %-4s 0x%010lx+0x%-6x %-10s %-16s(%u) %-8s %s\n",
 			       i, (r->kind == GL2_PT_DMA_MMIO_KIND_SART) ? "sart" :
-				  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" : "dart",
+				  (r->kind == GL2_PT_DMA_MMIO_KIND_NVMMU) ? "nvmmu" :
+				  (r->kind == GL2_PT_DMA_MMIO_KIND_SEP_MBOX) ? "sep" : "dart",
 			       (unsigned long)r->pa_base, r->size,
 			       (r->state & GL2_DMA_MMIO_S_UNMEDIATED) ? "unmediated" :
 			       (r->state & GL2_DMA_MMIO_S_RO_ONLY) ? "ro-sealed" : "mediated",

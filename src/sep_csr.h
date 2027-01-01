@@ -298,7 +298,34 @@ int sep_csr_record(u32 event_type, u32 verdict, const char *component, const voi
                    size_t len);
 
 /* Reserve before dt_set_memory(), finish after the warm firmware split. */
+#ifdef ESP_STAGE2
+struct sep_stage2_gl2_info {
+    bool xart_attached;
+    bool xart_refused;
+    bool has_os_uuid;
+    bool nv_blob_present;
+    bool sks_ool_live;
+    u64 xart_kind1_rev;
+    u64 xart_max_rev;
+    u8 os_uuid[16];
+    u64 sep_dart_pa;
+    u64 sks_stage_pa;
+    u64 sks_hw_in_pa;
+    u64 sks_in_dart_iova;
+    u64 sks_in_bus_iova;
+};
+
+const struct sep_stage2_gl2_info *sep_csr_stage2_gl2_info(const u8 **nv_blob_out,
+                                                          size_t *nv_len_out);
+void sep_csr_stage2_wipe_nv_blob(void);
+#endif
+
 #if defined(ESP_STAGE2) && !defined(SEP_CSR_HOST)
+#ifdef GL2_PTMON
+int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize);
+int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize);
+#endif
+
 void sep_csr_stage2_reserve(const void *dt);
 /*
  * T8152: attach the SEP on a secondary CPU while the boot CPU loads boot= files. fdt is the checked
