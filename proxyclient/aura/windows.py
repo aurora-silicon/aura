@@ -42,7 +42,7 @@ CONFIG_GUEST_COMPAT = CONFIG_T8142_EXPERIMENTAL
 T8152_PMU_UNDEF = "t8152-pmu-undef"
 GUEST_COMPATIBILITY = ("none", "t8142-experimental", T8152_PMU_UNDEF)
 # absent_pmuv3 chips in hv_soc_caps_table[] that take the T8142 recovery (T8152 has its own name)
-ABSENT_PMUV3_CHIPS = (0x8142, 0x6050, 0x6051, 0x8132)
+ABSENT_PMUV3_CHIPS = (0x8142, 0x6050, 0x6051, 0x8132, 0x6041)
 CONFIG_FRAMEBUFFER_SHADOW = 0x0002
 CONFIG_SERIAL_CAPTURE = 0x0004
 CONFIG_SERIAL_CDC = 0x0008
@@ -548,7 +548,7 @@ def plan_profile(filename):
             T8152_PMU_UNDEF if chip == T8152_CHIP else compatibility)
     require(compatibility in GUEST_COMPATIBILITY, "unsupported guest compatibility policy")
     require(compatibility != "t8142-experimental" or chip in ABSENT_PMUV3_CHIPS,
-            "t8142-experimental compatibility requires chip 0x8142, 0x6050, 0x6051 or 0x8132")
+            "t8142-experimental compatibility requires chip 0x8142, 0x6050, 0x6051, 0x8132 or 0x6041")
     require(compatibility != T8152_PMU_UNDEF or chip == T8152_CHIP,
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")

@@ -3,11 +3,11 @@
 
 Failure modes verified before implementation:
 1. Standalone winmu= flag policy across all 21 Apple Silicon SoCs:
-   - M1/M2/M3/M4 Pro/Max/A18 Pro rows (supports_nv2 && !soft_gic_cpuif && !soft_gic_trapall)
+   - M1/M2/M3/M4 Pro/A18 Pro rows (supports_nv2 && !soft_gic_cpuif && !soft_gic_trapall)
      MUST enable HV_WINDOWS_SOFT_GIC_TRAPALL in hv_boot_windows_mu_standalone() so stock
      WinPE without AicHal never hits the hv_exc_irq() early-return freeze on its first
      USB/NVMe interrupt.
-   - T8132, T8142, T6050, T6051 (soft_gic_cpuif == true), T8152 (soft_gic_trapall == true),
+   - T8132, T6041, T8142, T6050, T6051 (soft_gic_cpuif == true), T8152 (soft_gic_trapall == true),
      and unknown fallback chips (supports_nv2 == false) MUST stay untouched.
 2. Timer PPI alignment across every SoC where hv_t8152_gic() can activate:
    - hv_gic_timer_p_intid() / hv_gic_timer_v_intid() fall back from 0 to (30, 27).
@@ -125,9 +125,9 @@ def test_every_soc_row_timer_ppis_and_standalone_soft_gic_eligibility():
         "T8103", "T6000", "T6001", "T6002",
         "T8112", "T6020", "T6021", "T6022",
         "T8122", "T6030", "T6031", "T6032", "T6034",
-        "T6040", "T6041", "T8140",
+        "T6040", "T8140",
     }
-    expected_untouched = {"T8132", "T8142", "T6050", "T6051", "T8152"}
+    expected_untouched = {"T8132", "T6041", "T8142", "T6050", "T6051", "T8152"}
 
     seen_chips = set()
     for r in rows:
