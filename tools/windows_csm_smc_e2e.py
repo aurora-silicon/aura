@@ -59,7 +59,7 @@ def main() -> int:
 
         stubs = source / "stubs"
         stubs.mkdir(parents=True, exist_ok=True)
-        for hdr in ("hv.h", "smc.h", "smp.h", "soc.h", "utils.h"):
+        for hdr in ("adt.h", "hv.h", "smc.h", "smp.h", "soc.h", "utils.h"):
             (stubs / hdr).write_text("/* provided by windows_csm_smc_host.c */\n")
 
         base_flags = [

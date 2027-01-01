@@ -482,6 +482,8 @@ u64 hv_fb_shadow_ctl(u64 action)
             out_caps |= HV_AURA_CAP_USB_PROXY_CTL;
         if (hv_s2r_soc_can_commit())
             out_caps |= HV_AURA_CAP_STANDBY_SLEEP;
+        if (hv_adt_el2_info(NULL, NULL, NULL))
+            out_caps |= HV_AURA_CAP_ADT_INFO;
         return out_caps;
     }
     return prev;

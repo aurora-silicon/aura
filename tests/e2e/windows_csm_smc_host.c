@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define ADT_H
 #define HV_H
 #define SMC_H
 #define __SMP_H__
@@ -40,16 +41,28 @@ typedef uint64_t u64;
 
 #define BIT(n)        (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define T6030         0x6030
 #define T6031         0x6031
+#define T6034         0x6034
+#define T8142         0x8142
 
 typedef struct smc_dev {
     u32 timeout_usec;
 } smc_dev_t;
 
+static void *adt = (void *)1;
+static bool mock_has_smc_node = true;
 static u32 chip_id = T6031;
 static u32 board_id = 0x46;
 static int boot_cpu_idx = 0;
 static int cur_cpu = 0;
+
+static int adt_path_offset(void *a, const char *path)
+{
+    if (!a || !mock_has_smc_node)
+        return -1;
+    return strcmp(path, "/arm-io/smc") == 0 ? 1 : -1;
+}
 
 static int smp_id(void)
 {
@@ -308,11 +321,14 @@ static int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 
 static void reset_env(void)
 {
+    adt = (void *)1;
+    mock_has_smc_node = true;
     chip_id = T6031;
     board_id = 0x46;
     boot_cpu_idx = 0;
     cur_cpu = 0;
     hv_csm_power_close();
+    probe_state = 0;
     memset(&mock, 0, sizeof(mock));
     now_us = 1000000ULL;
     mdelay_calls = 0;
@@ -369,30 +385,122 @@ static void test_scope_gate(void)
 {
     u64 out[3];
     reset_env();
+    /* J516c (T6031 0x46): probes once and caches result, closing temporary probe handle. */
     assert(hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_available());
+    assert(mock.init_calls == 1); /* cached */
 
-    chip_id = 0x8142;
-    assert(!hv_csm_power_available());
-    poll_step(2000000ULL, out);
-    assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && mock.init_calls == 0);
-
+    /* Sibling MBPs (J514c 0x45, T6034, T6030, etc.) work via runtime SMC/ADT probe. */
+    reset_env();
     chip_id = T6031;
     board_id = 0x45;
+    assert(hv_csm_power_available());
+
+    reset_env();
+    chip_id = T6034;
+    board_id = 0x44;
+    assert(hv_csm_power_available());
+
+    reset_env();
+    chip_id = T6030;
+    board_id = 0x40;
+    assert(hv_csm_power_available());
+
+    /* Single-fan MBP (FNum == 1, BUIC present): available for telemetry without 2-fan boost. */
+    reset_env();
+    set_key("FNum", 1, 1);
+    assert(hv_csm_power_available());
+    poll_step(2000000ULL, out);
+    assert((out[0] & BIT(0)) && (out[0] & BIT(6)) && (out[0] & BIT(8)) && !(out[0] & BIT(7)));
+
+    /* Fanless MacBook Air (FNum == 0 or missing): cleanly reports unavailable,
+     * and close keeps the negative cache intact without re-probing SMC. */
+    reset_env();
+    chip_id = T8142;
+    board_id = 0x24;
+    set_key("FNum", 1, 0);
     assert(!hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(!hv_csm_power_close());
+    assert(!hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1);
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && mock.init_calls == 1);
+
+    reset_env();
+    set_key_err("FNum", 132, 0, 0);
+    assert(!hv_csm_power_available());
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && mock.init_calls == 1);
+
+    /* Desktop Mac (no BUIC battery): cleanly reports unavailable. */
+    reset_env();
+    set_key_err("BUIC", 132, 0, 0);
+    assert(!hv_csm_power_available());
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && mock.init_calls == 1);
+
+    /* Missing /arm-io/smc in ADT or NULL ADT: zero SMC calls and close refuses. */
+    reset_env();
+    mock_has_smc_node = false;
+    assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
     poll_step(2000000ULL, out);
     assert(out[0] == 0 && mock.init_calls == 0);
 
-    board_id = 0x46;
+    reset_env();
+    adt = NULL;
+    assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && mock.init_calls == 0);
+
+    /* Secondary CPU or unknown boot CPU: zero SMC calls and close refuses. */
+    reset_env();
     cur_cpu = 1;
     assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
     poll_step(2000000ULL, out);
     assert(out[0] == 0 && mock.init_calls == 0);
 
-    cur_cpu = 0;
+    reset_env();
     boot_cpu_idx = -1;
     assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
     poll_step(2000000ULL, out);
     assert(out[0] == 0 && mock.init_calls == 0);
+
+    /* hv_csm_power_close() when never opened or called twice performs zero extra SMC calls. */
+    reset_env();
+    assert(hv_csm_power_close());
+    assert(hv_csm_power_close());
+    assert(mock.init_calls == 0 && mock.shutdown_calls == 0);
+
+    /* Secondary-CPU close must refuse without dropping an active BSP session;
+     * BSP close shuts down once and keeps the positive probe cache so a subsequent
+     * hv_csm_power_available() (e.g. hv_csm_set_tso(false) -> hv_csm_query_caps())
+     * performs zero SMC init/shutdown calls. */
+    reset_env();
+    poll_step(2000000ULL, out);
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 0 && mock.active);
+    cur_cpu = 1;
+    assert(!hv_csm_power_close());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 0 && mock.active);
+    cur_cpu = 0;
+    assert(hv_csm_power_close());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_close());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+
+    /* SMC init failure caches unavailable without repeated retries. */
+    reset_env();
+    mock.fail_init = true;
+    assert(!hv_csm_power_available());
+    assert(!hv_csm_power_available());
+    assert(mock.init_calls == 1);
 }
 
 static void test_telemetry_and_rate_limit(void)

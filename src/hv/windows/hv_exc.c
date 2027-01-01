@@ -2495,14 +2495,14 @@ static void hv_exc_exit(struct exc_info *ctx)
     hv_maybe_exit();
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
 
-    if (hv_windows_guest_compat_enabled() && chip_id == T8142 && hv_native_aic_mu_timer_active() &&
+    if (hv_windows_guest_compat_enabled() && hv_native_aic_mu_timer_active() && ctx->sp[0] != 0 &&
         !(ctx->sp[0] & 0xffffffff00000000ULL) && (ctx->sp[1] & 0xffffffff00000000ULL)) {
         u64 truncated_sp = ctx->sp[0];
         ctx->sp[0] |= ctx->sp[1] & 0xffffffff00000000ULL;
 
         if (!t8142_sp_el0_repair_logged[smp_id()]) {
             t8142_sp_el0_repair_logged[smp_id()] = true;
-            printf("HV: T8142: repaired truncated Mu SP_EL0 %#lx -> %#lx on CPU %u\n", truncated_sp,
+            printf("HV: repaired truncated Mu SP_EL0 %#lx -> %#lx on CPU %u\n", truncated_sp,
                    ctx->sp[0], smp_id());
         }
     }

@@ -308,12 +308,26 @@ void hv_standby_pacing_exit(u32 client);
 /* Full passes a second the idle conversion is paced to; docs/windows-fb-cached-read.md. */
 #define HV_FB_IDLE_FPS   60
 
-/* Vendor HVC to pause/resume the BGRA->X2R10G10B10 shadow FB copy once DCP direct scanout owns the panel. */
+/*
+ * Vendor HVC ("AURAFBCT") for display shadow control, Aura hypervisor capability
+ * discovery, and EL2 ADT alias window metadata:
+ *   x1 = HV_FB_SHADOW_CTL_RESUME (0) / PAUSE (1) / QUERY (2): shadow FB copy state
+ *   x1 = HV_FB_SHADOW_CTL_QUERY_CAPS (3): returns HV_AURA_CAP_* bitmask in x0
+ *   x1 = HV_FB_SHADOW_CTL_QUERY_ADT (4): returns the EL2-mapped guest ADT alias
+ *        window geometry (advertised by HV_AURA_CAP_ADT_INFO in QUERY_CAPS):
+ *          x0 = HV_AURA_CAP_VALID | 1 when mapped (HV_AURA_CAP_VALID when unmapped)
+ *          x1 = adt_pa (guest IPA / EL2 alias base: ADT_EL2_36_BIT or ADT_EL2_42_BIT)
+ *          x2 = adt_size (ALIGN_UP(devtree_size, SZ_16K), exact backed tree size)
+ *          x3 = adt_window_size (total backed window size >= adt_size; padded with
+ *               zero-filler to >= ADT_EL2_WINDOW_SIZE when the tree is smaller, and
+ *               equal to adt_size when the tree exceeds ADT_EL2_WINDOW_SIZE)
+ */
 #define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
 #define HV_FB_SHADOW_CTL_RESUME     0ULL
 #define HV_FB_SHADOW_CTL_PAUSE      1ULL
 #define HV_FB_SHADOW_CTL_QUERY      2ULL
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
+#define HV_FB_SHADOW_CTL_QUERY_ADT  4ULL
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
@@ -322,6 +336,10 @@ void hv_standby_pacing_exit(u32 client);
 /* BIT(4) meant something else before; an older aura may still set it. */
 /* Set up to let the SoC sleep in Modern Standby (winsleep=5, HV_STANDBY_CTL_SOC_ALLOW). */
 #define HV_AURA_CAP_STANDBY_SLEEP   BIT(5)
+/* AURAFBCT op 4 (HV_FB_SHADOW_CTL_QUERY_ADT) reports exact {adt_pa, adt_size, adt_window_size}. */
+#define HV_AURA_CAP_ADT_INFO BIT(6)
+
+bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out);
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
@@ -434,7 +452,7 @@ bool hv_csm_prepare(u64 flags, u64 *caps_out);
 bool hv_csm_power_available(void);
 bool hv_csm_power_prepared(void);
 void hv_csm_power_read(u64 *out);
-void hv_csm_power_close(void);
+bool hv_csm_power_close(void);
 #endif
 bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
 

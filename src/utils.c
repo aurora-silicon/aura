@@ -122,7 +122,7 @@ u64 timer_windows_offset;
  * iteration count: the clock being qualified cannot provide its own timeout. */
 bool timer_prepare_windows(void)
 {
-    if (chip_id != T8142)
+    if (!hv_soc_caps_get()->trap_el1_cntpct)
         return true;
     if (__atomic_load_n(&timer_windows_ready, __ATOMIC_ACQUIRE))
         return true;

@@ -6,14 +6,17 @@
 #include "types.h"
 
 /*
- * T8142 (J813/J815/J704) AOP audio for Windows (AppleAopAudio, ACPI\AURA8157),
- * built in by default with WINDOWS=1 (WINDOWS_AUDIO=1, runtime-gated by live ADT).
+ * T8142 (J813/J815/J704) and T8152 (J804) AOP audio & sensors for Windows
+ * (AppleAopAudio, ACPI\AURA8157 / J804AUD0), built in by default with WINDOWS=1
+ * (WINDOWS_AUDIO=1, runtime-gated by live ADT).
  *
  * Shared audio handoff ABI:
- *   - 0xF70008000 (16 KiB, RO): struct j804_audio_handoff + the J813 extension
- *   - 0xF80000000 (16 MiB, RW): the DMA arena, mapped in ADT /arm-io/dart-aop streams
- *       0 (AOP), 8 (admac-base-ns), 11 (admac-leap-s) at DVA 0x110_0000_0000 + offset
- *       1 (setup port)                                at DVA 0x200_0000_0000 + offset
+ *   - 0xF70008000 (16 KiB, RO): struct j804_audio_handoff (+ J813 extension on T8142;
+ *       extension tail remains zeroed on T8152 as expected by AppleAopT8152Hw.c)
+ *   - 0xF80000000 (16 MiB, RW): the DMA arena, mapped into the board's AOP DART:
+ *       T8142: /arm-io/dart-aop (dart,t8110) streams 0/1/8/11
+ *       T8152: /arm-io/dart-sbr (dart,gen3) mapper-{aop,exclave-aop,admac-base-ns,admac-leap-s}
+ *       at DVA 0x110_0000_0000 (AOP/ADMAC) and 0x200_0000_0000 (setup/exclave port).
  * All other audio MMIO is the identity MMIO map hv_boot_windows_mu_standalone() gives the guest.
  * J8MEDCAP (hv_exc.c) reports bit 0 once this is set up, which the driver
  * checks before it reads the handoff page.

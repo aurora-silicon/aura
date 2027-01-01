@@ -61,6 +61,7 @@ static bool frozen;
 static jmp_buf watchdog;
 bool timer_windows_ready;
 u64 timer_windows_offset;
+static u64 hv_timer_skew;
 static u64 model_mrs(int reg)
 {
     if (reg == CNTFRQ_EL0)
@@ -151,6 +152,10 @@ int main(int argc, char **argv)
         expected_reason = "rate";
     if (other)
         chip_id = 0x8140;
+    else if (!strcmp(argv[1], "t6050"))
+        chip_id = T6050;
+    else if (!strcmp(argv[1], "t6051"))
+        chip_id = T6051;
     if (bad_hz)
         hz = 24000000;
     if (bad_rate)
