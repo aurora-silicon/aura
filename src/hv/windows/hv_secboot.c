@@ -17,13 +17,12 @@
 #include "../../../build/build_cfg.h"
 
 #include "hv_secboot.h"
-#include "hv.h"
-#include "hv_sep_j804.h"
-#include "windows_gpu_fw.h"
-
 #include "adt.h"
 #include "asc.h"
 #include "dart.h"
+#include "hv.h"
+#include "hv_platform.h"
+#include "hv_sep_j804.h"
 #include "malloc.h"
 #include "memory.h"
 #include "nvme.h"
@@ -32,9 +31,11 @@
 #include "sep_xarm.h"
 #include "soc.h"
 #include "string.h"
-#include "tinf/tinf.h"
 #include "utils.h"
+#include "windows_gpu_fw.h"
 #include "xnuboot.h"
+
+#include "tinf/tinf.h"
 
 extern void aura_sha256(const void *data, size_t size, u8 digest[SEP_CSR_SHA256_LEN]);
 extern int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request,
@@ -235,7 +236,7 @@ static void win_load_lpol_from_adt(void)
     win_lpol_size = (u32)lpol_sz;
 }
 
-/* T8142 xART load leaves ANS running with controller disabled and RTKit quiesced for Mu. */
+/* xART load leaves ANS running with controller disabled and RTKit quiesced for Mu. */
 static bool win_post_m4_false(void)
 {
     return false;
@@ -244,15 +245,6 @@ static bool win_post_m4_false(void)
 static int win_xarm_load_default(struct sep_xarm_store *store)
 {
     return sep_xarm_load(NULL, NULL, store);
-}
-
-static bool win_t8142_nvme_quiesce_shutdown(void)
-{
-    nvme_quiesce_for_next = true;
-    nvme_request_normal_shutdown();
-    bool ok = nvme_shutdown();
-    nvme_quiesce_for_next = false;
-    return ok;
 }
 
 static void win_preload_esp_authvars_while_up(void *arg)
@@ -366,19 +358,20 @@ static void win_preload_esp_authvars_while_up(void *arg)
 
 static int win_load_xarm_nvme(struct sep_xarm_store *store)
 {
-    if (chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8142 ||
-        chip_id == T6050 || chip_id == T6051) {
-        bool keep = false;
-        const struct sep_xarm_nvme_ops ops = {
-            .init = nvme_init,
-            .shutdown = win_t8142_nvme_quiesce_shutdown,
-            .post_m4 = win_post_m4_false,
-            .load = win_xarm_load_default,
-            .while_up = win_preload_esp_authvars_while_up,
-        };
-        return sep_xarm_load_nvme_with_ops(&ops, &keep, NULL, store);
-    }
-    return sep_xarm_load_nvme(store, win_preload_esp_authvars_while_up, NULL);
+    /*
+     * Always run the Windows xART/authvars NVMe load through hv_nvme_shutdown_for_guest()
+     * with post_m4 = false so nvme_keep_running_for_linux is never set on the Windows path
+     * (setting it on T6040/T6041 skips DELETE_SQ/DELETE_CQ and leaks Aura's live IO queues).
+     */
+    bool keep = nvme_session_live();
+    const struct sep_xarm_nvme_ops ops = {
+        .init = nvme_init,
+        .shutdown = hv_nvme_shutdown_for_guest,
+        .post_m4 = win_post_m4_false,
+        .load = win_xarm_load_default,
+        .while_up = win_preload_esp_authvars_while_up,
+    };
+    return sep_xarm_load_nvme_with_ops(&ops, &keep, NULL, store);
 }
 
 static bool win_discover_pnon_layout7(const struct sep_csr_handoff *h)
@@ -484,12 +477,8 @@ int hv_windows_secboot_attach_sep(void)
                 win_preload_esp_authvars_while_up(NULL);
                 if (hv_sep_j804_snapshot_xart_nvme() < 0)
                     printf("HV secboot: Touch ID xART snapshot unavailable (non-fatal)\n");
-                if (started_here) {
-                    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051)
-                        (void)win_t8142_nvme_quiesce_shutdown();
-                    else
-                        (void)nvme_shutdown();
-                }
+                if (started_here)
+                    (void)hv_nvme_shutdown_for_guest();
             } else {
                 printf("HV secboot: NVMe init failed during Touch ID xART snapshot (non-fatal)\n");
             }

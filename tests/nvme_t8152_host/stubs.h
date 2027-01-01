@@ -64,7 +64,24 @@ enum {
     T8142 = 0x8142,
 };
 
+/* exception.h / utils.h */
+enum exc_guard_t {
+    GUARD_OFF = 0,
+    GUARD_SKIP,
+    GUARD_MARK,
+    GUARD_RETURN,
+    GUARD_TYPE_MASK = 0xff,
+    GUARD_SILENT = 0x100,
+};
+static __attribute__((unused)) volatile enum exc_guard_t exc_guard;
+static __attribute__((unused)) volatile int exc_count;
+#ifndef sysop
+#define sysop(op) ((void)(op))
+#endif
+
 /* utils.h */
+#undef read32
+#undef write32
 u32 read32(u64 addr);
 void write32(u64 addr, u32 val);
 static inline u32 set32(u64 addr, u32 set)

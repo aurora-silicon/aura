@@ -181,7 +181,9 @@ def test_exc_multidie_irq_and_cntpct_cap():
 def test_hv_removes_duplicate_t8103_smc_trap_and_adds_t6051():
     hv = no_comments((WIN / "hv.c").read_text())
     assert "hv_enable_trap_smc" not in hv
-    assert hv.count("T6051") >= 3
+    assert "T6051" in hv
+    assert "caps->nvme_quiesce_for_guest && nvme_prepare_wake_handoff()" in hv
+    assert "hv_nvme_shutdown_for_guest()" in hv
 
     undef = no_comments((WIN / "hv_exc_undef.c").read_text())
     chip_fn = func_body(undef, "const char *hv_absent_pmu_chip(void)")
@@ -197,7 +199,26 @@ def test_hv_removes_duplicate_t8103_smc_trap_and_adds_t6051():
         assert "chip_id != T6051" not in bug_fn, bug_sig
 
     secboot = no_comments((WIN / "hv_secboot.c").read_text())
-    assert secboot.count("T6051") >= 2
+    assert "sep_xarm_load_nvme(" not in secboot
+    assert secboot.count("hv_nvme_shutdown_for_guest") >= 2
+    assert "win_t8142_nvme_quiesce_shutdown" not in secboot
+
+    # T8140 (A18 Pro J700) uses WAKE handoff with Touch ID: must quiesce, never power off.
+    t8140_rows = [r for r in caps_rows((WIN / "hv_platform.c").read_text())
+                  if field(r, "chip_id") == "T8140"]
+    assert len(t8140_rows) == 1 and field(t8140_rows[0], "nvme_quiesce_for_guest") == "true"
+    nvme_c = no_comments((REPO / "src/nvme.c").read_text())
+    assert "chip_id != T8140" in func_body(nvme_c, "int nvme_prepare_wake_handoff(void)")
+    assert "chip_id == T8140" in func_body(nvme_c, "static int nvme_t8142_storage_gate_off(void)")
+    shut_wrap = func_body(nvme_c, "bool nvme_shutdown(void)")
+    assert "nvme_quiesce_for_next = false;" in shut_wrap
+    assert "nvme_force_normal_shutdown = false;" in shut_wrap
+
+    # T6051 PCIe GP bring-up matches T6050 in both pcie.c and pcie_t6050.c.
+    pcie_c = no_comments((REPO / "src/pcie.c").read_text())
+    assert "chip_id == T6050 || chip_id == T6051" in pcie_c
+    pcie_t6050 = no_comments((REPO / "src/pcie_t6050.c").read_text())
+    assert '"apcie,t6051"' in pcie_t6050
 
 
 def test_aic_aliases_include_t6020_t6021_and_t6051():

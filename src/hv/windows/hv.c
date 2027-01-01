@@ -578,6 +578,18 @@ bool hv_guest_nvme_reset_close(void)
     return nvme_guest_controller_shutdown();
 }
 
+bool hv_nvme_shutdown_for_guest(void)
+{
+    if (!hv_soc_caps_get()->nvme_quiesce_for_guest)
+        return nvme_shutdown();
+
+    nvme_quiesce_for_next = true;
+    nvme_request_normal_shutdown();
+    bool ok = nvme_shutdown();
+    nvme_quiesce_for_next = false;
+    return ok;
+}
+
 bool hv_windows_can_prepare_device(void)
 {
     return hv_windows_ready && !hv_windows_entered && !hv_shutdown_failed;
@@ -1059,18 +1071,16 @@ int hv_init(void)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
     /*
-     * T8132/T8142/T6050/T6051: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An
-     * earlier aura stage that read its ESP (Stage 1 before a host chainload) powered ANS off;
-     * start it again and quiesce it for Mu. T6040/T6041 are intentionally omitted here because
-     * nvme_post_m4_keeps_live() keeps ANS running across stages on M4 Pro/Max without powering
-     * it off (and RTKit quiesce times out there). A failure is reported here and Mu reports its
-     * own storage bring-up.
+     * SoCs with nvme_quiesce_for_guest (T8132/T8140/T8142/T6050/T6051/T8152): Mu's
+     * AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage that read its
+     * ESP (Stage 1 before a host chainload) powered ANS off; start it again and quiesce it for
+     * Mu. T6040/T6041 keep nvme_quiesce_for_guest false because nvme_post_m4_keeps_live() keeps
+     * ANS running across stages on M4 Pro/Max without powering it off (and RTKit quiesce times
+     * out there). A failure is reported here and Mu reports its own storage bring-up.
      */
-    if ((chip_id == T8132 || chip_id == T8142 || chip_id == T6050 || chip_id == T6051 ||
-         chip_id == T8152) &&
-        nvme_prepare_wake_handoff())
-        printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
-               chip_id);
+    if (caps->nvme_quiesce_for_guest && nvme_prepare_wake_handoff())
+        printf("HV: %s: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
+               caps->name);
 
     if (chip_id != T8103)
         pcie_shutdown();
@@ -1109,9 +1119,8 @@ int hv_init(void)
     hv_windows_log_boot_ctxr();
     hv_sleep_init();
     /* Both the USB launcher and standalone Mu can resume a Windows image.
-     * Drivers compare this boot tag even when standby is disabled. */
-    if (chip_id == T8142)
-        hv_s2r_soc_tag_init();
+     * Drivers compare this boot tag across all SoCs even when standby is disabled. */
+    hv_s2r_soc_tag_init();
     hv_start_step(PMU_WIN_START_CPUS);
     if (smp_start_secondaries() < 0)
         return -1;
@@ -3166,16 +3175,8 @@ static int hv_start_session(void *entry, u64 regs[4])
             if (!started_here || nvme_init()) {
                 if (hv_sep_j804_snapshot_xart_nvme() < 0)
                     printf("HV: Touch ID xART snapshot unavailable (non-fatal)\n");
-                if (started_here) {
-                    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051) {
-                        nvme_quiesce_for_next = true;
-                        nvme_request_normal_shutdown();
-                        (void)nvme_shutdown();
-                        nvme_quiesce_for_next = false;
-                    } else {
-                        (void)nvme_shutdown();
-                    }
-                }
+                if (started_here)
+                    (void)hv_nvme_shutdown_for_guest();
             } else {
                 printf("HV: NVMe init failed during Touch ID xART snapshot (non-fatal)\n");
             }

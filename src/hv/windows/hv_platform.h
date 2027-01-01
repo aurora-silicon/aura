@@ -65,6 +65,7 @@ struct hv_soc_caps {
     bool log_tso_boot_sysregs;      /* Log AIDR/ACTLR/HACR TSO bits at boot */
     bool release_non_proxy_usb;     /* Park non-proxy DWC3 controllers before guest entry */
     bool guest_owns_ans;            /* The guest drives ANS/NVMe itself: CC.SHN it before reset */
+    bool nvme_quiesce_for_guest;    /* Quiesce/prepare ANS (do not power off) for guest WAKE path */
     bool restore_hpm_irqs;          /* Re-enable USB-C HPM IRQs for guest */
     bool restore_proxy_hpm_irqs;    /* Also restore proxy port's HPM IRQs (shared with AppleTypeC) */
     bool hide_notch;                /* Give the guest only the rows below the camera notch */
