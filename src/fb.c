@@ -386,6 +386,8 @@ static void fb_putchar(u8 c)
         fb_console_scroll(1);
 }
 
+static bool console_scrolled;
+
 void fb_console_scroll(u32 n)
 {
     if (!console.initialized)
@@ -398,6 +400,7 @@ void fb_console_scroll(u32 n)
     for (; row < console.cursor.max_row; ++row)
         fb_clear_font_row(row);
     console.cursor.row -= n;
+    console_scrolled = true;
 }
 
 void fb_console_reserve_lines(u32 n)
@@ -417,12 +420,27 @@ ssize_t fb_console_write(const char *bfr, size_t len)
     if (!console.initialized || !console.active)
         return 0;
 
+    u32 min_row = console.cursor.row;
+    u32 max_row = console.cursor.row;
+    console_scrolled = false;
+
     while (len--) {
         fb_putchar(*bfr++);
+        if (console.cursor.row < min_row)
+            min_row = console.cursor.row;
+        if (console.cursor.row > max_row)
+            max_row = console.cursor.row;
         wrote++;
     }
 
-    fb_update();
+    if (console_scrolled) {
+        fb_update_rows(console.margin.rows * console.font.height,
+                       console.cursor.max_row * console.font.height);
+    } else if (wrote > 0) {
+        u32 y = (console.margin.rows + min_row) * console.font.height;
+        u32 h = (max_row - min_row + 1) * console.font.height;
+        fb_update_rows(y, h);
+    }
 
     return wrote;
 }

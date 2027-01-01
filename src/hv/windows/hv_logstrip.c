@@ -146,15 +146,27 @@ static u32 ls_copy_ring(const struct ls_ring *r, char rows[][HV_LOGSTRIP_COLS + 
     return n;
 }
 
+static void ls_guest_emit(void *ctx, u8 c)
+{
+    ls_putc_locked((struct ls_ring *)ctx, c);
+}
+
 u32 hv_logstrip_snapshot(char rows[][HV_LOGSTRIP_COLS + 1], u32 max_rows)
 {
     if (!max_rows)
         return 0;
     u32 n = 0;
     spin_lock(&ls_lock);
+    u64 guest_bytes = ls_guest_bytes;
+    if (hv_standalone_uart_tail(NULL, NULL)) {
+        ls_guest.head = 0;
+        ls_guest.count = 0;
+        ls_guest.cur_len = 0;
+        guest_bytes = hv_standalone_uart_tail(ls_guest_emit, &ls_guest);
+    }
     snprintf(rows[n++], HV_LOGSTRIP_COLS + 1,
              "AURA HV LOG  t+%lus (hidden after %us)  guest uart %lu bytes", ls_seconds(),
-             HV_LOGSTRIP_SECONDS, ls_guest_bytes);
+             HV_LOGSTRIP_SECONDS, guest_bytes);
     n = ls_copy_ring(&ls_host, rows, n, max_rows, 'H');
     n = ls_copy_ring(&ls_guest, rows, n, max_rows, 'G');
     spin_unlock(&ls_lock);

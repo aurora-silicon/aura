@@ -14,6 +14,8 @@ import struct
 from types import SimpleNamespace
 import zlib
 
+from .windows_usb_t6020 import J416S_XHC1, prepare_j416s_usb_handoff
+
 CAPS_MAGIC = 0x4157494E00000000
 CAPS_ABI = 1
 REQUIRED_CAPS = 0x000F
@@ -319,6 +321,7 @@ _MAC_BOARDS = (
     ("k116s", 0x6050, 0x16, "Mac17,12",       True,  True,  False),
     ("k114c", 0x6050, 0x04, "Mac17,11",       True,  True,  False),
     ("k116c", 0x6050, None, "Mac17,10",       True,  True,  False),
+    ("j416s", 0x6020, 0x06, "Mac14,10",       False, False, True),
     ("j516c", 0x6031, 0x46, "Mac15,9",        True,  True,  True),
     ("j514c", 0x6031, None, "Mac15,8",        True,  True,  True),
     ("j514m", 0x6034, None, "Mac15,10",       True,  True,  True),
@@ -793,7 +796,10 @@ def plan_profile(filename):
     if usb == "passthrough-adt":
         usb = next((name for name, target in USB_ADT_PROFILES.items()
                     if target == (chip, model)), "passthrough-adt")
-    if usb == "passthrough-adt":
+    if usb == J416S_XHC1:
+        require(chip == 0x6020 and model == "Mac14,10",
+                f"{J416S_XHC1} requires T6020 Mac14,10")
+    elif usb == "passthrough-adt":
         pass
     elif isinstance(usb, str) and usb in USB_ADT_PROFILES:
         want_chip, want_model = USB_ADT_PROFILES[usb]
@@ -801,7 +807,7 @@ def plan_profile(filename):
                 f"{usb} USB-C/USB4 handoff requires chip "
                 f"{_format_expected_chips(usb, want_chip)} and model {want_model}")
     else:
-        require(usb in ("disabled", "off"), "a profile takes usb disabled, off, passthrough-adt, "
+        require(usb in ("disabled", "off"), f"a profile takes usb disabled, off, passthrough-adt, {J416S_XHC1}, "
                 + ", ".join(USB_ADT_PROFILES))
         usb = "disabled"
     serial = profile.get("serial", "disabled")
@@ -931,6 +937,7 @@ def plan_profile(filename):
     require(not nested_el2 or chip in NV2_CHIPS,
             "nested_el2 requires a supported Apple Silicon FEAT_NV2 chip")
     if nested_el2:
+        pcie_handoff_config(pcie, nested_el2)
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
@@ -1425,6 +1432,7 @@ def prepare_n1_handoff(hv):
 
 
 from .windows_pcie_t6031 import (  # noqa: F401
+    pcie_handoff_config,
     prepare_j516c_pcie_handoff,
     prepare_j516c_pcie_power,
 )
@@ -1439,6 +1447,7 @@ def source_manifest():
     root = Path(__file__).resolve().parents[1]
     names = ("aura/windows.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
              "aura/windows_serial.py", "aura/windows_cdc.py", "aura/windows_stack.py",
+             "aura/windows_usb_t6020.py",
              "aura/hv/__init__.py", "aura/hv/xfer.py", "aura/proxy.py", "tools/boot_windows.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
 
@@ -1629,6 +1638,8 @@ class HardwareSession:
                 chosen._types[key] = (Int32ul, False)
                 self.hv._windows_adt_blob()
         prepare_j316s_usb_handoff(self.hv)
+        if plan.usb == J416S_XHC1:
+            prepare_j416s_usb_handoff(self.hv)
         prepare_n1_handoff(self.hv)
         if plan.xfer is not None:
             # Before load/start: start()'s pt_update() must see the RESERVED tracers.

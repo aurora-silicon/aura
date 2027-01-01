@@ -24,6 +24,7 @@
 #include "hv_exit_record.h"
 #include "hv_hib_layout.h"
 #include "hv_logstrip.h"
+#include "hv_pcie_t6030.h"
 #include "hv_platform.h"
 #include "hv_s2r.h"
 #include "hv_s2r_cpu.h"
@@ -1477,13 +1478,56 @@ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, boo
     }
     if (off == 0x20) { /* UTXH */
         u8 c = (u8)(*val & 0xff);
-        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)c;
-        standalone_uart_total++;
-#ifdef ESP_STAGE2
-        hv_logstrip_guest_putc(c);
-#endif
+        u32 idx = __atomic_fetch_add(&standalone_uart_total, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&standalone_uart_ring[idx % STANDALONE_UART_RING], (char)c,
+                         __ATOMIC_RELAXED);
     }
     return true;
+}
+
+bool hv_standalone_uart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)
+{
+    u64 base = __atomic_load_n(&standalone_uart_base, __ATOMIC_ACQUIRE);
+    if (!base || (ipa & ~0xfffULL) != (base & ~0xfffULL))
+        return false;
+    if ((FIELD_GET(ESR_ISS_DABORT_DFSC, esr) & 0x3c) != 0x04)
+        return false;
+    if (!(esr & ESR_ISS_DABORT_ISV) ||
+        (esr & (ESR_ISS_DABORT_S1PTR | ESR_ISS_DABORT_CM | ESR_ISS_DABORT_EA | ESR_ISS_DABORT_FnV)))
+        return false;
+
+    u64 off = ipa - base;
+    bool is_write = (esr & ESR_ISS_DABORT_WnR) != 0;
+    u32 srt = FIELD_GET(ESR_ISS_DABORT_SRT, esr);
+    if (!is_write) {
+        if (off != 0x10)
+            return false;
+        if (srt < 31)
+            ctx->regs[srt] = 0x6; /* UTRSTAT: TXBE | TXE */
+        return true;
+    }
+    if (off != 0x20)
+        return false;
+    u8 c = (srt < 31) ? (u8)(ctx->regs[srt] & 0xff) : 0;
+    u32 idx = __atomic_fetch_add(&standalone_uart_total, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&standalone_uart_ring[idx % STANDALONE_UART_RING], (char)c, __ATOMIC_RELAXED);
+    return true;
+}
+
+u32 hv_standalone_uart_tail(void (*emit)(void *ctx, u8 c), void *ctx)
+{
+    u32 total = __atomic_load_n(&standalone_uart_total, __ATOMIC_ACQUIRE);
+    if (!emit || !total)
+        return total;
+    u32 avail = total < STANDALONE_UART_RING ? total : STANDALONE_UART_RING;
+    u32 len = avail < 4096U ? avail : 4096U;
+    u32 start = total - len;
+    for (u32 i = 0; i < len; i++) {
+        u8 c = (u8)__atomic_load_n(&standalone_uart_ring[(start + i) % STANDALONE_UART_RING],
+                                   __ATOMIC_RELAXED);
+        emit(ctx, c);
+    }
+    return total;
 }
 
 static bool hv_t8103_hpm_match(char *hpm_path, void *skip_idx_ptr)
@@ -3616,8 +3660,6 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         flags |= HV_WINDOWS_FB_SHADOW;
     if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
-    if (chip_id == T8132 && caps->supports_mtp_handoff && adt_path_offset(adt, "/arm-io/mtp") >= 0)
-        flags |= HV_WINDOWS_MTP;
     if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
     if ((caps->standalone_guest_compat || chip_id == T8132) && hv_absent_pmuv3())
@@ -3636,6 +3678,18 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         hv_windows_mtp_clear_stale_dart();
         flags |= HV_WINDOWS_MTP;
     }
+    if (chip_id == T8132 && caps->supports_mtp_handoff && adt_path_offset(adt, "/arm-io/mtp") >= 0)
+        flags |= HV_WINDOWS_MTP;
+
+    bool t6030_pcie_powered = false;
+    bool t6030_pcie_handed_off = false;
+    if (chip_id == T6030) {
+        if (hv_pcie_t6030_power_rails() == 0)
+            t6030_pcie_powered = true;
+        else
+            printf("HV: T6030 standalone PCIe power-on failed; continuing without PCIe\n");
+    }
+
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -3718,6 +3772,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 mem_top = orig_mem_top;
+    u64 phys_top = (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual)
+                       ? (ram_base + mem_size_actual)
+                       : 0;
+    if (chip_id == T6030 && t6030_pcie_powered && phys_top) {
+        if (hv_pcie_t6030_handoff(orig_mem_top, phys_top) == 0)
+            t6030_pcie_handed_off = true;
+        else
+            printf("HV: T6030 standalone PCIe handoff failed; continuing without PCIe\n");
+    }
     u64 hw = heapblock_high_water();
     if (hw > UINT64_MAX - HV_STANDALONE_HEAP_RESERVE) {
         printf("HV: standalone heap reserve overflows\n");
@@ -3861,7 +3924,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
         }
     }
-    if ((caps->standalone_unified_display || chip_id == T8152) && (!gpu_fw_required || gpu_fw_ok)) {
+    bool unified_disp_ok = !gpu_fw_required || gpu_fw_ok;
+    if (chip_id == T6030)
+        unified_disp_ok = adt_path_offset(adt, "/arm-io/sgx") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/gfx-asc") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/disp0") >= 0;
+    if ((caps->standalone_unified_display || chip_id == T8152) && unified_disp_ok) {
         u32 one = 1;
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one, sizeof(one))) {
@@ -3874,6 +3943,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           "aura,windows-cpufreq-v1", &one, sizeof(one))) {
             printf("HV: standalone failed to insert /chosen/aura,windows-cpufreq-v1\n");
+        }
+    }
+    if (chip_id == T6030 && board_id == 0x04) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-usb-j514s-v1", &one, sizeof(one))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-usb-j514s-v1\n");
         }
     }
     {
@@ -4034,15 +4110,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (!(hv_soc_caps_get()->allows_no_fast_ipi && !hv_fast_ipi()))
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
 
-    standalone_uart_total = 0;
-    standalone_uart_base = 0;
+    __atomic_store_n(&standalone_uart_total, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&standalone_uart_base, 0, __ATOMIC_RELEASE);
     {
         int uart_path[8];
+        u64 uart_base = 0;
         if (adt_path_offset_trace(adt, "/arm-io/uart0", uart_path) > 0 &&
-            adt_get_reg(adt, uart_path, "reg", 0, &standalone_uart_base, NULL) == 0 &&
-            standalone_uart_base) {
-            hv_map_hook(standalone_uart_base, handle_standalone_uart, SZ_16K);
-            printf("HV: standalone UART0 capture hooked at 0x%lx\n", standalone_uart_base);
+            adt_get_reg(adt, uart_path, "reg", 0, &uart_base, NULL) == 0 && uart_base) {
+            __atomic_store_n(&standalone_uart_base, uart_base, __ATOMIC_RELEASE);
+            hv_map_hook(uart_base, handle_standalone_uart, SZ_16K);
+            printf("HV: standalone UART0 capture hooked at 0x%lx\n", uart_base);
         }
     }
 
@@ -4104,6 +4181,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     return ret;
 
 fail:
+    if (t6030_pcie_handed_off)
+        hv_pcie_t6030_teardown();
     /*
      * As in hv_start_session(): hv_init() may have started the MTP, which writes to its staging
      * pages, and Stage 2 may be half built. Stop the MTP, quarantine the session against any

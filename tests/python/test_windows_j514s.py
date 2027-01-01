@@ -73,6 +73,54 @@ def write_profile(tmp_path, **fields):
     return path
 
 
+J416S = {"chip_id": "0x6020", "model": "Mac14,10"}
+
+
+def test_j416s_profile_resolves_board_policies(tmp_path):
+    plan = windows.plan_profile(write_profile(tmp_path, target=J416S, pcie="passthrough-handoff"))
+    assert plan.pcie == "j416s-v1"
+    assert plan.usb == plan.unified_display == "disabled"
+    plan = windows.plan_profile(write_profile(
+        tmp_path, target=J416S, nested_el2=True, usb="passthrough-adt",
+        unified_display="direct-dcp-gpu"))
+    assert plan.pcie == "disabled"
+    assert plan.usb == plan.unified_display == "j416s-v1"
+    assert windows.unified_display_marker(plan.unified_display, 0x6020, 0x06, "Mac14,10") == b"\x01\0\0\0"
+
+
+@pytest.mark.parametrize("selection", ["passthrough-handoff", "j416s-v1"])
+def test_j416s_nested_pcie_refused_at_planning(tmp_path, selection):
+    with pytest.raises(ValueError, match="requires GICv2m vectors"):
+        windows.plan_profile(write_profile(tmp_path, target=J416S, pcie=selection, nested_el2=True))
+
+
+@pytest.mark.parametrize("prepare", [pcie.prepare_j516c_pcie_power, pcie.prepare_j516c_pcie_handoff])
+def test_j416s_nested_pcie_refused_before_hardware_access(prepare):
+    hv = SimpleNamespace(windows_pcie="j416s-v1", windows_nested_el2=True)
+    with pytest.raises(ValueError, match="requires GICv2m vectors"):
+        prepare(hv)
+
+
+@pytest.mark.parametrize("profile, nested, doorbell, spi_base", [
+    ("j416s-v1", False, 0xfffff000, None),
+    ("j516c-v1", False, 0xfffff000, 136),
+    ("j514s-v1", True, 0xfffff040, 144),
+])
+def test_port_msi_ranges(profile, nested, doorbell, spi_base):
+    cfg = pcie.pcie_handoff_config(profile, nested)
+    regs = {}
+    port = 0x10000
+    p = SimpleNamespace(write32=regs.__setitem__, read32=regs.__getitem__)
+    pcie._program_port_msi(p, port, nested, cfg["v2m_spi_base"])
+    assert (regs[port + 0x16c], regs[port + 0x170]) == (doorbell, 0)
+    assert regs[port + 0x124] & 1
+    expected = {4 * i: 0x80000000 | i for i in range(32)}
+    if spi_base is not None:
+        expected.update({4 * (spi_base + i): 0x80000000 | i for i in range(16)})
+    start = port + 0x3800
+    assert {addr - start: val for addr, val in regs.items() if addr >= start} == expected
+
+
 def test_j514s_profile_resolves_board_policies(tmp_path):
     plan = windows.plan_profile(write_profile(
         tmp_path, usb="passthrough-adt", pcie="passthrough-handoff", cpufreq="boot-dvfs",
@@ -207,6 +255,8 @@ def apcie(compatible, ports, per_port, shared, extra=0):
 @pytest.mark.parametrize("compatible, ports, per_port, expected", [
     # J516c (apcie,t6031, regs_t6031 shared 8): the indices the profile had fixed.
     ("apcie,t6031", 4, 5, [(8, 10), (13, 15)]),
+    # J416s (apcie,t6020, regs_t602x shared 8).
+    ("apcie,t6020", 4, 5, [(8, 10), (13, 15)]),
     # J514s (apcie,t6030, regs_t8122 shared 7).
     ("apcie,t6030", 4, 4, [(7, 9), (11, 13)]),
     ("apcie,t6030", 2, 4, [(7, 9), (11, 13)]),

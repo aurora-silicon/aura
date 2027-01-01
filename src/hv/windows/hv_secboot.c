@@ -678,7 +678,8 @@ fail_after_sep:
     return required ? -1 : 0;
 }
 
-static int win_build_handoff_common(const void *mu_image, size_t mu_size, u64 guest_ram_base,
+static int win_build_handoff_common(const void *mu_image, size_t mu_size,
+                                    const u8 *cached_mu_sha384, u64 guest_ram_base,
                                     u64 guest_ram_size, u64 nvstore_pa, u32 nvstore_size,
                                     u32 nvstore_gen)
 {
@@ -785,7 +786,10 @@ static int win_build_handoff_common(const void *mu_image, size_t mu_size, u64 gu
         }
     }
 
-    sep_sha384(mu_image, mu_size, win_handoff.mu_sha384);
+    if (cached_mu_sha384)
+        memcpy(win_handoff.mu_sha384, cached_mu_sha384, sizeof(win_handoff.mu_sha384));
+    else
+        sep_sha384(mu_image, mu_size, win_handoff.mu_sha384);
 
     /* Record initial Aura events into win_csr_log (CSR remains ratchet-open for Mu). */
     sep_csr_log_init(&win_csr_log);
@@ -866,8 +870,12 @@ int hv_windows_secboot_prepare(void *guest_adt, size_t *guest_adt_size, size_t g
     }
 
     win_guest_adt_handoff_pa = 0;
-    if (win_build_handoff_common(mu_image, mu_size, guest_ram_base, guest_ram_size, nvstore_pa,
-                                 nv_size, nv_gen) < 0)
+    u8 cached_mu_sha384[SEP_CSR_DIGEST_LEN];
+    const u8 *mu_sha384 = secboot_get_windows_mu_sha384(mu_image, mu_size, cached_mu_sha384)
+                              ? cached_mu_sha384
+                              : NULL;
+    if (win_build_handoff_common(mu_image, mu_size, mu_sha384, guest_ram_base, guest_ram_size,
+                                 nvstore_pa, nv_size, nv_gen) < 0)
         return -1;
 
     if (!hv_windows_adt_set_or_insert(guest_adt, guest_adt_size, guest_adt_cap, "/chosen",
@@ -932,7 +940,7 @@ uint64_t hv_windows_secboot_proxy_prepare(uint64_t mu_pa, uint64_t mu_size, uint
     }
 
     win_guest_adt_handoff_pa = 0;
-    if (win_build_handoff_common((const void *)mu_pa, (size_t)mu_size, 0, 0, handed_nv_pa,
+    if (win_build_handoff_common((const void *)mu_pa, (size_t)mu_size, NULL, 0, 0, handed_nv_pa,
                                  handed_nv_size, handed_nv_gen) < 0)
         return 0;
 
