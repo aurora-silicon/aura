@@ -144,13 +144,15 @@ class Usb3Setup(unittest.TestCase):
                 self.assertIn("left on USB 2", result)
                 self.assertEqual(port.writes, [])
 
-    def test_missing_pipe_handler_falls_back_before_any_access(self):
-        for regs in ((), ((0xb02280000, 0x10000),), ((0, 0), (0, 0), (0, 0), (PIPE, 0xc))):
+    def test_bad_pipe_handler_keeps_usb2_powered(self):
+        for regs in ((), ((0xb02280000, 0x10000),), ((0, 0), (0, 0), (0, 0), (PIPE, 0xc)),
+                     ((0, 0), (0, 0), (0, 0), (PIPE + 0x4000, 0x4000))):
             with self.subTest(regs=regs):
                 port = FakePort()
+                port.read32 = mock.Mock(side_effect=AssertionError("unexpected MMIO"))
                 u = SimpleNamespace(proxy=port, adt=nodes(adt()[0], regs))
                 self.assertIn("PIPE handler", usb.prepare_j416s_usb3(u))
-                self.assertEqual((port.power, port.writes), ([], []))
+                self.assertEqual((port.power, port.writes), (DOMAINS, []))
 
     def test_power_failure_prevents_even_the_first_phy_read(self):
         for failed in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
@@ -168,7 +170,7 @@ class Usb3Setup(unittest.TestCase):
         u = SimpleNamespace(adt=nodes(phy), proxy=port)
         with mock.patch.object(usb, "plug_status", return_value=1):
             self.assertIn("left on USB 2", usb.prepare_j416s_usb3(u))
-        self.assertEqual((port.power, port.writes), ([], []))
+        self.assertEqual((port.power, port.writes), (DOMAINS, []))
 
     def test_nothing_is_written_without_a_plug_or_a_table(self):
         for kwargs in ({"status": 0}, {"status": 1, "missing": "tunable_AUSPLL_CORE"},
@@ -179,7 +181,7 @@ class Usb3Setup(unittest.TestCase):
                 self.assertIn("left on USB 2", result)
                 self.assertEqual(port.writes, [])
                 # Mu still brings the port up at USB 2 speed.
-                self.assertEqual(port.power, [] if "core" in kwargs else DOMAINS)
+                self.assertEqual(port.power, DOMAINS)
 
     def test_decoded_scalar_is_not_a_tunable_table(self):
         for value in (0x20000700, "text", None):
@@ -237,12 +239,12 @@ class PlugStatus(unittest.TestCase):
             read.return_value = b"\x04\x11\0\0\0"
             self.assertEqual(usb.plug_status(self.u), 0x11)
             read.assert_called_once_with(0x3f, 0x1a, 5)
-            for data in (b"\x04\x11", b"\x03\x11\0\0\0"):
+            for data in (b"\x04\x11", b"\x03\x11\0\0\0", b"\xff" * 5, b"\x41\x11\0\0\0"):
                 read.return_value = data
-                with self.assertRaisesRegex(usb.Usb3SetupError, "short plug status"):
+                with self.assertRaisesRegex(usb.Usb3SetupError, "bad plug status"):
                     usb.plug_status(self.u)
         # Never switched off: Aura's own USB-C code shares the bus.
-        self.assertEqual(self.port.power, [("on", self.bus)] * 3)
+        self.assertEqual(self.port.power, [("on", self.bus)] * 5)
 
     def test_i2c_timeout_falls_back(self):
         with mock.patch("aura.hw.i2c.I2C") as bus:

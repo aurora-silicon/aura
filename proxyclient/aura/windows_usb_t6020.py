@@ -24,6 +24,7 @@ CORE = 0xb03000000
 AXI2AF = 0xb00000000
 AXI2AF_SIZE = 0x4000
 CORE_REG = 3  # reg index of the PHY core in /arm-io/atc-phyN
+PIPE = 0xb02a84000
 PIPE_REG = 3  # reg index of the PIPE handler in /arm-io/usb-drdN, as in src/usb.c and Mu
 PIPE_MUX_CTRL = 0x0c
 PIPE_MUX_DUMMY = 0x22
@@ -94,8 +95,8 @@ def _pipe_handler(drd):
     if len(drd.getprop("reg") or []) <= PIPE_REG:
         raise Usb3SetupError("missing PIPE handler")
     pipe, span = drd.get_reg(PIPE_REG)
-    if span < PIPE_MUX_CTRL + 4:
-        raise Usb3SetupError("short PIPE handler window")
+    if pipe != PIPE or span < PIPE_MUX_CTRL + 4:
+        raise Usb3SetupError(f"unexpected PIPE handler window {pipe:#x}/{span:#x}")
     return pipe
 
 
@@ -249,8 +250,9 @@ def plug_status(u):
         data = bytes(I2C(u, bus).read_reg(addr, 0x1a, 5))
     except Exception as exc:  # I2C._fifo_read raises plain Exception on timeout.
         raise Usb3SetupError(f"USB-C status read failed: {exc}") from exc
-    if len(data) != 5 or data[0] < 4:
-        raise Usb3SetupError(f"short plug status {data.hex()}")
+    # The first byte is the register's length, at most 64. A floating bus reads 0xff.
+    if len(data) != 5 or not 4 <= data[0] <= 64:
+        raise Usb3SetupError(f"bad plug status {data.hex()}")
     return struct.unpack("<I", data[1:5])[0]
 
 
@@ -259,14 +261,14 @@ def prepare_j416s_usb3(u):
     p = u.proxy
     phy = u.adt[f"/arm-io/atc-phy{PORT}"]
     try:
-        core, axi2af = _phy_windows(phy)
-        pipe = _pipe_handler(u.adt[f"/arm-io/usb-drd{PORT}"])
-        # Same order as src/usb.c, and before anything can fall back: Mu needs
-        # these domains for USB 2 as well. PMGR's negative error return is
-        # decoded as an unsigned proxy result.
+        # Same order as src/usb.c, and before anything else can fall back: Mu
+        # needs these domains for USB 2 as well. PMGR's negative error return
+        # is decoded as an unsigned proxy result.
         for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
             if p.pmgr_adt_power_enable(path) != 0:
                 raise Usb3SetupError(f"no power for {path}")
+        core, axi2af = _phy_windows(phy)
+        pipe = _pipe_handler(u.adt[f"/arm-io/usb-drd{PORT}"])
         status = plug_status(u)
         if not status & 1:
             return "nothing plugged in, port left on USB 2"
