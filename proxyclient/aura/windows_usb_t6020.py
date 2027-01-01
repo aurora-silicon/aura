@@ -9,7 +9,7 @@ and the port stays on USB 2.
 
 The order follows atcphy_configure() of Linux's drivers/phy/apple/atc.c
 (GPL-2.0 OR BSD-2-Clause, Copyright The Asahi Linux Contributors). The USB 2 PHY
-and the PIPE mux are not touched here.
+is not touched here and the PIPE mux is only read.
 """
 import struct
 import time
@@ -24,6 +24,9 @@ CORE = 0xb03000000
 AXI2AF = 0xb00000000
 AXI2AF_SIZE = 0x4000
 CORE_REG = 3  # reg index of the PHY core in /arm-io/atc-phyN
+PIPE_REG = 3  # reg index of the PIPE handler in /arm-io/usb-drdN, as in src/usb.c and Mu
+PIPE_MUX_CTRL = 0x0c
+PIPE_MUX_DUMMY = 0x22
 
 CFG0 = 0x08
 LANE_MODE = 0x48
@@ -87,6 +90,15 @@ def _phy_windows(phy):
     raise Usb3SetupError("missing or short PHY AXI2AF window")
 
 
+def _pipe_handler(drd):
+    if len(drd.getprop("reg", [])) <= PIPE_REG:
+        raise Usb3SetupError("missing PIPE handler")
+    pipe, span = drd.get_reg(PIPE_REG)
+    if span < PIPE_MUX_CTRL + 4:
+        raise Usb3SetupError("short PIPE handler window")
+    return pipe
+
+
 def validate_j416s_xhc1(adt, iodev):
     """Check Mu's static resources during read-only launcher preflight."""
     from .proxy import IODEV
@@ -128,7 +140,9 @@ def tunable(node, name, span):
     raw = node._properties.get(name)
     if raw is None:
         raise Usb3SetupError(f"ADT has no {name}")
-    raw = bytes(raw)
+    # The ADT parser turns 4, 8 and some 16 byte values into other types.
+    if not isinstance(raw, bytes):
+        raise Usb3SetupError(f"{name} is not a table: {raw!r}")
     if not raw or len(raw) % 12:
         raise Usb3SetupError(f"{name} has {len(raw)} bytes")
     out = []
@@ -226,15 +240,14 @@ def plug_status(u):
         raise Usb3SetupError("no USB-C controller or address") from exc
     if addr != 0x3f:
         raise Usb3SetupError(f"unexpected USB-C controller address {addr!r}")
-    # The bus is switched off again once Aura has set up its own ports.
+    # PMGR does not count users and Aura's own USB-C code shares this bus, so
+    # it stays on, as after i2c_shutdown() in src/i2c.c.
     if u.proxy.pmgr_adt_power_enable(bus) != 0:
         raise Usb3SetupError("no power for i2c0")
     try:
         data = bytes(I2C(u, bus).read_reg(addr, 0x1a, 5))
     except Exception as exc:  # I2C._fifo_read raises plain Exception on timeout.
         raise Usb3SetupError(f"USB-C status read failed: {exc}") from exc
-    finally:
-        u.proxy.pmgr_adt_power_disable(bus)
     if len(data) != 5 or data[0] < 4:
         raise Usb3SetupError(f"short plug status {data.hex()}")
     return struct.unpack("<I", data[1:5])[0]
@@ -246,16 +259,23 @@ def prepare_j416s_usb3(u):
     phy = u.adt[f"/arm-io/atc-phy{PORT}"]
     try:
         core, axi2af = _phy_windows(phy)
+        pipe = _pipe_handler(u.adt[f"/arm-io/usb-drd{PORT}"])
+        # Same order as src/usb.c, and before anything can fall back: Mu needs
+        # these domains for USB 2 as well. PMGR's negative error return is
+        # decoded as an unsigned proxy result.
+        for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
+            if p.pmgr_adt_power_enable(path) != 0:
+                raise Usb3SetupError(f"no power for {path}")
         status = plug_status(u)
         if not status & 1:
             return "nothing plugged in, port left on USB 2"
         swapped = bool(status & 1 << 4)
         axi_tunables, core_tunables = collect(phy, swapped)
-        # Same order as src/usb.c. Leave these domains on for Mu. PMGR's
-        # negative error return is decoded as an unsigned proxy result.
-        for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
-            if p.pmgr_adt_power_enable(path) != 0:
-                raise Usb3SetupError(f"no power for {path}")
+        # The PHY must not lose its clocks under a PIPE that still uses them.
+        # Mu also refuses the switch from any other mux state.
+        mux = p.read32(pipe + PIPE_MUX_CTRL)
+        if mux != PIPE_MUX_DUMMY:
+            raise Usb3SetupError(f"PIPE mux {mux:#x} is not on the dummy PHY")
         # A previous boot may have left the PHY live or partially awake.
         if (p.read32(core + POWER_CTRL) & (PHY_RESET_N | APB_RESET_N | SLEEP_BIG | SLEEP_SMALL)
                 or p.read32(core + POWER_STAT) & (SLEEP_BIG | SLEEP_SMALL)):

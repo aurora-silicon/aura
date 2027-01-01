@@ -10,12 +10,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "proxyclient"))
 
 from aura import windows_usb_t6020 as usb  # noqa: E402
 
+PIPE = 0xb02a84000
+DOMAINS = [("on", path) for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1")]
+
 
 class FakePort:
     """The PHY's registers. POWER_STAT follows POWER_CTRL unless the PHY is dead."""
 
     def __init__(self, dead=False):
-        self.mem, self.dead, self.writes = {}, dead, []
+        self.mem, self.dead, self.writes = {PIPE + usb.PIPE_MUX_CTRL: usb.PIPE_MUX_DUMMY}, dead, []
         self.power = []
         self.stuck = 0
 
@@ -56,9 +59,14 @@ def adt(missing=None, core=usb.CORE):
     return SimpleNamespace(_properties=props, getprop=props.get, get_reg=props["reg"].__getitem__), names
 
 
+def nodes(phy, pipe_regs=((0xb02280000, 0x10000), (0, 0), (0, 0), (PIPE, 0x4000))):
+    drd = SimpleNamespace(getprop={"reg": pipe_regs}.get, get_reg=pipe_regs.__getitem__)
+    return {"/arm-io/atc-phy1": phy, "/arm-io/usb-drd1": drd}
+
+
 def run(status, port, missing=None, core=usb.CORE):
     phy, names = adt(missing, core)
-    u = SimpleNamespace(proxy=port, adt={"/arm-io/atc-phy1": phy})
+    u = SimpleNamespace(proxy=port, adt=nodes(phy))
     with mock.patch.object(usb, "plug_status", return_value=status):
         return usb.prepare_j416s_usb3(u), names
 
@@ -119,9 +127,30 @@ class Usb3Setup(unittest.TestCase):
                     result, _ = run(1, port)
                 self.assertIn("left on USB 2", result)
                 self.assertFalse(port.core(usb.POWER_CTRL) & usb.PHY_RESET_N)
-                self.assertFalse(set(port.mem) - {usb.CORE + usb.POWER_CTRL, usb.CORE + usb.MISC})
+                self.assertFalse({addr for addr, _ in port.writes}
+                                 - {usb.CORE + usb.POWER_CTRL, usb.CORE + usb.MISC})
                 if bit == usb.SLEEP_BIG:
                     self.assertTrue(port.core(usb.POWER_CTRL) & usb.SLEEP_SMALL)
+
+    def test_live_pipe_mux_keeps_the_phy_untouched(self):
+        for mux in (0x08, 0x11, 0):
+            with self.subTest(mux=mux):
+                port = FakePort()
+                run(0x11, port)  # a live PHY, as a warm start leaves it
+                port.writes.clear()
+                port.mem[PIPE + usb.PIPE_MUX_CTRL] = mux
+                result, _ = run(1, port)
+                self.assertIn("PIPE mux", result)
+                self.assertIn("left on USB 2", result)
+                self.assertEqual(port.writes, [])
+
+    def test_missing_pipe_handler_falls_back_before_any_access(self):
+        for regs in (((0xb02280000, 0x10000),), ((0, 0), (0, 0), (0, 0), (PIPE, 0xc))):
+            with self.subTest(regs=regs):
+                port = FakePort()
+                u = SimpleNamespace(proxy=port, adt=nodes(adt()[0], regs))
+                self.assertIn("PIPE handler", usb.prepare_j416s_usb3(u))
+                self.assertEqual((port.power, port.writes), ([], []))
 
     def test_power_failure_prevents_even_the_first_phy_read(self):
         for failed in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
@@ -136,7 +165,7 @@ class Usb3Setup(unittest.TestCase):
         phy, _ = adt()
         phy._properties["reg"][1] = (usb.AXI2AF, 0x3ffc)
         port = FakePort()
-        u = SimpleNamespace(adt={"/arm-io/atc-phy1": phy}, proxy=port)
+        u = SimpleNamespace(adt=nodes(phy), proxy=port)
         with mock.patch.object(usb, "plug_status", return_value=1):
             self.assertIn("left on USB 2", usb.prepare_j416s_usb3(u))
         self.assertEqual((port.power, port.writes), ([], []))
@@ -149,6 +178,19 @@ class Usb3Setup(unittest.TestCase):
                 result, _ = run(port=port, **kwargs)
                 self.assertIn("left on USB 2", result)
                 self.assertEqual(port.writes, [])
+                # Mu still brings the port up at USB 2 speed.
+                self.assertEqual(port.power, [] if "core" in kwargs else DOMAINS)
+
+    def test_decoded_scalar_is_not_a_tunable_table(self):
+        for value in (0x20000700, "text", None):
+            with self.subTest(value=value):
+                port = FakePort()
+                phy, _ = adt()
+                phy._properties["tunable_AUSPLL_CORE"] = value
+                u = SimpleNamespace(proxy=port, adt=nodes(phy))
+                with mock.patch.object(usb, "plug_status", return_value=1):
+                    self.assertIn("left on USB 2", usb.prepare_j416s_usb3(u))
+                self.assertEqual(port.writes, [])
 
     def test_out_of_range_tunable_does_not_touch_the_phy(self):
         for table, limit in (("tunable_ATC_FABRIC", 0x4000), ("tunable_ATC0AXI2AF", 0x4000),
@@ -157,7 +199,7 @@ class Usb3Setup(unittest.TestCase):
                 port = FakePort()
                 phy, _ = adt()
                 phy._properties[table] = struct.pack("<III", 32 << 24 | limit, 0xffffffff, 1)
-                u = SimpleNamespace(proxy=port, adt={"/arm-io/atc-phy1": phy})
+                u = SimpleNamespace(proxy=port, adt=nodes(phy))
                 with mock.patch.object(usb, "plug_status", return_value=1):
                     self.assertIn("left on USB 2", usb.prepare_j416s_usb3(u))
                 self.assertEqual(port.writes, [])
@@ -177,7 +219,7 @@ class PlugStatus(unittest.TestCase):
         self.props = {"hpm-iic-addr": 0x3f}
         self.bus = "/arm-io/i2c0"
         self.u = SimpleNamespace(proxy=self.port, adt={
-            "/arm-io/atc-phy1": adt()[0],
+            **nodes(adt()[0]),
             self.bus + "/hpmBusManager/hpm1": SimpleNamespace(getprop=self.props.get),
         })
 
@@ -199,15 +241,16 @@ class PlugStatus(unittest.TestCase):
                 read.return_value = data
                 with self.assertRaisesRegex(usb.Usb3SetupError, "short plug status"):
                     usb.plug_status(self.u)
-        self.assertEqual(self.port.power, [("on", self.bus), ("off", self.bus)] * 3)
+        # Never switched off: Aura's own USB-C code shares the bus.
+        self.assertEqual(self.port.power, [("on", self.bus)] * 3)
 
-    def test_i2c_timeout_falls_back_and_releases_bus(self):
+    def test_i2c_timeout_falls_back(self):
         with mock.patch("aura.hw.i2c.I2C") as bus:
             bus.return_value.read_reg.side_effect = Exception("timeout")
             result = usb.prepare_j416s_usb3(self.u)
         self.assertIn("timeout", result)
         self.assertIn("left on USB 2", result)
-        self.assertEqual(self.port.power, [("on", self.bus), ("off", self.bus)])
+        self.assertEqual(self.port.power, [*DOMAINS, ("on", self.bus)])
         self.assertEqual(self.port.writes, [])
 
 

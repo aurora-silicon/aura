@@ -397,13 +397,14 @@ def j416s_usb_guest(tmp_path):
     hv.adt = make_synthetic_adt(0x6020, "Mac14,10", board_id=6)
     arm = hv.adt["/arm-io"]
     drd = arm.create_node("usb-drd1")
-    drd.reg = [Container(addr=0xb02280000, size=0x10000)]
+    drd.reg = [Container(addr=addr, size=size) for addr, size in (
+        (0xb02280000, 0x10000), (0, 0), (0, 0), (0xb02a84000, 0x4000))]
     drd.interrupts = (1274,)
     arm.create_node("dart-usb1").reg = [
         Container(addr=addr, size=0x4000) for addr in (0xb02f00000, 0xb02f80000)]
     arm.create_node("atc-phy1").reg = [
         Container(addr=addr, size=size) for addr, size in (
-            (0xb02a90000, 0x4000), (0xb00000000, 0x4000), (0xb02a84000, 0x4000),
+            (0xb02a90000, 0x4000), (0xb00000000, 0x4000), (0, 0),
             (0xb03000000, 0x4c000))]
     for name in ("usb-drd2", "dart-usb2", "atc-phy2", "acio2"):
         arm.create_node(name)
@@ -434,8 +435,11 @@ def test_j416s_xhc1_is_explicit_and_exclusive(tmp_path):
     maps = []
     hv.map_hw = lambda *args: maps.append(args)
     hv.u.adt = guest
-    hv.u.proxy = None  # No Type-C controller: USB 2 still needs the alias.
+    # No Type-C controller: USB 2 still needs the alias and its power domains.
+    powered = []
+    hv.u.proxy = SimpleNamespace(pmgr_adt_power_enable=lambda path: powered.append(path) or 0)
     prepare_j416s_usb_handoff(hv)
+    assert powered == ["/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"]
     assert maps == [(0x60000000, 0xb02280000, 0x10000)]
     hv.u.ba = SimpleNamespace(phys_base=0x800000000, mem_size_actual=0x400000000)
     hv.u.inst = lambda _insn: None
@@ -445,6 +449,36 @@ def test_j416s_xhc1_is_explicit_and_exclusive(tmp_path):
         assert any("XHC1" in reason for reason in hv.xfer_doorbell_conflicts(ipa))
     assert not hv.xfer_doorbell_conflicts(0x60010000)
     assert len(maps) == 1
+
+
+def test_j416s_setup_reads_properties_as_load_adt_decodes_them(tmp_path):
+    from unittest import mock
+
+    from aura import windows_usb_t6020 as usb
+    from aura.adt import load_adt
+
+    hv = j416s_usb_guest(tmp_path)
+    phy = hv.adt["/arm-io/atc-phy1"]
+    names = [name for name, _ in (*usb.COMMON, *usb.LANE_USB[0], *usb.LANE_USB[1], *usb.LANE_DPTX)]
+    for count, name in enumerate([*names, "tunable_ATC0AXI2AF"], 1):
+        # 12 to 48 byte tables, offset 0 and a zero last byte included.
+        # Attribute access would turn the underscores into dashes.
+        phy._properties[name] = b"".join(
+            struct.pack("<III", 32 << 24 | 4 * i, 0xff, i) for i in range(count % 4 + 1))
+    hpm = hv.adt["/arm-io"].create_node("i2c0").create_node("hpmBusManager").create_node("hpm1")
+    setattr(hpm, "hpm-iic-addr", 0x3f)
+    raw = hv.adt.build()
+    assert b"\x04\0\0\0\x3f\0\0\0" in raw  # a 4 byte property
+    tree = load_adt(raw)
+
+    for swapped in (False, True):
+        axi, core = usb.collect(tree["/arm-io/atc-phy1"], swapped)
+        assert axi[0] == (0, 0xff, 0) and len(core) > 8
+    u = SimpleNamespace(adt=tree, proxy=SimpleNamespace(pmgr_adt_power_enable=lambda _path: 0))
+    with mock.patch("aura.hw.i2c.I2C") as bus:
+        bus.return_value.read_reg.return_value = b"\x04\x11\0\0\0"
+        assert usb.plug_status(u) == 0x11
+        bus.return_value.read_reg.assert_called_once_with(0x3f, 0x1a, 5)
 
 
 @pytest.mark.parametrize("bad", ["proxy", "board", "missing-board", "irq", "dart", "phy", "axi", "span"])
