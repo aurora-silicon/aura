@@ -15,6 +15,7 @@
 #include "malloc.h"
 
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_platform.h"
 #include "hv/windows/hv_s2r.h"
 #include "hv/windows/hv_s2r_extoff.h"
 #include "hv/windows/hv_s2r_test.h"
@@ -900,7 +901,7 @@ int payload_run(void)
         size_t mu_alloc_size = 0;
         enum secboot_verdict mu_verdict = SECBOOT_UNSIGNED;
         next_stage.entry = NULL;
-        if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034)
+        if (hv_soc_caps_get()->supports_t6031_boot_dvfs)
             cpufreq_t6031_windows_boot();
         printf("Payload: winmu=%s\n", winmu_spec);
         u8 last_exit;
@@ -919,18 +920,21 @@ int payload_run(void)
         }
         mu_alloc_size = mu_size;
         if (secboot_check_windows_image(mu_file, &mu_size, &mu_verdict)) {
+            secboot_clear_windows_mu_sha384();
             rust_free_image(mu_file, mu_alloc_size);
             nvme_shutdown();
             return -1;
         }
         mu_img = winmu_unpack(mu_file, &mu_size, &mu_unpacked);
         if (!mu_img) {
+            secboot_clear_windows_mu_sha384();
             rust_free_image(mu_file, mu_alloc_size);
             nvme_shutdown();
             return -1;
         }
         hv_windows_secboot_set_mu_verdict((u32)mu_verdict);
         if (mu_unpacked) {
+            secboot_clear_windows_mu_sha384();
             rust_free_image(mu_file, mu_alloc_size);
             mu_file = NULL;
         }
@@ -1008,6 +1012,7 @@ int payload_run(void)
         if (hv_nvme_shutdown_for_guest())
             hv_boot_windows_mu_standalone(mu_img, mu_size);
         free(mu_unpacked);
+        secboot_clear_windows_mu_sha384();
         if (mu_file)
             rust_free_image(mu_file, mu_alloc_size);
         return -1;

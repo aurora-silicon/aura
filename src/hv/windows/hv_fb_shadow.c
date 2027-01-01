@@ -491,6 +491,18 @@ static void hv_fb_reset_dirty_cache(void)
     __atomic_store_n(&hv_fb_cursor, 0, __ATOMIC_RELAXED);
 }
 
+static void hv_fb_invalidate_rows(u32 from, u32 to)
+{
+    if (!hv_fb_row_hash_valid || !hv_fb_row_hot || !hv_fb_hash_rows)
+        return;
+    if (to > hv_fb_hash_rows)
+        to = hv_fb_hash_rows;
+    for (u32 y = from; y < to; y++) {
+        __atomic_store_n(&hv_fb_row_hash_valid[y], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&hv_fb_row_hot[y], HV_FB_HOT_FRAMES, __ATOMIC_RELAXED);
+    }
+}
+
 static inline u64 hv_fb_hash_row(const u32 *src, u32 width_px)
 {
     u32 h0 = 0xffffffffU;
@@ -607,7 +619,10 @@ void hv_fb_convert_slice(u32 lines)
 
     bool use_tier = hv_fb_source_cached && hv_fb_row_hash && hv_fb_row_hash_valid &&
                     hv_fb_row_hot && hv_fb_height <= hv_fb_hash_rows;
-    bool full_sweep = !use_tier || (pass % HV_FB_COLD_SWEEP_PERIOD) == 0;
+    bool full_sweep =
+        !use_tier || hv_soc_caps_get()->slow_primary_tick || (pass % HV_FB_COLD_SWEEP_PERIOD) == 0;
+    u32 logstrip_top = hv_fb_logstrip_top();
+    bool logstrip_vis = hv_logstrip_visible();
     u32 scan_start = start;
     u32 scan_end = end;
     if (!full_sweep) {
@@ -632,9 +647,10 @@ void hv_fb_convert_slice(u32 lines)
      * maintenance complete before the first load. EL2 never writes the shadow, so this changes
      * nothing the guest can see. Boot 146 paid ~130 us per scanline reading the NC mapping.
      */
-    if (hv_fb_source_cached && scan_start < scan_end) {
+    u32 maint_end = (logstrip_vis && scan_end > logstrip_top) ? logstrip_top : scan_end;
+    if (hv_fb_source_cached && scan_start < maint_end) {
         dc_civac_range((void *)(hv_fb_source + (size_t)scan_start * hv_fb_stride_px),
-                       (size_t)(scan_end - scan_start) * hv_fb_stride_px * sizeof(u32));
+                       (size_t)(maint_end - scan_start) * hv_fb_stride_px * sizeof(u32));
         sysop("dsb sy");
     }
 #ifndef RELEASE
@@ -642,6 +658,13 @@ void hv_fb_convert_slice(u32 lines)
 #endif
 
     for (u32 y = scan_start; y < scan_end; y++) {
+        if (logstrip_vis && y >= logstrip_top) {
+            if (use_tier) {
+                __atomic_store_n(&hv_fb_row_hash_valid[y], 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&hv_fb_row_hot[y], HV_FB_HOT_FRAMES, __ATOMIC_RELAXED);
+            }
+            continue;
+        }
         if (!full_sweep && !__atomic_load_n(&hv_fb_row_hot[y], __ATOMIC_RELAXED))
             continue;
         const u32 *src = hv_fb_source + (size_t)y * hv_fb_stride_px;
@@ -742,7 +765,7 @@ static bool hv_fb_idle_due(void)
  */
 void hv_fb_convert_idle(void)
 {
-    if (!hv_fb_shadow || __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
+    if (!hv_fb_shadow || __atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE))
         return;
 
     for (u32 done = 0; done < HV_FB_SLICE_IDLE; done += HV_FB_SLICE_STEP) {
@@ -922,6 +945,7 @@ static void hv_fb_stamp_logstrip_scanout(void)
     }
     for (u32 i = 0; i < n; i++)
         hv_fb_draw_text_row_scanout(top + 6 + i * HV_FB_LOGSTRIP_PITCH, rows[i]);
+    hv_fb_invalidate_rows(top, hv_fb_height);
     spin_unlock(&strip_lock);
 }
 

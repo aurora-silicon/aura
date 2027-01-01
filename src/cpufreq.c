@@ -989,6 +989,8 @@ int cpufreq_t6000_windows_boot(void)
     return 0;
 }
 
+static int t6031_windows_boot_state; /* 0 = untried, 1 = applied, -1 = failed */
+
 int cpufreq_t6031_windows_boot(void)
 {
     const struct cluster_t *clusters;
@@ -1002,6 +1004,10 @@ int cpufreq_t6031_windows_boot(void)
     } else {
         return -1;
     }
+
+    if (t6031_windows_boot_state != 0)
+        return t6031_windows_boot_state > 0 ? 0 : -1;
+    t6031_windows_boot_state = -1;
 
     if (cpufreq_init()) {
         printf("cpufreq: %s cpufreq_init() failed\n", soc);
@@ -1045,6 +1051,7 @@ int cpufreq_t6031_windows_boot(void)
                    pstate_reg_to_pstate(reg), reg);
         }
     }
+    t6031_windows_boot_state = 1;
     return 0;
 }
 #endif

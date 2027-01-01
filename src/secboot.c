@@ -633,18 +633,27 @@ static size_t win_mu_sha384_size;
 static u8 win_mu_sha384_digest[SEP_CSR_DIGEST_LEN];
 static bool win_mu_sha384_valid;
 
+void secboot_clear_windows_mu_sha384(void)
+{
+    win_mu_sha384_valid = false;
+    win_mu_sha384_ptr = NULL;
+    win_mu_sha384_size = 0;
+    memset(win_mu_sha384_digest, 0, sizeof(win_mu_sha384_digest));
+}
+
 bool secboot_get_windows_mu_sha384(const void *image, size_t size, u8 out[48])
 {
     if (!win_mu_sha384_valid || !image || !out || image != win_mu_sha384_ptr ||
         size != win_mu_sha384_size)
         return false;
     memcpy(out, win_mu_sha384_digest, SEP_CSR_DIGEST_LEN);
+    secboot_clear_windows_mu_sha384();
     return true;
 }
 
 int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict *out_verdict)
 {
-    win_mu_sha384_valid = false;
+    secboot_clear_windows_mu_sha384();
     if (!image || !size || !*size)
         return -1;
     u8 *img = image;
@@ -678,16 +687,18 @@ int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict 
         return ret;
     *size = covered;
 
-    sep_sha384(img, covered, win_mu_sha384_digest);
-    win_mu_sha384_ptr = img;
-    win_mu_sha384_size = covered;
-    win_mu_sha384_valid = true;
-    if (sep_csr_record_digest(AURORA_MBL_EVENT_UBOOT, (u32)m->verdict, "u-boot", covered,
-                              win_mu_sha384_digest)) {
+    u8 digest[SEP_CSR_DIGEST_LEN];
+    sep_sha384(img, covered, digest);
+    if (sep_csr_record_digest(AURORA_MBL_EVENT_UBOOT, (u32)m->verdict, "u-boot", covered, digest)) {
         sep_csr_record_failed();
         all_verified = false;
         if (refuses_unverified())
             return -1;
+    } else {
+        memcpy(win_mu_sha384_digest, digest, SEP_CSR_DIGEST_LEN);
+        win_mu_sha384_ptr = img;
+        win_mu_sha384_size = covered;
+        win_mu_sha384_valid = true;
     }
     return 0;
 }

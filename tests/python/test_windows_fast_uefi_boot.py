@@ -18,15 +18,22 @@ Failure modes verified:
    pacing, and keeps the 64-line NC fallback and slow_primary_tick paths intact.
 5. hv_standalone_uart_try_fast_access() serves standalone UART0 UTRSTAT reads
    and UTXH writes lock-free in hv_exc_sync() with atomic ring updates, rejects
-   non-translation faults and unconfigured bases, and gates logstrip writes on
-   hv_logstrip_visible().
-6. secboot_get_windows_mu_sha384() reuses the SHA-384 computed during
-   secboot_check_windows_image() for exact (image, size) matches, misses on
-   unpacked/different buffers, and invalidates on re-entry.
+   non-translation faults and unconfigured bases, never calls hv_logstrip_visible()
+   or hv_logstrip_guest_putc(), and hv_logstrip_snapshot() reconstructs guest
+   lines on demand from standalone_uart_ring via hv_standalone_uart_tail() even
+   across hidden/post-expiry periods so fatal logstrips always show fresh UART.
+6. secboot_check_windows_image() publishes the cached Mu SHA-384 only after
+   sep_csr_record_digest() succeeds; secboot_get_windows_mu_sha384() consumes
+   and clears the cache on hit (one-shot); secboot_clear_windows_mu_sha384()
+   invalidates it before every mu_file free in payload.c; and
+   hv_windows_secboot_proxy_prepare() never consults the standalone cache.
 7. hv_fb_shadow.c heap-allocates its per-row dirty cache, resets it before
-   clearing hv_fb_paused on RESUME, and pairs acquire/release atomics; fb.c
-   flushes only touched rows in fb_console_write(); payload.c raises T603x boot
-   cpufreq at winmu= entry before NVMe init.
+   clearing hv_fb_paused on RESUME, pairs acquire/release atomics (including
+   hv_fb_convert_idle()), avoids permanent logstrip burn-in once
+   hv_logstrip_visible() flips false, and runs full CRC sweeps on
+   slow_primary_tick SoCs; fb.c flushes only touched rows in fb_console_write();
+   payload.c uses hv_soc_caps_get()->supports_t6031_boot_dvfs with an idempotent
+   cpufreq_t6031_windows_boot() at winmu= entry before NVMe init.
 """
 
 from pathlib import Path
@@ -103,11 +110,41 @@ def test_t6030_quiesces_vtimer_and_vuart_fast_path_respects_lock_discipline():
     )
     slc = extract_c_fn(fb_c, "void hv_fb_convert_slice(u32 lines)")
     assert "__atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE)" in slc
+    assert "hv_soc_caps_get()->slow_primary_tick" in slc
+    idle = extract_c_fn(fb_c, "void hv_fb_convert_idle(void)")
+    assert "__atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE)" in idle
+    stamp = extract_c_fn(fb_c, "static void hv_fb_stamp_logstrip_scanout(void)\n{")
+    assert "hv_fb_invalidate_rows(top, hv_fb_height);" in stamp
     alloc = extract_c_fn(fb_c, "static void hv_fb_alloc_dirty_cache(u32 height)\n{")
     assert "calloc(" in alloc
 
     payload_c = no_comments((REPO / "src/payload.c").read_text())
+    assert "hv_soc_caps_get()->supports_t6031_boot_dvfs" in payload_c
     assert payload_c.index("cpufreq_t6031_windows_boot()") < payload_c.index("nvme_init()")
+    # Every rust_free_image(mu_file, ...) in the winmu= block must be preceded by clearing the cache.
+    winmu_start = payload_c.index("if (winmu_spec)")
+    winmu_end = payload_c.index("return -1;\n    }\n#endif", winmu_start)
+    winmu_blk = payload_c[winmu_start:winmu_end]
+    free_positions = [m.start() for m in re.finditer(r"rust_free_image\(mu_file,", winmu_blk)]
+    assert len(free_positions) >= 4, free_positions
+    for pos in free_positions:
+        window = winmu_blk[max(0, pos - 120):pos]
+        assert "secboot_clear_windows_mu_sha384();" in window, window
+
+    hv_sec_c = no_comments((WIN / "hv_secboot.c").read_text())
+    prep = extract_c_fn(hv_sec_c, "int hv_windows_secboot_prepare(")
+    proxy_prep = extract_c_fn(hv_sec_c, "uint64_t hv_windows_secboot_proxy_prepare(")
+    common = extract_c_fn(hv_sec_c, "static int win_build_handoff_common(")
+    assert "secboot_get_windows_mu_sha384(" in prep
+    assert "secboot_get_windows_mu_sha384(" not in proxy_prep
+    assert "secboot_get_windows_mu_sha384(" not in common
+    assert "win_build_handoff_common((const void *)mu_pa, (size_t)mu_size, NULL," in proxy_prep
+
+    sep_csr_c = no_comments((REPO / "src/sep_csr.c").read_text())
+    rec_dig = extract_c_fn(sep_csr_c, "SEP_CSR_EXPORT int sep_csr_record_digest_to(")
+    assert rec_dig.count("log->record_failed") == 2
+    assert rec_dig.count("!component_sha384") == 2
+    assert rec_dig.count("data_len > UINT32_MAX") == 2
 
     fb_core_c = no_comments((REPO / "src/fb.c").read_text())
     cw = extract_c_fn(fb_core_c, "ssize_t fb_console_write(const char *bfr, size_t len)")
@@ -366,6 +403,7 @@ int main(void)
 
 def test_standalone_uart_fast_path_and_mu_sha384_cache_compiled(tmp_path):
     hv_c = (WIN / "hv.c").read_text()
+    ls_c = (WIN / "hv_logstrip.c").read_text()
     sec_c = (REPO / "src/secboot.c").read_text()
     exc_c = no_comments((WIN / "hv_exc.c").read_text())
 
@@ -375,13 +413,31 @@ def test_standalone_uart_fast_path_and_mu_sha384_cache_compiled(tmp_path):
     fn_uart_fast = extract_c_fn(
         hv_c, "bool hv_standalone_uart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)"
     )
+    fn_uart_tail = extract_c_fn(
+        hv_c, "u32 hv_standalone_uart_tail(void (*emit)(void *ctx, u8 c), void *ctx)"
+    )
+    # Hot UTXH paths must never touch ls_lock or hv_logstrip_visible().
+    assert "hv_logstrip_" not in fn_uart_fast
+    fn_uart_slow = extract_c_fn(hv_c, "static bool handle_standalone_uart(")
+    assert "hv_logstrip_" not in fn_uart_slow
+
+    fn_ls_commit = extract_c_fn(ls_c, "static void ls_commit(struct ls_ring *r)")
+    fn_ls_putc = extract_c_fn(ls_c, "static void ls_putc_locked(struct ls_ring *r, u8 c)")
+    fn_ls_copy = extract_c_fn(ls_c, "static u32 ls_copy_ring(")
+    fn_ls_emit = extract_c_fn(ls_c, "static void ls_guest_emit(void *ctx, u8 c)")
+    fn_ls_snap = extract_c_fn(ls_c, "u32 hv_logstrip_snapshot(")
+
+    fn_clear_sha = extract_c_fn(sec_c, "void secboot_clear_windows_mu_sha384(void)")
     fn_get_sha = extract_c_fn(
         sec_c, "bool secboot_get_windows_mu_sha384(const void *image, size_t size, u8 out[48])"
     )
-    assert "win_mu_sha384_valid = false;" in extract_c_fn(
+    fn_check_win = extract_c_fn(
         sec_c,
         "int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict *out_verdict)",
     )
+    assert "secboot_clear_windows_mu_sha384();" in fn_check_win
+    # Must publish win_mu_sha384_valid = true only AFTER sep_csr_record_digest() succeeds.
+    assert fn_check_win.index("sep_csr_record_digest(") < fn_check_win.index("win_mu_sha384_valid = true;")
 
     harness = f"""
 #include <assert.h>
@@ -393,7 +449,7 @@ def test_standalone_uart_fast_path_and_mu_sha384_cache_compiled(tmp_path):
 
 typedef uint8_t u8;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long u64;
 
 #define BIT(x) (1ULL << (x))
 #define GENMASK(h, l) (((~0ULL) - (1ULL << (l)) + 1ULL) & (~0ULL >> (63 - (h))))
@@ -409,34 +465,87 @@ typedef uint64_t u64;
 #define ESR_ISS_DABORT_WnR   BIT(6)
 #define ESR_ISS_DABORT_DFSC  GENMASK(5, 0)
 
-#define ESP_STAGE2 1
 #define STANDALONE_UART_RING 64
 #define SEP_CSR_DIGEST_LEN 48
+#define HV_LOGSTRIP_SECONDS 300
+#define HV_LOGSTRIP_GUEST_LINES 8
+#define HV_LOGSTRIP_HOST_LINES 5
+#define HV_LOGSTRIP_COLS 172
 
 struct exc_info {{ u64 regs[32]; }};
 
 static u64 standalone_uart_base;
 static char standalone_uart_ring[STANDALONE_UART_RING];
 static u32 standalone_uart_total;
-static bool mock_logstrip_vis;
-static char logstrip_buf[16];
-static u32 logstrip_len;
-
-static bool hv_logstrip_visible(void) {{ return mock_logstrip_vis; }}
-static void hv_logstrip_guest_putc(u8 c)
-{{
-    if (logstrip_len < sizeof(logstrip_buf))
-        logstrip_buf[logstrip_len++] = (char)c;
-}}
 
 {fn_uart_fast}
+
+{fn_uart_tail}
+
+static int ls_lock;
+static void spin_lock(int *l) {{ (void)l; }}
+static void spin_unlock(int *l) {{ (void)l; }}
+static u64 ls_seconds(void) {{ return 420; }}
+
+struct ls_ring {{
+    char line[HV_LOGSTRIP_GUEST_LINES][HV_LOGSTRIP_COLS + 1];
+    u32 lines;
+    u32 head;
+    u32 count;
+    char cur[HV_LOGSTRIP_COLS + 1];
+    u32 cur_len;
+}};
+
+static struct ls_ring ls_guest = {{.lines = HV_LOGSTRIP_GUEST_LINES}};
+static struct ls_ring ls_host = {{.lines = HV_LOGSTRIP_HOST_LINES}};
+static u64 ls_guest_bytes;
+
+{fn_ls_commit}
+{fn_ls_putc}
+{fn_ls_copy}
+{fn_ls_emit}
+{fn_ls_snap}
 
 static const void *win_mu_sha384_ptr;
 static size_t win_mu_sha384_size;
 static u8 win_mu_sha384_digest[SEP_CSR_DIGEST_LEN];
 static bool win_mu_sha384_valid;
 
+enum secboot_verdict {{ SECBOOT_UNSIGNED = 0, SECBOOT_MEASURED = 1, SECBOOT_BAD_FORMAT = 2 }};
+struct measurement {{ enum secboot_verdict verdict; u8 sha256[32]; }};
+static struct measurement mock_m;
+static bool mock_csr_fail;
+static bool mock_enforcing;
+static bool all_verified = true;
+static const char TRAILER_MAGIC[9] = "AURASIG!";
+static const char SIG_TAG[5] = "SIG0";
+#define SIG_TAG_LEN 4
+#define AURORA_MBL_EVENT_UBOOT 1
+static struct measurement *add(const char *n, enum secboot_verdict v)
+{{
+    (void)n;
+    memset(&mock_m, 0, sizeof(mock_m));
+    mock_m.verdict = v;
+    return &mock_m;
+}}
+static void aura_sha256(const void *p, size_t n, u8 out[32]) {{ (void)p; (void)n; memset(out, 0x11, 32); }}
+static int settle(struct measurement *m, const char *what) {{ (void)m; (void)what; return 0; }}
+static void sep_sha384(const void *p, size_t n, u8 out[48])
+{{
+    const u8 *b = (const u8 *)p;
+    memset(out, (n && b) ? b[0] : 0, 48);
+}}
+static int sep_csr_record_digest(u32 ev, u32 v, const char *c, size_t len, const u8 d[48])
+{{
+    (void)ev; (void)v; (void)c; (void)len; (void)d;
+    return mock_csr_fail ? -1 : 0;
+}}
+static void sep_csr_record_failed(void) {{}}
+static bool refuses_unverified(void) {{ return mock_enforcing; }}
+
+{fn_clear_sha}
 {fn_get_sha}
+{fn_check_win}
 
 int main(void)
 {{
@@ -459,16 +568,20 @@ int main(void)
     assert(hv_standalone_uart_try_fast_access(&ctx, ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 31) | esr_s2, base + 0x10));
     assert(ctx.regs[31] == 0xcafebabeULL);
 
-    /* UTXH write records in ring; logstrip only receives when visible */
-    mock_logstrip_vis = false;
-    ctx.regs[1] = 'A';
-    assert(hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x20));
-    assert(standalone_uart_total == 1 && standalone_uart_ring[0] == 'A' && logstrip_len == 0);
-    mock_logstrip_vis = true;
-    ctx.regs[1] = 'B';
-    assert(hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x20));
-    assert(standalone_uart_total == 2 && standalone_uart_ring[1] == 'B');
-    assert(logstrip_len == 1 && logstrip_buf[0] == 'B');
+    /* UTXH writes go straight to standalone_uart_ring (lock-free), and hv_logstrip_snapshot()
+     * reconstructs them on demand even after t > 300s (or when logstrip was hidden). */
+    const char *msg = "line1\\npanic_here";
+    for (size_t i = 0; msg[i]; i++) {{
+        ctx.regs[1] = (u8)msg[i];
+        assert(hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x20));
+    }}
+    assert(standalone_uart_total == strlen(msg));
+    char rows[16][HV_LOGSTRIP_COLS + 1];
+    u32 nrows = hv_logstrip_snapshot(rows, 16);
+    assert(nrows == 3);
+    assert(strstr(rows[0], "guest uart 16 bytes") != NULL);
+    assert(strcmp(rows[1], "G line1") == 0);
+    assert(strcmp(rows[2], "G>panic_here") == 0);
 
     /* Reject SEA, non-ISV, wrong page, other register offsets */
     assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd | ESR_ISS_DABORT_EA, base + 0x10));
@@ -478,18 +591,35 @@ int main(void)
     assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd, base + 0x24));
     assert(!hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x10));
 
-    /* Mu SHA-384 cache exact (ptr, size) contract */
+    /* Mu SHA-384 cache: failed sep_csr_record_digest() must NOT publish digest */
     u8 buf1[64], buf2[64], out[48];
-    memset(win_mu_sha384_digest, 0x5a, sizeof(win_mu_sha384_digest));
+    memset(buf1, 0x5a, sizeof(buf1));
+    memset(buf2, 0xa5, sizeof(buf2));
+    size_t sz = sizeof(buf1);
+    enum secboot_verdict v;
+    mock_csr_fail = true;
+    mock_enforcing = true;
+    assert(secboot_check_windows_image(buf1, &sz, &v) == -1);
     assert(!secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
-    win_mu_sha384_ptr = buf1;
-    win_mu_sha384_size = sizeof(buf1);
-    win_mu_sha384_valid = true;
-    assert(secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
-    assert(out[0] == 0x5a && out[47] == 0x5a);
+    mock_enforcing = false;
+    assert(secboot_check_windows_image(buf1, &sz, &v) == 0);
+    assert(!secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
+
+    /* On success: misses on wrong ptr/size/NULL, hits ONCE on exact match, then clears (one-shot) */
+    mock_csr_fail = false;
+    assert(secboot_check_windows_image(buf1, &sz, &v) == 0);
     assert(!secboot_get_windows_mu_sha384(buf2, sizeof(buf2), out));
     assert(!secboot_get_windows_mu_sha384(buf1, sizeof(buf1) - 1, out));
     assert(!secboot_get_windows_mu_sha384(NULL, sizeof(buf1), out));
+    assert(secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
+    assert(out[0] == 0x5a && out[47] == 0x5a);
+    /* Second read must miss (consumed on hit, preventing freed-pointer reuse aliasing) */
+    assert(!secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
+
+    /* Explicit clear invalidates cached digest before buffer free */
+    assert(secboot_check_windows_image(buf2, &sz, &v) == 0);
+    secboot_clear_windows_mu_sha384();
+    assert(!secboot_get_windows_mu_sha384(buf2, sizeof(buf2), out));
 
     puts("PASS standalone_uart_and_mu_sha384_suite");
     return 0;
@@ -506,3 +636,151 @@ int main(void)
     )
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert "PASS standalone_uart_and_mu_sha384_suite" in out
+
+
+def test_fb_shadow_logstrip_burnin_and_slow_tick_compiled(tmp_path):
+    """Compiled ASan+UBSan verification of hv_fb_convert_slice():
+    1. When hv_logstrip_visible() flips true -> false without guest redraw, the next
+       slice pass (even a non-full_sweep pass) restores every scanline in the logstrip
+       band back to guest pixels (zero permanent burn-in).
+    2. On slow_primary_tick SoCs (T8142/T6050/T6051), cold-row updates are detected
+       immediately on pass 1 (full CRC sweep) while unchanged rows skip scanout writes.
+    """
+    fb_c = (WIN / "hv_fb_shadow.c").read_text()
+    fn_reset = extract_c_fn(fb_c, "static void hv_fb_reset_dirty_cache(void)\n{")
+    fn_inval = extract_c_fn(fb_c, "static void hv_fb_invalidate_rows(u32 from, u32 to)\n{")
+    fn_slice = extract_c_fn(fb_c, "void hv_fb_convert_slice(u32 lines)\n{")
+
+    harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef unsigned long u64;
+
+#define RELEASE 1
+#define HV_FB_COLD_SWEEP_PERIOD 6U
+#define HV_FB_HOT_FRAMES        6U
+#define HV_FB_HOT_MARGIN        4U
+#define LOGSTRIP_TOP            24U
+#define FB_W                    8U
+#define FB_H                    32U
+
+struct hv_soc_caps {{ bool slow_primary_tick; }};
+static struct hv_soc_caps mock_caps;
+static const struct hv_soc_caps *hv_soc_caps_get(void) {{ return &mock_caps; }}
+
+static u32 bgra_buf[FB_H * FB_W];
+static u32 scanout_buf[FB_H * FB_W];
+static u32 *hv_fb_shadow = bgra_buf;
+static const u32 *hv_fb_source = bgra_buf;
+static u32 *hv_fb_scanout = scanout_buf;
+static u32 hv_fb_stride_px = FB_W;
+static u32 hv_fb_height = FB_H;
+static bool hv_fb_source_cached = true;
+static u32 hv_fb_paused;
+static u64 hv_fb_cursor;
+static bool hv_fb_banner_active;
+static bool mock_logstrip_vis;
+
+static u64 row_hash_arr[FB_H];
+static u8 row_valid_arr[FB_H];
+static u8 row_hot_arr[FB_H];
+static u64 *hv_fb_row_hash = row_hash_arr;
+static u8 *hv_fb_row_hash_valid = row_valid_arr;
+static u8 *hv_fb_row_hot = row_hot_arr;
+static u32 hv_fb_hash_rows = FB_H;
+
+static void dc_civac_range(void *addr, size_t len) {{ (void)addr; (void)len; }}
+static void sysop(const char *op) {{ (void)op; }}
+static void hv_fb_stamp_banner_scanout(void) {{}}
+static u32 hv_fb_logstrip_top(void) {{ return LOGSTRIP_TOP; }}
+static bool hv_logstrip_visible(void) {{ return mock_logstrip_vis; }}
+
+static u64 hv_fb_hash_row(const u32 *src, u32 width_px)
+{{
+    u64 h = 1469598103934665603ULL;
+    for (u32 i = 0; i < width_px; i++) {{
+        h ^= src[i];
+        h *= 1099511628211ULL;
+    }}
+    return h;
+}}
+
+{fn_reset}
+{fn_inval}
+
+static void hv_fb_stamp_logstrip_scanout(void)
+{{
+    if (!hv_logstrip_visible())
+        return;
+    for (u32 y = LOGSTRIP_TOP; y < FB_H; y++)
+        for (u32 x = 0; x < FB_W; x++)
+            hv_fb_scanout[y * FB_W + x] = 0x04040140U;
+    hv_fb_invalidate_rows(LOGSTRIP_TOP, FB_H);
+}}
+
+{fn_slice}
+
+static u32 pack_bgra(u32 p)
+{{
+    return ((p & 0xff) << 2) | (((p >> 8) & 0xff) << 12) | (((p >> 16) & 0xff) << 22);
+}}
+
+int main(void)
+{{
+    /* Fill guest BGRA with recognizable per-row color */
+    for (u32 y = 0; y < FB_H; y++)
+        for (u32 x = 0; x < FB_W; x++)
+            bgra_buf[y * FB_W + x] = 0x00102000U + (y << 16) + x;
+
+    /* Pass 0 (full sweep) while logstrip is visible: top rows get guest pixels, bottom band gets logstrip */
+    mock_caps.slow_primary_tick = false;
+    mock_logstrip_vis = true;
+    hv_fb_reset_dirty_cache();
+    hv_fb_convert_slice(FB_H);
+    for (u32 y = 0; y < LOGSTRIP_TOP; y++)
+        assert(scanout_buf[y * FB_W] == pack_bgra(bgra_buf[y * FB_W]));
+    for (u32 y = LOGSTRIP_TOP; y < FB_H; y++)
+        assert(scanout_buf[y * FB_W] == 0x04040140U);
+
+    /* Logstrip expires (true -> false) WITHOUT guest redrawing bgra_buf.
+     * Pass 1 is NOT a full_sweep (pass % 6 == 1), yet all logstrip rows must be restored! */
+    mock_logstrip_vis = false;
+    hv_fb_convert_slice(FB_H);
+    for (u32 y = 0; y < FB_H; y++)
+        for (u32 x = 0; x < FB_W; x++)
+            assert(scanout_buf[y * FB_W + x] == pack_bgra(bgra_buf[y * FB_W + x]));
+
+    /* slow_primary_tick SoCs (T8142/T6050/T6051): even with row_hot == 0 and pass % 6 != 0,
+     * a modified cold row must update immediately on the very next pass while untouched rows
+     * skip scanout writes (sentinel stays untouched). */
+    mock_caps.slow_primary_tick = true;
+    memset(row_hot_arr, 0, sizeof(row_hot_arr));
+    scanout_buf[0] = 0xdeadbeefU; /* sentinel on unchanged row 0 */
+    bgra_buf[5 * FB_W] = 0x00abcdefU; /* modify cold row 5 */
+    hv_fb_convert_slice(FB_H); /* pass 2 (2 % 6 != 0) */
+    assert(scanout_buf[0] == 0xdeadbeefU); /* row 0 hash matched -> skipped scanout write */
+    assert(scanout_buf[5 * FB_W] == pack_bgra(0x00abcdefU)); /* cold row 5 updated immediately */
+
+    puts("PASS fb_shadow_burnin_and_slow_tick_suite");
+    return 0;
+}}
+"""
+    src = tmp_path / "fb_shadow_burnin_host.c"
+    exe = tmp_path / "fb_shadow_burnin_host"
+    src.write_text(harness)
+    subprocess.run(
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+         str(src), "-o", str(exe)],
+        check=True,
+    )
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    assert "PASS fb_shadow_burnin_and_slow_tick_suite" in out

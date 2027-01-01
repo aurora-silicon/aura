@@ -1466,11 +1466,8 @@ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, boo
     if (off == 0x20) { /* UTXH */
         u8 c = (u8)(*val & 0xff);
         u32 idx = __atomic_fetch_add(&standalone_uart_total, 1, __ATOMIC_RELAXED);
-        standalone_uart_ring[idx % STANDALONE_UART_RING] = (char)c;
-#ifdef ESP_STAGE2
-        if (hv_logstrip_visible())
-            hv_logstrip_guest_putc(c);
-#endif
+        __atomic_store_n(&standalone_uart_ring[idx % STANDALONE_UART_RING], (char)c,
+                         __ATOMIC_RELAXED);
     }
     return true;
 }
@@ -1500,12 +1497,24 @@ bool hv_standalone_uart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)
         return false;
     u8 c = (srt < 31) ? (u8)(ctx->regs[srt] & 0xff) : 0;
     u32 idx = __atomic_fetch_add(&standalone_uart_total, 1, __ATOMIC_RELAXED);
-    standalone_uart_ring[idx % STANDALONE_UART_RING] = (char)c;
-#ifdef ESP_STAGE2
-    if (hv_logstrip_visible())
-        hv_logstrip_guest_putc(c);
-#endif
+    __atomic_store_n(&standalone_uart_ring[idx % STANDALONE_UART_RING], (char)c, __ATOMIC_RELAXED);
     return true;
+}
+
+u32 hv_standalone_uart_tail(void (*emit)(void *ctx, u8 c), void *ctx)
+{
+    u32 total = __atomic_load_n(&standalone_uart_total, __ATOMIC_ACQUIRE);
+    if (!emit || !total)
+        return total;
+    u32 avail = total < STANDALONE_UART_RING ? total : STANDALONE_UART_RING;
+    u32 len = avail < 4096U ? avail : 4096U;
+    u32 start = total - len;
+    for (u32 i = 0; i < len; i++) {
+        u8 c = (u8)__atomic_load_n(&standalone_uart_ring[(start + i) % STANDALONE_UART_RING],
+                                   __ATOMIC_RELAXED);
+        emit(ctx, c);
+    }
+    return total;
 }
 
 static bool hv_t8103_hpm_match(char *hpm_path, void *skip_idx_ptr)
@@ -3473,7 +3482,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (!(hv_soc_caps_get()->allows_no_fast_ipi && !hv_fast_ipi()))
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
 
-    standalone_uart_total = 0;
+    __atomic_store_n(&standalone_uart_total, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&standalone_uart_base, 0, __ATOMIC_RELEASE);
     {
         int uart_path[8];

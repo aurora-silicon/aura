@@ -410,7 +410,8 @@ SEP_CSR_EXPORT int sep_csr_record_digest_to(struct sep_csr_log *log, u32 event_t
         !valid_component_label(component, &comp_len))
         return record_failure(log);
 #else
-    if (log->finalized || log->count >= AURORA_MBL_MAX_ENTRIES || !component ||
+    if (!log || log->record_failed || !component_sha384 || log->finalized ||
+        log->count >= AURORA_MBL_MAX_ENTRIES || data_len > UINT32_MAX || !component ||
         !(comp_len = strlen(component)) || comp_len >= 64u)
         return record_failure(log);
 #endif
