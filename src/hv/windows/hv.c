@@ -3121,6 +3121,7 @@ static int hv_start_session(void *entry, u64 regs[4])
         if (filler) {
             memset(filler, 0, SZ_16K);
             dc_civac_range(filler, SZ_16K);
+            sysop("dsb sy");
         }
         for (u64 off = adt_size; off < ADT_EL2_WINDOW_SIZE; off += SZ_16K) {
             if (!filler || hv_map_hw(adt_base + off, (u64)filler, SZ_16K) < 0) {
