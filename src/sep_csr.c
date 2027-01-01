@@ -410,7 +410,8 @@ SEP_CSR_EXPORT int sep_csr_record_digest_to(struct sep_csr_log *log, u32 event_t
         !valid_component_label(component, &comp_len))
         return record_failure(log);
 #else
-    if (log->finalized || log->count >= AURORA_MBL_MAX_ENTRIES || !component ||
+    if (!log || log->record_failed || !component_sha384 || log->finalized ||
+        log->count >= AURORA_MBL_MAX_ENTRIES || data_len > UINT32_MAX || !component ||
         !(comp_len = strlen(component)) || comp_len >= 64u)
         return record_failure(log);
 #endif
@@ -604,6 +605,13 @@ int sep_csr_record(u32 event_type, u32 verdict, const char *component, const voi
 {
     ensure_global_log();
     return sep_csr_record_to(&g_csr_log, event_type, verdict, component, data, len);
+}
+
+int sep_csr_record_digest(u32 event_type, u32 verdict, const char *component, size_t len,
+                          const u8 digest[SEP_CSR_DIGEST_LEN])
+{
+    ensure_global_log();
+    return sep_csr_record_digest_to(&g_csr_log, event_type, verdict, component, len, digest);
 }
 
 /* ---- SKS EP 0x12 / op 0x1a / sub_op 0x12 (sealed_hashes_set) encoders ---- */
