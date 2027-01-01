@@ -190,6 +190,11 @@ void smc_set_timeout(smc_dev_t *smc, u32 usec)
     smc->timeout_usec = usec;
 }
 
+bool smc_is_adopted(const smc_dev_t *smc)
+{
+    return smc->adopted;
+}
+
 void smc_shutdown_timed(smc_dev_t *smc, u32 timeout_usec)
 {
     if (!smc)

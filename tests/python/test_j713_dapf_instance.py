@@ -38,6 +38,8 @@ _Static_assert(sizeof(u64) == 8, "the aura host fixture requires an LP64 host");
 #define PMGR_PS_ACTUAL 0xf0U
 #define PMGR_PS_ACTIVE 15
 #define FIELD_GET(mask,val) (((val)&(mask)) >> __builtin_ctz(mask))
+#define FIELD_PREP(mask,val) ((((unsigned)(val)) << __builtin_ctz(mask)) & (mask))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define ALIGN_UP(x, a)   (((x) + ((a) - 1)) & ~((a) - 1))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 #define max(a, b) (((a) > (b)) ? (a) : (b))
@@ -101,8 +103,11 @@ static int pmgr_adt_power_enable(const char *p) {
  consumer_enables++;if(enable_error)return -1;consumer_active=true;return 0;
 }
 static int pmgr_adt_power_disable(const char *p){(void)p;disables++;return 0;}
-struct pmgr_device {unsigned flags;};
+struct pmgr_device {unsigned flags; struct {u32 offset; u32 group;} group_and_offset;};
 static const struct pmgr_device device;
+static bool pmgr_use_group_and_offset;
+static void pmgr_adt_get_parents(const struct pmgr_device *dev, u16 parents[2])
+{(void)dev;parents[0]=parents[1]=0;}
 static int pmgr_find_device(unsigned id,const struct pmgr_device **out)
 {assert(id==126||id==127);*out=&device;return 0;}
 static uintptr_t pmgr_device_get_addr(unsigned die,const struct pmgr_device *dev)

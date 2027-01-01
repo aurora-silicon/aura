@@ -12,6 +12,8 @@
 #include "firmware.h"
 #include "heapblock.h"
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
+#include "malloc.h"
+
 #include "hv/windows/hv.h"
 #include "hv/windows/hv_s2r.h"
 #include "hv/windows/hv_s2r_extoff.h"
@@ -97,6 +99,41 @@ static char *winmu_spec = NULL;
 extern int rust_load_image(const char *spec, void **image, size_t *size, bool *proxy_request,
                            char *trial, size_t trial_capacity);
 extern void rust_free_image(void *image, size_t size);
+
+#define WINMU_IMAGE_CAP (64UL << 20)
+
+/*
+ * A Mu image is mostly padding and an ESP is small, so winmu= may name a gzip file. Returns the
+ * image to run: `file` itself, or a new buffer (*unpacked, for free()) when it was compressed; NULL
+ * when it does not unpack. The caller has checked the signature, which covers the file as stored.
+ */
+static void *winmu_unpack(void *file, size_t *size, void **unpacked)
+{
+    *unpacked = NULL;
+    if (*size < sizeof(gz_magic) || memcmp(file, gz_magic, sizeof(gz_magic)))
+        return file;
+    /* header, the shortest deflate stream, trailer */
+    if (*size < 10 + 2 + 8 || *size > WINMU_IMAGE_CAP) {
+        printf("Payload: winmu: %lu bytes are no gzip file of an image\n", *size);
+        return NULL;
+    }
+
+    u32 image_size;
+    memcpy(&image_size, (const u8 *)file + *size - sizeof(image_size), sizeof(image_size));
+    void *image = image_size && image_size <= WINMU_IMAGE_CAP && heapblock_malloc_fits(image_size)
+                      ? malloc(image_size)
+                      : NULL;
+    unsigned int dest_len = image_size, source_len = *size;
+    if (!image || tinf_gzip_uncompress(image, &dest_len, file, &source_len) != TINF_OK ||
+        source_len != *size || dest_len != image_size) {
+        printf("Payload: winmu: %lu bytes of gzip do not unpack to %u bytes\n", *size, image_size);
+        free(image);
+        return NULL;
+    }
+    printf("Payload: winmu: unpacked %lu -> %u bytes\n", *size, image_size);
+    *size = image_size;
+    return *unpacked = image;
+}
 #endif
 #ifdef SPTM_VIRT_ESP
 static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
@@ -858,7 +895,7 @@ int payload_run(void)
 
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
     if (winmu_spec) {
-        void *mu_img = NULL;
+        void *mu_file = NULL, *mu_img, *mu_unpacked;
         size_t mu_size = 0;
         size_t mu_alloc_size = 0;
         enum secboot_verdict mu_verdict = SECBOOT_UNSIGNED;
@@ -872,18 +909,29 @@ int payload_run(void)
             printf("Payload: winmu NVMe init failed\n");
             return -1;
         }
-        if (rust_load_image(winmu_spec, &mu_img, &mu_size, NULL, NULL, 0) || !mu_img || !mu_size) {
+        if (rust_load_image(winmu_spec, &mu_file, &mu_size, NULL, NULL, 0) || !mu_file ||
+            !mu_size) {
             printf("Payload: winmu could not read %s\n", winmu_spec);
             nvme_shutdown();
             return -1;
         }
         mu_alloc_size = mu_size;
-        if (secboot_check_windows_image(mu_img, &mu_size, &mu_verdict)) {
-            rust_free_image(mu_img, mu_alloc_size);
+        if (secboot_check_windows_image(mu_file, &mu_size, &mu_verdict)) {
+            rust_free_image(mu_file, mu_alloc_size);
+            nvme_shutdown();
+            return -1;
+        }
+        mu_img = winmu_unpack(mu_file, &mu_size, &mu_unpacked);
+        if (!mu_img) {
+            rust_free_image(mu_file, mu_alloc_size);
             nvme_shutdown();
             return -1;
         }
         hv_windows_secboot_set_mu_verdict((u32)mu_verdict);
+        if (mu_unpacked) {
+            rust_free_image(mu_file, mu_alloc_size);
+            mu_file = NULL;
+        }
 
         /*
          * While NVMe is still up, pre-stage the highest-generation valid A/B authenticated
@@ -955,18 +1003,11 @@ int payload_run(void)
         hv_s2r_extoff_boot();
         /* From here the PMU note says how far the start got. */
         pmu_set_win_note(PMU_WIN_START_STORAGE);
-        if (chip_id == T6050) {
-            nvme_quiesce_for_next = true;
-            nvme_request_normal_shutdown();
-        }
-        bool nvme_ok = nvme_shutdown();
-        nvme_quiesce_for_next = false;
-        if (!nvme_ok) {
-            rust_free_image(mu_img, mu_alloc_size);
-            return -1;
-        }
-        hv_boot_windows_mu_standalone(mu_img, mu_size);
-        rust_free_image(mu_img, mu_alloc_size);
+        if (hv_nvme_shutdown_for_guest())
+            hv_boot_windows_mu_standalone(mu_img, mu_size);
+        free(mu_unpacked);
+        if (mu_file)
+            rust_free_image(mu_file, mu_alloc_size);
         return -1;
     }
 #endif

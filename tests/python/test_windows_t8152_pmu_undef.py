@@ -9,7 +9,8 @@ that call only on T8142, answered it as a PSCI call, and Mu asserted.  These rul
 1. One predicate, hv_absent_pmuv3() (T8142 or T8152), opens the NTSRG service and every
    chip gate of the recovery (vector redirect, trampoline, wedge recovery, re-verify, module
    walk); hv_windows_configure() accepts the guest-compatibility bit on exactly those chips.
-2. The kernel-build-specific diagnostics and the Mu SP_EL0 repair stay T8142-only.
+2. The current-process diagnostic uses hv_absent_pmuv3() + hv_absent_pmu_translate(), and the Mu
+   SP_EL0 repair stays gated to guest-compat + Mu timer phase without a T8142-only chip lock.
 3. On T8152 the recovery reads and writes guest memory only inside the guest RAM window.
 4. Every PMU instruction encoding the boot manager uses (encodings from the Arm ARM) decodes,
    the way hv_t8142_sysreg_assist_impl() decodes it, to a register the software PMU answers.
@@ -57,7 +58,7 @@ def test_one_predicate_names_the_absent_pmuv3_chips():
 
     rows = caps_rows(source("hv_platform.c"))
     absent_chips = {field(r, "chip_id") for r in rows if field(r, "absent_pmuv3") == "true"}
-    assert absent_chips == {"T8142", "T8152", "T6050", "T6051", "T8132"}
+    assert absent_chips == {"T8142", "T8152", "T6050", "T6051", "T8132", "T6041"}
     # Single generic T8152 (board_id == 0) row enables unified CPUFREQ and MTP handoff.
     t8152_rows = [r for r in rows if field(r, "chip_id") == "T8152"]
     assert len(t8152_rows) == 1 and field(t8152_rows[0], "board_id") == "0"
@@ -90,11 +91,14 @@ def test_ntsrg_is_served_on_both_chips_without_the_opt_in():
     assert "ctx->regs[0] = handled;" in first
 
 
-def test_build_specific_diagnostics_and_sp_el0_repair_stay_t8142():
+def test_build_specific_diagnostics_and_sp_el0_repair_generalized():
     undef = source("hv_exc_undef.c")
     exc = source("hv_exc.c")
-    assert "if (chip_id != T8142 || !t8142_kernel_base)" in function_body(
-        undef, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
+    cur_proc = function_body(undef, "static void hv_report_t8142_current_process(struct exc_info *ctx)")
+    assert "if (!hv_absent_pmuv3() || !t8142_kernel_base)" in cur_proc
+    assert "chip_id != T8142" not in cur_proc
+    assert "hv_absent_pmu_translate(" in cur_proc
+    assert "hv_translate(" not in code(cur_proc)
     # Dynamic PE-export bugcheck helpers cover all SoCs uniformly (including T8152).
     check = function_body(undef, "void hv_check_t8142_bugcheck(void)")
     assert "if (reported || !t8142_kernel_base)" in check
@@ -104,8 +108,9 @@ def test_build_specific_diagnostics_and_sp_el0_repair_stay_t8142():
     report = function_body(undef, "static void hv_report_t8142_bugcheck(struct exc_info *ctx)")
     assert "if (reported || !t8142_kernel_base)" in report
     assert "hv_nt_kibugcheckdata_rva()" in report
-    assert "hv_windows_guest_compat_enabled() && chip_id == T8142 && " \
-           "hv_native_aic_mu_timer_active()" in exc
+    exc_exit = function_body(exc, "static void hv_exc_exit(struct exc_info *ctx)")
+    assert "chip_id == T8142" not in exc_exit
+    assert "hv_windows_guest_compat_enabled() && hv_native_aic_mu_timer_active()" in exc_exit
 
 
 def test_t8152_recovery_stays_inside_mapped_guest_ram():

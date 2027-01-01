@@ -716,15 +716,63 @@ int pmgr_adt_is_powered(const char *path)
     if (len % sizeof(*devices))
         return -1;
 
+    u32 stack[64];
+    u32 seen[64];
+    u32 sp = 0, n_seen = 0, checked = 0;
+
     for (u32 i = 0; i < len / sizeof(*devices); i++) {
+        if (sp >= ARRAY_SIZE(stack))
+            return -1;
+        stack[sp++] = devices[i] & (PMGR_DIE_ID | PMGR_DEVICE_ID);
+    }
+
+    while (sp) {
+        u32 entry = stack[--sp];
+        u16 id = FIELD_GET(PMGR_DEVICE_ID, entry);
+        u8 die = FIELD_GET(PMGR_DIE_ID, entry);
         const struct pmgr_device *device;
-        u16 id = FIELD_GET(PMGR_DEVICE_ID, devices[i]);
-        u8 die = FIELD_GET(PMGR_DIE_ID, devices[i]);
+
+        if (!id)
+            return -1;
+
+        bool dup = false;
+        for (u32 j = 0; j < n_seen; j++) {
+            if (seen[j] == entry) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        if (n_seen >= ARRAY_SIZE(seen))
+            return -1;
+        seen[n_seen++] = entry;
 
         if (pmgr_find_device(id, &device))
             return -1;
-        if (device->flags & PMGR_FLAG_VIRTUAL)
+
+        /*
+         * Virtual entries have no PS register of their own: walk their parents so
+         * nodes whose clock-gates list only a -V alias (such as T8140 /arm-io/ans
+         * APCIE_SYS_ST-V) still check their real hardware parent(s). On PMGR2/ps-groups
+         * tables, real hardware domains also set PMGR_FLAG_VIRTUAL while carrying a
+         * non-zero group/offset; only group 0 && offset 0 entries are virtual there.
+         */
+        bool is_virtual = (device->flags & PMGR_FLAG_VIRTUAL) &&
+                          !(pmgr_use_group_and_offset &&
+                            (device->group_and_offset.group || device->group_and_offset.offset));
+        if (is_virtual) {
+            u16 parents[2];
+            pmgr_adt_get_parents(device, parents);
+            for (int p = 0; p < 2; p++) {
+                if (!parents[p])
+                    continue;
+                if (sp >= ARRAY_SIZE(stack))
+                    return -1;
+                stack[sp++] = FIELD_PREP(PMGR_DIE_ID, die) | parents[p];
+            }
             continue;
+        }
 
         uintptr_t addr = pmgr_device_get_addr(die, device);
         if (!addr)
@@ -732,9 +780,10 @@ int pmgr_adt_is_powered(const char *path)
 
         if (FIELD_GET(PMGR_PS_ACTUAL, read32(addr)) != PMGR_PS_ACTIVE)
             return 0;
+        checked++;
     }
 
-    return 1;
+    return checked ? 1 : -1;
 }
 
 static void pmgr_gate_fill(u8 die, u16 id, struct pmgr_gate *gate)

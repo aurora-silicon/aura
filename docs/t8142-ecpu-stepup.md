@@ -128,18 +128,17 @@ P must be unchanged. Any failure refuses guest entry, quarantines the session
 and is never retried on that resident. State 2 performs the checks and writes
 nothing.
 
-With `"cpufreq": "j813-manual-v1"` both flags are set: the ownership latch is
-the same, and `hv_start()` still finds the handoff values because nothing else
-writes the controllers before it. Boots keep that policy. Mu 45087b59 must see the
-ownership marker: without it, `AcpiPlatform.c:4220-4223` frees the rejected CPUF
-SSDT and re-reads the same section without clearing the pointer, the second
-rejection frees it again and DxeCore asserts in `Pool.c(730)` before Windows
-(boot 145). With the marker, Mu's gate reads only `/chosen` properties and the
-SSDT is a constant `_STA`/`_CRS`; nothing in Mu reads the E state.
-`AppleCpuFreq` 0.2.0.3 exposes E levels 1..2 only; its D0 entry fails with
-`STATUS_DEVICE_DATA_ERROR` on a higher boot level after reads alone, so
-`AURA8142` shows a start failure. Its only register write is in the SET IOCTL,
-which requires a successful D0.
+On J813 with Windows `AppleCpuFreqJ813Pep` active, set
+`"cpufreq": "boot-dvfs"`. This keeps the ownership latch and allows
+`"ecpu_boot_state": 6` without publishing a second clock-control device.
+Verify that the PEP registers all ten processors and both domains, that
+the requested and current states agree, and that failure counts stay zero.
+
+The manual `j813-manual-v1` profile publishes `AURA8142` for diagnostics.
+`AppleCpuFreq` 0.2.0.3 accepts E states 1 and 2. A higher initial state
+can cause a Code 10 startup failure. The original boot 145 workaround kept
+the marker because Mu `45087b59` freed a withheld CPUF table twice.
+Update Mu to include `05cc3f7` before dropping the marker.
 
 `tools/windows_ecpu_boot_e2e.py` compiles the actual setter, table, apply,
 latch, `hv_start()` prologue and proxy cases against a register and ADT model.

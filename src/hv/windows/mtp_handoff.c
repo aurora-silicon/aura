@@ -28,9 +28,10 @@
 #define MTP_PATH          "/arm-io/mtp"
 #define DART_PATH         "/arm-io/dart-mtp"
 #define DOCK_PATH         "/arm-io/dockchannel-mtp"
-#define MTP_STAGE_DVA     0x1800000ULL
-#define MTP_STAGE_SIZE    0x100000ULL
-#define MTP_RESERVE_SIZE  0x200000ULL
+#define MTP_STAGE_DVA       0x1800000ULL
+#define MTP_STAGE_SIZE      0x100000ULL
+#define MTP_RESERVE_SIZE    0x200000ULL
+#define MTP_V8_RESERVE_SIZE 0x800000ULL
 #define MTP_SRAM_ALIGN    0x100000ULL
 #define MTP_SRAM_MAX_SIZE 0x1000000ULL
 #define MTP_TIMEOUT       (3 * USEC_PER_SEC)
@@ -384,6 +385,113 @@ bool hv_windows_mtp_stop(void)
         __atomic_store_n(&mtp.failed, true, __ATOMIC_RELEASE);
     mtp.stopped = !failed && exc_count == before;
     return !__atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Staging pages for an MTP handoff on this Mac, or false where it has no MTP node.
+ * Sets *below_guest = true for +512 MiB low-DRAM staging chips (T8142/T8152/T6020/T6021) where
+ * Aura's heap stays below staging and guest RAM starts above it; false for +4 GiB chips
+ * (T6030/T6050/T6051/T8112/T8122/T8132/etc.) where staging sits inside guest RAM and Mu reserves
+ * it in PEI.
+ */
+bool hv_windows_mtp_reservation(u64 *base, u64 *size, bool *below_guest)
+{
+    int node = adt_path_offset(adt, MTP_PATH);
+    if (node < 0)
+        return false;
+    u64 stage = mtp_stage_pa_for_soc(chip_id);
+    u64 reserve =
+        adt_is_compatible(adt, node, "iop,ascwrap-v8") ? MTP_V8_RESERVE_SIZE : MTP_RESERVE_SIZE;
+    if (base)
+        *base = stage;
+    if (size)
+        *size = reserve;
+    if (below_guest)
+        *below_guest = (stage == 0x10020000000ULL);
+    return true;
+}
+
+/*
+ * A restart from macOS leaves dart-mtp's MTP stream configured (TCR translate/remap, TTBR into
+ * macOS memory, or stream enabled) with the MTP ASC stopped. hv_windows_mtp_prepare() rejects
+ * inherited state so a tethered session never clobbers a live ASC. On standalone winmu= boots,
+ * tear down that stale macOS stream only while the ASC is stopped, the DART is unlocked, and
+ * TLBI is idle; anything else is left untouched for hv_windows_mtp_prepare() to reject.
+ */
+void hv_windows_mtp_clear_stale_dart(void)
+{
+    int mtp_node = adt_path_offset(adt, MTP_PATH);
+    int dart_node = adt_path_offset(adt, DART_PATH);
+    int mapper = adt_path_offset(adt, DART_PATH "/mapper-mtp");
+    if (mtp_node < 0 || dart_node < 0 || mapper < 0)
+        return;
+    if (!(adt_is_compatible(adt, mtp_node, "iop,ascwrap-v4") ||
+          adt_is_compatible(adt, mtp_node, "iop,ascwrap-v6")) ||
+        !adt_is_compatible(adt, dart_node, "dart,t8110"))
+        return;
+
+    u32 sid = 0;
+    u64 asc_base = 0, asc_size = 0, dart_base = 0, dart_size = 0;
+    if (!prop32(mapper, "reg", &sid) || sid >= 32 || !reg(MTP_PATH, 0, &asc_base, &asc_size) ||
+        asc_size < 0x4000 || !reg(DART_PATH, 0, &dart_base, &dart_size) || dart_size < 0x4000)
+        return;
+    if (!power(MTP_PATH) || !power(DART_PATH))
+        return;
+
+    int before = exc_count;
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    u32 ctrl = read32(asc_base + 0x44);
+    u32 prot = read32(dart_base + DART_PROTECT);
+    u32 en = read32(dart_base + DART_ENABLE);
+    u32 tcr = read32(dart_base + DART_TCR + 4 * sid);
+    u32 ttbr = read32(dart_base + DART_TTBR + 4 * sid);
+    u32 tlbi = read32(dart_base + DART_TLBI);
+    sysop("dsb sy");
+    sysop("isb");
+    bool stale = exc_count == before && !(ctrl & BIT(4)) && !(prot & 1) && !(tlbi & BIT(31)) &&
+                 ((tcr & ~1U) || (ttbr & 1) || (en & (u32)BIT(sid)));
+    if (stale) {
+        write32(dart_base + DART_TCR + 4 * sid, 0);
+        write32(dart_base + DART_TTBR + 4 * sid, 0);
+        write32(dart_base + DART_DISABLE, (u32)BIT(sid));
+        write32(dart_base + DART_TLBI, (1U << 8) | sid);
+        poll32(dart_base + DART_TLBI, BIT(31), 0, 100);
+        sysop("dsb sy");
+    }
+    u32 after_tcr = stale ? read32(dart_base + DART_TCR + 4 * sid) : tcr;
+    u32 after_ttbr = stale ? read32(dart_base + DART_TTBR + 4 * sid) : ttbr;
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    if (stale)
+        printf("mtp-handoff: cleared stale DART SID %u (TCR 0x%x TTBR 0x%x EN 0x%x -> "
+               "TCR 0x%x TTBR 0x%x)%s\n",
+               sid, tcr, ttbr, en, after_tcr, after_ttbr,
+               exc_count != before ? " with exceptions" : "");
+}
+
+/*
+ * Disable MTP handoff only if no Aura-owned MTP DMA can still be running.
+ * Returns true ONLY iff !mtp.owned || mtp.stopped so DMA quarantine can never be bypassed.
+ */
+bool hv_windows_mtp_disable(void)
+{
+    hv_windows_mtp_init();
+#ifdef AURA_WINDOWS
+    if (mtp_is_ascwrap_v8())
+        return hv_mtp_t8152_unified_stop();
+#endif
+    if (mtp.owned && !mtp.stopped)
+        hv_windows_mtp_stop();
+    if (mtp.owned && !mtp.stopped) {
+        __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&mtp.failed, true, __ATOMIC_RELEASE);
+        return false;
+    }
+    __atomic_store_n(&mtp.ready, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&mtp.failed, false, __ATOMIC_RELEASE);
+    return true;
 }
 
 bool hv_windows_mtp_prepare(void)

@@ -1014,8 +1014,8 @@ static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
     if (chip_id == T8132 || chip_id == T8142)
         return BIT(index);
 
-    /* T6050 has three six-core clusters; XNU's stop bits are 6 * cluster + core (MEAS). */
-    return BIT((chip_id == T6050 ? 6 : 4) * cpu->cluster + cpu->core);
+    /* T6050/T6051 have three six-core clusters; XNU's stop bits are 6 * cluster + core (MEAS). */
+    return BIT(((chip_id == T6050 || chip_id == T6051) ? 6 : 4) * cpu->cluster + cpu->core);
 }
 
 static bool t8142_prepare_reset_vector(u64 rvbar)

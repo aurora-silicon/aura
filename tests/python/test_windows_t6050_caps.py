@@ -224,12 +224,14 @@ def test_j714s_unified_display_and_gpu_dcp_aliases():
 
 def test_t6050_el2_fault_and_quarantine_guards():
     hv_c = (REPO / "src/hv/windows/hv.c").read_text()
-    # Standalone Mu boot must quarantine and abort when N1 prepare returns -2.
-    n1_pos = hv_c.index("int n1_rc = hv_windows_n1_prepare(")
-    n1_block = hv_c[n1_pos:n1_pos + 900]
+    # Standalone Mu boot must quarantine and abort when N1 prepare/acquire returns -2.
+    n1_pos = hv_c.index("int n1_rc = hv_windows_n1_acquire(")
+    n1_block = hv_c[n1_pos:n1_pos + 500]
     assert "n1_rc == -2" in n1_block
-    assert "hv_windows_quarantine();" in n1_block
-    assert "return -1;" in n1_block
+    assert "goto fail;" in n1_block
+    fail_block = hv_c[hv_c.index("\nfail:\n", n1_pos):hv_c.index("\nfail:\n", n1_pos) + 500]
+    assert "hv_windows_quarantine();" in fail_block
+    assert "return -1;" in fail_block
     # /arm-io/sgx mapping must guard against u64 overflow.
     assert "rbase + rsize < rbase" in hv_c
 
@@ -265,10 +267,13 @@ def test_t6050_el2_fault_and_quarantine_guards():
     assert "L2C_ERR_STS_ACCESS_FAULT" in serr_tbt
     assert "SPSR_M" in serr_tbt
 
-    # payload.c NVMe quiesce stays scoped to T6050.
+    # payload.c routes standalone NVMe quiesce through hv_nvme_shutdown_for_guest()
+    # (driven by T6050's nvme_quiesce_for_guest = true capability row).
     payload_c = (REPO / "src/payload.c").read_text()
     assert "if (chip_id == T8142 || chip_id == T6050)" not in payload_c
-    assert "if (chip_id == T6050)" in payload_c
+    assert "if (hv_nvme_shutdown_for_guest())" in payload_c
+    t6050_rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "chip_id") == "T6050"]
+    assert len(t6050_rows) == 1 and field(t6050_rows[0], "nvme_quiesce_for_guest") == "true"
 
     # t6050_n1_port_train() must use GUARD_SKIP (not GUARD_MARK) and dart_acquire() must CTC_FLUSH + flush all SIDs.
     n1_c = (REPO / "src/hv/windows/t6050_n1.c").read_text()

@@ -42,7 +42,7 @@ CONFIG_GUEST_COMPAT = CONFIG_T8142_EXPERIMENTAL
 T8152_PMU_UNDEF = "t8152-pmu-undef"
 GUEST_COMPATIBILITY = ("none", "t8142-experimental", T8152_PMU_UNDEF)
 # absent_pmuv3 chips in hv_soc_caps_table[] that take the T8142 recovery (T8152 has its own name)
-ABSENT_PMUV3_CHIPS = (0x8142, 0x6050, 0x6051, 0x8132)
+ABSENT_PMUV3_CHIPS = (0x8142, 0x6050, 0x6051, 0x8132, 0x6041)
 CONFIG_FRAMEBUFFER_SHADOW = 0x0002
 CONFIG_SERIAL_CAPTURE = 0x0004
 CONFIG_SERIAL_CDC = 0x0008
@@ -77,6 +77,223 @@ def mtp_reserved_size_for_chip(chip_id):
     if chip_id == 0x8152:
         return MTP_RESERVED_SIZE_J804
     return MTP_RESERVED_SIZE
+
+
+ASCWRAP_V8_MTP_RUNNING_REFUSAL = (
+    "the ASCWrap-v8 MTP is running (ASC_CPU_CONTROL RUN set): an earlier session in this "
+    "power cycle brought up the internal keyboard/trackpad, and the MTP may still be DMAing "
+    "into that session's memory area. Leave by a reboot through iBoot "
+    "(proxyclient/tools/reboot.py) and start again from the fresh proxy"
+)
+
+
+def _adt_node_gates(node):
+    """Return die-0 PMGR gate IDs from a node's clock-gates and power-gates properties."""
+    gates = []
+    for attr in ("clock_gates", "power_gates"):
+        vals = getattr(node, attr, None)
+        if not vals:
+            continue
+        for entry in vals:
+            die = (int(entry) >> 28) & 0xF
+            gate_id = int(entry) & 0xFFFF
+            if die == 0 and gate_id:
+                gates.append(gate_id)
+    return gates
+
+
+def _pmgr_uses_group_and_offset(adt, pmgr):
+    """Return True when PMGR uses ps-groups (group/offset) instead of legacy ps-regs."""
+    flag = getattr(adt, "_pmgr_use_group_and_offset", None)
+    if flag is not None:
+        return bool(flag)
+    props = getattr(pmgr, "_properties", None)
+    if isinstance(props, dict):
+        return "ps-regs" not in props and "ps-groups" in props
+    return hasattr(pmgr, "ps_groups") and not hasattr(pmgr, "ps_regs")
+
+
+def _pmgr_is_pmgr2(adt, pmgr):
+    """Return True for PMGR2 tables whose node clock-gates hold service IDs, not devices[].id2."""
+    if getattr(adt, "_pmgr_path", None) == "/arm-io/pmgr-child":
+        return True
+    for node in (pmgr,):
+        compat = getattr(node, "compatible", ())
+        if isinstance(compat, (str, bytes)):
+            compat = (compat,)
+        for item in compat:
+            if isinstance(item, bytes):
+                item = item.decode("ascii", "ignore")
+            if str(item).startswith("pmgr2,"):
+                return True
+    try:
+        root_pmgr = adt["/arm-io/pmgr"]
+        rcompat = getattr(root_pmgr, "compatible", ())
+        if isinstance(rcompat, (str, bytes)):
+            rcompat = (rcompat,)
+        for item in rcompat:
+            if isinstance(item, bytes):
+                item = item.decode("ascii", "ignore")
+            if str(item).startswith("pmgr2,"):
+                return True
+    except (KeyError, TypeError, AttributeError):
+        pass
+    return False
+
+
+def _pmgr_is_virtual(dev, use_group_and_offset):
+    """Match src/pmgr.c: on ps-groups/PMGR2 tables, only no_ps with group==0 && offset==0 is virtual."""
+    flags = getattr(dev, "flags", None)
+    if isinstance(flags, int):
+        no_ps = bool(flags & 0x10)
+    else:
+        no_ps = bool(getattr(flags, "no_ps", False))
+    if not no_ps:
+        return False
+    if use_group_and_offset:
+        return getattr(dev, "group", 0) == 0 and getattr(dev, "offset", 0) == 0
+    return True
+
+
+def ascwrap_v8_mtp_running(adt, read32):
+    """Return (running, detail) for an ADT-described iop,ascwrap-v8 /arm-io/mtp, read-only.
+
+    Discovers the MTP ASC base and parent-closed PMGR power-state registers purely from live
+    ADT (zero hardcoded SoC/board addresses). On PMGR2/ps-groups tables (e.g. pmgr2,t8152),
+    real hardware MTP_* domains carry flags.no_ps with non-zero group/offset and node
+    clock-gates hold PMGR2 service IDs rather than devices[].id2; resolves MTP_* domains and
+    their non-virtual parent closure directly from PMGR devices and never reads
+    ASC_CPU_CONTROL while any MTP PMGR domain is off or unresolved.
+    """
+    if read32 is None:
+        return False, "no MMIO reader available"
+    try:
+        mtp = adt["/arm-io/mtp"]
+    except (KeyError, TypeError, AttributeError):
+        return False, "no /arm-io/mtp in ADT"
+
+    compat = getattr(mtp, "compatible", ())
+    if isinstance(compat, (str, bytes)):
+        compat = (compat,)
+    if "iop,ascwrap-v8" not in compat:
+        return False, "not iop,ascwrap-v8"
+
+    try:
+        asc_base, asc_size = mtp.get_reg(0)
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        return False, "invalid /arm-io/mtp reg[0]"
+    if not asc_base or asc_size < 0x4000:
+        return False, "invalid /arm-io/mtp reg[0]"
+
+    pmgr = None
+    for cand in (getattr(adt, "_pmgr_path", None), "/arm-io/pmgr-child", "/arm-io/pmgr"):
+        if not cand:
+            continue
+        try:
+            node = adt[cand]
+            if hasattr(node, "devices"):
+                pmgr = node
+                break
+        except (KeyError, TypeError, AttributeError):
+            continue
+    if pmgr is None:
+        return False, "no PMGR device table in ADT"
+
+    try:
+        dev_by_id = {adt.pmgr_dev_get_id(d): d for d in pmgr.devices}
+    except (AttributeError, TypeError):
+        return False, "unable to index PMGR devices from ADT"
+
+    use_group_and_offset = _pmgr_uses_group_and_offset(adt, pmgr)
+    is_pmgr2 = _pmgr_is_pmgr2(adt, pmgr)
+
+    seed_gates = []
+    for dev in pmgr.devices:
+        name = getattr(dev, "name", "")
+        if isinstance(name, bytes):
+            name = name.decode("ascii", "ignore").rstrip("\0")
+        if name == "MTP" or str(name).startswith("MTP_"):
+            gid = adt.pmgr_dev_get_id(dev)
+            if gid:
+                seed_gates.append(gid)
+
+    # On PMGR2 (pmgr2,* / /arm-io/pmgr-child), node clock-gates are PMGR2 service IDs,
+    # not devices[].id2; never index dev_by_id with them or they resolve unrelated domains.
+    if not is_pmgr2:
+        seed_gates.extend(_adt_node_gates(mtp))
+        try:
+            for child in mtp:
+                seed_gates.extend(_adt_node_gates(child))
+        except TypeError:
+            pass
+
+        iommu_ph = getattr(mtp, "iommu_parent", 0)
+        if iommu_ph:
+            try:
+                arm_io = adt["/arm-io"]
+            except (KeyError, TypeError, AttributeError):
+                arm_io = None
+            if arm_io is not None:
+                for child in arm_io:
+                    if not getattr(child, "name", "").startswith("dart-"):
+                        continue
+                    matched = False
+                    for sub in child:
+                        props = getattr(sub, "_properties", None)
+                        ph = props.get("AAPL,phandle") if isinstance(props, dict) else getattr(
+                            sub, "AAPL,phandle", None)
+                        if ph == iommu_ph:
+                            matched = True
+                            break
+                    if matched:
+                        seed_gates.extend(_adt_node_gates(child))
+                        break
+
+    ps_addrs = []
+    seen_ids = set()
+    unresolved = False
+
+    def collect(gate_id, depth=0):
+        nonlocal unresolved
+        if not gate_id or gate_id in seen_ids or depth > 16:
+            return
+        dev = dev_by_id.get(gate_id)
+        if dev is None:
+            unresolved = True
+            return
+        seen_ids.add(gate_id)
+        for parent in adt.pmgr_dev_get_parents(dev):
+            if parent:
+                collect(parent, depth + 1)
+        if _pmgr_is_virtual(dev, use_group_and_offset):
+            return
+        try:
+            addr = adt.pmgr_dev_get_addr(dev)
+        except (KeyError, IndexError, AttributeError, TypeError, ValueError):
+            unresolved = True
+            return
+        if not addr:
+            unresolved = True
+            return
+        if addr not in ps_addrs:
+            ps_addrs.append(addr)
+
+    for gid in seed_gates:
+        collect(gid)
+
+    if unresolved or not ps_addrs:
+        return False, "no MTP PMGR power-state registers resolved from ADT"
+
+    off = []
+    for addr in ps_addrs:
+        val = read32(addr)
+        if ((val >> 4) & 0xF) != 0xF:
+            off.append((addr, val))
+    if off:
+        return False, f"MTP domains off ({len(off)} of {len(ps_addrs)}): not started since iBoot"
+
+    ctrl = read32(asc_base + 0x44)
+    return bool(ctrl & 0x10), f"MTP domains on, ASC_CPU_CONTROL {ctrl:#x}"
 
 
 # Declarative board registry: (slug, chip_id, board_id, model, has_mtp, has_cpufreq_boot, has_pcie).
@@ -154,6 +371,24 @@ PCIE_PASSTHROUGH_PROFILES = {
     f"{slug}-v1": (chip, model)
     for slug, chip, _bid, model, _mtp, _cpu, has_pcie in _MAC_BOARDS if has_pcie
 }
+
+# M5 Max MacBook Pro boards (j714c/j716c) run on 0x6050 in live hardware and may also pair with
+# 0x6051 (Sotra C) silicon; keep 0x6050 as the canonical _MAC_BOARDS chip ID while accepting either
+# chip ID on explicit j714c-*/j716c-* profiles.
+_BOARD_CHIP_ALIASES = {
+    "j714c": (0x6050, 0x6051),
+    "j716c": (0x6050, 0x6051),
+}
+
+
+def _board_chip_matches(profile_name, chip, expected_chip):
+    slug = profile_name.split("-", 1)[0]
+    return chip in _BOARD_CHIP_ALIASES.get(slug, (expected_chip,))
+
+
+def _format_expected_chips(profile_name, expected_chip):
+    slug = profile_name.split("-", 1)[0]
+    return "/".join(f"{c:#x}" for c in _BOARD_CHIP_ALIASES.get(slug, (expected_chip,)))
 
 
 def mtp_reserved_base(profile, chip_id=None):
@@ -551,7 +786,7 @@ def plan_profile(filename):
             T8152_PMU_UNDEF if chip == T8152_CHIP else compatibility)
     require(compatibility in GUEST_COMPATIBILITY, "unsupported guest compatibility policy")
     require(compatibility != "t8142-experimental" or chip in ABSENT_PMUV3_CHIPS,
-            "t8142-experimental compatibility requires chip 0x8142, 0x6050, 0x6051 or 0x8132")
+            "t8142-experimental compatibility requires chip 0x8142, 0x6050, 0x6051, 0x8132 or 0x6041")
     require(compatibility != T8152_PMU_UNDEF or chip == T8152_CHIP,
             "t8152-pmu-undef compatibility requires chip 0x8152")
     usb = profile.get("usb", "disabled")
@@ -562,8 +797,9 @@ def plan_profile(filename):
         pass
     elif isinstance(usb, str) and usb in USB_ADT_PROFILES:
         want_chip, want_model = USB_ADT_PROFILES[usb]
-        require(chip == want_chip and model == want_model,
-                f"{usb} USB-C/USB4 handoff requires chip {want_chip:#x} and model {want_model}")
+        require(_board_chip_matches(usb, chip, want_chip) and model == want_model,
+                f"{usb} USB-C/USB4 handoff requires chip "
+                f"{_format_expected_chips(usb, want_chip)} and model {want_model}")
     else:
         require(usb in ("disabled", "off"), "a profile takes usb disabled, off, passthrough-adt, "
                 + ", ".join(USB_ADT_PROFILES))
@@ -596,8 +832,9 @@ def plan_profile(filename):
             "unsupported MTP handoff profile")
     if mtp in MTP_PROFILES:
         expected = MTP_PROFILES[mtp]
-        require(chip == expected["chip_id"] and model == expected["model"],
-                f"{mtp} MTP handoff requires chip {expected['chip_id']:#x} and model {expected['model']}")
+        require(_board_chip_matches(mtp, chip, expected["chip_id"]) and model == expected["model"],
+                f"{mtp} MTP handoff requires chip "
+                f"{_format_expected_chips(mtp, expected['chip_id'])} and model {expected['model']}")
     cpufreq = profile.get("cpufreq", "disabled")
     if cpufreq == "boot-dvfs":
         cpufreq = next((name for name, cfg in CPUFREQ_BOOT_PROFILES.items()
@@ -615,8 +852,9 @@ def plan_profile(filename):
             "j804-manual-v1 CPU frequency handoff requires chip 0x8152 and model Mac18,1")
     if cpufreq in CPUFREQ_BOOT_PROFILES:
         expected = CPUFREQ_BOOT_PROFILES[cpufreq]
-        require(chip == expected["chip_id"] and model == expected["model"],
-                f"{cpufreq} CPU frequency boot policy requires chip {expected['chip_id']:#x} and model {expected['model']}")
+        require(_board_chip_matches(cpufreq, chip, expected["chip_id"]) and model == expected["model"],
+                f"{cpufreq} CPU frequency boot policy requires chip "
+                f"{_format_expected_chips(cpufreq, expected['chip_id'])} and model {expected['model']}")
     ecpu_boot_state = 0
     if "ecpu_boot_state" in profile:
         ecpu_boot_state = profile["ecpu_boot_state"]
@@ -626,9 +864,8 @@ def plan_profile(filename):
                 f"{ECPU_HANDOFF_STATE}..{ECPU_LAST_STATE}")
         require(chip == 0x8142 and model in ("Mac17,3", "Mac17,4"),
                 "ecpu_boot_state requires chip 0x8142 and model Mac17,3 or Mac17,4")
-        # Either cpufreq policy may accompany it. Mu 45087b59 double-frees the CPUF
-        # SSDT when the j813-manual-v1 marker is absent (boot 145), so keep the marker;
-        # AppleCpuFreq 0.2.0.3 then fails D0 on a raised E state after reads alone.
+        # J813 with the Windows PEP uses boot-dvfs. The legacy manual driver
+        # only accepts E1..E2. Omitting CPUF requires Mu's 05cc3f7 release fix.
     unified_display = "disabled"
     if "unified_display" in profile:
         # Explicit profile name for on, none for off: absent is the only way to keep the legacy pair.
@@ -640,8 +877,9 @@ def plan_profile(filename):
                 "unsupported unified display selection")
         if sel in UNIFIED_DISPLAY_PROFILES:
             expected = UNIFIED_DISPLAY_PROFILES[sel]
-            require(chip == expected["chip_id"] and model == expected["model"],
-                    f"{sel} unified display requires chip {expected['chip_id']:#x} and model {expected['model']}")
+            require(_board_chip_matches(sel, chip, expected["chip_id"]) and model == expected["model"],
+                    f"{sel} unified display requires chip "
+                    f"{_format_expected_chips(sel, expected['chip_id'])} and model {expected['model']}")
         unified_display = sel
     declarations = profile.get("reserved_memory", [])
     require(isinstance(declarations, list) and len(declarations) <= 16,
@@ -676,8 +914,9 @@ def plan_profile(filename):
             "unsupported PCIe handoff profile")
     if pcie in PCIE_PASSTHROUGH_PROFILES:
         want_chip, want_model = PCIE_PASSTHROUGH_PROFILES[pcie]
-        require(chip == want_chip and model == want_model,
-                f"{pcie} PCIe handoff requires chip {want_chip:#x} and model {want_model}")
+        require(_board_chip_matches(pcie, chip, want_chip) and model == want_model,
+                f"{pcie} PCIe handoff requires chip "
+                f"{_format_expected_chips(pcie, want_chip)} and model {want_model}")
     gic_cpuif = profile.get("gic_cpuif", "software" if chip == T8152_CHIP else "carrier")
     require(gic_cpuif in ("carrier", "software"), "gic_cpuif must be carrier or software")
     if chip == T8152_CHIP:
@@ -899,7 +1138,8 @@ def cpufreq_handoff_marker(policy, chip, board, model, opp_tables=None):
     if policy in CPUFREQ_BOOT_PROFILES:
         expected = CPUFREQ_BOOT_PROFILES[policy]
         board_ok = expected["board_id"] is None or board == expected["board_id"]
-        require(chip == expected["chip_id"] and board_ok and model == expected["model"],
+        require(_board_chip_matches(policy, chip, expected["chip_id"]) and board_ok
+                and model == expected["model"],
                 f"{policy} CPU frequency boot policy requires the exact {expected['name']} target")
         return None
     expected_opps = J813_CPU_OPP_KHZ
@@ -933,7 +1173,8 @@ def unified_display_marker(selection, chip, board, model):
         return struct.pack("<I", 1)
     expected = UNIFIED_DISPLAY_PROFILES[selection]
     board_ok = expected["board_id"] is None or board == expected["board_id"]
-    require(chip == expected["chip_id"] and board_ok and model == expected["model"],
+    require(_board_chip_matches(selection, chip, expected["chip_id"]) and board_ok
+            and model == expected["model"],
             f"the {selection} unified display device requires the exact target")
     return struct.pack("<I", 1)
 
@@ -1204,7 +1445,7 @@ from .windows_pcie_t6000 import (  # noqa: F401
 def source_manifest():
     root = Path(__file__).resolve().parents[1]
     names = ("aura/windows.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
-             "aura/windows_serial.py", "aura/windows_cdc.py",
+             "aura/windows_serial.py", "aura/windows_cdc.py", "aura/windows_stack.py",
              "aura/hv/__init__.py", "aura/hv/xfer.py", "aura/proxy.py", "tools/boot_windows.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
 

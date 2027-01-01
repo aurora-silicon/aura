@@ -24,6 +24,7 @@ static bool mu_timer_ready;
 static bool windows_aic_phase;
 static bool windows_aic_enabled;
 static bool windows_ready_claimed;
+static bool mask_set_hooks_installed;
 
 #define HV_NATIVE_AIC_TRACE_DEPTH 64
 
@@ -263,6 +264,59 @@ void hv_native_aic_timer_ready(void)
            smp_id());
 }
 
+static void hv_native_aic_observe_mask_set(u64 addr, u32 mask)
+{
+    if (!aic || !aic->max_irq || !aic->regs.mask_set || !mask || addr < aic->base)
+        return;
+
+    u64 off = addr - aic->base;
+    u64 bank_bytes = (u64)((aic->max_irq + 31u) >> 5) * sizeof(u32);
+    if (!bank_bytes)
+        return;
+
+    for (u32 die = 0; die < aic->nr_die; die++) {
+        u64 base = aic->regs.mask_set + (u64)die * aic->intmaskset_stride;
+        if (off < base || off >= base + bank_bytes)
+            continue;
+        u64 rel = off - base;
+        if (rel & 3)
+            return;
+        u32 local_base = (u32)(rel >> 2) * 32u;
+        u32 flat_base = die * aic->max_irq + local_base;
+        while (mask) {
+            u32 bit = (u32)__builtin_ctz(mask);
+            mask &= mask - 1;
+            if (local_base + bit < aic->max_irq)
+                hv_t8152_gic_clear_masked_hw_irq(flat_base + bit);
+        }
+        return;
+    }
+}
+
+static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *val, bool write,
+                                         int width);
+
+static void hv_native_aic_unhook_mask_set(void)
+{
+    if (!__atomic_exchange_n(&mask_set_hooks_installed, false, __ATOMIC_ACQ_REL) || !aic ||
+        !aic->max_irq || !aic->regs.mask_set)
+        return;
+
+    u64 config_page = aic->base & ~0x3fffULL;
+    u64 event_page = (aic->base + aic->regs.event) & ~0x3fffULL;
+    u64 bank_bytes = (u64)((aic->max_irq + 31u) >> 5) * sizeof(u32);
+
+    for (u32 die = 0; die < aic->nr_die; die++) {
+        u64 start = aic->base + aic->regs.mask_set + (u64)die * aic->intmaskset_stride;
+        u64 end = start + bank_bytes;
+        for (u64 page = start & ~0x3fffULL; page < end; page += 0x4000ULL) {
+            if (page == config_page || page == event_page)
+                continue;
+            hv_pt_restore_hooked_hw_page(page, handle_native_aic_transition);
+        }
+    }
+}
+
 static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *val, bool write,
                                          int width)
 {
@@ -290,6 +344,15 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_CONFIG, *val, hv_native_aic_windows_ready());
 
     /*
+     * If the guest explicitly masks AIC lines via MASK_SET before handoff
+     * (e.g. AicHal InitializeIoUnit on cold boot), drop them from Aura's
+     * auto-masked list so post-publish release never unmasks lines behind
+     * AicHal's back.
+     */
+    if (write && width == 2 && *val != 0 && !hv_native_aic_windows_ready())
+        hv_native_aic_observe_mask_set(addr, (u32)*val);
+
+    /*
      * A post-handoff timer/IPI is signaled by the m1n1 synthetic doorbell
      * state. Consume any physical EVENT first, then expose the processor-local
      * source token expected by the Windows AIC HAL extension through the
@@ -297,6 +360,12 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
      */
     if (!write && width == 2 && addr == aic->base + aic->regs.event) {
         u64 raw_event = *val;
+
+        /* Single-CPU S4 resume backstop: if InitializeIoUnit returned early
+         * without calling CONTROLLER_READY again and no PSCI CPU_ON ran,
+         * complete the deferred step-35 handoff before serving the first
+         * post-IoUnit AIC EVENT read. */
+        hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume (EVENT)");
 
         if (hv_native_aic_event_read(raw_event, val))
             return true;
@@ -341,6 +410,7 @@ static bool handle_native_aic_transition(struct exc_info *ctx, u64 addr, u64 *va
          * that never reports step 35 never takes this branch.
          */
         if (cpu < MAX_CPUS && !hv_native_aic_windows_ready() &&
+            !__atomic_load_n(&native_aic_iounit_entered, __ATOMIC_ACQUIRE) &&
             native_aic_local_unit_ready[cpu] &&
             native_aic_last_progress[cpu] == NTASI_STEP_LOCAL_UNIT_READY) {
             printf("HV: windows-native-aic: CONFIG enable at LocalUnit (step 35) on CPU %d; "
@@ -423,8 +493,37 @@ bool hv_native_aic_windows_controller_ready(const char *source)
     __atomic_store_n(&windows_aic_enabled, true, __ATOMIC_RELEASE);
     hv_native_aic_enter_cpu();
     hv_timer_reflect_enable();
+    if (trapall_owned)
+        hv_t8152_gic_release_post_publish();
+    hv_native_aic_unhook_mask_set();
     printf("HV: windows-native-aic: Windows controller ready (%s) on CPU %d\n", source, smp_id());
     return true;
+}
+
+/*
+ * Complete a step-35-deferred CONTROLLER_READY handoff once InitializeIoUnit
+ * has actually returned on S4 / Fast Startup resume. On cold boot (including
+ * v5 AIC3 HAL, which emits CONTROLLER_READY at step 35 as well as at the end
+ * of InitializeIoUnit), InitializeIoUnit runs its MASK_SET sweep and calls
+ * CONTROLLER_READY / CONFIG enable before returning, so windows_aic_enabled is
+ * already true by the time PSCI CPU_ON or post-IoUnit EVENT reads execute.
+ * On S4 resume, Context->Initialized is already TRUE, so InitializeIoUnit
+ * returns early via NtasiReplayCarrierLineStates() without another
+ * CONTROLLER_READY; completing handoff right before PSCI CPU_ON retires
+ * trap-all on the BSP before any AP starts while never short-circuiting cold
+ * boot's MASK_SET observation window.
+ */
+bool hv_native_aic_complete_deferred_s4_handoff(const char *source)
+{
+    u32 cpu = smp_id();
+
+    if (cpu >= MAX_CPUS || hv_native_aic_windows_ready() ||
+        !__atomic_load_n(&native_aic_iounit_entered, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&native_aic_ready_deferred_step35[cpu], __ATOMIC_ACQUIRE))
+        return false;
+
+    __atomic_store_n(&native_aic_ready_deferred_step35[cpu], false, __ATOMIC_RELEASE);
+    return hv_native_aic_windows_controller_ready(source);
 }
 
 void hv_native_aic_transition_init(void)
@@ -440,6 +539,9 @@ void hv_native_aic_transition_init(void)
     __atomic_store_n(&windows_aic_phase, false, __ATOMIC_RELEASE);
     __atomic_store_n(&windows_aic_enabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&windows_ready_claimed, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&mask_set_hooks_installed, false, __ATOMIC_RELEASE);
+    memset(native_aic_ready_deferred_step35, 0, sizeof(native_aic_ready_deferred_step35));
+    __atomic_store_n(&native_aic_iounit_entered, false, __ATOMIC_RELEASE);
     /*
      * Install after the host has completed its broad MMIO mappings (hv_start,
      * not hv_init), otherwise pt_update overwrites these hooks.  CONFIG lives
@@ -449,6 +551,15 @@ void hv_native_aic_transition_init(void)
     hv_map_hook(aic->base, handle_native_aic_transition, 0x1000);
     printf("HV: windows-native-aic: mapping EVENT hook\n");
     hv_map_hook((aic->base + aic->regs.event) & ~0xfffULL, handle_native_aic_transition, 0x1000);
+    if (hv_windows_soft_gic_trapall_enabled() && !hv_soc_caps_get()->soft_gic_trapall &&
+        !hv_windows_nested_el2_enabled() && aic->max_irq && aic->regs.mask_set) {
+        u64 bank_bytes = (u64)((aic->max_irq + 31u) >> 5) * sizeof(u32);
+        for (u32 die = 0; die < aic->nr_die; die++) {
+            u64 base = aic->base + aic->regs.mask_set + (u64)die * aic->intmaskset_stride;
+            hv_map_hook(base, handle_native_aic_transition, bank_bytes);
+        }
+        __atomic_store_n(&mask_set_hooks_installed, true, __ATOMIC_RELEASE);
+    }
     printf("HV: windows-native-aic: initializing timer reflection\n");
     hv_timer_reflect_init();
     printf("HV: windows-native-aic: applying boot-CPU routing\n");

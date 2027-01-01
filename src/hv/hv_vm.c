@@ -671,6 +671,78 @@ int hv_pt_remap_page_attrs(u64 ipa, u64 pa, bool readable, bool writable, bool e
     return 0;
 }
 
+/*
+ * Atomically restore a 16 KiB L3 page that was originally mapped with
+ * hv_map_hw() (identity PA, default PTE_ATTRIBUTES) and later split into an L4
+ * sub-page table for MMIO hooking back to a direct identity HW mapping.
+ *
+ * Callers must only use this on pages originally mapped via hv_map_hw()
+ * (not hv_map_hw_ro() / hv_map_hw_ngnre() or custom stage-2 attributes, which
+ * L4 SPTE_MAP entries do not preserve).
+ *
+ * Safe to invoke on unlocked fast paths:
+ * - Walks L1/L2 read-only (never allocates or mutates upper page-table levels).
+ * - Validates that every L4 sub-page entry is an untraced PTE_PAGE entry that
+ *   is either an identity SPTE_MAP for its own word address or an SPTE_HOOK
+ *   targeting expected_hook; if any unrelated hook, trace flag, non-identity
+ *   mapping, or unmapped slot is present, refuses and returns -1 without
+ *   modifying l3[idx].
+ * - Does not free the superseded L4 sub-page table, so any AP concurrently in
+ *   hv_pt_walk() completes safely without a use-after-free.
+ */
+int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook)
+{
+    ipa &= ~MASK(VADDR_L3_OFFSET_BITS);
+    if (ipa >= BIT(vaddr_bits) || !expected_hook)
+        return -1;
+
+    u64 *l2 = hv_Ltop;
+    if (vaddr_bits > 36) {
+        u64 l1d = __atomic_load_n(&hv_Ltop[ipa >> VADDR_L1_OFFSET_BITS], __ATOMIC_ACQUIRE);
+        if (!L1_IS_TABLE(l1d))
+            return 0;
+        l2 = (u64 *)(l1d & PTE_TARGET_MASK);
+    }
+    u64 l2d =
+        __atomic_load_n(&l2[(ipa >> VADDR_L2_OFFSET_BITS) & MASK(VADDR_L2_INDEX_BITS)],
+                        __ATOMIC_ACQUIRE);
+    if (!L2_IS_TABLE(l2d))
+        return 0;
+
+    u64 *l3 = (u64 *)(l2d & PTE_TARGET_MASK);
+    u64 idx = (ipa >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
+    u64 l3d = __atomic_load_n(&l3[idx], __ATOMIC_ACQUIRE);
+    if (!L3_IS_TABLE(l3d))
+        return 0;
+
+    u64 *l4 = (u64 *)(l3d & PTE_TARGET_MASK);
+    u64 hook_addr = (u64)expected_hook & PTE_TARGET_MASK_L4;
+    for (u64 i = 0; i < ENTRIES_PER_L4_TABLE; i++) {
+        u64 e = __atomic_load_n(&l4[i], __ATOMIC_ACQUIRE);
+        if (!IS_SW(e) || FIELD_GET(PTE_TYPE, e) != PTE_PAGE ||
+            (e & (SPTE_TRACE_READ | SPTE_TRACE_WRITE | SPTE_TRACE_UNBUF)))
+            return -1;
+        u64 stype = FIELD_GET(SPTE_TYPE, e);
+        if (stype == SPTE_MAP) {
+            if ((e & PTE_TARGET_MASK_L4) != ipa + (i << VADDR_L4_OFFSET_BITS))
+                return -1;
+        } else if (stype == SPTE_HOOK) {
+            if ((e & PTE_TARGET_MASK_L4) != hook_addr)
+                return -1;
+        } else {
+            return -1;
+        }
+    }
+
+    u64 pte = ipa | PTE_ATTRIBUTES | FIELD_PREP(PTE_TYPE, PTE_PAGE) | PTE_VALID;
+    __atomic_store_n(&l3[idx], pte, __ATOMIC_RELEASE);
+    sysop("dsb ishst");
+    sysop("tlbi vmalls12e1is");
+    sysop("dsb ish");
+    sysop("isb");
+    return 0;
+}
+
 static u64 *hv_nonvm_Ltop;
 
 static u64 *hv_pt_clone_l2_nonvm(u64 *src_l2)
@@ -962,7 +1034,7 @@ u64 hv_pt_walk(u64 addr)
     }
 
     idx = (addr >> VADDR_L3_OFFSET_BITS) & MASK(VADDR_L3_INDEX_BITS);
-    u64 l3d = ((u64 *)(l2d & PTE_TARGET_MASK))[idx];
+    u64 l3d = __atomic_load_n(&((u64 *)(l2d & PTE_TARGET_MASK))[idx], __ATOMIC_ACQUIRE);
     dprintf("  l3d = 0x%lx\n", l3d);
 
     if (!L3_IS_TABLE(l3d)) {

@@ -996,5 +996,5 @@ def test_it_runs_before_the_storage_controller_is_handed_over():
     payload = (REPO / "src/payload.c").read_text()
     assert payload.count("hv_s2r_extoff_boot();") == 1
     run = payload.index("hv_s2r_extoff_boot();")
-    assert run < payload.index("nvme_shutdown()", run) < \
+    assert run < payload.index("hv_nvme_shutdown_for_guest()", run) < \
         payload.index("hv_boot_windows_mu_standalone(mu_img,", run)

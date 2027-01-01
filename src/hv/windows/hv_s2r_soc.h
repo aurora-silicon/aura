@@ -86,9 +86,9 @@
  * 17. A hibernation's resume is a fresh boot: the count starts again, so a driver that stopped
  *     before the image was written would read the same word and call its device warm.  The
  *     word also carries a tag of this boot (bits 32-62), chosen once at boot from the ADT's
- *     random seed and the counter, on the M5 whether winsleep is on or not.  Two boots share a
- *     tag only by chance (2^-31), and then only if they also share the count.  Drivers compare
- *     the word for equality only.
+ *     random seed and the counter, on every Windows SoC whether winsleep is on or not.  Two boots
+ *     share a tag only by chance (2^-31), and then only if they also share the count.  Drivers
+ *     compare the word for equality only.
  * 18. The SMC.  Its sleep warning and the commit's notices go out on the guest's own session
  *     (hv_s2r_smc.h), which needs the session's buffer: the guest's SMC driver gives it with
  *     AURASTBY op 7 (HV_STANDBY_CTL_SOC_SMC_BUFFER), checked against a window from the ADT: the
@@ -437,7 +437,7 @@ static inline unsigned long long hv_s2r_soc_boot_tag(unsigned long long seed,
     return z & HV_S2R_SOC_GEN_TAG;
 }
 
-/* 17: at boot, before the guest runs; hv.c on the M5 */
+/* 17: at boot, before the guest runs; called from hv_init() for every Windows SoC */
 void hv_s2r_soc_tag_init(void);
 unsigned long long hv_s2r_soc_generation(void);
 

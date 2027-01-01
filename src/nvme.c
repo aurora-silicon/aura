@@ -4,6 +4,7 @@
 
 #include "adt.h"
 #include "assert.h"
+#include "exception.h"
 #include "malloc.h"
 #include "nvme.h"
 #include "pcie.h"
@@ -560,7 +561,7 @@ bool nvme_post_m4(void)
 /* ANS is powered through its own storage gates (pcie_ans_power_off()), not the APCIe block. */
 static bool nvme_ans_storage_gated(void)
 {
-    return chip_id == T6050 || chip_id == T8142;
+    return chip_id == T6050 || chip_id == T6051 || chip_id == T8142;
 }
 
 /* An adopted session has no RTKit instance of this stage's until it is powered off or quiesced. */
@@ -663,7 +664,7 @@ static bool nvme_ans_power_off(void)
     if (!nvme_own_rtkit())
         return false;
     u64 t_start = get_ticks();
-    if (chip_id == T6050) {
+    if (chip_id == T6050 || chip_id == T6051) {
         if ((read32(nvme_base + NVME_CC) & NVME_CC_EN) && !nvme_ctrl_suspend())
             printf("nvme: controller suspend timed out\n");
     } else if (read32(nvme_base + NVME_CC) & NVME_CC_EN) {
@@ -1109,9 +1110,11 @@ bool nvme_init(void)
          * On T6040/T6041 the "nvme" block really ends at 0x10000: LINEAR_SQ_CTRL and the
          * linear submission queue doorbells sit at the same offsets in the NVMMU block,
          * and the firmware enables the linear queues itself (as the Linux driver's
-         * apple,t6041-nvme-ans2 entry does). T6050 has the same layout (apple,t6050-nvme-ans2).
+         * apple,t6041-nvme-ans2 entry does). T6050/T6051 have the same layout
+         * (apple,t6050-nvme-ans2).
          */
-        nvme_lsq_in_nvmmu = chip_id == T6040 || chip_id == T6041 || chip_id == T6050;
+        nvme_lsq_in_nvmmu =
+            chip_id == T6040 || chip_id == T6041 || chip_id == T6050 || chip_id == T6051;
         u64 lsq_size = nvme_lsq_in_nvmmu ? nvmmu_size : nvme_size;
         u64 nvme_need =
             nvme_lsq_in_nvmmu ? NVME_BOOT_STATUS + sizeof(u32) : NVME_DB_LINEAR_IOSQ + sizeof(u32);
@@ -1478,15 +1481,16 @@ bool nvme_shutdown_for_reset(bool mailbox)
     return done;
 }
 
-
 /*
  * A guest that drives ANS itself (Windows on J514s, where /arm-io is the guest's) leaves aura no
  * NVMe session, so nvme_shutdown_for_reset() has nothing to close. Ask the controller for a normal
- * shutdown through CC.SHN and wait for CSTS.SHST: CSTS only, the guest's queues and RTKit mailbox
- * are not touched. M1-M3 layout (the NVMe registers in /arm-io/ans reg[3]) only. True when nothing
- * can be in flight (ANS powered off, the controller disabled or already shut down) or once the
- * controller confirms; false otherwise, and the caller must not reset.
+ * shutdown through CC.SHN and wait for CSTS.SHST, then clear CC.EN and wait for CSTS.RDY = 0, also
+ * when the guest did only the first half. CC and CSTS only: the guest's queues and RTKit mailbox
+ * are not touched. True when nothing can be in flight (ANS powered off, the controller disabled) or
+ * once the controller confirms both; false otherwise, and the caller must not reset.
  */
+static int nvme_ans_die(void);
+
 bool nvme_guest_controller_shutdown(void)
 {
     int adt_path[8];
@@ -1495,7 +1499,7 @@ bool nvme_guest_controller_shutdown(void)
     /*
      * M1-M3 and T8152 (nvme-secure-reg-layout, where CC/CSTS stay at the standard
      * offsets in reg[3]) keep the NVMe registers in reg[3]; the split secure BAR
-     * (T8132/T8142/T605x) moves them to reg[9], as nvme_init() reads them.
+     * (T8132/T8140/T8142/T605x) moves them to reg[9], as nvme_init() reads them.
      */
     u32 secure_len = 0;
     bool split = node >= 0 && adt_getprop(adt, node, "nvme-secure-bar", &secure_len);
@@ -1509,11 +1513,29 @@ bool nvme_guest_controller_shutdown(void)
         printf("nvme: guest controller shutdown: no ANS NVMe register window in the ADT\n");
         return false;
     }
+    int die = nvme_ans_die();
+    if (die < 0)
+        die = 0;
     int powered = pmgr_adt_is_powered("/arm-io/ans");
     if (powered < 0)
-        powered = pmgr_name_is_powered(0, "ANS2");
+        powered = pmgr_name_is_powered(die, "ANS2");
     if (powered < 0)
-        powered = pmgr_name_is_powered(0, "ANS");
+        powered = pmgr_name_is_powered(die, "ANS");
+    if (powered == 1) {
+        /*
+         * When /arm-io/ans has no clock-gates (or only lists one gate), also verify
+         * ANS and any present storage-fabric gates on this die before touching MMIO.
+         */
+        static const char *const st_gates[] = {
+            "ANS2", "ANS", "APCIE_SYS_ST", "APCIE_SYS_ST0", "APCIE_ST", "APCIE_ST0",
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(st_gates); i++) {
+            if (pmgr_name_is_powered(die, st_gates[i]) == 0) {
+                powered = 0;
+                break;
+            }
+        }
+    }
     if (powered == 0) {
         printf("nvme: guest controller shutdown: ANS is powered off; nothing in flight\n");
         return true;
@@ -1523,26 +1545,63 @@ bool nvme_guest_controller_shutdown(void)
         return false;
     }
 
+    enum exc_guard_t guard = exc_guard;
+    int faults = exc_count;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+
     u32 cc = read32(base + NVME_CC), csts = read32(base + NVME_CSTS);
-    if (FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE) {
-        printf("nvme: guest controller shutdown: already shut down (CSTS 0x%x)\n", csts);
-        return true;
+    sysop("dsb sy");
+    sysop("isb");
+    if (exc_count != faults) {
+        exc_guard = guard;
+        printf("nvme: guest controller shutdown: MMIO fault reading CC/CSTS\n");
+        return false;
     }
-    if (!(cc & NVME_CC_EN) || !(csts & NVME_CSTS_RDY)) {
-        printf("nvme: guest controller shutdown: controller not running (CC 0x%x, CSTS 0x%x)\n",
-               cc, csts);
+    bool shst_done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    if (!(cc & NVME_CC_EN) && !(csts & NVME_CSTS_RDY)) {
+        exc_guard = guard;
+        printf("nvme: guest controller shutdown: %s (CC 0x%x, CSTS 0x%x)\n",
+               shst_done ? "already shut down" : "controller not running", cc, csts);
         return true;
     }
 
-    u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
-    mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
-    while (FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
-           !timeout_expired(timeout))
-        ;
-    csts = read32(base + NVME_CSTS);
-    bool done = FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
-    printf("nvme: guest controller shutdown: CC.SHN normal, SHST %s (CSTS 0x%x)\n",
-           done ? "done" : "NOT done", csts);
+    /* Not ready, or disabled already (stopping): there is nothing to shut down, only EN and RDY. */
+    bool done = shst_done || !(cc & NVME_CC_EN) || !(csts & NVME_CSTS_RDY);
+    if (!done) {
+        u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+        mask32(base + NVME_CC, NVME_CC_SHN, FIELD_PREP(NVME_CC_SHN, NVME_CC_SHN_NORMAL));
+        while (exc_count == faults &&
+               FIELD_GET(NVME_CSTS_SHST, read32(base + NVME_CSTS)) != NVME_CSTS_SHST_DONE &&
+               !timeout_expired(timeout))
+            ;
+        csts = read32(base + NVME_CSTS);
+        sysop("dsb sy");
+        sysop("isb");
+        done = exc_count == faults && FIELD_GET(NVME_CSTS_SHST, csts) == NVME_CSTS_SHST_DONE;
+    }
+    if (done) {
+        /* A controller left enabled across the reset can keep the next boot stage from starting. */
+        u64 timeout = timeout_calculate(NVME_SHUTDOWN_TIMEOUT);
+        clear32(base + NVME_CC, NVME_CC_EN);
+        while (exc_count == faults && (read32(base + NVME_CSTS) & NVME_CSTS_RDY) &&
+               !timeout_expired(timeout))
+            ;
+        csts = read32(base + NVME_CSTS);
+        sysop("dsb sy");
+        sysop("isb");
+        done = exc_count == faults && !(csts & NVME_CSTS_RDY);
+    }
+    u32 end_cc = read32(base + NVME_CC), end_csts = read32(base + NVME_CSTS);
+    sysop("dsb sy");
+    sysop("isb");
+    bool faulted = exc_count != faults;
+    exc_guard = guard;
+    if (faulted) {
+        printf("nvme: guest controller shutdown: MMIO fault during shutdown\n");
+        return false;
+    }
+    printf("nvme: guest controller shutdown: %s (CC 0x%x, CSTS 0x%x)\n", done ? "done" : "NOT done",
+           end_cc, end_csts);
     return done;
 }
 
@@ -1590,7 +1649,7 @@ static void nvme_log_shutdown(u64 start, u64 queues, u64 disabled, const char *c
            nvme_boot_ticks ? ticks_to_msecs(end - nvme_boot_ticks) : 0);
 }
 
-bool nvme_shutdown(void)
+static bool nvme_shutdown_inner(void)
 {
     if (nvme_reboot_required) {
         printf("nvme: refusing shutdown after setup failure; reboot required\n");
@@ -1744,6 +1803,14 @@ out_preserve:
     return false;
 }
 
+bool nvme_shutdown(void)
+{
+    bool ok = nvme_shutdown_inner();
+    nvme_quiesce_for_next = false;
+    nvme_force_normal_shutdown = false;
+    return ok;
+}
+
 static int nvme_ans_die(void)
 {
     int adt_path[8];
@@ -1883,7 +1950,7 @@ bool nvme_set_sart_var(const char *val)
  * is, -1: unknown. */
 static int nvme_t8142_storage_gate_off(void)
 {
-    if (chip_id == T8132) {
+    if (chip_id == T8132 || chip_id == T8140) {
         if (nvme_sart_saved_cnt)
             return 1;
         int st = pmgr_name_is_powered(0, "APCIE_ST");
@@ -1909,8 +1976,8 @@ static int nvme_t8142_storage_gate_off(void)
 
 int nvme_prepare_wake_handoff(void)
 {
-    if ((chip_id != T8132 && chip_id != T8142 && chip_id != T6050 && chip_id != T6051 &&
-         chip_id != T8152) ||
+    if ((chip_id != T8132 && chip_id != T8140 && chip_id != T8142 && chip_id != T6050 &&
+         chip_id != T6051 && chip_id != T8152) ||
         !nvme_post_m4())
         return 0;
     if (nvme_reboot_required) {
@@ -1979,6 +2046,7 @@ int nvme_prepare_wake_handoff(void)
 
     nvme_quiesce_for_next = true;
     if (!nvme_init()) {
+        nvme_quiesce_for_next = false;
         printf("nvme: wake handoff: ANS didn't start\n");
         return -1;
     }
