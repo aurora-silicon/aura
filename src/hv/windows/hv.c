@@ -3112,6 +3112,24 @@ static int hv_start_session(void *entry, u64 regs[4])
         hv_windows_quarantine();
         return -1;
     }
+    /*
+     * Back what a driver maps past the end of the tree.  Windows cleans the cache of every page
+     * of a dropped mapping once it tracks 2 GiB of them, read or not, and an unmapped one is fatal.
+     */
+    if (caps->map_el2_adt_alias && adt_size < ADT_EL2_WINDOW_SIZE) {
+        void *filler = memalign(SZ_16K, SZ_16K);
+        if (filler) {
+            memset(filler, 0, SZ_16K);
+            dc_civac_range(filler, SZ_16K);
+            sysop("dsb sy");
+        }
+        for (u64 off = adt_size; off < ADT_EL2_WINDOW_SIZE; off += SZ_16K) {
+            if (!filler || hv_map_hw(adt_base + off, (u64)filler, SZ_16K) < 0) {
+                printf("HV: ADT alias ends at 0x%lx, short of the drivers' window\n", off);
+                break;
+            }
+        }
+    }
 
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE accesses to PCIe BAR space with L2C
