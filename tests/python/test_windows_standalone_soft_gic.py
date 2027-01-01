@@ -1289,6 +1289,8 @@ typedef unsigned long u64;
 #define AIC_EVENT_TYPE_HW 1
 
 #define HV_FB_SHADOW_CTL_MAGIC                 0x4155524146425300UL
+#define HV_FB_SHADOW_CTL_QUERY_ADT             4UL
+#define HV_AURA_CAP_VALID                      BIT(63)
 #define HV_SLEEP_CTL_MAGIC                     0x41555241534c5000UL
 #define HV_SLEEP_CTL_ENTER_IDLE                1
 #define HV_USB_PROXY_CTL_MAGIC                 0x4155524155534200UL
@@ -1439,6 +1441,9 @@ static u32 mock_ready_calls;
 static char mock_last_ready_source[64];
 
 static u64 hv_fb_shadow_ctl(u64 a) {{ return a; }}
+static bool hv_adt_el2_info(u64 *pa, u64 *sz, u64 *win) {{ (void)pa; (void)sz; (void)win; return false; }}
+static u32 hv_gic_timer_p_intid(void) {{ return 30; }}
+static u32 hv_gic_timer_v_intid(void) {{ return 27; }}
 static u64 hv_sleep_ctl(u64 a) {{ return a; }}
 static u64 usb_proxy_ctl_request(u64 a) {{ return a; }}
 static u64 hv_standby_ctl(u64 a) {{ return a; }}
