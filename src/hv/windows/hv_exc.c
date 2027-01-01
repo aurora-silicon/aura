@@ -3599,9 +3599,10 @@ void hv_exc_serr(struct exc_info *ctx)
 #ifdef AURA_CSM_SMC
     /* Snapshot before console I/O. The last synchronous trap can leave
      * FAR unrelated to an asynchronous fault. Preserve all status bits
-     * and normal proxy recovery. Only the J516c CSM boot CPU qualifies. */
-    bool sample_l2 = hv_csm_power_prepared() && !hv_standalone_mu_active() &&
-                     cpu_features->apple_sysregs_unlocked;
+     * and normal proxy recovery. Use only cached probe state so SError
+     * entry never triggers RTKit/SMC I/O or heap allocation before bhl. */
+    bool sample_l2 = !hv_standalone_mu_active() && cpu_features->apple_sysregs_unlocked &&
+                     hv_csm_power_prepared_cached();
     u64 l2_sts = 0, l2_adr = 0, l2_inf = 0;
     if (sample_l2) {
         l2_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);

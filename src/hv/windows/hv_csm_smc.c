@@ -33,6 +33,13 @@ static bool probe_smc_support(smc_dev_t *smc)
     return true;
 }
 
+bool hv_csm_power_probed(void)
+{
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    return controller != NULL || probe_state > 0;
+}
+
 bool hv_csm_power_available(void)
 {
     if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)

@@ -385,11 +385,18 @@ static void test_scope_gate(void)
 {
     u64 out[3];
     reset_env();
+    /* Unprobed state: cached query must stay false with zero SMC calls. */
+    assert(!hv_csm_power_probed());
+    assert(mock.init_calls == 0 && mock.shutdown_calls == 0);
     /* J516c (T6031 0x46): probes once and caches result, closing temporary probe handle. */
     assert(hv_csm_power_available());
     assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_probed());
     assert(hv_csm_power_available());
     assert(mock.init_calls == 1); /* cached */
+    cur_cpu = 1;
+    assert(!hv_csm_power_probed());
+    cur_cpu = 0;
 
     /* Sibling MBPs (J514c 0x45, T6034, T6030, etc.) work via runtime SMC/ADT probe. */
     reset_env();
@@ -421,6 +428,7 @@ static void test_scope_gate(void)
     board_id = 0x24;
     set_key("FNum", 1, 0);
     assert(!hv_csm_power_available());
+    assert(!hv_csm_power_probed());
     assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
     assert(!hv_csm_power_close());
     assert(!hv_csm_power_available());

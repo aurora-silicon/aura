@@ -764,6 +764,11 @@ bool hv_csm_power_prepared(void)
 {
     return hv_csm_cnthctl_saved && hv_csm_power_available();
 }
+
+bool hv_csm_power_prepared_cached(void)
+{
+    return hv_csm_cnthctl_saved && hv_csm_power_probed();
+}
 #endif
 
 bool hv_csm_set_tso(bool enable, u64 *caps_out)
