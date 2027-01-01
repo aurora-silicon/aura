@@ -310,9 +310,10 @@ def test_t6031_fallback_preserves_sibling_banks(start_bit, chip):
     assert start_bit(chip, cpus, compat=compat, bus=strs(bus), dies=None) == expected
 
 
-def test_t6050_six_core_banks_unchanged(start_bit):
+@pytest.mark.parametrize("chip", [0x6050, 0x6051])
+def test_t6050_six_core_banks_unchanged(start_bit, chip):
     cpus = [(d, cl, c) for d in range(2) for cl in range(3) for c in range(6)]
-    assert start_bit(0x6050, cpus) == [1 << (6 * cl + c) for _d, cl, c in cpus]
+    assert start_bit(chip, cpus) == [1 << (6 * cl + c) for _d, cl, c in cpus]
 
 
 def test_t8142_by_index_unchanged(start_bit):

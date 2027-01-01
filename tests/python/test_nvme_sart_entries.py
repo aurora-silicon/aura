@@ -17,7 +17,7 @@ from host_compiler import host_cc
 def _extract_functions(source: str) -> str:
     post_m4 = source[source.index("/* The ADT describes a post-M4 ANS"):source.index(
         "\n/* ANS is powered through its own storage gates")]
-    sart_entries = source[source.index("static int nvme_ans_die(void)"):source.index(
+    sart_entries = source[source.index("static int nvme_ans_die(void)\n{"):source.index(
         "bool nvme_set_sart_var(")]
     return post_m4 + "\n" + sart_entries
 

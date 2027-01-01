@@ -520,10 +520,11 @@ def test_generation_tags_the_boot_before_the_guest_runs():
     assert "soc_boot_tag" in gen and "adt" not in gen
     assert "hv_s2r_soc_tag_init" not in body(soc, "void hv_s2r_soc_init(void)")
     hv = no_comments((WIN / "hv.c").read_text())
-    # Both tethered and standalone boots run hv_init. A check over the
-    # whole file also passed when only the standalone path chose a tag.
+    # Both tethered and standalone boots run hv_init, and every Windows SoC gets a boot tag
+    # (not only T8142) so S4 hibernation resume compares a unique boot-generation word.
     common = body(hv, "int hv_init(void)")
-    assert "if (chip_id == T8142)\n        hv_s2r_soc_tag_init();" in common
+    assert "hv_s2r_soc_tag_init();" in common
+    assert "if (chip_id == T8142)\n        hv_s2r_soc_tag_init();" not in common
     assert hv.count("hv_s2r_soc_tag_init();") == 1
 
 

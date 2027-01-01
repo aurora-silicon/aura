@@ -39,6 +39,7 @@ typedef uint64_t u64;
 #define FIELD_PREP(f, v) (((v) * ((f) & -(f))) & (f))
 #define T8140 0x8140
 #define T6050 0x6050
+#define T6051 0x6051
 #define T8142 0x8142
 #define ADT_GETPROP(a, n, p, v) adt_getprop_copy(a, n, p, v, sizeof(*(v)))
 static void *adt;

@@ -1636,8 +1636,9 @@ void hv_s2r_soc_tag_init(void)
         memcpy(&seed, p, sizeof(seed));
     __atomic_store_n(&soc_boot_tag, hv_s2r_soc_boot_tag(seed, mrs(CNTPCT_EL0)), __ATOMIC_RELEASE);
     printf("HV: s2r: soc: boot tag set (%s seed)\n", p && len >= sizeof(seed) ? "ADT" : "no");
-    /* 18: what the SMC nub's region says, on every M5 boot (winsleep=5 says it again) */
-    soc_smc_window(&smc_base, &smc_size);
+    /* 18: log the SMC nub's region on T8142 boots (winsleep=5 checks it again) */
+    if (chip_id == T8142)
+        soc_smc_window(&smc_base, &smc_size);
 }
 
 /* The guest asks after EXIT, when no core is in the ladder: nothing writes these then. */

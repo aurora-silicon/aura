@@ -59,6 +59,7 @@ struct sart_entry { u8 index, flags; u64 paddr, size; };
 #define T6040 0x6040
 #define T6041 0x6041
 #define T6050 0x6050
+#define T6051 0x6051
 #define T8142 0x8142
 static u32 chip_id = T8140;
 static void *adt;

@@ -59,6 +59,13 @@ bool hv_windows_can_prepare_device(void);
  * entered. True on every other board and before guest entry; false: park.
  */
 bool hv_guest_nvme_reset_close(void);
+/*
+ * Shut down an Aura-owned NVMe session before handing storage to Mu/Windows: on SoCs whose
+ * hv_soc_caps set nvme_quiesce_for_guest (T8132/T8140/T8142/T6050/T6051/T8152), perform a normal
+ * controller shutdown + RTKit quiesce so ANS stays wakeable instead of powering off; elsewhere
+ * run plain nvme_shutdown() (M1-M3 sleep+reset, T6040/T6041 live handoff).
+ */
+bool hv_nvme_shutdown_for_guest(void);
 void hv_windows_quarantine(void);
 /* P_HV_WINDOWS_CAPS2: 'AWI2' in the top half, feature bits below. */
 #define HV_WINDOWS_CAPS2_MAGIC             0x4157493200000000ULL
