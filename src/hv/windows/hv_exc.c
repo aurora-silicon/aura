@@ -3596,11 +3596,30 @@ void hv_exc_serr(struct exc_info *ctx)
     HV_GUEST_DIAG_INC(serror);
     hv_get_context(ctx);
     hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
+#ifdef AURA_CSM_SMC
+    /* Snapshot before console I/O. The last synchronous trap can leave
+     * FAR unrelated to an asynchronous fault. Preserve all status bits
+     * and normal proxy recovery. Use only cached probe state so SError
+     * entry never triggers RTKit/SMC I/O or heap allocation before bhl. */
+    bool sample_l2 = !hv_standalone_mu_active() && cpu_features->apple_sysregs_unlocked &&
+                     hv_csm_power_prepared_cached();
+    u64 l2_sts = 0, l2_adr = 0, l2_inf = 0;
+    if (sample_l2) {
+        l2_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        l2_adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
+        l2_inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
+    }
+#endif
     hv_exc_entry();
     iodev_console_must_deliver(2000);
     printf("HV: fatal: guest SError on cpu %d: ELR=0x%lx ESR=0x%lx FAR=0x%lx (host tick cpu %d, "
            "boot cpu %d)\n",
            smp_id(), ctx->elr, ctx->esr, ctx->far, hv_tick_owner(), boot_cpu_idx);
+#ifdef AURA_CSM_SMC
+    if (sample_l2)
+        printf("HV: CSM SError L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+               l2_sts, l2_adr, l2_inf);
+#endif
     iodev_console_must_deliver(0);
     /* Standalone T8103 has no USB proxy host to answer hv_exc_proxy(). Acknowledge
      * transient non-recursive L2C access faults (e.g. unpowered MMIO probes during

@@ -452,8 +452,10 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);
 #ifdef AURA_CSM_SMC
+bool hv_csm_power_probed(void);
 bool hv_csm_power_available(void);
 bool hv_csm_power_prepared(void);
+bool hv_csm_power_prepared_cached(void);
 void hv_csm_power_read(u64 *out);
 bool hv_csm_power_close(void);
 #endif
