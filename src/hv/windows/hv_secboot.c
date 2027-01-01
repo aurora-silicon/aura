@@ -785,7 +785,8 @@ static int win_build_handoff_common(const void *mu_image, size_t mu_size, u64 gu
         }
     }
 
-    sep_sha384(mu_image, mu_size, win_handoff.mu_sha384);
+    if (!secboot_get_windows_mu_sha384(mu_image, mu_size, win_handoff.mu_sha384))
+        sep_sha384(mu_image, mu_size, win_handoff.mu_sha384);
 
     /* Record initial Aura events into win_csr_log (CSR remains ratchet-open for Mu). */
     sep_csr_log_init(&win_csr_log);

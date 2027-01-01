@@ -1460,12 +1460,46 @@ static bool handle_standalone_uart(struct exc_info *ctx, u64 addr, u64 *val, boo
     }
     if (off == 0x20) { /* UTXH */
         u8 c = (u8)(*val & 0xff);
-        standalone_uart_ring[standalone_uart_total % STANDALONE_UART_RING] = (char)c;
-        standalone_uart_total++;
+        u32 idx = __atomic_fetch_add(&standalone_uart_total, 1, __ATOMIC_RELAXED);
+        standalone_uart_ring[idx % STANDALONE_UART_RING] = (char)c;
 #ifdef ESP_STAGE2
-        hv_logstrip_guest_putc(c);
+        if (hv_logstrip_visible())
+            hv_logstrip_guest_putc(c);
 #endif
     }
+    return true;
+}
+
+bool hv_standalone_uart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)
+{
+    u64 base = __atomic_load_n(&standalone_uart_base, __ATOMIC_ACQUIRE);
+    if (!base || (ipa & ~0xfffULL) != (base & ~0xfffULL))
+        return false;
+    if ((FIELD_GET(ESR_ISS_DABORT_DFSC, esr) & 0x3c) != 0x04)
+        return false;
+    if (!(esr & ESR_ISS_DABORT_ISV) ||
+        (esr & (ESR_ISS_DABORT_S1PTR | ESR_ISS_DABORT_CM | ESR_ISS_DABORT_EA | ESR_ISS_DABORT_FnV)))
+        return false;
+
+    u64 off = ipa - base;
+    bool is_write = (esr & ESR_ISS_DABORT_WnR) != 0;
+    u32 srt = FIELD_GET(ESR_ISS_DABORT_SRT, esr);
+    if (!is_write) {
+        if (off != 0x10)
+            return false;
+        if (srt < 31)
+            ctx->regs[srt] = 0x6; /* UTRSTAT: TXBE | TXE */
+        return true;
+    }
+    if (off != 0x20)
+        return false;
+    u8 c = (srt < 31) ? (u8)(ctx->regs[srt] & 0xff) : 0;
+    u32 idx = __atomic_fetch_add(&standalone_uart_total, 1, __ATOMIC_RELAXED);
+    standalone_uart_ring[idx % STANDALONE_UART_RING] = (char)c;
+#ifdef ESP_STAGE2
+    if (hv_logstrip_visible())
+        hv_logstrip_guest_putc(c);
+#endif
     return true;
 }
 
@@ -3372,14 +3406,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         hv_secondary_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
 
     standalone_uart_total = 0;
-    standalone_uart_base = 0;
+    __atomic_store_n(&standalone_uart_base, 0, __ATOMIC_RELEASE);
     {
         int uart_path[8];
+        u64 uart_base = 0;
         if (adt_path_offset_trace(adt, "/arm-io/uart0", uart_path) > 0 &&
-            adt_get_reg(adt, uart_path, "reg", 0, &standalone_uart_base, NULL) == 0 &&
-            standalone_uart_base) {
-            hv_map_hook(standalone_uart_base, handle_standalone_uart, SZ_16K);
-            printf("HV: standalone UART0 capture hooked at 0x%lx\n", standalone_uart_base);
+            adt_get_reg(adt, uart_path, "reg", 0, &uart_base, NULL) == 0 && uart_base) {
+            __atomic_store_n(&standalone_uart_base, uart_base, __ATOMIC_RELEASE);
+            hv_map_hook(uart_base, handle_standalone_uart, SZ_16K);
+            printf("HV: standalone UART0 capture hooked at 0x%lx\n", uart_base);
         }
     }
 

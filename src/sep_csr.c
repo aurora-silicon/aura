@@ -606,6 +606,13 @@ int sep_csr_record(u32 event_type, u32 verdict, const char *component, const voi
     return sep_csr_record_to(&g_csr_log, event_type, verdict, component, data, len);
 }
 
+int sep_csr_record_digest(u32 event_type, u32 verdict, const char *component, size_t len,
+                          const u8 digest[SEP_CSR_DIGEST_LEN])
+{
+    ensure_global_log();
+    return sep_csr_record_digest_to(&g_csr_log, event_type, verdict, component, len, digest);
+}
+
 /* ---- SKS EP 0x12 / op 0x1a / sub_op 0x12 (sealed_hashes_set) encoders ---- */
 
 SEP_CSR_EXPORT int sep_csr_build_der(const u8 uuid[SEP_CSR_SLOT_UUID_LEN], u32 flags,

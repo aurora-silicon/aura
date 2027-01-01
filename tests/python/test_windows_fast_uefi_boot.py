@@ -13,9 +13,20 @@ Failure modes verified:
    SoCs from 5000 Hz to 250 Hz (with BGRA shadow) or 100 Hz (native BGRA) both
    at hv_start() and on hv_fb_shadow_ctl(RESUME), without altering non-ECV or
    slow_primary_tick SoCs.
-4. hv_fb_convert_tick() uses 320-line cached slices clamped at hv_fb_height so
-   wrap-around never skips top scanlines, enforces <= 1/8 duty cycle and 60 FPS
+4. hv_fb_convert_tick() uses 256-line cached slices clamped at hv_fb_height so
+   wrap-around never skips top scanlines, enforces <= 1/8 duty cycle and 32 FPS
    pacing, and keeps the 64-line NC fallback and slow_primary_tick paths intact.
+5. hv_standalone_uart_try_fast_access() serves standalone UART0 UTRSTAT reads
+   and UTXH writes lock-free in hv_exc_sync() with atomic ring updates, rejects
+   non-translation faults and unconfigured bases, and gates logstrip writes on
+   hv_logstrip_visible().
+6. secboot_get_windows_mu_sha384() reuses the SHA-384 computed during
+   secboot_check_windows_image() for exact (image, size) matches, misses on
+   unpacked/different buffers, and invalidates on re-entry.
+7. hv_fb_shadow.c heap-allocates its per-row dirty cache, resets it before
+   clearing hv_fb_paused on RESUME, and pairs acquire/release atomics; fb.c
+   flushes only touched rows in fb_console_write(); payload.c raises T603x boot
+   cpufreq at winmu= entry before NVMe init.
 """
 
 from pathlib import Path
@@ -79,12 +90,29 @@ def test_t6030_quiesces_vtimer_and_vuart_fast_path_respects_lock_discipline():
     assert "hv_fb_convert_slice(HV_FB_SLICE_TICK)" not in tick
 
     fb_c = no_comments((WIN / "hv_fb_shadow.c").read_text())
+    assert "#define HV_FB_SLICE_TICK_CACHED 256" in fb_c
+    assert "#define HV_FB_TICK_FPS          32" in fb_c
     ctl = extract_c_fn(fb_c, "u64 hv_fb_shadow_ctl(u64 action)")
     assert "hv_windows_active_tick_rate()" in ctl
-    # Clearing hv_fb_tick_next_due must publish before clearing hv_fb_paused.
+    # Dirty cache reset and hv_fb_tick_next_due clear must publish before clearing hv_fb_paused.
+    assert ctl.index("hv_fb_reset_dirty_cache()") < ctl.index(
+        "__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELEASE)"
+    )
     assert ctl.index("__atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE)") < ctl.index(
         "__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELEASE)"
     )
+    slc = extract_c_fn(fb_c, "void hv_fb_convert_slice(u32 lines)")
+    assert "__atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE)" in slc
+    alloc = extract_c_fn(fb_c, "static void hv_fb_alloc_dirty_cache(u32 height)\n{")
+    assert "calloc(" in alloc
+
+    payload_c = no_comments((REPO / "src/payload.c").read_text())
+    assert payload_c.index("cpufreq_t6031_windows_boot()") < payload_c.index("nvme_init()")
+
+    fb_core_c = no_comments((REPO / "src/fb.c").read_text())
+    cw = extract_c_fn(fb_core_c, "ssize_t fb_console_write(const char *bfr, size_t len)")
+    assert "fb_update_rows(" in cw
+    assert "fb_update();" not in cw
 
 
 def test_fast_boot_vuart_tick_and_fb_pacing_compiled(tmp_path):
@@ -167,8 +195,8 @@ static u64 hv_windows_flags;
 
 /* FB tick pacing mocks */
 #define HV_FB_SLICE_TICK        64
-#define HV_FB_SLICE_TICK_CACHED 320
-#define HV_FB_TICK_FPS          60
+#define HV_FB_SLICE_TICK_CACHED 256
+#define HV_FB_TICK_FPS          32
 #define HV_FB_TICK_DUTY_DIVISOR 8
 
 static bool mock_fb_active = true;
@@ -273,7 +301,7 @@ int main(void)
     mock_fast_ipi = false;
     assert(hv_windows_active_tick_rate() == 250);
 
-    /* 3. FB convert tick: 320-line cached slices cover all 1890 rows in 6 ticks without skipping */
+    /* 3. FB convert tick: 256-line cached slices cover all 1890 rows in 8 ticks without skipping */
     memset(&mock_caps, 0, sizeof(mock_caps));
     mock_fb_active = true;
     hv_fb_source_cached = true;
@@ -285,8 +313,8 @@ int main(void)
     memset(line_hits, 0, sizeof(line_hits));
     slice_calls = 0;
 
-    u32 expected_slices[6] = {{ 320, 320, 320, 320, 320, 290 }};
-    for (int i = 0; i < 6; i++) {{
+    u32 expected_slices[8] = {{ 256, 256, 256, 256, 256, 256, 256, 98 }};
+    for (int i = 0; i < 8; i++) {{
         hv_fb_convert_tick();
         assert(slice_calls == (u32)(i + 1));
         assert(last_slice_lines == expected_slices[i]);
@@ -334,3 +362,147 @@ int main(void)
     )
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
     assert "PASS fast_uefi_boot_suite" in out
+
+
+def test_standalone_uart_fast_path_and_mu_sha384_cache_compiled(tmp_path):
+    hv_c = (WIN / "hv.c").read_text()
+    sec_c = (REPO / "src/secboot.c").read_text()
+    exc_c = no_comments((WIN / "hv_exc.c").read_text())
+
+    sync = extract_c_fn(exc_c, "void hv_exc_sync(struct exc_info *ctx)")
+    assert "hv_standalone_uart_try_fast_access(ctx, esr, ipa)" in sync
+
+    fn_uart_fast = extract_c_fn(
+        hv_c, "bool hv_standalone_uart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)"
+    )
+    fn_get_sha = extract_c_fn(
+        sec_c, "bool secboot_get_windows_mu_sha384(const void *image, size_t size, u8 out[48])"
+    )
+    assert "win_mu_sha384_valid = false;" in extract_c_fn(
+        sec_c,
+        "int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict *out_verdict)",
+    )
+
+    harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define BIT(x) (1ULL << (x))
+#define GENMASK(h, l) (((~0ULL) - (1ULL << (l)) + 1ULL) & (~0ULL >> (63 - (h))))
+#define FIELD_PREP(mask, val) (((u64)(val) << __builtin_ctzll(mask)) & (mask))
+#define FIELD_GET(mask, reg)  (((u64)(reg) & (mask)) >> __builtin_ctzll(mask))
+
+#define ESR_ISS_DABORT_ISV   BIT(24)
+#define ESR_ISS_DABORT_SRT   GENMASK(20, 16)
+#define ESR_ISS_DABORT_FnV   BIT(10)
+#define ESR_ISS_DABORT_EA    BIT(9)
+#define ESR_ISS_DABORT_CM    BIT(8)
+#define ESR_ISS_DABORT_S1PTR BIT(7)
+#define ESR_ISS_DABORT_WnR   BIT(6)
+#define ESR_ISS_DABORT_DFSC  GENMASK(5, 0)
+
+#define ESP_STAGE2 1
+#define STANDALONE_UART_RING 64
+#define SEP_CSR_DIGEST_LEN 48
+
+struct exc_info {{ u64 regs[32]; }};
+
+static u64 standalone_uart_base;
+static char standalone_uart_ring[STANDALONE_UART_RING];
+static u32 standalone_uart_total;
+static bool mock_logstrip_vis;
+static char logstrip_buf[16];
+static u32 logstrip_len;
+
+static bool hv_logstrip_visible(void) {{ return mock_logstrip_vis; }}
+static void hv_logstrip_guest_putc(u8 c)
+{{
+    if (logstrip_len < sizeof(logstrip_buf))
+        logstrip_buf[logstrip_len++] = (char)c;
+}}
+
+{fn_uart_fast}
+
+static const void *win_mu_sha384_ptr;
+static size_t win_mu_sha384_size;
+static u8 win_mu_sha384_digest[SEP_CSR_DIGEST_LEN];
+static bool win_mu_sha384_valid;
+
+{fn_get_sha}
+
+int main(void)
+{{
+    struct exc_info ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    u64 base = 0x39b200000ULL;
+    u64 esr_s2 = FIELD_PREP(ESR_ISS_DABORT_DFSC, 0x07);
+    u64 esr_rd = ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 2) | esr_s2;
+    u64 esr_wr = ESR_ISS_DABORT_ISV | ESR_ISS_DABORT_WnR | FIELD_PREP(ESR_ISS_DABORT_SRT, 1) | esr_s2;
+
+    /* Unconfigured base must decline */
+    assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd, base + 0x10));
+
+    standalone_uart_base = base;
+    /* UTRSTAT read returns 0x6 */
+    assert(hv_standalone_uart_try_fast_access(&ctx, esr_rd, base + 0x10));
+    assert(ctx.regs[2] == 0x6);
+    /* XZR read does not touch regs[31] */
+    ctx.regs[31] = 0xcafebabeULL;
+    assert(hv_standalone_uart_try_fast_access(&ctx, ESR_ISS_DABORT_ISV | FIELD_PREP(ESR_ISS_DABORT_SRT, 31) | esr_s2, base + 0x10));
+    assert(ctx.regs[31] == 0xcafebabeULL);
+
+    /* UTXH write records in ring; logstrip only receives when visible */
+    mock_logstrip_vis = false;
+    ctx.regs[1] = 'A';
+    assert(hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x20));
+    assert(standalone_uart_total == 1 && standalone_uart_ring[0] == 'A' && logstrip_len == 0);
+    mock_logstrip_vis = true;
+    ctx.regs[1] = 'B';
+    assert(hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x20));
+    assert(standalone_uart_total == 2 && standalone_uart_ring[1] == 'B');
+    assert(logstrip_len == 1 && logstrip_buf[0] == 'B');
+
+    /* Reject SEA, non-ISV, wrong page, other register offsets */
+    assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd | ESR_ISS_DABORT_EA, base + 0x10));
+    assert(!hv_standalone_uart_try_fast_access(&ctx, (esr_rd & ~ESR_ISS_DABORT_DFSC) | FIELD_PREP(ESR_ISS_DABORT_DFSC, 0x10), base + 0x10));
+    assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd & ~ESR_ISS_DABORT_ISV, base + 0x10));
+    assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd, base + 0x4010));
+    assert(!hv_standalone_uart_try_fast_access(&ctx, esr_rd, base + 0x24));
+    assert(!hv_standalone_uart_try_fast_access(&ctx, esr_wr, base + 0x10));
+
+    /* Mu SHA-384 cache exact (ptr, size) contract */
+    u8 buf1[64], buf2[64], out[48];
+    memset(win_mu_sha384_digest, 0x5a, sizeof(win_mu_sha384_digest));
+    assert(!secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
+    win_mu_sha384_ptr = buf1;
+    win_mu_sha384_size = sizeof(buf1);
+    win_mu_sha384_valid = true;
+    assert(secboot_get_windows_mu_sha384(buf1, sizeof(buf1), out));
+    assert(out[0] == 0x5a && out[47] == 0x5a);
+    assert(!secboot_get_windows_mu_sha384(buf2, sizeof(buf2), out));
+    assert(!secboot_get_windows_mu_sha384(buf1, sizeof(buf1) - 1, out));
+    assert(!secboot_get_windows_mu_sha384(NULL, sizeof(buf1), out));
+
+    puts("PASS standalone_uart_and_mu_sha384_suite");
+    return 0;
+}}
+"""
+    src = tmp_path / "winmu_fastboot_host.c"
+    exe = tmp_path / "winmu_fastboot_host"
+    src.write_text(harness)
+    subprocess.run(
+        [*host_cc(), "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+         str(src), "-o", str(exe)],
+        check=True,
+    )
+    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout
+    assert "PASS standalone_uart_and_mu_sha384_suite" in out

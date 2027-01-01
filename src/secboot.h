@@ -111,6 +111,9 @@ void secboot_export_fdt(void *dt);
  */
 int secboot_check_windows_image(void *image, size_t *size, enum secboot_verdict *out_verdict);
 
+/* Reuse the SHA-384 computed by secboot_check_windows_image() for the exact same (image, size). */
+bool secboot_get_windows_mu_sha384(const void *image, size_t size, u8 out[48]);
+
 /* Summarize Aura Stage 1/2 policy, state, and flavour for the Windows secboot handoff. */
 void secboot_get_windows_summary(u8 *policy, u8 *state, u8 *s1_flav, u8 *s2_flav,
                                  bool *enforcing);

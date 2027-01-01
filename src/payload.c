@@ -900,6 +900,8 @@ int payload_run(void)
         size_t mu_alloc_size = 0;
         enum secboot_verdict mu_verdict = SECBOOT_UNSIGNED;
         next_stage.entry = NULL;
+        if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034)
+            cpufreq_t6031_windows_boot();
         printf("Payload: winmu=%s\n", winmu_spec);
         u8 last_exit;
         if (!pmu_take_win_note(&last_exit))
