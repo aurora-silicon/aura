@@ -1060,7 +1060,7 @@ int hv_init(void)
         return -1;
     }
     if (!timer_prepare_windows()) {
-        printf("HV: T8142 counter frequency/rate qualification failed\n");
+        printf("HV: %s: counter frequency/rate qualification failed\n", caps->name);
         return -1;
     }
     hv_windows_initialized = true;
@@ -2549,6 +2549,134 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+/*
+ * Filter /chosen/carveout-memory-map entries that actually exclude usable guest
+ * RAM. Matches kboot.c:
+ *   - region-id-24 is the usable OS DRAM container itself.
+ *   - region-id-45 and region-id-353 cover the iBoot/XNU/Aura boot-object RAM
+ *     at the bottom of DRAM that Windows/Mu owns once Aura has placed its heap
+ *     (and where winhib=1 keeps its fixed FB/guest-base slots).
+ *   - Whole-RAM entries covering [phys_base, phys_base + mem_size) are also
+ *     containers rather than carveouts.
+ */
+static bool hv_carveout_entry_applicable(const struct adt_property *prop, u64 phys_base,
+                                         u64 mem_size, u64 *start_out, u64 *end_out)
+{
+    if (!prop || strncmp(prop->name, "region-id-", 10) != 0)
+        return false;
+    if (strcmp(prop->name, "region-id-24") == 0 || strcmp(prop->name, "region-id-45") == 0 ||
+        strcmp(prop->name, "region-id-353") == 0)
+        return false;
+
+    u64 r[2];
+    if (prop->size != sizeof(r))
+        return false;
+    memcpy(r, prop->value, sizeof(r));
+    if (!r[1] || r[0] > UINT64_MAX - r[1])
+        return false;
+
+    u64 orig_top = phys_base <= UINT64_MAX - mem_size ? phys_base + mem_size : UINT64_MAX;
+    u64 r_end = r[0] + r[1];
+    if ((r[0] == phys_base && r[1] == mem_size) || (r[0] <= phys_base && r_end >= orig_top))
+        return false;
+
+    *start_out = r[0];
+    *end_out = r_end;
+    return true;
+}
+
+static bool hv_windows_carveout_overlaps(u64 phys_base, u64 mem_size, u64 lo, u64 hi)
+{
+    if (!adt || lo >= hi)
+        return false;
+
+    int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    if (cnode < 0)
+        return false;
+
+    ADT_FOREACH_PROPERTY(adt, cnode, prop)
+    {
+        u64 r_start, r_end;
+        if (!hv_carveout_entry_applicable(prop, phys_base, mem_size, &r_start, &r_end))
+            continue;
+        if (r_start < hi && r_end > lo)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map regions
+ * at both window boundaries on all SoCs:
+ *   - Bottom boundary: advance guest_phys_base past any carveout overlapping the
+ *     initial Aura->Mu boot placement window [guest_phys_base, guest_phys_base + boot_span).
+ *   - Top boundary: pull mem_top below any carveout overlapping the top 128 MiB
+ *     guard band (covering Mu PrePi's stack and initial UEFI memory region, as well
+ *     as top-of-RAM MTE tag storage such as region-id-218 or TZ carveouts).
+ *
+ * Interior macOS exclave carveouts well away from both boundaries are left for
+ * Mu's ReserveAdtCarveouts() so Windows retains both the lower and upper RAM spans.
+ * Bounded fixed-point iteration ensures property order in the ADT cannot leave a
+ * newly exposed adjacent carveout untrimmed.
+ */
+static void hv_windows_trim_carveouts(u64 phys_base, u64 mem_size, u64 boot_span,
+                                      u64 *guest_phys_base_io, u64 *mem_top_io)
+{
+    const u64 top_guard = 128UL << 20;
+    const u64 align_16m = 16UL << 20;
+
+    if (!adt)
+        return;
+
+    int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    if (cnode < 0)
+        return;
+
+    u64 guest_phys_base = *guest_phys_base_io;
+    u64 mem_top = *mem_top_io;
+
+    for (unsigned iter = 0; iter < 64 && guest_phys_base < mem_top; iter++) {
+        bool changed = false;
+
+        ADT_FOREACH_PROPERTY(adt, cnode, prop)
+        {
+            u64 r_start, r_end;
+            if (!hv_carveout_entry_applicable(prop, phys_base, mem_size, &r_start, &r_end))
+                continue;
+            if (r_end <= guest_phys_base || r_start >= mem_top)
+                continue;
+
+            u64 boot_end = guest_phys_base <= UINT64_MAX - boot_span ? guest_phys_base + boot_span
+                                                                     : UINT64_MAX;
+            u64 top_floor = mem_top > top_guard ? mem_top - top_guard : 0;
+
+            if (r_start < boot_end && r_end > guest_phys_base) {
+                if (r_end > UINT64_MAX - (align_16m - 1)) {
+                    guest_phys_base = mem_top;
+                } else {
+                    u64 next_base = ALIGN_UP(r_end, align_16m);
+                    if (next_base > guest_phys_base)
+                        guest_phys_base = next_base;
+                }
+                changed = true;
+            } else if (r_start < mem_top && r_end > top_floor) {
+                u64 next_top = ALIGN_DOWN(r_start, SZ_16K);
+                if (next_top < mem_top) {
+                    mem_top = next_top;
+                    changed = true;
+                }
+            }
+            if (guest_phys_base >= mem_top)
+                break;
+        }
+        if (!changed)
+            break;
+    }
+
+    *guest_phys_base_io = guest_phys_base;
+    *mem_top_io = mem_top;
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -2651,44 +2779,39 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
-    if (chip_id == T8152) {
-        /*
-         * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
-         * entries (e.g. MTE tag storage region-id-218 at the top of RAM) so
-         * neither Mu's PrePi stack nor Windows uses firmware-reserved RAM.
-         */
-        int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
-        if (cnode >= 0) {
-            ADT_FOREACH_PROPERTY(adt, cnode, prop)
-            {
-                u64 r[2];
-                if (prop->size != sizeof(r))
-                    continue;
-                memcpy(r, prop->value, sizeof(r));
-                if (!r[1] || r[0] + r[1] < r[0] ||
-                    (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size))
-                    continue;
-                u64 r_end = r[0] + r[1];
-                if (r[0] <= cur_boot_args.phys_base && r_end >= mem_top)
-                    continue;
-                if (r[0] <= guest_phys_base && r_end > guest_phys_base)
-                    guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
-                else if (r[0] > guest_phys_base && r[0] < mem_top)
-                    mem_top = ALIGN_DOWN(r[0], SZ_16K);
-            }
-        }
-    }
     size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    u64 boot_span = (16UL << 20) + adt_cap + (64UL << 10) + ALIGN_UP(mu_size, SZ_16K) +
+                    ALIGN_UP(sizeof(struct boot_args), SZ_16K) +
+                    ALIGN_UP(AURA_AUTHVARS_STORE_SIZE, SZ_16K);
+    u64 raw_guest_base = guest_phys_base;
+    u64 raw_mem_top = mem_top;
+    /*
+     * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
+     * regions on all SoCs so neither Mu's PrePi stack nor Aura's initial Mu
+     * placement touches firmware-reserved RAM (e.g. MTE tag storage or TZ).
+     */
+    hv_windows_trim_carveouts(cur_boot_args.phys_base, cur_boot_args.mem_size, boot_span,
+                              &guest_phys_base, &mem_top);
+    if (guest_phys_base != raw_guest_base || mem_top != raw_mem_top)
+        printf("HV: trimmed guest RAM for /chosen/carveout-memory-map: "
+               "[0x%lx, 0x%lx) -> [0x%lx, 0x%lx)\n",
+               raw_guest_base, raw_mem_top, guest_phys_base, mem_top);
     hv_windows_hib_fb = 0;
     if (hv_windows_hib_requested) {
         struct hv_hib_layout l = hv_hib_layout(ram_base);
         u64 fb_size = (flags & HV_WINDOWS_FB_SHADOW)
                           ? hv_hib_fb_size(cur_boot_args.video.stride, cur_boot_args.video.height)
                           : 0;
+        u64 hib_span = (16UL << 20) + HV_WINDOWS_HIB_ADT_CAP + (64UL << 10) +
+                       ALIGN_UP(mu_size, SZ_16K) + ALIGN_UP(sizeof(struct boot_args), SZ_16K) +
+                       ALIGN_UP(AURA_AUTHVARS_STORE_SIZE, SZ_16K);
         /* guest_phys_base is past aura's heap and any reserved range below it. */
         if (guest_phys_base <= l.fb_slot && l.fb_slot >= cur_boot_args.phys_base &&
-            l.guest_base < mem_top && adt_cap <= HV_WINDOWS_HIB_ADT_CAP &&
-            fb_size <= HV_WINDOWS_HIB_FB_SLOT) {
+            l.guest_base < mem_top && l.guest_base <= UINT64_MAX - hib_span &&
+            hib_span < mem_top - l.guest_base && adt_cap <= HV_WINDOWS_HIB_ADT_CAP &&
+            fb_size <= HV_WINDOWS_HIB_FB_SLOT &&
+            !hv_windows_carveout_overlaps(cur_boot_args.phys_base, cur_boot_args.mem_size,
+                                          l.fb_slot, l.guest_base + hib_span)) {
             guest_phys_base = l.guest_base;
             hv_windows_hib_fb = l.fb_slot;
             adt_cap = HV_WINDOWS_HIB_ADT_CAP;
@@ -2975,6 +3098,81 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     return ret;
 }
 
+static u64 adt_el2_pa;
+static u64 adt_el2_size;
+static u64 adt_el2_window_size;
+
+static int hv_map_el2_adt_alias(const struct hv_soc_caps *caps)
+{
+    adt_el2_pa = 0;
+    adt_el2_size = 0;
+    adt_el2_window_size = 0;
+
+    if (!caps->map_el2_adt_alias)
+        return 0;
+
+    u64 devtree_size = cur_boot_args.devtree_size;
+    if (!adt || !devtree_size || devtree_size > UINT64_MAX - (SZ_16K - 1)) {
+        printf("HV: invalid devtree_size 0x%lx for EL2 ADT alias\n", (unsigned long)devtree_size);
+        return -1;
+    }
+
+    u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
+    u64 adt_size = ALIGN_UP(devtree_size, SZ_16K);
+    if (hv_map_hw(adt_base, (u64)adt, adt_size) < 0) {
+        printf("HV: cannot map the Mu ADT alias\n");
+        return -1;
+    }
+
+    u64 backed = adt_size;
+    /*
+     * Back what legacy drivers map past the end of the tree (up to ADT_EL2_WINDOW_SIZE).
+     * Windows cleans the cache of every page of a dropped mapping once it tracks 2 GiB
+     * of them, read or not, and an unmapped page is fatal. Larger ADTs (> ADT_EL2_WINDOW_SIZE)
+     * are already backed across their full ALIGN_UP(devtree_size, SZ_16K) span.
+     */
+    if (adt_size < ADT_EL2_WINDOW_SIZE) {
+        void *filler = memalign(SZ_16K, SZ_16K);
+        if (filler) {
+            memset(filler, 0, SZ_16K);
+            dc_civac_range(filler, SZ_16K);
+            sysop("dsb sy");
+        }
+        for (u64 off = adt_size; off < ADT_EL2_WINDOW_SIZE; off += SZ_16K) {
+            if (!filler || hv_map_hw(adt_base + off, (u64)filler, SZ_16K) < 0) {
+                printf("HV: ADT alias ends at 0x%lx, short of the drivers' window\n", off);
+                break;
+            }
+            backed = off + SZ_16K;
+        }
+    }
+
+    adt_el2_pa = adt_base;
+    adt_el2_size = adt_size;
+    adt_el2_window_size = backed;
+    return 0;
+}
+
+bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out)
+{
+    if (!adt_el2_pa || !adt_el2_size) {
+        if (pa_out)
+            *pa_out = 0;
+        if (size_out)
+            *size_out = 0;
+        if (window_out)
+            *window_out = 0;
+        return false;
+    }
+    if (pa_out)
+        *pa_out = adt_el2_pa;
+    if (size_out)
+        *size_out = adt_el2_size;
+    if (window_out)
+        *window_out = adt_el2_window_size;
+    return true;
+}
+
 static int hv_start_session(void *entry, u64 regs[4])
 {
     if (boot_cpu_idx == -1) {
@@ -3109,35 +3307,10 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_want_cpu = -1;
     hv_cpus_in_guest = BIT(smp_id());
 
-    u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
-
-    u64 adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
-    int adt_mapped = 0;
-    if (caps->map_el2_adt_alias)
-        adt_mapped = hv_map_hw(adt_base, (u64)adt, adt_size);
-    if (adt_mapped < 0) {
-        printf("HV: cannot map the Mu ADT alias\n");
+    if (hv_map_el2_adt_alias(caps) < 0) {
         hv_windows_mtp_stop();
         hv_windows_quarantine();
         return -1;
-    }
-    /*
-     * Back what a driver maps past the end of the tree.  Windows cleans the cache of every page
-     * of a dropped mapping once it tracks 2 GiB of them, read or not, and an unmapped one is fatal.
-     */
-    if (caps->map_el2_adt_alias && adt_size < ADT_EL2_WINDOW_SIZE) {
-        void *filler = memalign(SZ_16K, SZ_16K);
-        if (filler) {
-            memset(filler, 0, SZ_16K);
-            dc_civac_range(filler, SZ_16K);
-            sysop("dsb sy");
-        }
-        for (u64 off = adt_size; off < ADT_EL2_WINDOW_SIZE; off += SZ_16K) {
-            if (!filler || hv_map_hw(adt_base + off, (u64)filler, SZ_16K) < 0) {
-                printf("HV: ADT alias ends at 0x%lx, short of the drivers' window\n", off);
-                break;
-            }
-        }
     }
 
     if (chip_id == T8103) {
@@ -3154,13 +3327,13 @@ static int hv_start_session(void *entry, u64 regs[4])
 
 #ifdef WINDOWS_AUDIO
     /*
-     * AOP audio on a host-launched J813 (hv_audio_j813.c): the RO handoff page and the dart-aop
+     * AOP audio on a host-launched boot (hv_audio_j813.c): the RO handoff page and the AOP DART
      * DMA arena for AppleAopAudio, on top of the host's mappings, as the standalone boot does.
      * Its buffers come from Aura's heap, below guest RAM. J8MEDCAP reports it to the driver
      * only once it is ready. Not fatal.
      */
-    if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
-        printf("HV: T8142: audio setup failed (non-fatal)\n");
+    if (!hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
+        printf("HV: %s: audio setup failed (non-fatal)\n", caps->name);
 #endif
 
 #ifdef WINDOWS_TOUCHID

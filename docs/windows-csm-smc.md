@@ -6,7 +6,7 @@ This is an experimental option for a dedicated J516c legacy boot. Leave it off f
 - Build with `WINDOWS=1 RELEASE=1 CSM_SMC=1` for read-only sampling.
 - Adding `CSM_BOOST=1` permits a loud, maximum-speed cooling test. A firmware hang can leave the fans in manual mode until reboot. Keep this option off for unattended use.
 
-Only the boot CPU on T6031 board 0x46 advertises capability bit 4. After CSM preparation, operation 4 samples the fixed sensor list at most once a second. Operation 5 closes the session. No guest memory, key name or fan target is accepted. A command transport failure suppresses further samples until close. A missing key clears only the affected validity bit.
+Only the boot CPU on systems with `/arm-io/smc` in the live ADT whose SMC reports battery charge (`BUIC <= 100`) and at least one fan (`FNum >= 1`) advertises capability bit 4 (1-fan laptops expose fan 0 telemetry only; optional boost remains gated to 2-fan machines). After CSM preparation, operation 4 samples the fixed sensor list at most once a second. Operation 5 closes the session. No guest memory, key name or fan target is accepted. A command transport failure suppresses further samples until close. A missing key clears only the affected validity bit.
 
 ## Register layout
 

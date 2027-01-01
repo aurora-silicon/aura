@@ -1,21 +1,59 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Optional J516c legacy-boot telemetry. The BSP owns a fresh RTKit session.
+ * Optional legacy-boot battery and fan SMC telemetry for fanned laptops.
+ * The BSP owns a fresh RTKit session discovered via live ADT (/arm-io/smc)
+ * and runtime SMC key probing (BUIC + FNum >= 1).
  * The guest cannot select a key, supply a pointer or set fan targets.
  */
+#include "adt.h"
 #include "hv.h"
 #include "smc.h"
 #include "smp.h"
-#include "soc.h"
 #include "utils.h"
 
 static smc_dev_t *controller;
 static bool failed;
 static u64 next_read;
+/* 0 = unprobed, 1 = runtime-supported (BUIC + FNum >= 1), -1 = unsupported. */
+static int probe_state;
+
+static bool csm_smc_adt_present(void)
+{
+    return adt && adt_path_offset(adt, "/arm-io/smc") >= 0;
+}
+
+static bool probe_smc_support(smc_dev_t *smc)
+{
+    u8 buic = 0, fnum = 0;
+
+    if (smc_read_key(smc, 0x42554943u, &buic, 1) != 0 || buic > 100u)
+        return false;
+    if (smc_read_key(smc, 0x464e756du, &fnum, 1) != 0 || fnum < 1u)
+        return false;
+    return true;
+}
 
 bool hv_csm_power_available(void)
 {
-    return chip_id == T6031 && board_id == 0x46 && smp_id() == boot_cpu_idx;
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    if (controller)
+        return true;
+    if (probe_state != 0)
+        return probe_state > 0;
+    if (!csm_smc_adt_present())
+        return false;
+
+    smc_dev_t *s = smc_init_timed(300000);
+    if (!s) {
+        probe_state = -1;
+        return false;
+    }
+    smc_set_timeout(s, 10000);
+    bool ok = probe_smc_support(s);
+    smc_shutdown_timed(s, 100000);
+    probe_state = ok ? 1 : -1;
+    return ok;
 }
 
 #ifdef AURA_CSM_BOOST
@@ -346,10 +384,15 @@ abort:
 }
 #endif
 
-void hv_csm_power_close(void)
+bool hv_csm_power_close(void)
 {
-    if (!hv_csm_power_available())
-        return;
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    if (!controller) {
+        next_read = 0;
+        failed = false;
+        return csm_smc_adt_present() && probe_state >= 0;
+    }
 #ifdef AURA_CSM_BOOST
     release_fans(true);
     boost = (typeof(boost)){0};
@@ -358,6 +401,7 @@ void hv_csm_power_close(void)
     controller = NULL;
     next_read = 0;
     failed = false;
+    return true;
 }
 
 static bool read_sensor(const char name[5], u32 width, u32 *value)
@@ -407,16 +451,28 @@ void hv_csm_power_read(u64 *out)
     u64 flags = 0, data = 0, limits = 0;
 
     out[0] = out[1] = out[2] = 0;
-    if (!hv_csm_power_available() || failed || (next_read && !timeout_expired(next_read)))
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx || failed || probe_state < 0 ||
+        !csm_smc_adt_present() || (next_read && !timeout_expired(next_read)))
         return;
     next_read = timeout_calculate(1000000);
     if (!controller) {
         controller = smc_init_timed(300000);
         if (!controller) {
             failed = true;
+            if (probe_state == 0)
+                probe_state = -1;
             return;
         }
         smc_set_timeout(controller, 10000);
+        if (probe_state == 0) {
+            if (!probe_smc_support(controller)) {
+                probe_state = -1;
+                smc_shutdown_timed(controller, 100000);
+                controller = NULL;
+                return;
+            }
+            probe_state = 1;
+        }
     }
 
     /* x1 low 16 bits are independent validity flags. The next four bytes
@@ -445,25 +501,41 @@ void hv_csm_power_read(u64 *out)
     }
     /* x2 holds two signed deci-C values and the two tachometers.
      * x3 holds both hardware RPM limits. All slots are 16 bits. */
-    if (read_sensor("FNum", 1, &v) && v == 2) {
-        if (read_sensor("F0Md", 1, &mode0) && read_sensor("F1Md", 1, &mode1) &&
-            (mode0 == 0 || mode0 == 3) && (mode1 == 0 || mode1 == 3))
-            flags |= BIT(3) | BIT(40);
-        for (u32 i = 0; i < ARRAY_SIZE(fans); i++) {
-            if (!read_float(fans[i], 1, &v) || v > 20000 || (i >= 2 && !v))
-                continue;
-            flags |= BIT(6 + i);
-            if (i < 2)
-                data |= (u64)v << (32 + 16 * i);
-            else
-                limits |= (u64)v << (16 * (i - 2));
+    u32 fnum = 0;
+    if (read_sensor("FNum", 1, &fnum) && (fnum == 1 || fnum == 2)) {
+        if (fnum == 2) {
+            if (read_sensor("F0Md", 1, &mode0) && read_sensor("F1Md", 1, &mode1) &&
+                (mode0 == 0 || mode0 == 3) && (mode1 == 0 || mode1 == 3))
+                flags |= BIT(3) | BIT(40);
+            for (u32 i = 0; i < ARRAY_SIZE(fans); i++) {
+                if (!read_float(fans[i], 1, &v) || v > 20000 || (i >= 2 && !v))
+                    continue;
+                flags |= BIT(6 + i);
+                if (i < 2)
+                    data |= (u64)v << (32 + 16 * i);
+                else
+                    limits |= (u64)v << (16 * (i - 2));
+            }
+        } else {
+            if (read_sensor("F0Md", 1, &mode0) && (mode0 == 0 || mode0 == 3))
+                flags |= BIT(3) | BIT(40);
+            if (read_float("F0Ac", 1, &v) && v <= 20000) {
+                flags |= BIT(6);
+                data |= (u64)v << 32;
+            }
+            if (read_float("F0Mx", 1, &v) && v > 0 && v <= 20000) {
+                flags |= BIT(8);
+                limits |= (u64)v;
+            }
         }
     }
 #ifdef AURA_CSM_BOOST
-    if (boost_step(hottest, mode0, mode1, data, flags, limits))
-        flags = (flags & ~(0xffULL << 40)) | BIT(3) | BIT(41);
-    else if (boost.unlocked || boost.owned || boost.unconfirmed)
-        flags &= ~(BIT(3) | BIT(40));
+    if (fnum == 2 || boost.owned || boost.unlocked || boost.relock_deadline) {
+        if (boost_step(hottest, mode0, mode1, data, flags, limits))
+            flags = (flags & ~(0xffULL << 40)) | BIT(3) | BIT(41);
+        else if (boost.unlocked || boost.owned || boost.unconfirmed)
+            flags &= ~(BIT(3) | BIT(40));
+    }
 #endif
     if (!failed) {
         out[0] = flags;
