@@ -386,6 +386,76 @@ def test_live_generic_resolution_for_laptop_desktop_and_n1_auto(tmp_path):
     assert windows.resolve_generic_plan(plan_j704, adt_j704).n1 == "disabled"
 
 
+def j416s_usb_guest(tmp_path):
+    from construct import Container
+    from aura.adt import load_adt
+    from aura.hv import HV
+    from aura.proxy import IODEV
+
+    plan = windows.plan_profile(write_profile(tmp_path, "0x6020", "Mac14,10", usb="j416s-xhc1-v1"))
+    hv = HV(None, None, SimpleNamespace(ba=SimpleNamespace()), windows=True)
+    hv.adt = make_synthetic_adt(0x6020, "Mac14,10", board_id=6)
+    arm = hv.adt["/arm-io"]
+    drd = arm.create_node("usb-drd1")
+    drd.reg = [Container(addr=0xb02280000, size=0x10000)]
+    drd.interrupts = (1274,)
+    arm.create_node("dart-usb1").reg = [
+        Container(addr=addr, size=0x4000) for addr in (0xb02f00000, 0xb02f80000)]
+    arm.create_node("atc-phy1").reg = [
+        Container(addr=addr, size=0x4c000) for addr in (0xb02a90000, 0, 0, 0xb03000000)]
+    for name in ("usb-drd2", "dart-usb2", "atc-phy2", "acio2"):
+        arm.create_node(name)
+    hv.iodev = IODEV.USB0
+    hv.emulate_sprr = False
+    hv.windows_usb = plan.usb
+    hv.adt = load_adt(hv.adt.build())
+    return hv
+
+
+def test_j416s_xhc1_is_explicit_and_exclusive(tmp_path):
+    from aura.adt import load_adt
+    from aura.windows_usb_t6020 import prepare_j416s_usb_handoff
+
+    for usb in ("disabled", "passthrough-adt"):
+        plan = windows.plan_profile(write_profile(tmp_path, "0x6020", "Mac14,10", usb=usb))
+        assert plan.usb != "j416s-xhc1-v1"
+    with pytest.raises(ValueError, match="requires T6020"):
+        windows.plan_profile(write_profile(tmp_path, "0x6020", "Mac14,9", usb="j416s-xhc1-v1"))
+    hv = j416s_usb_guest(tmp_path)
+    hv.setup_adt()
+    guest = load_adt(hv.adt.build())
+    for name in ("usb-drd", "dart-usb", "atc-phy"):
+        assert [i for i in range(3) if f"/arm-io/{name}{i}" in guest] == [1]
+    assert "/arm-io/acio0" not in guest and "/arm-io/acio2" not in guest
+    assert windows.USB_DISABLED_PROPERTY not in guest["/chosen"]._properties
+    maps = []
+    hv.map_hw = lambda *args: maps.append(args)
+    hv.u.adt = guest
+    hv.u.proxy = None  # No Type-C controller: USB 2 still needs the alias.
+    prepare_j416s_usb_handoff(hv)
+    assert maps == [(0x60000000, 0xb02280000, 0x10000)]
+
+
+@pytest.mark.parametrize("bad", ["proxy", "board", "irq", "dart", "phy"])
+def test_j416s_refuses_bad_usb_layout_before_pruning(tmp_path, bad):
+    from aura.proxy import IODEV
+
+    hv = j416s_usb_guest(tmp_path)
+    if bad == "proxy":
+        hv.iodev = IODEV.USB1
+    elif bad == "board":
+        hv.adt["/chosen"].board_id = 4
+    elif bad == "irq":
+        hv.adt["/arm-io/usb-drd1"].interrupts = [1292]
+    elif bad == "dart":
+        del hv.adt["/arm-io/dart-usb1"]
+    else:
+        hv.adt["/arm-io/atc-phy1"].reg[3].size = 0x1000
+    with pytest.raises(ValueError, match="J416s XHC1"):
+        hv.setup_adt()
+    assert "/arm-io/usb-drd0" in hv.adt and "/arm-io/usb-drd2" in hv.adt
+
+
 def test_setup_adt_generic_usb4_split_and_unified_display():
     pytest.importorskip("serial")
     from aura.adt import load_adt

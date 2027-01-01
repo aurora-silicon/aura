@@ -182,7 +182,7 @@ model and is rejected for other chips. `t8152-pmu-undef` is the same resident
 bit on T8152 (the absent-PMUv3 UNDEF recovery) and is rejected for other chips. The normal/default profile requests no
 experimental guest rewrites.
 
-`usb` defaults to `disabled`, currently the only supported value. The host
+`usb` defaults to `disabled`. In that mode the host
 removes all `usb-drdN` and `dart-usbN` nodes, aliases to those nodes and stale
 console paths, and emits `/chosen/aura,windows-usb-disabled` as exactly the
 little-endian u32 value 1. This prevents Mu's early USB DART enumeration. A
@@ -197,6 +197,14 @@ pointers, not Windows unwind metadata. Missing frames and unknown modules
 are expected. The host stops starting new probes after two seconds; an
 in-flight proxy request can still take its normal transport timeout.
 Leave this off when sharing logs that must not contain kernel addresses.
+
+For a tethered J416s (Mac14,10, board 0x06) with the proxy on USB0, select
+`"usb": "j416s-xhc1-v1"` and use Mu built with `--without xhc2` (USB 3
+PIPE mask `0x2`). This hands the lower-left port to Windows and hides the
+proxy and right-side ports. Connect the device before launch. The host
+reads plug orientation and prepares the PHY; Mu completes the PIPE switch.
+An empty port, missing tunables or a PHY wake timeout leaves USB 2 only.
+Generic `passthrough-adt` does not request this initialization.
 
 `serial` defaults to `disabled`. Set `"serial": "capture"` to collect outbound
 guest UART bytes over framed events on the existing proxy connection, including
