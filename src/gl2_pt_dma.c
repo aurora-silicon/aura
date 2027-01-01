@@ -1434,9 +1434,14 @@ GL2_DMA_NOINLINE bool gl2_dma_is_sep_hw_in_pa(const struct gl2_pt_state *pt,
 	return false;
 }
 
+static inline uint64_t gl2_dart_pte_sep_ro_bit(bool is_dart2)
+{
+	return is_dart2 ? (1ULL << 2) : (1ULL << 7);
+}
+
 static inline bool gl2_dart_pte_is_sep_ro(uint64_t pte, bool is_dart2)
 {
-	return (pte & (is_dart2 ? (1ULL << 2) : (1ULL << 7))) != 0ULL;
+	return (pte & gl2_dart_pte_sep_ro_bit(is_dart2)) != 0ULL;
 }
 
 static inline bool gl2_sep_sks_l3_ok(const struct gl2_pt_state *pt)
@@ -1474,11 +1479,13 @@ static uint64_t gl2_dma_sep_sim_pte(const struct gl2_pt_state *pt, uint64_t tbl_
 	    idx - edit_idx < edit_cnt) {
 		if (!(first_pte & GL2_DART_PTE_VALID))
 			return 0ULL;
-		uint64_t bpa = gl2_dart_pte_to_pa(first_pte, is_dart2);
+		uint64_t bpa = gl2_dart_pte_to_pa(first_pte, is_dart2) +
+			       (uint64_t)(idx - edit_idx) * pa_step;
+		uint64_t spte = gl2_dart_pte_with_pa(first_pte, bpa, is_dart2);
 
-		return gl2_dart_pte_with_pa(first_pte,
-					    bpa + (uint64_t)(idx - edit_idx) * pa_step,
-					    is_dart2);
+		if (gl2_dma_is_sep_hw_in_pa(pt, bpa, NULL))
+			spte |= gl2_dart_pte_sep_ro_bit(is_dart2);
+		return spte;
 	}
 	return __atomic_load_n(&((const uint64_t *)gl2_dma_pa_to_va(pt, tbl_pa))[idx],
 			       __ATOMIC_ACQUIRE);
@@ -1694,7 +1701,7 @@ gl2_dma_sep_ancestors_ok(const struct gl2_pt_state *pt, uint64_t cur_pfn,
 
 GL2_DMA_NOINLINE bool
 gl2_dma_sep_l3_pa_ok(const struct gl2_pt_state *pt, uint32_t idx,
-		     uint64_t tpa, uint64_t pte, bool is_dart2, bool *saw_sep)
+		     uint64_t tpa, bool *saw_sep)
 {
 	uint32_t sep_slot = 0U;
 
@@ -1703,7 +1710,6 @@ gl2_dma_sep_l3_pa_ok(const struct gl2_pt_state *pt, uint32_t idx,
 	if (saw_sep)
 		*saw_sep = true;
 	return gl2_sep_sks_l3_ok(pt) &&
-	       gl2_dart_pte_is_sep_ro(pte, is_dart2) &&
 	       idx == (uint32_t)((pt->dma.sep_sks_in_iova >> 14) & 0x7FFU) + sep_slot;
 }
 
@@ -1729,7 +1735,7 @@ gl2_dma_sep_entry_ok_locked(const struct gl2_pt_state *pt,
 		for (uint32_t i = 0; i < count; i++) {
 			if (!gl2_dma_sep_l3_pa_ok(pt, start_idx + i,
 						  pa + (uint64_t)i * pa_step,
-						  first_pte, is_dart2, &check_anc))
+						  &check_anc))
 				return false;
 		}
 	} else if (level == 1U || level == 2U) {
@@ -1811,7 +1817,7 @@ static int gl2_dma_acquire_dart_entry(struct gl2_pt_state *pt, uint64_t parent_p
 	uint64_t leaf_size = GL2_PT_PAGE_SIZE;
 	bool saw_sep = false;
 
-	if (!gl2_dma_sep_l3_pa_ok(pt, index, pa, pte, is_dart2, &saw_sep))
+	if (!gl2_dma_sep_l3_pa_ok(pt, index, pa, &saw_sep))
 		return GL2_PT_ERR_ACCES;
 	if (saw_sep)
 		return gl2_dma_sep_ancestors_ok(pt, parent_pfn, 3U, is_dart2) ?
@@ -1986,6 +1992,10 @@ gl2_dma_dart_entry_common(struct gl2_pt_state *pt, uint32_t cpu_id,
 		*actual_old_out = cur_old;
 		return gl2_dma_unlock_dart_pt_ret(pt, cpu, pfn, GL2_PT_ERR_AGAIN);
 	}
+
+	if (expected_level == 3U && (new_pte & GL2_DART_PTE_VALID) &&
+	    gl2_dma_is_sep_hw_in_pa(pt, gl2_dart_pte_to_pa(new_pte, is_dart2), NULL))
+		new_pte |= gl2_dart_pte_sep_ro_bit(is_dart2);
 
 	rc = gl2_dma_acquire_dart_entry(pt, pfn, (uint32_t)index, expected_level,
 					is_dart2, new_pte);
@@ -2192,11 +2202,14 @@ GL2_UNITY_HELPER int64_t gl2_pt_dma_dart_write_range(struct gl2_pt_state *pt, ui
 	uint16_t run_cnt = 0U;
 
 	for (uint32_t i = 0; i < count; i++) {
-		uint64_t cur_pte = (mode == GL2_PT_DART_RANGE_SET) ?
-				   gl2_dart_pte_with_pa(first_pte,
-							base_pa + ((uint64_t)i) * pa_step,
-							is_dart2) :
-				   0ULL;
+		uint64_t cur_pa = base_pa + ((uint64_t)i) * pa_step;
+		uint64_t cur_pte = 0ULL;
+
+		if (mode == GL2_PT_DART_RANGE_SET) {
+			cur_pte = gl2_dart_pte_with_pa(first_pte, cur_pa, is_dart2);
+			if (gl2_dma_is_sep_hw_in_pa(pt, cur_pa, NULL))
+				cur_pte |= gl2_dart_pte_sep_ro_bit(is_dart2);
+		}
 		uint64_t old_pte = __atomic_exchange_n(&tbl[start_idx + i], cur_pte,
 						       __ATOMIC_ACQ_REL);
 		bool old_v = (old_pte & GL2_DART_PTE_VALID) != 0ULL;
