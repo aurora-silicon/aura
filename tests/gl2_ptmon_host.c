@@ -13257,6 +13257,16 @@ static void test_dma_gpu_uat(void)
 	assert(gl2_pt_dma_uat_write_entry(&env.pt, 0, pfn_pa(pfn_dyn_l3), 400, 0ULL, 0ULL) ==
 	       GL2_PT_OK);
 	assert(!gl2_pt_scan_pt_for_mmio_alias(&env.pt, 0, gpu_mmio, GL2_PT_PAGE_SIZE));
+	{
+		uint64_t tail_pfn = env.pt.boot.frame_count - 1ULL;
+		uint64_t saved_fr = env.frames[tail_pfn];
+
+		env.frames[tail_pfn] = gl2_fr_make(GL2_PT_FRAME_USER_64K_PT, 3U, 0U,
+						   false, 1ULL, 0U, 2U) | GL2_FR_64K_TAIL;
+		assert(!gl2_pt_scan_pt_for_mmio_alias(&env.pt, 0, gpu_mmio, GL2_PT_PAGE_SIZE));
+		assert(env.pt.cpus[0].held_lock_count == 0U);
+		env.frames[tail_pfn] = saved_fr;
+	}
 
 	/* Mid-range rollback hitting typed pfn_mon_target at offset 2 leaves 408..409 unpinned */
 	uint64_t bad_set = 401ULL | (4ULL << 16) | ((uint64_t)GL2_PT_UAT_RANGE_SET << 32);

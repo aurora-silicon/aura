@@ -7747,6 +7747,12 @@ static bool gl2_pt_scan_one_tbl(struct gl2_pt_state *pt, uint32_t t, uint32_t lv
 	return false;
 }
 
+static inline bool gl2_pt_frame_scannable(uint64_t cur, uint32_t t)
+{
+	return gl2_pt_type_scannable(t) &&
+	       !(t == GL2_PT_FRAME_USER_64K_PT && (cur & GL2_FR_64K_TAIL));
+}
+
 GL2_UNITY_HELPER bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uint32_t cpu_id,
 				   uint64_t pa_base, uint64_t size)
 {
@@ -7766,8 +7772,7 @@ GL2_UNITY_HELPER bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uin
 		uint64_t cur = __atomic_load_n(&frames[pfn], __ATOMIC_RELAXED);
 		uint32_t t = gl2_fr_type(cur);
 
-		if (!gl2_pt_type_scannable(t) ||
-		    (t == GL2_PT_FRAME_USER_64K_PT && (cur & GL2_FR_64K_TAIL)))
+		if (!gl2_pt_frame_scannable(cur, t))
 			continue;
 		if (need_lock) {
 			for (;;) {
@@ -7777,7 +7782,7 @@ GL2_UNITY_HELPER bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uin
 					continue;
 				}
 				t = gl2_fr_type(cur);
-				if (!gl2_pt_type_scannable(t))
+				if (!gl2_pt_frame_scannable(cur, t))
 					break;
 				if (__atomic_compare_exchange_n(&frames[pfn], &cur,
 								cur | GL2_FR_PT_LOCK,
@@ -7785,7 +7790,7 @@ GL2_UNITY_HELPER bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uin
 								__ATOMIC_RELAXED))
 					break;
 			}
-			if (!gl2_pt_type_scannable(t))
+			if (!gl2_pt_frame_scannable(cur, t))
 				continue;
 			cpu->held_pfns[0] = pfn;
 			cpu->held_lock_bits = GL2_FR_PT_LOCK;
@@ -7808,7 +7813,8 @@ GL2_UNITY_HELPER bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uin
 		} else if ((t == GL2_PT_FRAME_DART_PT && lvl == 3U) ||
 			   (t == GL2_PT_FRAME_GPU_UAT_PT && lvl == 0U) ||
 			   ((t == GL2_PT_FRAME_PT || t == GL2_PT_FRAME_S2_PT ||
-			     t == GL2_PT_FRAME_USER_64K_PT) && (lvl == 2U || lvl == 3U))) {
+			     (t == GL2_PT_FRAME_USER_64K_PT && !(cur & GL2_FR_64K_TAIL))) &&
+			    (lvl == 2U || lvl == 3U))) {
 			uint32_t nent = (t == GL2_PT_FRAME_USER_64K_PT) ?
 					GL2_PT_64K_ENTRIES : GL2_PT_ENTRIES_PER_PAGE;
 

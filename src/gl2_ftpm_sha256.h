@@ -301,6 +301,7 @@ ftpm_sha256_final(struct ftpm_sha256_ctx *ctx, uint8_t out[32])
 #include <string.h>
 
 void aura_sha256(const void *data, size_t size, uint8_t digest[32]);
+void panic(const char *fmt, ...) __attribute__((noreturn));
 
 static __attribute__((unused)) void
 ftpm_sha256_once(const void *data, size_t len, uint8_t out[32])
@@ -316,6 +317,8 @@ ftpm_hmac_sha256_var(const uint8_t *key, size_t key_len,
 	static uint8_t hmac_in[64 + 1280];
 	uint8_t outer[96];
 
+	if (msg_len > sizeof(hmac_in) - 64)
+		panic("GL2-fTPM: HMAC len\n");
 	memset(hmac_in, 0, 64);
 	if (key_len > 64)
 		aura_sha256(key, key_len, hmac_in);
@@ -325,14 +328,10 @@ ftpm_hmac_sha256_var(const uint8_t *key, size_t key_len,
 		outer[i] = (uint8_t)(hmac_in[i] ^ 0x5cU);
 		hmac_in[i] ^= 0x36U;
 	}
-	if (msg_len <= sizeof(hmac_in) - 64) {
-		memcpy(hmac_in + 64, msg, msg_len);
-		aura_sha256(hmac_in, 64 + msg_len, outer + 64);
-		aura_sha256(outer, sizeof(outer), out);
-	} else {
-		memset(out, 0, 32);
-	}
-	for (size_t i = 0; i < 64 + (msg_len <= sizeof(hmac_in) - 64 ? msg_len : 0); i++)
+	memcpy(hmac_in + 64, msg, msg_len);
+	aura_sha256(hmac_in, 64 + msg_len, outer + 64);
+	aura_sha256(outer, sizeof(outer), out);
+	for (size_t i = 0; i < 64 + msg_len; i++)
 		((volatile uint8_t *)hmac_in)[i] = 0;
 	for (size_t i = 0; i < sizeof(outer); i++)
 		((volatile uint8_t *)outer)[i] = 0;
