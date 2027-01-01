@@ -15,6 +15,14 @@
 #endif
 
 bool active = false;
+static bool vuart_irq_asserted = false;
+static bool vuart_force_poll = false;
+#ifdef AURA_WINDOWS
+static u64 vuart_base_ipa = 0;
+static u64 vuart_last_usb_poll = 0;
+static bool vuart_cdc_attached = true;
+static bool vuart_fast_discard = false;
+#endif
 
 u32 ucon = 0;
 u32 utrstat = 0;
@@ -45,6 +53,21 @@ u64 vuart_tx_overruns;
  * and keep RX off (reading the shared channel would steal the proxy's framed replies). */
 static iodev_id_t vuart_tx_iodev = IODEV_USB_VUART;
 static bool vuart_tx_only = false;
+#ifdef AURA_WINDOWS
+/*
+ * Publish whether lock-free UART0 discard is safe (active, secondary CDC
+ * enabled, no framed capture, no host currently attached to CDC pipe 1, no
+ * UART IRQ enabled or asserted, and RX FIFO empty). Called strictly under bhl.
+ */
+static void vuart_refresh_fast_discard(ssize_t rx_queued)
+{
+    bool ok = active && vuart_base_ipa && !vuart_tx_only && !vuart_cdc_attached &&
+              !hv_windows_serial_capture_enabled() && hv_windows_serial_cdc_enabled() &&
+              !(ucon & (UCON_RXTO_ENA | UCON_TXTHRESH_ENA)) &&
+              !(utrstat & UTRSTAT_RXD) && !vuart_irq_asserted && rx_queued == 0;
+    __atomic_store_n(&vuart_fast_discard, ok, __ATOMIC_RELEASE);
+}
+#endif
 /* Set at a suspend-to-RAM commit: the real UART powers off with the SoC and is clock-gated when the
  * AP wakes, so from then on the vuart never touches it. */
 static bool vuart_hw_off = false;
@@ -62,17 +85,31 @@ static ssize_t vuart_rx_queued(void)
 
 static void update_irq(void)
 {
+    bool force_poll = vuart_force_poll;
+    vuart_force_poll = false;
     ssize_t rx_queued;
 
     if (!vuart_tx_only) {
 #ifdef AURA_WINDOWS
-        /* Generic I/O event dispatch also flushes every console, which can block
-         * on an unrelated transport. Poll only the guest debug controller here.
-         * G6 r3: iodev_lock() on the vUART also takes console_lock, because the controller
-         * is the proxy console's DWC3 and printf reaches it from unlocked CPUs (iodev.c). */
-        iodev_lock(IODEV_USB_VUART);
-        usb_dwc3_vuart_poll(iodev_get_opaque(IODEV_USB_VUART));
-        iodev_unlock(IODEV_USB_VUART);
+        bool need_poll = force_poll || !iodev_can_write(IODEV_USB_VUART);
+        if (!need_poll) {
+            u64 now = get_ticks();
+            u64 min_gap = mrs(CNTFRQ_EL0) / 1000;
+            if (!vuart_last_usb_poll || (now - vuart_last_usb_poll) >= min_gap)
+                need_poll = true;
+        }
+        if (need_poll) {
+            /* Generic I/O event dispatch also flushes every console, which can block
+             * on an unrelated transport. Poll only the guest debug controller here.
+             * G6 r3: iodev_lock() on the vUART also takes console_lock, because the controller
+             * is the proxy console's DWC3 and printf reaches it from unlocked CPUs (iodev.c). */
+            vuart_last_usb_poll = get_ticks();
+            iodev_lock(IODEV_USB_VUART);
+            void *opaque = iodev_get_opaque(IODEV_USB_VUART);
+            usb_dwc3_vuart_poll(opaque);
+            vuart_cdc_attached = (usb_dwc3_vuart_capacity(opaque) >= 0);
+            iodev_unlock(IODEV_USB_VUART);
+        }
 #else
         iodev_handle_events(IODEV_USB_VUART);
 #endif
@@ -121,14 +158,18 @@ static void update_irq(void)
     }
 
     if (vuart_irq) {
-        if (!vuart_hw_off)
+        bool want_irq = (utrstat & (UTRSTAT_TXTHRESH | UTRSTAT_RXTHRESH | UTRSTAT_RXTO)) != 0;
+        if (!vuart_hw_off && (force_poll || want_irq || want_irq != vuart_irq_asserted))
             uart_clear_irqs();
-        if (utrstat & (UTRSTAT_TXTHRESH | UTRSTAT_RXTHRESH | UTRSTAT_RXTO)) {
-            aic_set_sw(vuart_irq, true);
-        } else {
-            aic_set_sw(vuart_irq, false);
+        if (force_poll || want_irq || want_irq != vuart_irq_asserted) {
+            aic_set_sw(vuart_irq, want_irq);
+            vuart_irq_asserted = want_irq;
         }
     }
+
+#ifdef AURA_WINDOWS
+    vuart_refresh_fast_discard(rx_queued);
+#endif
 
     //     printf("HV: vuart UTRSTAT=0x%x UFSTAT=0x%x UCON=0x%x\n", utrstat, ufstat, ucon);
 }
@@ -165,6 +206,7 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
 
     addr &= 0xfff;
 
+    vuart_force_poll = (!write && addr == URXH);
     update_irq();
 
 #ifdef AURA_WINDOWS
@@ -179,6 +221,9 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
         switch (addr) {
             case UCON:
                 ucon = *val;
+#ifdef AURA_WINDOWS
+                vuart_refresh_fast_discard(vuart_rx_queued());
+#endif
                 break;
             case UTXH: {
                 uint8_t b = *val;
@@ -250,17 +295,70 @@ static bool handle_vuart(struct exc_info *ctx, u64 addr, u64 *val, bool write, i
     return true;
 }
 
+#ifdef AURA_WINDOWS
+/*
+ * Lock-free fast path for high-frequency polled UART0 accesses (UTRSTAT status
+ * checks and UTXH writes) when no secondary USB CDC host or framed serial
+ * capture is attached. Reads only the atomic vuart_fast_discard state published
+ * under bhl + iodev_lock() by update_irq(), avoiding bhl, console_lock, and
+ * DWC3/UART0/AIC MMIO while preserving exact behavior as soon as a host opens
+ * the secondary CDC port (detected by hv_vuart_poll() on the host tick).
+ */
+bool hv_vuart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa)
+{
+    if (!__atomic_load_n(&vuart_fast_discard, __ATOMIC_ACQUIRE))
+        return false;
+    if ((ipa & ~0xfffULL) != vuart_base_ipa)
+        return false;
+    /* Only intercept Stage-2 translation faults (DFSC 0x04..0x07) from our
+     * unmapped vUART hook page; reject external aborts (DFSC=0x10 / EA=1) and
+     * other non-translation faults where HPFAR_EL2 may be stale. */
+    if ((FIELD_GET(ESR_ISS_DABORT_DFSC, esr) & 0x3c) != 0x04)
+        return false;
+    if (!(esr & ESR_ISS_DABORT_ISV) ||
+        (esr & (ESR_ISS_DABORT_S1PTR | ESR_ISS_DABORT_CM | ESR_ISS_DABORT_EA |
+                ESR_ISS_DABORT_FnV)))
+        return false;
+    if (hv_windows_serial_capture_enabled())
+        return false;
+
+    u64 off = ipa & 0xfffULL;
+    bool is_write = (esr & ESR_ISS_DABORT_WnR) != 0;
+    if (is_write) {
+        if (off != UTXH)
+            return false;
+        HV_GUEST_DIAG_INC(vuart_wr);
+        HV_GUEST_DIAG_INC(vuart_tx);
+        return true;
+    }
+    if (off != UTRSTAT)
+        return false;
+    u32 srt = FIELD_GET(ESR_ISS_DABORT_SRT, esr);
+    if (srt < 31)
+        ctx->regs[srt] = UTRSTAT_TXBE | UTRSTAT_TXE;
+    HV_GUEST_DIAG_INC(vuart_rd);
+    return true;
+}
+#endif
+
 void hv_vuart_poll(void)
 {
     if (!active)
         return;
 
+    vuart_force_poll = true;
     update_irq();
 }
 
 void hv_map_vuart(u64 base, int irq, iodev_id_t iodev)
 {
+    vuart_irq_asserted = false;
+    vuart_force_poll = false;
 #ifdef AURA_WINDOWS
+    __atomic_store_n(&vuart_fast_discard, false, __ATOMIC_RELEASE);
+    vuart_base_ipa = base & ~0xfffULL;
+    vuart_last_usb_poll = 0;
+    vuart_cdc_attached = true;
     vuart_tx_overruns = 0;
 #endif
     hv_map_hook(base, handle_vuart, 0x1000);
@@ -298,6 +396,9 @@ void hv_map_vuart(u64 base, int irq, iodev_id_t iodev)
  */
 void hv_vuart_sleep_commit(iodev_id_t tx)
 {
+#ifdef AURA_WINDOWS
+    __atomic_store_n(&vuart_fast_discard, false, __ATOMIC_RELEASE);
+#endif
     vuart_hw_off = true;
     vuart_tx_iodev = tx;
     vuart_tx_only = true;
@@ -311,4 +412,9 @@ void hv_vuart_usb_back(iodev_id_t iodev)
     sysop("dmb ish");
     vuart_tx_only = false;
     vuart_tx_iodev = IODEV_USB_VUART;
+#ifdef AURA_WINDOWS
+    vuart_cdc_attached = true;
+    vuart_last_usb_poll = 0;
+    __atomic_store_n(&vuart_fast_discard, false, __ATOMIC_RELEASE);
+#endif
 }

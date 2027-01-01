@@ -61,6 +61,7 @@ static u32 hv_fb_lines;
 static u64 hv_fb_report_next;
 #endif
 static u64 hv_fb_epoch; /* when pass 0 of the paced idle conversion was due */
+static u64 hv_fb_tick_next_due;
 
 /* Per-CPU cost of the conversion, one writer each, summed once a second by hv_fb_report(). */
 struct hv_fb_cost {
@@ -410,6 +411,7 @@ bool hv_fb_init(struct boot_args *gba)
         return false;
     }
     hv_fb_epoch = hv_host_counter();
+    __atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE);
     if (hidden) {
         memset((void *)gba->video.base, 0, hidden * gba->video.stride);
         printf("HV: %lu rows beside the notch hidden from the guest\n", hidden);
@@ -463,12 +465,15 @@ u64 hv_fb_shadow_ctl(u64 action)
             }
         }
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
-        if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELAXED) != 0) {
-            if (caps->lower_tick_when_fb_paused) {
-                u64 rate = (caps->allows_no_fast_ipi && !hv_fast_ipi()) ? 250 : HV_TICK_RATE;
-                __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / rate, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED) != 0) {
+            __atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE);
+            if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELEASE) != 0) {
+                if (caps->lower_tick_when_fb_paused) {
+                    u64 rate = hv_windows_active_tick_rate();
+                    __atomic_store_n(&hv_tick_interval, mrs(CNTFRQ_EL0) / rate, __ATOMIC_RELEASE);
+                }
+                printf("HV: fb shadow conversion resumed\n");
             }
-            printf("HV: fb shadow conversion resumed\n");
         }
     } else if (action == HV_FB_SHADOW_CTL_QUERY_CAPS) {
         u64 out_caps = HV_AURA_CAP_VALID;
@@ -658,12 +663,28 @@ void hv_fb_report(void)
 
 bool hv_fb_shadow_active(void)
 {
-    return hv_fb_shadow != NULL && !__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED);
+    return hv_fb_shadow != NULL && !__atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE);
 }
+
+/*
+ * Pace tick-driven shadow conversion on non-slow_primary_tick SoCs so a busy
+ * single-core guest (Mu UEFI, winload.efi, winresume.efi) is not starved while
+ * still delivering a smooth ~35 FPS boot screen when cached WB reads work:
+ * - Use 320-line slices (~400 us on a 3024x1964 panel -> 7 ticks = 28 ms at
+ *   250 Hz = 35.7 FPS, covering the boot spinner band in a single slice) when
+ *   cached WB reads passed self-test, clamping at the bottom edge so
+ *   wrap-around never skips top scanlines.
+ * - Stay on HV_FB_SLICE_TICK (64 lines) for the slow NC fallback.
+ * - Cap tick refresh at HV_FB_TICK_FPS (60 Hz) and <= 1/8 (12.5%) CPU duty
+ *   cycle based on the measured duration of the previous slice.
+ */
+#define HV_FB_SLICE_TICK_CACHED 320
+#define HV_FB_TICK_FPS          60
+#define HV_FB_TICK_DUTY_DIVISOR 8
 
 void hv_fb_convert_tick(void)
 {
-    if (!hv_fb_shadow_active())
+    if (!hv_fb_shadow_active() || !hv_fb_height)
         return;
     if (hv_soc_caps_get()->slow_primary_tick) {
         u32 lines = hv_fb_source_cached ? hv_fb_height : 256;
@@ -680,7 +701,25 @@ void hv_fb_convert_tick(void)
         }
         return;
     }
-    hv_fb_convert_slice(HV_FB_SLICE_TICK);
+
+    u64 now = hv_host_counter();
+    u64 next_due = __atomic_load_n(&hv_fb_tick_next_due, __ATOMIC_ACQUIRE);
+    if (next_due && (s64)(now - next_due) < 0)
+        return;
+
+    u32 slice = hv_fb_source_cached ? HV_FB_SLICE_TICK_CACHED : HV_FB_SLICE_TICK;
+    u32 rem = hv_fb_height - (u32)(__atomic_load_n(&hv_fb_cursor, __ATOMIC_RELAXED) % hv_fb_height);
+    u32 chunk = rem < slice ? rem : slice;
+    hv_fb_convert_slice(chunk);
+
+    u64 end = hv_host_counter();
+    u64 elapsed = end > now ? end - now : 0;
+    u64 duty_gap = elapsed * (HV_FB_TICK_DUTY_DIVISOR - 1);
+    u64 freq = mrs(CNTFRQ_EL0);
+    u64 slices_per_frame = (hv_fb_height + slice - 1) / slice;
+    u64 fps_gap = (freq && slices_per_frame) ? freq / (HV_FB_TICK_FPS * slices_per_frame) : 0;
+    u64 gap = duty_gap > fps_gap ? duty_gap : fps_gap;
+    __atomic_store_n(&hv_fb_tick_next_due, end + gap, __ATOMIC_RELEASE);
 }
 
 extern u8 _binary_build_font_retina_bin_start[];

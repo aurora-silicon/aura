@@ -127,6 +127,18 @@ static int hv_tick_cpu_req = -1;
 static int hv_tick_cpu_last = -1; /* under bhl: the CPU of the last hv_tick() */
 
 static bool hv_has_ecv;
+extern u64 hv_windows_flags;
+
+u64 hv_windows_active_tick_rate(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    if (caps->allows_no_fast_ipi && !hv_fast_ipi())
+        return HV_WFI_WAKE_RATE;
+    if (caps->lower_tick_when_fb_paused && hv_has_ecv && hv_fast_ipi())
+        return (hv_windows_flags & HV_WINDOWS_FB_SHADOW) ? HV_WFI_WAKE_RATE
+                                                         : HV_WINDOWS_IDLE_TICK_RATE;
+    return HV_TICK_RATE;
+}
 static bool hv_should_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
 u64 hv_cpus_in_guest;
@@ -3300,6 +3312,11 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (caps->slow_primary_tick) {
         hv_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
         printf("HV: %s: arming safe primary EL2 liveness tick\n", caps->name);
+    } else if (caps->lower_tick_when_fb_paused && hv_has_ecv && hv_fast_ipi()) {
+        u64 rate = hv_windows_active_tick_rate();
+        hv_tick_interval = mrs(CNTFRQ_EL0) / rate;
+        printf("HV: %s: ECV + Fast-IPI active; primary host tick set to %lu Hz\n",
+               caps->name, rate);
     } else {
         printf("HV: Arming primary host tick\n");
     }
@@ -4314,13 +4331,10 @@ void hv_tick(struct exc_info *ctx)
     hv_tick_stage(HV_EXIT_STAGE_FB);
     /*
      * A floor, not the main path: this runs with the big hypervisor lock held,
-     * so it converts only a band. Idle cores parking in WFI do the bulk of the
-     * work, unlocked. See hv_fb_convert_slice().
+     * so it converts only a paced band. Idle cores parking in WFI do the bulk
+     * of the work, unlocked. See hv_fb_convert_tick().
      */
-    if (hv_soc_caps_get()->slow_primary_tick)
-        hv_fb_convert_tick();
-    else
-        hv_fb_convert_slice(HV_FB_SLICE_TICK);
+    hv_fb_convert_tick();
     hv_tick_stage(HV_EXIT_STAGE_REPORT);
     /* Same budget rationale as the slice above: bounded work on an exit that
      * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */
