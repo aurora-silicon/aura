@@ -282,7 +282,15 @@ refused:
             fdt_setprop_string(dt, node, "status", "disabled");
     }
     printf("FDT: refusing unrecognized G18G firmware or memory layout\n");
-    return -1;
+    /*
+     * That costs the GPU, not the boot. The node goes off as well: without the receipt a driver
+     * may assume a layout. A node that can't be switched off still stops the boot.
+     */
+    gpu = fdt_node_offset_by_compatible(dt, -1, "apple,agx-t8152");
+    if (gpu < 0 || fdt_setprop_string(dt, gpu, "status", "disabled"))
+        return -1;
+    printf("FDT: starting without the GPU\n");
+    return 0;
 }
 
 /*

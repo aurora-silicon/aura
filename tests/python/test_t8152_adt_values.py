@@ -458,3 +458,129 @@ int main(void)
     return 0;
 }
 '''.replace("GOOD)", '"%s")' % good))
+
+
+REGIONS = ("uat-ttbs", "uat-pagetables", "uat-l2-pagetables", "uat-handoff",
+           "gfx-data", "gfx1-data", "gfx-data-shared-ro", "gfx1-data-shared-ro")
+
+
+def admission_tree():
+    names = ("ttbs", "pagetables", "shared-l2", "handoff", *REGIONS[4:])
+    nodes = "".join(
+        f"r{i}: {name} {{ reg = <0 0 0 0>; {'no-map; ' if i >= 4 else ''}status = \"disabled\"; }};\n"
+        for i, name in enumerate(REGIONS))
+    return f'''/dts-v1/;
+/ {{
+    compatible = "apple,j873g", "apple,t8152";
+    #address-cells = <2>; #size-cells = <2>;
+    chosen {{ }};
+    reserved-memory {{ #address-cells = <2>; #size-cells = <2>; ranges;
+{nodes}    }};
+    soc {{
+        #address-cells = <2>; #size-cells = <2>; ranges;
+        gpu@580000000 {{
+            compatible = "apple,agx-t8152", "apple,agx-g18g";
+            memory-region = <{" ".join(f"&r{i}" for i in range(8))}>;
+            memory-region-names = {", ".join(f'"{n}"' for n in names)};
+            status = "okay";
+        }};
+        mailbox@582600000 {{ compatible = "apple,t8152-gfx-ascwrap-v8"; status = "disabled"; }};
+        mailbox@582e00000 {{ compatible = "apple,t8152-gfx-ascwrap-v8"; status = "disabled"; }};
+    }};
+}};
+'''
+
+
+def test_t8152_unknown_gpu_firmware_costs_only_the_gpu(tmp_path):
+    gpu = (ROOT / "src/kboot_gpu_t8152.c").read_text()
+    good = dtb(tmp_path, "admission", admission_tree())
+    run_c(tmp_path, "gpu-unknown-firmware", PREFIX + r'''
+#define SZ_16K 0x4000UL
+struct adt_segment_ranges { u64 phys, iova, remap; u32 size, unk; };
+static struct { u64 phys_base; } cur_boot_args;
+int fdt_address_cells(const void *fdt, int node) { return 2; }
+int fdt_size_cells(const void *fdt, int node) { return 2; }
+static int traced;
+static int adt_path_offset_trace(void *tree, const char *path, int *trace)
+{
+    traced++;
+    return -1;
+}
+static int adt_get_reg(void *tree, int *trace, const char *name, int i, u64 *addr, u64 *size)
+{
+    return -1;
+}
+''' + extract(gpu, "struct gpu_profile {", '#include "kboot_gpu_t8152_profile.h"')
+          + (ROOT / "src/kboot_gpu_t8152_profile.h").read_text()
+          + extract(gpu, "static const struct {\n    const char *adt, *fdt, *name;",
+                    "static bool qualify_text(")
+          + r'''
+static bool qualify_text(const struct gpu_profile *profile, unsigned role,
+                         const struct adt_segment_ranges *seg, const u64 *base, const u64 *size,
+                         u64 vm)
+{
+    return false;
+}
+''' + function(gpu, "int dt_set_gpu_t8152(void *dt)") + r'''
+static const u64 dram = 0x10000000000, dram_size = 0x400000000, vm = 0xffffff8000000000;
+static const u32 width = 43, mode = 1;
+static u64 at[8], span[8];
+static char names[16][40];
+static void world(const char *uuid)
+{
+    load(GOOD);
+    chip_id = T8152;
+    paths[1] = "/chosen"; paths[2] = "/arm-io/sgx"; paths[3] = "/defaults";
+    paths[4] = "/arm-io/gfx-asc/iop-gfx-nub";
+    put(1, "dram-base", &dram, 8);
+    put(1, "dram-size", &dram_size, 8);
+    put(3, "uat-vaddr-size", &width, 4);
+    put(2, "compatible", "gpu,t8152", 10);
+    put(2, "agx-address-space-mgmt-mode", &mode, 4);
+    put(2, "rtkit-private-vm-region-base", &vm, 8);
+    for (int i = 0; i < 8; i++) {
+        at[i] = dram + 0x100000UL * i;
+        span[i] = 0x80000;
+        snprintf(names[2 * i], sizeof(names[0]), "%s-base", regions[i].adt);
+        snprintf(names[2 * i + 1], sizeof(names[0]), "%s-size", regions[i].adt);
+        put(2, names[2 * i], &at[i], 8);
+        put(2, names[2 * i + 1], &span[i], 8);
+    }
+    put(4, "uuid", uuid, strlen(uuid) + 1);
+}
+static int is(const char *path, const char *status)
+{
+    const char *v = dtprop(path, "status", NULL);
+    return v && !strcmp(v, status);
+}
+static void gpu_off(void)
+{
+    assert(dt_set_gpu_t8152(dt) == 0);
+    assert(is("/soc/gpu@580000000", "disabled"));
+    assert(is(mailboxes[0], "disabled") && is(mailboxes[1], "disabled"));
+    assert(!dtprop("/chosen", receipt, NULL));
+}
+int main(void)
+{
+    /* Everything fits, but no listed build has this UUID: a later macOS. */
+    (void)tlvs;
+    world("00000000-0000-0000-0000-000000000000"); gpu_off(); assert(!traced);
+    /* A listed UUID passes that check; its processors are missing. */
+    world(builds[0].profiles[0].uuid); gpu_off(); assert(traced == 1);
+    /* An ADT that lacks what the check needs. */
+    world(builds[0].profiles[0].uuid); drop(1, "dram-base"); gpu_off();
+    /* A receipt that came with the tree does not survive. */
+    world("00000000-0000-0000-0000-000000000000");
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), receipt, "stale")); gpu_off();
+    /* No room to switch the GPU off: never start Linux with it on. */
+    world("00000000-0000-0000-0000-000000000000");
+    assert(!fdt_pack(blob));
+    assert(dt_set_gpu_t8152(dt) == -1);
+    /* A tree without the GPU is left alone. */
+    world("x");
+    assert(!fdt_del_node(blob, fdt_path_offset(blob, "/soc/gpu@580000000")));
+    snapshot();
+    assert(dt_set_gpu_t8152(dt) == 0 && unchanged());
+    return 0;
+}
+'''.replace("GOOD)", '"%s")' % good))
