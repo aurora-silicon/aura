@@ -188,7 +188,7 @@ static int dt_set_gpu_g15(void *d, const struct g15_soc *soc)
 }
 #define T6031 0x6031
 #define T6034 0x6034
-static int chip_id = 0x8122, boot_cpu_idx;
+static int chip_id = 0x8122;
 enum { V14_8_3, V27_2 };
 struct fw_version_info { const char *string; int version; };
 enum { T8122_ID_NOT_RUN };
@@ -293,8 +293,7 @@ static void cpufreq_init(void) {}
 #define MAX_CPUS 4
 static int smp_start_secondaries(void) { return 0; }
 static int mitigations_perform(void) { return 0; }
-static bool smp_is_alive(int cpu) { return false; }
-static int smp_call_sync0(int cpu, void (*fn)(void)) { return 0; }
+static int smp_call_all_sync0(void *fn, int *errors) { (void)fn; (void)errors; return 0; }
 static void do_enable_tso(void) {}
 /* Post-M4 ANS (M1N1_TEST_POST_M4): powered off by an earlier stage once nvme.sart= arrives */
 static bool nvme_sart_passed, nvme_started;
@@ -318,6 +317,11 @@ static bool nvme_post_m4_passed_off(void)
 {
     return getenv("M1N1_TEST_POST_M4") && nvme_sart_passed && !nvme_started;
 }
+static bool nvme_keep_for_kboot(bool keep)
+{
+    (void)keep;
+    return false;
+}
 static int display_configure(const char *s) { printf("DISPLAY %s\n", s); return 0; }
 static int display_configure_second(const char *s) { printf("DISPLAY2 %s\n", s); return 0; }
 static bool display_set_afk_live(const char *s) { printf("AFKLIVE %s\n", s); return true; }
@@ -330,6 +334,12 @@ static __attribute__((unused)) void t8152_usb_reset_early(const void *fdt) { (vo
 static __attribute__((unused)) void t8152_usb_reset_early_wait(void) {}
 static void mitigations_configure(const char *s) {}
 static int boot_storage_load(const char *spec, struct kernel_header **k, void **f) { return -1; }
+static int boot_storage_load_direct(const char *spec, struct kernel_header **k, void **f, bool *u,
+                                    const char **c)
+{
+    (void)spec; (void)k; (void)f; (void)u; (void)c;
+    return -1;
+}
 static void boot_storage_log_checkpoint(const char *tag) { (void)tag; }
 static void boot_storage_clear_esp_log(void) {}
 #ifdef ESP_STAGE2
@@ -941,10 +951,16 @@ def test_a_mach_o_stage_1_reads_its_own_lines_up_to_the_plist(tools, config, los
 
 # ---- from /etc/m1n1.conf through update-m1n1 ----
 
+FIXED_PATHS = ("/etc/default/update-m1n1", "/run/m1n1.conf")
+
+
 def updater():
     path = os.environ.get("M1N1_TEST_UPDATE_M1N1") or shutil.which("update-m1n1")
     if not path or not Path(path).is_file():
         pytest.skip("no update-m1n1 (set M1N1_TEST_UPDATE_M1N1 to asahi-scripts' update-m1n1)")
+    # Aurora installs a script of its own under this name, which works in another way
+    if not os.environ.get("M1N1_TEST_UPDATE_M1N1") and FIXED_PATHS[0] not in Path(path).read_text():
+        pytest.skip("the installed update-m1n1 is not asahi-scripts' (set M1N1_TEST_UPDATE_M1N1)")
     return Path(path)
 
 
@@ -956,7 +972,7 @@ def run_updater(tools, conf, board="j613", fix_last_line=False):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
     text = script.read_text()
-    for fixed in ("/etc/default/update-m1n1", "/run/m1n1.conf"):
+    for fixed in FIXED_PATHS:
         assert fixed in text
         text = text.replace(fixed, str(work / fixed.strip("/").replace("/", "_")))
     if fix_last_line:

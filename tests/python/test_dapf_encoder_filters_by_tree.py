@@ -44,14 +44,15 @@ static int dapf_init(const char *path, int index)
 int main(void)
 {
     programmed[0] = 0;
-    assert(dapf_init_all_but_encoders() == 6);
+    assert(dapf_init_all_but_encoders() == 7);
     assert(!strstr(programmed, "dart-ave0") && !strstr(programmed, "dart-ave1"));
     assert(strstr(programmed, "/arm-io/dart-mtp ") && strstr(programmed, "/arm-io/dart-isp0 "));
+    assert(strstr(programmed, "/arm-io/dart-pmp0 ") && strstr(programmed, "/arm-io/dart-pmp1 "));
     assert(!dapf_programmed("/arm-io/dart-ave1") && !dapf_failed("/arm-io/dart-ave1"));
     assert(dapf_j614s_aop_ready() && dapf_j614s_isp_ready());
 
     programmed[0] = 0;
-    assert(dapf_init_all() == 8);
+    assert(dapf_init_all() == 9);
     assert(strstr(programmed, "/arm-io/dart-ave0 ") && strstr(programmed, "/arm-io/dart-ave1 "));
     return 0;
 }

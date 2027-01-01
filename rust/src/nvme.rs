@@ -323,6 +323,7 @@ pub(crate) mod tests {
         offset: u64,
         sectors: u64,
         reads: Vec<(u64, u32)>,
+        writes: Vec<u64>,
         fail: bool,
         uncertain: bool,
         destination: usize,
@@ -353,6 +354,7 @@ pub(crate) mod tests {
         offset: 0,
         sectors: 0,
         reads: Vec::new(),
+        writes: Vec::new(),
         fail: false,
         uncertain: false,
         destination: 0,
@@ -364,6 +366,7 @@ pub(crate) mod tests {
             offset,
             sectors,
             reads: Vec::new(),
+            writes: Vec::new(),
             fail: false,
             uncertain: false,
             destination: 0,
@@ -377,6 +380,20 @@ pub(crate) mod tests {
         reset(offset, image.len().div_ceil(SECTOR_SIZE) as u64);
         MOCK.lock().unwrap().image = image.to_vec();
         f()
+    }
+
+    /// Inside with_image(): whether the block at `lba` has been read since the last call.
+    #[cfg(feature = "direct_boot")]
+    pub(crate) fn take_read_of(lba: u64) -> bool {
+        core::mem::take(&mut MOCK.lock().unwrap().reads)
+            .iter()
+            .any(|&(first, count)| (first..first + count as u64).contains(&lba))
+    }
+
+    /// Inside with_image(): the blocks written so far, in order.
+    #[cfg(feature = "direct_boot")]
+    pub(crate) fn writes() -> Vec<u64> {
+        MOCK.lock().unwrap().writes.clone()
     }
 
     #[no_mangle]
@@ -421,15 +438,20 @@ pub(crate) mod tests {
         nvme_read_blocks(nsid, lba, buffer, 1)
     }
 
-    /* Only the aura-try marker writes (trial.rs), and its tests use their own block device. */
+    /* Only the markers are written (trial.rs), and only to an image. */
     #[no_mangle]
-    extern "C" fn nvme_write(_nsid: u32, _lba: u64, _buffer: *const c_void) -> bool {
-        unreachable!()
+    extern "C" fn nvme_write(_nsid: u32, lba: u64, buffer: *const c_void) -> bool {
+        let mut mock = MOCK.lock().unwrap();
+        let at = (lba - mock.offset) as usize * SECTOR_SIZE;
+        let block = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), SECTOR_SIZE) };
+        mock.image[at..at + SECTOR_SIZE].copy_from_slice(block);
+        mock.writes.push(lba);
+        true
     }
 
     #[no_mangle]
     extern "C" fn nvme_flush(_nsid: u32) -> bool {
-        unreachable!()
+        true
     }
 
     #[test]

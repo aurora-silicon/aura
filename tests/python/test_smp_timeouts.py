@@ -144,9 +144,11 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 #define MAX_CPUS 4
 #define SMP_TIMEOUT -2
+#define SMP_SETUP_JOIN_MS 5000
 #define BIT(n) (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define sysop(op) ((void)0)
+#define dc_cvac_range(p, n) ((void)(p), (void)(n))
 #define mrs(reg) 1000
 #define WDT_TIMEOUT 1
 #define smp_call0(cpu, fn) smp_call4(cpu, fn, 0, 0, 0, 0)
@@ -160,9 +162,9 @@ static u64 *queued_regs;
 static bool hv_wdt_active, hv_wdt_enabled, hv_wdt_join_pending;
 static int hv_wdt_cpu;
 static u64 hv_wdt_timeout, hv_wdt_breadcrumbs[MAX_CPUS];
-struct mitigation { const char *name; bool vulnerable, mitigated; };
-static struct mitigation mitigations[] = {{"test", true, false}};
-static void apply_mitigations(void) {}
+struct mitigation { const char *name; bool vulnerable, mitigate, mitigated; };
+static struct mitigation mitigations[] = {{"test", true, false, false}};
+static u64 apply_mitigations(void) { return 0; }
 static bool smp_is_alive(int cpu) { return cpu == 1; }
 static void mmu_init_secondary_local(void) {}
 static void hv_init_secondary(void) {}
@@ -181,6 +183,40 @@ static int smp_wait(int cpu, u64 *result)
 /* Setup calls keep a five-second join, not smp_wait()'s minutes. */
 static int smp_wait_timed(int cpu, u64 *result, u32 timeout_ms)
 { assert(timeout_ms == 5000); return smp_wait(cpu, result); }
+static int smp_call_all_sync0_timed(void *fn, bool run_on_boot, u32 timeout_ms, u64 *retvals,
+                                    int *errors)
+{
+    assert(timeout_ms == 5000);
+    if (retvals)
+        memset(retvals, 0, sizeof(*retvals) * MAX_CPUS);
+    if (errors)
+        memset(errors, 0, sizeof(*errors) * MAX_CPUS);
+    int dispatched[MAX_CPUS] = {0};
+    int ret = 0;
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
+            continue;
+        dispatched[cpu] = smp_call4(cpu, fn, 0, 0, 0, 0);
+    }
+    if (run_on_boot && retvals)
+        retvals[boot_cpu_idx] = ((u64 (*)(void))fn)();
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+        if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
+            continue;
+        u64 val = 0;
+        int joined = smp_wait_timed(cpu, &val, timeout_ms);
+        int err = joined ? joined : (dispatched[cpu] == SMP_TIMEOUT ? 0 : dispatched[cpu]);
+        if (errors)
+            errors[cpu] = err;
+        if (!err && retvals)
+            retvals[cpu] = val;
+        if (err == SMP_TIMEOUT)
+            ret = SMP_TIMEOUT;
+        else if (err && !ret)
+            ret = err;
+    }
+    return ret;
+}
 ''' + mmu + sync + mitigation + hv + watchdog + r'''
 static void reset(void)
 {

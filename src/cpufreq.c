@@ -307,8 +307,6 @@ int cpufreq_init_cluster(const struct cluster_t *cluster, const struct feat_t *f
 
 void cpufreq_fixup_cluster(const struct cluster_t *cluster)
 {
-    u64 val = read64(cluster->base + CLUSTER_PSTATE);
-
     // Older versions of aura stage 1 erroneously cleared CLUSTER_PSTATE_UNK_Mx, so put it back for
     // firmwares it supported (don't touch anything newer, which includes newer devices).
     // Also clear the CLUSTER_PSTATE_DESIRED2 field since it doesn't seem to do anything, and isn't
@@ -331,6 +329,7 @@ void cpufreq_fixup_cluster(const struct cluster_t *cluster)
             default:
                 return;
         }
+        u64 val = read64(cluster->base + CLUSTER_PSTATE);
         if (!(val & bits) || (val & CLUSTER_PSTATE_DESIRED2)) {
             val |= bits;
             val &= ~CLUSTER_PSTATE_DESIRED2;
@@ -750,8 +749,8 @@ static int cluster_ladder(const struct cluster_t *cluster, struct cluster_ladder
         return -1;
 
     *l = (struct cluster_ladder){.opps = opps, .count = len / 8, .state0 = state0};
-    if (!state0 ||
-        l->state0 + l->count - 1 > FIELD_GET(CLUSTER_PSTATE_DESIRED1, CLUSTER_PSTATE_DESIRED1))
+    u32 max_state = FIELD_GET(CLUSTER_PSTATE_DESIRED1, CLUSTER_PSTATE_DESIRED1);
+    if (!state0 || state0 > max_state || l->count - 1 > max_state - state0)
         return -1;
     /* A CPU runs between 100 MHz and 10 GHz: as kHz that is below 10^7, as Hz above. */
     l->hz = opps[0] > 10000000;
@@ -815,11 +814,12 @@ __attribute__((used, retain, noinline)) int cpufreq_set_cluster_pstate(unsigned 
 }
 
 /*
- * Loading payloads (inflating a kernel Image, reading boot= storage) is CPU bound on one core. A
- * P cluster that firmware left below the state cpufreq_init() will hold is raised to that state
- * while payloads load, and put back before SMP bring-up and the handoff (or a chainload, whose
- * next stage expects firmware's state). On J700, where iBoot leaves the P cluster at P1, a 45 MB
- * Image took 2.34 s at P1 and 0.60 s at P8. A second request field (PS2) is left as found.
+ * Loading payloads (display/FB setup, signature verification, inflating a kernel Image, reading
+ * boot=, chainload= or macos= storage) is CPU bound on one core. A P cluster that firmware left
+ * below the state cpufreq_init() will hold is raised to that state for each such phase, and put
+ * back before proxy windows, SMP bring-up and the handoff (or a chainload, whose next stage
+ * expects firmware's state). On J700, where iBoot leaves the P cluster at P1, a 45 MB Image took
+ * 2.34 s at P1 and 0.60 s at P8. A second request field (PS2) is left as found.
  *
  * Not on chips whose table programs PMGR voltage control (before T8103): there the cluster's
  * voltage is only set up by cpufreq_init_cluster(), so a raised state is not covered before it.
@@ -942,6 +942,9 @@ int cpufreq_init(void)
 
 void cpufreq_fixup(void)
 {
+    if (os_firmware.version == V_UNKNOWN || os_firmware.version > V13_3)
+        return;
+
     const struct cluster_t *cluster = cpufreq_get_clusters();
 
     if (!cluster)
