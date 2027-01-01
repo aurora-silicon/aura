@@ -1206,6 +1206,14 @@ class HV(Reloadable):
                 self.log(f"Guest exception context: code at PA {base:#x}: {text}")
         except Exception as e:
             self.log(f"Guest exception context: could not read the frame at {info:#x}: {e!r}")
+            return
+
+        if os.environ.get("AURA_WINDOWS_STACK") == "1":
+            try:
+                from ..windows_stack import log_stack
+                log_stack(self, ctx)
+            except Exception as exc:  # Diagnostics must not prevent EXIT_GUEST.
+                self.log(f"Guest stack: read failed: {exc!r}")
 
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
         if base is None:

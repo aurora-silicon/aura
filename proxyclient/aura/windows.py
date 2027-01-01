@@ -1193,7 +1193,7 @@ from .windows_pcie_t6000 import (  # noqa: F401
 def source_manifest():
     root = Path(__file__).resolve().parents[1]
     names = ("aura/windows.py", "aura/windows_pcie_t6031.py", "aura/windows_pcie_t6000.py",
-             "aura/windows_serial.py", "aura/windows_cdc.py",
+             "aura/windows_serial.py", "aura/windows_cdc.py", "aura/windows_stack.py",
              "aura/hv/__init__.py", "aura/hv/xfer.py", "aura/proxy.py", "tools/boot_windows.py")
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
 
