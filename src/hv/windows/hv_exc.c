@@ -258,6 +258,8 @@ static u32 native_irq_rearm_release_count[MAX_CPUS];
  */
 u32 native_aic_last_progress[MAX_CPUS];
 bool native_aic_local_unit_ready[MAX_CPUS];
+bool native_aic_ready_deferred_step35[MAX_CPUS];
+bool native_aic_iounit_entered;
 
 static bool hv_native_aic_carrier_local_ready(void)
 {
@@ -408,6 +410,7 @@ static bool hv_carrier_irq_pending(void);
 static void hv_native_aic_exception_entry(void)
 {
     native_irq_entry_epoch[smp_id()]++;
+    hv_t8152_gic_drain_el1_reset();
 }
 
 void hv_exit_guest(void) __attribute__((noreturn));
@@ -614,6 +617,8 @@ void hv_timer_reflect_init(void)
 #endif
     memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
     memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
+    memset(native_aic_ready_deferred_step35, 0, sizeof(native_aic_ready_deferred_step35));
+    __atomic_store_n(&native_aic_iounit_entered, false, __ATOMIC_RELEASE);
     memset(carrier_active, 0, sizeof(carrier_active));
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         PERCPU_N(cpu, ipi_queued) = 0;
@@ -2495,14 +2500,14 @@ static void hv_exc_exit(struct exc_info *ctx)
     hv_maybe_exit();
     __atomic_or_fetch(&hv_cpus_in_guest, BIT(smp_id()), __ATOMIC_ACQUIRE);
 
-    if (hv_windows_guest_compat_enabled() && chip_id == T8142 && hv_native_aic_mu_timer_active() &&
+    if (hv_windows_guest_compat_enabled() && hv_native_aic_mu_timer_active() && ctx->sp[0] != 0 &&
         !(ctx->sp[0] & 0xffffffff00000000ULL) && (ctx->sp[1] & 0xffffffff00000000ULL)) {
         u64 truncated_sp = ctx->sp[0];
         ctx->sp[0] |= ctx->sp[1] & 0xffffffff00000000ULL;
 
         if (!t8142_sp_el0_repair_logged[smp_id()]) {
             t8142_sp_el0_repair_logged[smp_id()] = true;
-            printf("HV: T8142: repaired truncated Mu SP_EL0 %#lx -> %#lx on CPU %u\n", truncated_sp,
+            printf("HV: repaired truncated Mu SP_EL0 %#lx -> %#lx on CPU %u\n", truncated_sp,
                    ctx->sp[0], smp_id());
         }
     }
@@ -2773,6 +2778,23 @@ void hv_exc_sync(struct exc_info *ctx)
         }
     }
 
+    /*
+     * Lock-free fast path for polled UART0 (vUART) accesses when no secondary
+     * CDC host or framed capture is attached: bypass hv_get_context() and bhl.
+     */
+    if (!hv_rendezvous_requested() && !hv_nv2_cpu_in_vm()) {
+        u64 esr = hv_get_esr();
+        if (FIELD_GET(ESR_EC, esr) == ESR_EC_DABORT_LOWER) {
+            u64 ipa = ((mrs(HPFAR_EL2) & GENMASK(43, 4)) << 8) | (hv_get_far() & 0xfffULL);
+            if (hv_vuart_try_fast_access(ctx, esr, ipa)) {
+                hv_set_elr(hv_get_elr() + sizeof(u32));
+                hv_el2_cause(HV_EL2_SYNC);
+                hv_wdt_breadcrumb('s');
+                return;
+            }
+        }
+    }
+
     hv_get_context(ctx);
     hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
 
@@ -2920,7 +2942,8 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_J804_MEDIA_CAPS_CALL ||
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
                  ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL ||
-                 ctx->regs[0] == AURA_WIN_RTC_HVC_CALL))
+                 ctx->regs[0] == AURA_WIN_RTC_HVC_CALL ||
+                 ctx->regs[0] == AURA_WIN_AFE_RESET_HVC_CALL))
                 break;
             /*
              * One of aura's own traps that cannot be served stands for a guest instruction nobody
@@ -3047,7 +3070,8 @@ void hv_exc_sync(struct exc_info *ctx)
                       (hv_windows_n1_census_hvc(ctx->regs) || hv_windows_n1_relink_hvc(ctx->regs) ||
                        hv_windows_n1_tlbi_hvc(ctx->regs) || hv_dart_gen3_tlbi_hvc(ctx->regs) ||
                        hv_windows_media_caps_hvc(ctx->regs) || hv_sep_j804_xart_hvc(ctx->regs) ||
-                       hv_windows_secboot_hvc(ctx->regs) || hv_windows_rtc_hvc(ctx->regs));
+                       hv_windows_secboot_hvc(ctx->regs) || hv_windows_rtc_hvc(ctx->regs) ||
+                       hv_windows_afe_reset_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');
@@ -3144,7 +3168,9 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif_active() is false until the guest enables Group 1, so Mu,
      * which does drive the AIC itself, keeps the native path unchanged.
      */
-    if (hv_native_aic_active() && !hv_gic_cpuif_active()) {
+    bool trapall_was_owned = hv_t8152_gic_owned();
+    bool gic_cpuif_was_active = trapall_was_owned || hv_gic_cpuif_active();
+    if (hv_native_aic_active() && !gic_cpuif_was_active) {
         if (hv_native_aic_windows_ready() && PERCPU(carrier_irq_active)) {
             /*
              * The carrier IAR has already been returned to EL1.  Preserve the
@@ -3206,7 +3232,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * AIC EOI path that can clear the SW-pending bit, so the same event would
      * be acknowledged and injected forever.
      */
-    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && hv_timer_swirq_is_reserved(irq)) {
+    if ((!hv_native_aic_active() || gic_cpuif_was_active) && hv_timer_swirq_is_reserved(irq)) {
         aic_set_mask(irq, true);
         aic_set_sw(irq, false);
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);
@@ -3246,14 +3272,14 @@ void hv_exc_irq(struct exc_info *ctx)
      * software interface; EVENT already acknowledged and auto-masked it, and
      * the guest's completion unmasks it (hv_handle_t8152_gic_cpuif).
      */
-    if (hv_t8152_gic_owned()) {
+    if (trapall_was_owned || hv_t8152_gic_owned()) {
         if (type == AIC_EVENT_TYPE_HW) {
             u32 guest_irq = hv_aic_alias_to_published(irq);
-            if (!hv_vgic3_spi_enabled(guest_irq)) {
-                aic_set_mask(irq, true);
+            if (!hv_t8152_gic_owned() || !hv_vgic3_spi_enabled(guest_irq) ||
+                !hv_t8152_gic_set_pending_checked(guest_irq)) {
+                hv_t8152_gic_mask_and_record_hw_irq(irq);
                 return;
             }
-            hv_gic_cpuif_set_pending(guest_irq);
             if (!gic_cpuif_aic_logged[smp_id()]) {
                 gic_cpuif_aic_logged[smp_id()] = true;
                 printf("HV: %s: AIC line %u -> INTID %u at EL2 on CPU %d (irouter=0x%lx)\n",
@@ -3573,11 +3599,30 @@ void hv_exc_serr(struct exc_info *ctx)
     HV_GUEST_DIAG_INC(serror);
     hv_get_context(ctx);
     hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
+#ifdef AURA_CSM_SMC
+    /* Snapshot before console I/O. The last synchronous trap can leave
+     * FAR unrelated to an asynchronous fault. Preserve all status bits
+     * and normal proxy recovery. Use only cached probe state so SError
+     * entry never triggers RTKit/SMC I/O or heap allocation before bhl. */
+    bool sample_l2 = !hv_standalone_mu_active() && cpu_features->apple_sysregs_unlocked &&
+                     hv_csm_power_prepared_cached();
+    u64 l2_sts = 0, l2_adr = 0, l2_inf = 0;
+    if (sample_l2) {
+        l2_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
+        l2_adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
+        l2_inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
+    }
+#endif
     hv_exc_entry();
     iodev_console_must_deliver(2000);
     printf("HV: fatal: guest SError on cpu %d: ELR=0x%lx ESR=0x%lx FAR=0x%lx (host tick cpu %d, "
            "boot cpu %d)\n",
            smp_id(), ctx->elr, ctx->esr, ctx->far, hv_tick_owner(), boot_cpu_idx);
+#ifdef AURA_CSM_SMC
+    if (sample_l2)
+        printf("HV: CSM SError L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n",
+               l2_sts, l2_adr, l2_inf);
+#endif
     iodev_console_must_deliver(0);
     /* Standalone T8103/T8132 has no USB proxy host to answer hv_exc_proxy().
      * Acknowledge transient SErrors (e.g. unpowered MMIO probes during
@@ -3590,21 +3635,35 @@ void hv_exc_serr(struct exc_info *ctx)
         u64 adr = mrs(SYS_IMP_APL_L2C_ERR_ADR);
         u64 inf = mrs(SYS_IMP_APL_L2C_ERR_INF);
         sysop("isb");
-        bool l2c_ok = true;
+        bool esr_ok = FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_SERROR;
+        /* When ESR_EL2 reports an architectural RAS syndrome (IDS == 0), require
+         * async SError (DFSC == 0x11) and reject Uncontainable (AET == 0). */
+        if (esr_ok && !(ctx->esr & BIT(24))) {
+            u64 dfsc = ctx->esr & 0x3fULL;
+            u64 aet = (ctx->esr >> 10) & 0x7ULL;
+            if (dfsc != 0x11ULL || aet == 0ULL)
+                esr_ok = false;
+        }
+        /* Allow only pure L2C access faults, including back-to-back unpowered MMIO
+         * probes that latch L2C_ERR_STS_RECURSIVE_FAULT (0x82), and reject any
+         * other L2C error bit. */
+        bool pure_access_fault =
+            (sts & L2C_ERR_STS_ACCESS_FAULT) &&
+            !(sts & ~(L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT));
         if (ctx->elr == standalone_t8132_last_elr)
             standalone_t8132_same_elr++;
         else {
             standalone_t8132_last_elr = ctx->elr;
             standalone_t8132_same_elr = 1;
         }
-        if (l2c_ok && (sts & L2C_ERR_STS_ACCESS_FAULT) && !(sts & L2C_ERR_STS_RECURSIVE_FAULT) &&
-            standalone_t8132_serr_count < 64 && standalone_t8132_same_elr < 16) {
+        if (esr_ok && pure_access_fault && standalone_t8132_serr_count < 64 &&
+            standalone_t8132_same_elr < 16) {
             msr(SYS_IMP_APL_L2C_ERR_STS, sts);
             sysop("dsb sy");
             sysop("isb");
             u64 post_sts = mrs(SYS_IMP_APL_L2C_ERR_STS);
             sysop("isb");
-            if (!(post_sts & (L2C_ERR_STS_ACCESS_FAULT | L2C_ERR_STS_RECURSIVE_FAULT))) {
+            if (post_sts == 0) {
                 standalone_t8132_serr_count++;
                 if (standalone_t8132_serr_count <= 8 || (standalone_t8132_serr_count % 32) == 0)
                     printf("HV: standalone T8132 SError #%u on cpu%d (ELR=0x%lx STS=0x%lx ADR=0x%lx INF=0x%lx)\n",
@@ -3616,8 +3675,8 @@ void hv_exc_serr(struct exc_info *ctx)
         }
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
         fb_set_active(true);
-        printf("\nHV: FATAL standalone T8132 SError storm (#%u, same=%u, l2c=%d) on cpu%d\n",
-               standalone_t8132_serr_count, standalone_t8132_same_elr, l2c_ok ? 1 : 0, smp_id());
+        printf("\nHV: FATAL standalone T8132 SError storm (#%u, same=%u, esr_ok=%d) on cpu%d\n",
+               standalone_t8132_serr_count, standalone_t8132_same_elr, esr_ok ? 1 : 0, smp_id());
         printf("HV:   ELR=0x%lx ESR=0x%lx FAR=0x%lx SPSR=0x%lx\n",
                ctx->elr, ctx->esr, ctx->far, ctx->spsr);
         printf("HV:   L2C_ERR_STS=0x%lx ADR=0x%lx INF=0x%lx\n", sts, adr, inf);

@@ -8,10 +8,15 @@
 #define MTP_T8132_STAGE_END (MTP_T8132_STAGE_PA + 0x200000ULL)
 
 void hv_windows_mtp_init(void);
+/* MTP staging carveout for this Mac, or false when /arm-io/mtp is absent. */
+bool hv_windows_mtp_reservation(u64 *base, u64 *size, bool *below_guest);
+/* Clear a stale macOS dart-mtp stream left behind when the MTP ASC is stopped and unlocked. */
+void hv_windows_mtp_clear_stale_dart(void);
 bool hv_windows_mtp_prepare(void);
-void hv_windows_mtp_disable(void);
 bool hv_windows_mtp_map_guest(void);
 bool hv_windows_mtp_stop(void);
+/* Disable MTP handoff; true only iff !mtp.owned || mtp.stopped (never bypasses quarantine). */
+bool hv_windows_mtp_disable(void);
 void hv_windows_mtp_poll(void);
 void hv_windows_mtp_report(void);
 /* Whether aura itself services the MTP IOP (the guest's keyboard and trackpad). */

@@ -13,7 +13,7 @@ desktop-no-mtp chip board model sid mapper compatible dock-compatible data-reg
 segment-size segment-overflow segment-alias sram-in-dram gates-size ram-outside
 heap-overlap adt-overlap firmware-overlap mcc-overlap fb-overlap ctxr-overlap
 t8132-carveout-absent t8132-carveout-overlap t8132-seg-outside-carveout
-t8132-tcr-bad t8132-dapf power-fail power-inactive asc-allocation running locked
+t8132-tcr-bad t8132-dapf t8132-disable-not-owned t8132-disable-clean-stop t8132-disable-stop-fail power-fail power-inactive asc-allocation running locked
 active-root active-stream bypass tlbi-busy mmio-fault dapf dart-allocation
 iova-allocation dart-map translation rtkit-allocation sram-window pool-map
 boot-timeout no-init service-fail service-mmio readiness-mmio stage2-map final-map
@@ -62,6 +62,8 @@ def main():
                 "readiness-mmio": "phase7 DockChannel MMIO fault",
                 "t8132-tcr-bad": "phase3 fail",
                 "t8132-dapf": "phase4 DAPF and DART setup",
+                "t8132-disable-clean-stop": "phase6 fixed-pool RTKit boot",
+                "t8132-disable-stop-fail": "phase6 fixed-pool RTKit boot",
             }.get(case)
             if expected_retained:
                 assert expected_retained in result.stdout, (case, result.stdout)
@@ -72,6 +74,7 @@ def main():
                 "fb-overlap": "overlaps framebuffer",
                 "ctxr-overlap": "overlaps CTXR/CTRR",
                 "t8132-carveout-overlap": "stage_pa 0x10110000000 overlaps carveout 'region-id-344'",
+                "t8132-disable-not-owned": "stage_pa 0x10110000000 overlaps carveout 'region-id-344'",
                 "t8132-carveout-absent": "resource or reserved-memory admission failed",
                 "t8132-seg-outside-carveout": "resource or reserved-memory admission failed",
             }.get(case)

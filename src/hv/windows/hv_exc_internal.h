@@ -126,6 +126,7 @@ extern spinlock_t bhl;
  * no symbols and works at any stage.
  */
 #define HV_TIMER_REFLECT_CALL_PROGRESS         0x103
+#define NTASI_STEP_IOUNIT_ENTER                23
 #define NTASI_STEP_LOCAL_UNIT_READY            35
 #define HV_TIMER_REFLECT_REPOST_STALE          0
 #define HV_TIMER_REFLECT_REPOSTED              1
@@ -326,6 +327,8 @@ static inline bool hv_timer_firing(u64 ctl)
 
 extern u32 native_aic_last_progress[MAX_CPUS];
 extern bool native_aic_local_unit_ready[MAX_CPUS];
+extern bool native_aic_ready_deferred_step35[MAX_CPUS];
+extern bool native_aic_iounit_entered;
 
 void hv_native_aic_doorbell_sync(void);
 bool hv_sgi_queue_push(int cpu, const virq_t *pending);
@@ -392,6 +395,12 @@ void hv_gic_cpuif_sync_vi(void);
 bool hv_t8152_gic(void);
 void hv_t8152_gic_restore_ich_only(void);
 void hv_t8152_gic_reset_for_el1(void);
+void hv_t8152_gic_drain_el1_reset(void);
+void hv_t8152_gic_record_masked_hw_irq(u32 irq);
+void hv_t8152_gic_clear_masked_hw_irq(u32 irq);
+void hv_t8152_gic_mask_and_record_hw_irq(u32 irq);
+bool hv_t8152_gic_set_pending_checked(u32 intid);
+extern bool hv_started_cpus[MAX_CPUS];
 void hv_t8152_gic_raise(u64 cpu, u32 intid);
 void hv_t8152_gic_timer_update(bool physical);
 bool hv_t8152_gic_timer_gate_eval(bool physical);

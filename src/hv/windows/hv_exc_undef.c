@@ -1755,7 +1755,7 @@ static void hv_report_t8142_current_process(struct exc_info *ctx)
     static char seen[24][16];
     static u32 seen_count;
 
-    if (chip_id != T8142 || !t8142_kernel_base)
+    if (!hv_absent_pmuv3() || !t8142_kernel_base)
         return;
 
     /* x18 is only the KPCR in kernel mode; in user mode it is the TEB. */
@@ -1774,19 +1774,29 @@ static void hv_report_t8142_current_process(struct exc_info *ctx)
         process < 0xffff000000000000UL)
         return;
 
-    u64 pa = hv_translate(process, false, false, NULL);
-    if (!pa)
+    if (process > UINT64_MAX - HV_NT_EPROCESS_NAME_OFF - 16)
         return;
 
     char name[16] = {0};
     for (int i = 0; i < 15; i++) {
-        char c = (char)read8(pa + HV_NT_EPROCESS_NAME_OFF + i);
+        u64 pa = hv_absent_pmu_translate(process + HV_NT_EPROCESS_NAME_OFF + i, false, 1);
+        if (!pa)
+            return;
+        char c = (char)read8(pa);
         if (c < 0x20 || c > 0x7e)
             break;
         name[i] = c;
     }
     if (!name[0])
         return;
+
+    u64 pid = 0;
+    for (int i = 0; i < 8; i++) {
+        u64 pa = hv_absent_pmu_translate(process + HV_NT_EPROCESS_PID_OFF + i, false, 1);
+        if (!pa)
+            return;
+        pid |= (u64)read8(pa) << (i * 8);
+    }
 
     for (u32 i = 0; i < seen_count; i++) {
         u32 j = 0;
@@ -1803,7 +1813,7 @@ static void hv_report_t8142_current_process(struct exc_info *ctx)
     seen_count++;
 
     printf("HV: %s: guest process now running: \"%s\" (pid %ld, EPROCESS 0x%lx)\n",
-           hv_absent_pmu_chip(), name, read64(pa + HV_NT_EPROCESS_PID_OFF), process);
+           hv_absent_pmu_chip(), name, pid, process);
 #else
     (void)ctx;
 #endif

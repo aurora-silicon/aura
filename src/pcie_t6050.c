@@ -203,8 +203,9 @@ static int find_regs(void)
 
     int node = adt_path_offset_trace(adt, apcie_path, path_nodes);
     u32 reg_len = 0;
-    if (node < 0 || !adt_is_compatible(adt, node, "apcie,t6050"))
-        FAIL("no apcie,t6050 at %s\n", apcie_path);
+    if (node < 0 || (!adt_is_compatible(adt, node, "apcie,t6050") &&
+                     !adt_is_compatible(adt, node, "apcie,t6051")))
+        FAIL("no apcie,t6050/t6051 at %s\n", apcie_path);
     if (!adt_getprop(adt, node, "reg", &reg_len) || reg_len != 16 * REG_COUNT)
         FAIL("%s has %u reg bytes, expected %u\n", apcie_path, reg_len, 16 * REG_COUNT);
     u32 lane_cfg;

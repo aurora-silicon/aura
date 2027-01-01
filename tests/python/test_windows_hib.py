@@ -73,7 +73,7 @@ typedef uint64_t u64;
 int main(int argc, char **argv)
 {
     if (argc == 2) {
-        struct hv_hib_layout l = hv_hib_layout(strtoull(argv[1], 0, 0));
+        struct hv_hib_layout l = hv_hib_layout(strtoull(argv[1], 0, 0), 0, 0, 0);
         printf("%llu %llu\n", (unsigned long long)l.fb_slot, (unsigned long long)l.guest_base);
         return 0;
     }
@@ -123,11 +123,12 @@ def test_h1_layout_depends_on_the_start_of_dram_only(tmp_path):
 def test_h1_fixed_addresses_or_an_ordinary_boot():
     fn = standalone()
     block = section(fn, "if (hv_windows_hib_requested) {", "size_t guest_adt_size")
-    assert "hv_hib_layout(ram_base)" in block
+    assert "hv_hib_layout(ram_base, mtp_stage, mtp_stage_size, hib_span)" in block
     assert "hv_hib_fb_size(" in block
     fits, falls_back = block.split("} else {")
     # Above aura's heap, and on T8152 above a reserved range that moved the guest's RAM up.
     assert "guest_phys_base <= l.fb_slot" in fits
+    assert "heap_end <= l.heap_limit" in fits
     assert "l.fb_slot >= cur_boot_args.phys_base" in fits
     assert "fb_size <= HV_WINDOWS_HIB_FB_SLOT" in fits
     assert "guest_phys_base = l.guest_base;" in fits
@@ -136,7 +137,7 @@ def test_h1_fixed_addresses_or_an_ordinary_boot():
     assert "guest_phys_base =" not in falls_back
     assert "hv_windows_hib_fb =" not in falls_back
     # After the heap-based placement, before anything is laid out in the window.
-    assert fn.index("heapblock_high_water() + (64UL << 20)") < fn.index(block)
+    assert fn.index("HV_STANDALONE_HEAP_RESERVE") < fn.index(block)
     assert fn.index(block) < fn.index("u64 cursor = guest_phys_base")
     # Placement and unconditional 512 KiB nvstore_pa reservation; the marker needs the placement.
     assert fn.count("hv_windows_hib_requested") == 2

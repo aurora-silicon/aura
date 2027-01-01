@@ -101,7 +101,7 @@ static u64 hv_standby_ctl(u64 op) { assert(op == HV_STANDBY_CTL_QUERY); return s
 static int hv_s2r_soc_can_commit(void) { return soc_commit_ready ? 1 : 0; }
 static void udelay(u32 us) { clock_us += us; }
 #define mrs(reg) 1000000ULL
-static void model_sysop(const char *op) { assert(!strcmp(op,"dsb sy")); }
+static void model_sysop(const char *op) { assert(!strcmp(op,"dsb sy") || !strcmp(op,"isb")); }
 #define sysop(op) model_sysop(op)
 static u64 timeout_calculate(u32 delay) { return clock_us + delay; }
 static bool timeout_expired(u64 deadline) { clock_us += 10000; return clock_us >= deadline; }
@@ -125,7 +125,7 @@ static u32 read32(u64 address) {
 static void write32(u64 address, u32 value) {
     ++writes;
     u64 off = address - model_dart_base;
-    if (off == 0x1000 + 4 * model_sid) tcr = is("stop-fail") ? 1 : value;
+    if (off == 0x1000 + 4 * model_sid) tcr = (is("stop-fail") || is("t8132-disable-stop-fail")) ? 1 : value;
     else if (off == 0xc20) { assert(value == (u32)BIT(model_sid)); enable = 0; }
     else if (off == 0x80) { assert(value == ((1U << 8) | model_sid)); tlbi = 0; }
     else assert(!"unexpected register write");
@@ -204,7 +204,7 @@ static bool rtkit_set_early_ap_power(rtkit_dev_t *rtk, bool value) {
 }
 static bool rtkit_boot_timed(rtkit_dev_t *rtk, u32 timeout) {
     assert(rtk == &rtkit_obj && early && timeout == 3000000); ++starts; running=true;
-    return !is("boot-timeout");
+    return !(is("boot-timeout") || is("t8132-disable-clean-stop") || is("t8132-disable-stop-fail"));
 }
 static int rtkit_service_quiet(rtkit_dev_t *rtk, int count) {
     assert(rtk == &rtkit_obj && count == 4); ++polls;
@@ -406,7 +406,7 @@ int main(int argc, char **argv) {
             adt_add_range(8, "region-id-0", cur_boot_args.phys_base, cur_boot_args.mem_size);
             adt_add_range(8, "region-id-45", 0x10020000000ULL, 0x20000000ULL);
             adt_add_range(8, "region-id-181", 0x10100000000ULL, 0x0d468000ULL);
-            if(is("t8132-carveout-overlap"))
+            if(is("t8132-carveout-overlap") || is("t8132-disable-not-owned"))
                 adt_add_range(8, "region-id-344", model_stage_pa + 0x4000ULL, 0x4000ULL);
         }
     }
@@ -496,8 +496,22 @@ int main(int argc, char **argv) {
         assert(!result && exc_guard==GUARD_OFF && !mtp.ready);
         unsigned before=reads+writes+starts; assert(!hv_windows_mtp_prepare()); assert(before==reads+writes+starts);
         if(is("t8132-dapf")) assert(dapf_t8132_calls==1 && !dapf_std_calls);
-        if(mtp.owned) assert(stops==1 && !running && !enable && !tcr);
-        else assert(!writes && !starts && !maps);
+        if(is("t8132-disable-not-owned")) {
+            assert(!mtp.owned && !mtp.failed && !hv_windows_mtp_active());
+            assert(hv_windows_mtp_disable() && !mtp.failed && !hv_windows_mtp_active());
+        } else if(is("t8132-disable-clean-stop")) {
+            assert(mtp.owned && mtp.stopped && mtp.failed && stops==1 && !running && !enable && !tcr);
+            assert(hv_windows_mtp_disable() && !mtp.failed && !hv_windows_mtp_active());
+            assert(stops==1);
+        } else if(is("t8132-disable-stop-fail")) {
+            assert(mtp.owned && !mtp.stopped && mtp.failed && stops==1 && tcr==1);
+            assert(!hv_windows_mtp_disable() && mtp.owned && !mtp.stopped && mtp.failed && !hv_windows_mtp_active());
+            assert(stops==2);
+        } else if(mtp.owned) {
+            assert(stops==1 && !running && !enable && !tcr);
+        } else {
+            assert(!writes && !starts && !maps);
+        }
     }
     assert(clock_us <= 3100000);
     printf("PASS %s reads=%u writes=%u starts=%u stops=%u polls=%u maps=%u\n",scenario,reads,writes,starts,stops,polls,maps);

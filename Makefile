@@ -526,6 +526,8 @@ TARGET := aura.macho
 TARGET_RAW := aura.bin
 
 DEPDIR := build/.deps
+# One file for each object: src/hv and src/hv/windows both have an hv.c, hv_aic.c and hv_exc.c.
+DEPFILE = $(DEPDIR)/$(subst /,.,$*).d
 
 .PHONY: all clean format invoke_cc always_rebuild
 all: build/$(TARGET) build/$(TARGET_RAW) build/$(NAME)-boot.macho verify-logo
@@ -555,7 +557,7 @@ build/%.o: src/%.S src/../build/build_cfg.h
 	$(QUIET)echo "  AS    $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
-	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+	$(QUIET)$(AS) -c $(BASE_CFLAGS) -MMD -MF $(DEPFILE) -MQ "$@" -MP -o $@ $<
 
 # Size matters more than speed in these, for the room below _file_limit (aura-raw.ld).
 # The virtualized SPTM's objects are a development tool.
@@ -587,8 +589,8 @@ pack_flags = $(if $(filter $(@:.i=.o),$(BUILD_FP_OBJS)),$(BASE_CFLAGS),$(CFLAGS)
 $(pack_inputs): build/%.i: src/%.c build-tag build-cfg Makefile src/../build/build_cfg.h
 	$(QUIET)mkdir -p $(@D) $(DEPDIR)
 	$(QUIET)$(CC) $(pack_flags) -Werror=format -fsyntax-only $<
-	$(QUIET)$(CC) $(pack_flags) -E -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
-	$(QUIET)echo "$(@:.i=.o): src/../build/build_cfg.h" >> $(DEPDIR)/$(*F).d
+	$(QUIET)$(CC) $(pack_flags) -E -MMD -MF $(DEPFILE) -MQ "$@" -MP -o $@ $<
+	$(QUIET)echo "$(@:.i=.o): src/../build/build_cfg.h" >> $(DEPFILE)
 
 build/log_table.h $(pack_inputs:.i=.packed.i) &: $(pack_inputs) tools/pack_logs.py
 	$(QUIET)python3 tools/pack_logs.py build/log_table.h $(pack_inputs)
@@ -599,19 +601,19 @@ $(pack_objects): build/%.o: build/%.packed.i build/log_table.h
 	$(QUIET)$(CC) $(pack_flags) $(if $(filter 1,$(USE_CLANG)),-Qunused-arguments) \
 		-c -x cpp-output $< -o $@
 else
-$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg
+$(BUILD_FP_OBJS): build/%.o: src/%.c build-tag build-cfg src/../build/build_cfg.h
 	$(QUIET)echo "  CC FP $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
-	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+	$(QUIET)$(CC) -c $(BASE_CFLAGS) -MMD -MF $(DEPFILE) -MQ "$@" -MP -o $@ $<
 
 endif
 
-build/%.o: src/%.c build-tag build-cfg
+build/%.o: src/%.c build-tag build-cfg src/../build/build_cfg.h
 	$(QUIET)echo "  CC    $@"
 	$(QUIET)mkdir -p $(DEPDIR)
 	$(QUIET)mkdir -p "$(dir $@)"
-	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPDIR)/$(*F).d -MQ "$@" -MP -o $@ $<
+	$(QUIET)$(CC) -c $(CFLAGS) -MMD -MF $(DEPFILE) -MQ "$@" -MP -o $@ $<
 
 ifeq ($(ESP_STAGE2),1)
 $(BUILD_ALL_OBJS): Makefile

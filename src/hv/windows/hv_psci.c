@@ -377,6 +377,7 @@ bool hv_handle_psci_smc(struct exc_info *ctx)
             break;
         case PSCI_CPU_ON_ARM32_FUNCTION_ID:
         case PSCI_CPU_ON_ARM64_FUNCTION_ID:
+            hv_native_aic_complete_deferred_s4_handoff("S4 IoUnit resume");
             result = hv_psci_turn_on_cpu(a1, a2, a3);
             break;
         case PSCI_CPU_OFF_FUNCTION_ID:

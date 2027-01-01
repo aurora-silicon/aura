@@ -59,6 +59,13 @@ bool hv_windows_can_prepare_device(void);
  * entered. True on every other board and before guest entry; false: park.
  */
 bool hv_guest_nvme_reset_close(void);
+/*
+ * Shut down an Aura-owned NVMe session before handing storage to Mu/Windows: on SoCs whose
+ * hv_soc_caps set nvme_quiesce_for_guest (T8132/T8140/T8142/T6050/T6051/T8152), perform a normal
+ * controller shutdown + RTKit quiesce so ANS stays wakeable instead of powering off; elsewhere
+ * run plain nvme_shutdown() (M1-M3 sleep+reset, T6040/T6041 live handoff).
+ */
+bool hv_nvme_shutdown_for_guest(void);
 void hv_windows_quarantine(void);
 /* P_HV_WINDOWS_CAPS2: 'AWI2' in the top half, feature bits below. */
 #define HV_WINDOWS_CAPS2_MAGIC             0x4157493200000000ULL
@@ -99,6 +106,7 @@ bool hv_t8152_gic(void);
 bool hv_t8152_gic_owned(void);
 void hv_t8152_gic_claim(const char *why);
 void hv_t8152_gic_release(void);
+void hv_t8152_gic_release_post_publish(void);
 bool hv_t8152_gic_enter_cpu(bool os_phase);
 void hv_t8152_gic_cpu_start(void);
 /* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */
@@ -184,6 +192,8 @@ bool hv_pt_nonvm_is_writable(u64 ipa);
 bool hv_pt_get_hw_leaf(u64 ipa, u64 *pte_out, bool *is_l2_out);
 int hv_pt_remap_page_attrs(u64 ipa, u64 pa, bool readable, bool writable, bool executable,
                            bool flush_tlb);
+/* Restore a 16 KiB hv_map_hw() identity MMIO page whose sole L4 hooks match expected_hook. */
+int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook);
 bool hv_emulate_store_pa(struct exc_info *ctx, u32 insn, u64 far, u64 pa, u64 *bytes_out);
 u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
 u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);
@@ -301,17 +311,38 @@ void hv_standby_pacing_exit(u32 client);
 /* Full passes a second the idle conversion is paced to; docs/windows-fb-cached-read.md. */
 #define HV_FB_IDLE_FPS   60
 
-/* Vendor HVC to pause/resume the BGRA->X2R10G10B10 shadow FB copy once DCP direct scanout owns the panel. */
+/*
+ * Vendor HVC ("AURAFBCT") for display shadow control, Aura hypervisor capability
+ * discovery, and EL2 ADT alias window metadata:
+ *   x1 = HV_FB_SHADOW_CTL_RESUME (0) / PAUSE (1) / QUERY (2): shadow FB copy state
+ *   x1 = HV_FB_SHADOW_CTL_QUERY_CAPS (3): returns HV_AURA_CAP_* bitmask in x0
+ *   x1 = HV_FB_SHADOW_CTL_QUERY_ADT (4): returns the EL2-mapped guest ADT alias
+ *        window geometry (advertised by HV_AURA_CAP_ADT_INFO in QUERY_CAPS):
+ *          x0 = HV_AURA_CAP_VALID | 1 when mapped (HV_AURA_CAP_VALID when unmapped)
+ *          x1 = adt_pa (guest IPA / EL2 alias base: ADT_EL2_36_BIT or ADT_EL2_42_BIT)
+ *          x2 = adt_size (ALIGN_UP(devtree_size, SZ_16K), exact backed tree size)
+ *          x3 = adt_window_size (total backed window size >= adt_size; padded with
+ *               zero-filler to >= ADT_EL2_WINDOW_SIZE when the tree is smaller, and
+ *               equal to adt_size when the tree exceeds ADT_EL2_WINDOW_SIZE)
+ */
 #define HV_FB_SHADOW_CTL_MAGIC      0x4155524146424354ULL /* "AURAFBCT" */
 #define HV_FB_SHADOW_CTL_RESUME     0ULL
 #define HV_FB_SHADOW_CTL_PAUSE      1ULL
 #define HV_FB_SHADOW_CTL_QUERY      2ULL
 #define HV_FB_SHADOW_CTL_QUERY_CAPS 3ULL
+#define HV_FB_SHADOW_CTL_QUERY_ADT  4ULL
 #define HV_AURA_CAP_VALID           BIT(63)
 #define HV_AURA_CAP_DEEP_WFI        BIT(0)
 #define HV_AURA_CAP_STANDBY_WAKE    BIT(1)
 #define HV_AURA_CAP_SOC_SLEEP       BIT(2)
 #define HV_AURA_CAP_USB_PROXY_CTL   BIT(3)
+/* BIT(4) meant something else before; an older aura may still set it. */
+/* Set up to let the SoC sleep in Modern Standby (winsleep=5, HV_STANDBY_CTL_SOC_ALLOW). */
+#define HV_AURA_CAP_STANDBY_SLEEP   BIT(5)
+/* AURAFBCT op 4 (HV_FB_SHADOW_CTL_QUERY_ADT) reports exact {adt_pa, adt_size, adt_window_size}. */
+#define HV_AURA_CAP_ADT_INFO BIT(6)
+
+bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out);
 
 /*
  * Vendor HVC for the guest's Modern Standby epoch (display off, standby entered).  While active,
@@ -411,6 +442,17 @@ void hv_standby_pacing_exit(u32 client);
 #define AURA_RTC_HVC_OP_GET   0ULL
 #define AURA_RTC_HVC_OP_SET   1ULL
 
+/*
+ * Vendor HVC for the trackpad AFE reset, for a guest firmware without an SMC driver:
+ *   x0 = AURA_WIN_AFE_RESET_HVC_CALL, x1 = 1 to assert the reset, 0 to release it
+ *   Returns: x0 = AURA_WIN_AFE_RESET_HVC_ACK, x1 = 0 on success (or negative error)
+ * A standalone boot offers it as /chosen/aura,mtp-afe-reset-hvc-v1 when the ADT's
+ * multi-touch/function-afe-reset is an SMC function; without one the call gets -ENODEV.
+ */
+#define AURA_WIN_AFE_RESET_HVC_CALL 0x4155524146450000ULL /* "AURAFE\0\0" */
+#define AURA_WIN_AFE_RESET_HVC_ACK  0x415552414F4B0000ULL /* "AURAOK\0\0" */
+bool hv_windows_afe_reset_hvc(u64 *regs);
+
 #define HV_RTC_BASE 0xf70044000UL
 #define HV_RTC_SIZE 0x4000UL
 
@@ -421,15 +463,20 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);
 #ifdef AURA_CSM_SMC
+bool hv_csm_power_probed(void);
 bool hv_csm_power_available(void);
 bool hv_csm_power_prepared(void);
+bool hv_csm_power_prepared_cached(void);
 void hv_csm_power_read(u64 *out);
-void hv_csm_power_close(void);
+bool hv_csm_power_close(void);
 #endif
 bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
 
 #define HV_TICK_RATE              5000
 #define HV_WINDOWS_IDLE_TICK_RATE 100
+
+u64 hv_windows_active_tick_rate(void);
+bool hv_vuart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa);
 
 struct boot_args;
 bool hv_fb_init(struct boot_args *gba);
@@ -507,6 +554,7 @@ void hv_native_aic_enter_cpu(void);
  * that actually performed the transition.
  */
 bool hv_native_aic_windows_controller_ready(const char *source);
+bool hv_native_aic_complete_deferred_s4_handoff(const char *source);
 void hv_native_aic_delivery_report(void);
 
 /*

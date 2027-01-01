@@ -127,7 +127,7 @@ def test_t8152_trap_all_configuration_matches_measurement_f():
     assert "gicv3_cpuif_deliverable" in sync and "HCR_VI" in sync
     # The physical IRQ path marks the INTID pending and never touches ICH_MISR/EISR.
     irq = function_body(exc, "void hv_exc_irq(struct exc_info *ctx)")
-    assert "if (hv_t8152_gic_owned())" in irq
+    assert "if (trapall_was_owned || hv_t8152_gic_owned())" in irq
     assert "mrs(ICH_MISR_EL2)" not in irq and "mrs(ICH_EISR_EL2)" not in irq
 
 

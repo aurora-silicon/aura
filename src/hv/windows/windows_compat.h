@@ -17,4 +17,6 @@ void cpu_wfi_stateless(void);
 #define AIC23_GLOBAL_CFG_ENABLE 1
 #define ADT_EL2_36_BIT          0xf30000000UL
 #define ADT_EL2_42_BIT          0x5300000000UL
+/* The guest drivers map a fixed size per chip family, up to this, not the size of the tree */
+#define ADT_EL2_WINDOW_SIZE 0xb8000UL
 #endif

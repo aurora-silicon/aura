@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define ADT_H
 #define HV_H
 #define SMC_H
 #define __SMP_H__
@@ -40,16 +41,28 @@ typedef uint64_t u64;
 
 #define BIT(n)        (1ULL << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define T6030         0x6030
 #define T6031         0x6031
+#define T6034         0x6034
+#define T8142         0x8142
 
 typedef struct smc_dev {
     u32 timeout_usec;
 } smc_dev_t;
 
+static void *adt = (void *)1;
+static bool mock_has_smc_node = true;
 static u32 chip_id = T6031;
 static u32 board_id = 0x46;
 static int boot_cpu_idx = 0;
 static int cur_cpu = 0;
+
+static int adt_path_offset(void *a, const char *path)
+{
+    if (!a || !mock_has_smc_node)
+        return -1;
+    return strcmp(path, "/arm-io/smc") == 0 ? 1 : -1;
+}
 
 static int smp_id(void)
 {
@@ -308,11 +321,14 @@ static int smc_write_u32(smc_dev_t *smc, u32 key, u32 value)
 
 static void reset_env(void)
 {
+    adt = (void *)1;
+    mock_has_smc_node = true;
     chip_id = T6031;
     board_id = 0x46;
     boot_cpu_idx = 0;
     cur_cpu = 0;
     hv_csm_power_close();
+    probe_state = 0;
     memset(&mock, 0, sizeof(mock));
     now_us = 1000000ULL;
     mdelay_calls = 0;
@@ -320,8 +336,8 @@ static void reset_env(void)
     log_clear();
 
     set_key("BUIC", 1, 88);
-    set_key("CHIS", 4, 1);
-    set_key("CHSC", 1, 1);
+    set_key("CHIS", 4, 0);
+    set_key("CHSC", 1, 0);
     set_key("B0TE", 2, 120);
     set_key("B0AT", 2, 3052); /* 32.0 C */
     set_float("TVD0", 60.0f);
@@ -369,30 +385,130 @@ static void test_scope_gate(void)
 {
     u64 out[3];
     reset_env();
+    /* Unprobed state: cached query must stay false with zero SMC calls. */
+    assert(!hv_csm_power_probed());
+    assert(mock.init_calls == 0 && mock.shutdown_calls == 0);
+    /* J516c (T6031 0x46): probes once and caches result, closing temporary probe handle. */
     assert(hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_probed());
+    assert(hv_csm_power_available());
+    assert(mock.init_calls == 1); /* cached */
+    cur_cpu = 1;
+    assert(!hv_csm_power_probed());
+    cur_cpu = 0;
 
-    chip_id = 0x8142;
-    assert(!hv_csm_power_available());
-    poll_step(2000000ULL, out);
-    assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && mock.init_calls == 0);
-
+    /* Sibling MBPs (J514c 0x45, T6034, T6030, etc.) work via runtime SMC/ADT probe. */
+    reset_env();
     chip_id = T6031;
     board_id = 0x45;
+    assert(hv_csm_power_available());
+
+    reset_env();
+    chip_id = T6034;
+    board_id = 0x44;
+    assert(hv_csm_power_available());
+
+    reset_env();
+    chip_id = T6030;
+    board_id = 0x40;
+    assert(hv_csm_power_available());
+
+    /* Single-fan MBP (FNum == 1, BUIC present): available for telemetry without 2-fan boost. */
+    reset_env();
+    set_key("FNum", 1, 1);
+    assert(hv_csm_power_available());
+    poll_step(2000000ULL, out);
+    assert((out[0] & BIT(0)) && (out[0] & BIT(6)) && (out[0] & BIT(8)) && !(out[0] & BIT(7)));
+
+    /* Fanless MacBook Air (FNum == 0 or missing): cleanly reports unavailable,
+     * and close keeps the negative cache intact without re-probing SMC. */
+    reset_env();
+    chip_id = T8142;
+    board_id = 0x24;
+    set_key("FNum", 1, 0);
     assert(!hv_csm_power_available());
+    assert(!hv_csm_power_probed());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(!hv_csm_power_close());
+    assert(!hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1);
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && mock.init_calls == 1);
+
+    reset_env();
+    set_key_err("FNum", 132, 0, 0);
+    assert(!hv_csm_power_available());
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && mock.init_calls == 1);
+
+    /* Desktop Mac (no BUIC battery): cleanly reports unavailable. */
+    reset_env();
+    set_key_err("BUIC", 132, 0, 0);
+    assert(!hv_csm_power_available());
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && mock.init_calls == 1);
+
+    /* Missing /arm-io/smc in ADT or NULL ADT: zero SMC calls and close refuses. */
+    reset_env();
+    mock_has_smc_node = false;
+    assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
     poll_step(2000000ULL, out);
     assert(out[0] == 0 && mock.init_calls == 0);
 
-    board_id = 0x46;
+    reset_env();
+    adt = NULL;
+    assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
+    poll_step(2000000ULL, out);
+    assert(out[0] == 0 && mock.init_calls == 0);
+
+    /* Secondary CPU or unknown boot CPU: zero SMC calls and close refuses. */
+    reset_env();
     cur_cpu = 1;
     assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
     poll_step(2000000ULL, out);
     assert(out[0] == 0 && mock.init_calls == 0);
 
-    cur_cpu = 0;
+    reset_env();
     boot_cpu_idx = -1;
     assert(!hv_csm_power_available());
+    assert(!hv_csm_power_close());
     poll_step(2000000ULL, out);
     assert(out[0] == 0 && mock.init_calls == 0);
+
+    /* hv_csm_power_close() when never opened or called twice performs zero extra SMC calls. */
+    reset_env();
+    assert(hv_csm_power_close());
+    assert(hv_csm_power_close());
+    assert(mock.init_calls == 0 && mock.shutdown_calls == 0);
+
+    /* Secondary-CPU close must refuse without dropping an active BSP session;
+     * BSP close shuts down once and keeps the positive probe cache so a subsequent
+     * hv_csm_power_available() (e.g. hv_csm_set_tso(false) -> hv_csm_query_caps())
+     * performs zero SMC init/shutdown calls. */
+    reset_env();
+    poll_step(2000000ULL, out);
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 0 && mock.active);
+    cur_cpu = 1;
+    assert(!hv_csm_power_close());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 0 && mock.active);
+    cur_cpu = 0;
+    assert(hv_csm_power_close());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_available());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+    assert(hv_csm_power_close());
+    assert(mock.init_calls == 1 && mock.shutdown_calls == 1 && !mock.active);
+
+    /* SMC init failure caches unavailable without repeated retries. */
+    reset_env();
+    mock.fail_init = true;
+    assert(!hv_csm_power_available());
+    assert(!hv_csm_power_available());
+    assert(mock.init_calls == 1);
 }
 
 static void test_telemetry_and_rate_limit(void)
@@ -947,6 +1063,150 @@ static void test_edge_case_regressions(void)
     hv_csm_power_close();
 }
 
+static void test_cold_wake_confirmation(void)
+{
+    /* J516c dual-CPU Win7: automatic at 122.977289, first fast pair at
+     * 132.472505, second at 133.527463. Only the confirmation may be late. */
+    static const struct {
+        u32 first_us, next_us, right_rpm;
+        bool acquire;
+    } cases[] = {
+        {9495216, 1054958, 1623, true},
+        {9495216, 1054958, 999, false},   /* one fan slowed down */
+        {9495216, 2000001, 1623, false},  /* stale pair after a stalled poller */
+        {10000001, 1054958, 1623, false}, /* first pair already late */
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        u64 out[3];
+        reset_env();
+        set_float("TVD0", 76.4f);
+        poll_step(1055000, out);
+        poll_step(1055000, out);
+        assert(mock.nwrites == 1 && mock.writes[0].key == fourcc("Ftst"));
+        set_key("Ftst", 1, 1);
+        set_key("F0Md", 1, 0);
+        set_key("F1Md", 1, 0);
+        poll_step(1055000, out);
+        set_float("F0Ac", 937.0f);
+        set_float("F1Ac", 914.0f);
+        poll_step(cases[i].first_us - 1055000, out);
+        set_float("F0Ac", 1631.0f);
+        set_float("F1Ac", 1583.0f);
+        poll_step(1055000, out);
+        if (cases[i].first_us <= 10000000) {
+            assert(mock.nwrites == 1 && fan_policy(out) == 0);
+            set_float("F0Ac", 1484.0f);
+            set_float("F1Ac", cases[i].right_rpm);
+            poll_step(cases[i].next_us, out);
+        }
+        if (cases[i].acquire) {
+            assert(mock.nwrites == 5 && fan_policy(out) == 0);
+            assert(mock.writes[2].val == f32_bits(5600.0f));
+            assert(mock.writes[4].val == f32_bits(6050.0f));
+            assert(strstr(log_buf, "HV: CSM wake manual") != NULL);
+        } else {
+            assert(mock.nwrites == 2 && mock.writes[1].key == fourcc("Ftst") &&
+                   mock.writes[1].val == 0);
+            assert(strstr(log_buf, "HV: CSM fan boost disarmed") != NULL);
+        }
+        set_key("Ftst", 1, 0);
+        hv_csm_power_close();
+        assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+    }
+}
+
+static void test_ac_cooling_thresholds(void)
+{
+    u64 out[3];
+
+    /* Unreadable CHIS (AC validity bit clear) must stay on conservative battery thresholds. */
+    reset_env();
+    set_key_err("CHIS", 132, 0, 0);
+    set_float("TVD0", 68.5f);
+    poll_step(2000000ULL, out);
+    poll_step(2000000ULL, out);
+    assert((out[0] & BIT(1)) == 0);
+    assert(mock.nwrites == 0);
+
+    /* Battery mode (CHIS=0) must NOT wake at 68.5 C stopped or boost at 69.5 C spinning. */
+    reset_env();
+    set_float("TVD0", 68.5f);
+    poll_step(2000000ULL, out);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 0);
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    set_float("F0Ac", 1500.0f);
+    set_float("F1Ac", 1500.0f);
+    set_float("TVD0", 69.5f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 0);
+
+    /* AC present (CHIS=1): cold wake stays off at 67.5 C, starts at 68.0 C,
+     * does NOT cancel at 62.0 C, and cancels below 62.0 C (61.5 C). */
+    reset_env();
+    set_key("CHIS", 4, 1);
+    set_key("CHSC", 1, 1);
+    set_float("TVD0", 67.5f);
+    poll_step(2000000ULL, out);
+    poll_step(2000000ULL, out);
+    assert((out[0] & (BIT(1) | BIT(24))) == (BIT(1) | BIT(24)));
+    assert(mock.nwrites == 0);
+    set_float("TVD0", 68.0f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 1 && mock.writes[0].key == fourcc("Ftst") && mock.writes[0].val == 1);
+    set_key("Ftst", 1, 1);
+    set_float("TVD0", 62.0f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 1); /* 62.0 C must NOT cancel on AC */
+    set_float("TVD0", 61.5f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 2 && mock.writes[1].key == fourcc("Ftst") && mock.writes[1].val == 0);
+    assert(strstr(log_buf, "HV: CSM wake cancel poll=5 hot=615 rpm=0/0\n") != NULL);
+    set_key("Ftst", 1, 0);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 1);
+    assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+
+    /* AC present spinning fans: stays off at 68.5 C, acquires at 69.0 C,
+     * holds through 59.5 C for >20s, and releases after 20s at 59.0 C. */
+    reset_env();
+    set_key("CHIS", 4, 1);
+    set_key("CHSC", 1, 1);
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    set_float("F0Ac", 1500.0f);
+    set_float("F1Ac", 1500.0f);
+    set_float("TVD0", 68.5f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 0);
+    set_float("TVD0", 69.0f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 4); /* F0Md=1, F0Tg, F1Md=1, F1Tg */
+    set_key("F0Md", 1, 1);
+    set_key("F1Md", 1, 1);
+    set_float("F0Tg", 5600.0f);
+    set_float("F1Tg", 6050.0f);
+    set_float("F0Ac", 5000.0f);
+    set_float("F1Ac", 5400.0f);
+    set_float("TVD0", 59.5f);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 2);
+    poll_step(21000000ULL, out);
+    assert(fan_policy(out) == 2 && mock.nwrites == 4); /* must NOT release above 59.0 C on AC */
+    set_float("TVD0", 59.0f);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 2 && mock.nwrites == 4);
+    poll_step(20000000ULL + 1000ULL, out);
+    assert(fan_policy(out) == 0 && mock.nwrites == 6); /* F0Md=0, F1Md=0 */
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 1);
+    assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+    hv_csm_power_close();
+}
+
 static void test_deadlines_and_transport_timeout(void)
 {
     u64 out[3];
@@ -1033,8 +1293,10 @@ int main(void)
     test_live_control_guards();
     test_preexisting_overrides_and_nonzero_targets();
     test_edge_case_regressions();
+    test_cold_wake_confirmation();
+    test_ac_cooling_thresholds();
     test_deadlines_and_transport_timeout();
-    printf("{\"mode\":\"boost\",\"scenarios\":9,\"result\":\"passed\"}\n");
+    printf("{\"mode\":\"boost\",\"scenarios\":11,\"result\":\"passed\"}\n");
 #else
     printf("{\"mode\":\"readonly\",\"scenarios\":2,\"result\":\"passed\"}\n");
 #endif

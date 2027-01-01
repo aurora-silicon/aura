@@ -57,7 +57,7 @@ def main():
             if prepared and mode=='windows':flags+=['-DTIMER_PREPARED']
             run([a.cc,'-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-fsanitize=address,undefined',*flags,'-I.',o/'source/tests/e2e/windows_counter_host.c','-o',o/mode],mode+'-compile.log')
             cases=['frozen','other'] if mode=='windows' else ['default']
-            if prepared and mode=='windows':cases+=['bad-hz','bad-rate','offset','first-backward','first-wide','poll-backward','last-backward','last-wide','alias-backward','frozen-init','short-window','fast-reads']
+            if prepared and mode=='windows':cases+=['t6050','t6051','bad-hz','bad-rate','offset','first-backward','first-wide','poll-backward','last-backward','last-wide','alias-backward','frozen-init','short-window','fast-reads']
             for case in cases:
                 value=json.loads(run([o/mode,case],mode+'-'+case+'.log'))
                 if case=='frozen':assert value['stalled'] is a.expect_unfixed

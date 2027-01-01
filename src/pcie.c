@@ -1264,7 +1264,7 @@ int pcie_init(void)
     }
 
 #ifndef STAGE1
-    if (chip_id == T6050) {
+    if (chip_id == T6050 || chip_id == T6051) {
         int ret = pcie_t6050_init();
         pcie_initialized = !ret;
         return ret;
@@ -1421,6 +1421,7 @@ static const struct pcie_ans_ps *pcie_ans_ps(void)
 
     switch (chip_id) {
         case T6050:
+        case T6051:
             return &t6050;
         case T8142:
             return &t8142;
