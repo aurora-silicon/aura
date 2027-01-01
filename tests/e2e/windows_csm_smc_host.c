@@ -336,8 +336,8 @@ static void reset_env(void)
     log_clear();
 
     set_key("BUIC", 1, 88);
-    set_key("CHIS", 4, 1);
-    set_key("CHSC", 1, 1);
+    set_key("CHIS", 4, 0);
+    set_key("CHSC", 1, 0);
     set_key("B0TE", 2, 120);
     set_key("B0AT", 2, 3052); /* 32.0 C */
     set_float("TVD0", 60.0f);
@@ -1107,6 +1107,98 @@ static void test_cold_wake_confirmation(void)
     }
 }
 
+static void test_ac_cooling_thresholds(void)
+{
+    u64 out[3];
+
+    /* Unreadable CHIS (AC validity bit clear) must stay on conservative battery thresholds. */
+    reset_env();
+    set_key_err("CHIS", 132, 0, 0);
+    set_float("TVD0", 68.5f);
+    poll_step(2000000ULL, out);
+    poll_step(2000000ULL, out);
+    assert((out[0] & BIT(1)) == 0);
+    assert(mock.nwrites == 0);
+
+    /* Battery mode (CHIS=0) must NOT wake at 68.5 C stopped or boost at 69.5 C spinning. */
+    reset_env();
+    set_float("TVD0", 68.5f);
+    poll_step(2000000ULL, out);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 0);
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    set_float("F0Ac", 1500.0f);
+    set_float("F1Ac", 1500.0f);
+    set_float("TVD0", 69.5f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 0);
+
+    /* AC present (CHIS=1): cold wake stays off at 67.5 C, starts at 68.0 C,
+     * does NOT cancel at 62.0 C, and cancels below 62.0 C (61.5 C). */
+    reset_env();
+    set_key("CHIS", 4, 1);
+    set_key("CHSC", 1, 1);
+    set_float("TVD0", 67.5f);
+    poll_step(2000000ULL, out);
+    poll_step(2000000ULL, out);
+    assert((out[0] & (BIT(1) | BIT(24))) == (BIT(1) | BIT(24)));
+    assert(mock.nwrites == 0);
+    set_float("TVD0", 68.0f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 1 && mock.writes[0].key == fourcc("Ftst") && mock.writes[0].val == 1);
+    set_key("Ftst", 1, 1);
+    set_float("TVD0", 62.0f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 1); /* 62.0 C must NOT cancel on AC */
+    set_float("TVD0", 61.5f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 2 && mock.writes[1].key == fourcc("Ftst") && mock.writes[1].val == 0);
+    assert(strstr(log_buf, "HV: CSM wake cancel poll=5 hot=615 rpm=0/0\n") != NULL);
+    set_key("Ftst", 1, 0);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 1);
+    assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+
+    /* AC present spinning fans: stays off at 68.5 C, acquires at 69.0 C,
+     * holds through 59.5 C for >20s, and releases after 20s at 59.0 C. */
+    reset_env();
+    set_key("CHIS", 4, 1);
+    set_key("CHSC", 1, 1);
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    set_float("F0Ac", 1500.0f);
+    set_float("F1Ac", 1500.0f);
+    set_float("TVD0", 68.5f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 0);
+    set_float("TVD0", 69.0f);
+    poll_step(2000000ULL, out);
+    assert(mock.nwrites == 4); /* F0Md=1, F0Tg, F1Md=1, F1Tg */
+    set_key("F0Md", 1, 1);
+    set_key("F1Md", 1, 1);
+    set_float("F0Tg", 5600.0f);
+    set_float("F1Tg", 6050.0f);
+    set_float("F0Ac", 5000.0f);
+    set_float("F1Ac", 5400.0f);
+    set_float("TVD0", 59.5f);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 2);
+    poll_step(21000000ULL, out);
+    assert(fan_policy(out) == 2 && mock.nwrites == 4); /* must NOT release above 59.0 C on AC */
+    set_float("TVD0", 59.0f);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 2 && mock.nwrites == 4);
+    poll_step(20000000ULL + 1000ULL, out);
+    assert(fan_policy(out) == 0 && mock.nwrites == 6); /* F0Md=0, F1Md=0 */
+    set_key("F0Md", 1, 0);
+    set_key("F1Md", 1, 0);
+    poll_step(2000000ULL, out);
+    assert(fan_policy(out) == 1);
+    assert(count_substr(log_buf, "HV: CSM fan release verified\n") == 1);
+    hv_csm_power_close();
+}
+
 static void test_deadlines_and_transport_timeout(void)
 {
     u64 out[3];
@@ -1194,8 +1286,9 @@ int main(void)
     test_preexisting_overrides_and_nonzero_targets();
     test_edge_case_regressions();
     test_cold_wake_confirmation();
+    test_ac_cooling_thresholds();
     test_deadlines_and_transport_timeout();
-    printf("{\"mode\":\"boost\",\"scenarios\":10,\"result\":\"passed\"}\n");
+    printf("{\"mode\":\"boost\",\"scenarios\":11,\"result\":\"passed\"}\n");
 #else
     printf("{\"mode\":\"readonly\",\"scenarios\":2,\"result\":\"passed\"}\n");
 #endif

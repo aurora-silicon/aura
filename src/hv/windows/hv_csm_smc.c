@@ -247,6 +247,7 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         return false;
     }
 
+    const bool ac = (flags & (BIT(1) | BIT(24))) == (BIT(1) | BIT(24));
     if (boost.owned == 3) {
         if (mode0 != 1 || mode1 != 1)
             goto abort;
@@ -270,7 +271,9 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
                 at_speed = false;
             }
         }
-        if (hot > 650)
+        /* Keep the nine-degree gap to the stopped-fan start point.
+         * The original 20 s dwell and all release checks still apply. */
+        if (hot > (ac ? 590u : 650u))
             boost.cool_deadline = 0;
         else if (!boost.cool_deadline)
             boost.cool_deadline = timeout_calculate(20000000);
@@ -288,9 +291,16 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         boost.spinup = true;
         boost.confirm_deadline = 0;
     }
-    /* Start at the stopped-rotor guard threshold. Finish a pending wake
-     * across a small temperature dip, but cancel it after cooldown. */
-    if (hot < (boost.unlocked ? 700 : stable_stop ? 740 : 750)) {
+    /* On the powered J516c, request cooling while the chip is still
+     * below the stopped-rotor throttle. Mu keeps the conservative worker
+     * budget until both tachometers actually report movement. */
+    u32 start = stable_stop ? 740 : 750;
+    u32 cancel = 700;
+    if (ac) {
+        start = stable_stop ? 680 : 690;
+        cancel = 620;
+    }
+    if (hot < (boost.unlocked ? cancel : start)) {
         if (boost.unlocked) {
             if (boost.cold)
                 printf("HV: CSM wake cancel poll=%u hot=%u rpm=%u/%u\n", boost.poll, hot, rpm0,
