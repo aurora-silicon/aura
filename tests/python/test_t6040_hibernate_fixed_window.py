@@ -118,7 +118,7 @@ static void map_entry(int node, const char *name, u64 base, u64 size)
 
 static _Alignas(8) unsigned char blob[4 << 20];
 static void *dt = blob;
-''' + "%(block)s" + r'''
+''' + "%(emit_window)s\n%(block)s" + r'''
 
 #define RAM       0x100032b8000UL
 #define RAM_SIZE  0xbc98d4000UL
@@ -244,11 +244,8 @@ static int prepare_dt(void)
     assert(!fdt_add_mem_rsv(dt, (u64)heap_base - 0x60000, 0x60000));
     int node = fdt_path_offset(dt, "/chosen");
     assert(node >= 0);
-    u64 base, size;
-    if (ctxr_exec_window(&base, &size)) {
-        fdt64_t win[2] = {cpu_to_fdt64(base), cpu_to_fdt64(size)};
-        assert(!fdt_setprop(dt, node, "aurora,ctxr-exec-window", win, sizeof(win)));
-    }
+    if (dt_set_ctxr_exec_window(node))
+        return -1;
     if (dt_set_hibernate_layout(node))
         return -1;
     assert(!fdt_pack(dt));
@@ -282,6 +279,15 @@ static void chosen_u64s(const char *name, u64 *out, int n)
     assert(v && len == n * 8);
     for (int i = 0; i < n; i++)
         out[i] = fdt64_ld(&v[i]);
+}
+
+static void check_chosen_window(u64 base, u64 size)
+{
+    u64 aurora[2], linux_win[2];
+    chosen_u64s("aurora,ctxr-exec-window", aurora, 2);
+    chosen_u64s("linux,exec-window", linux_win, 2);
+    assert(aurora[0] == base && aurora[1] == size);
+    assert(!memcmp(aurora, linux_win, sizeof(aurora)));
 }
 
 int main(void)
@@ -345,12 +351,11 @@ int main(void)
         assert(load + 0x10000 + 16 * SZ_1M <= FIXED);
         assert(hib_dt_base == SLOT && hib_heap_end == END && hib_window_base == FIXED &&
                hib_window_end == FIXED_END && strstr(log_text, "hib: fixed layout: RAM"));
-        u64 layout[2], slot, win[2];
+        u64 layout[2], slot;
         chosen_u64s("aura,hibernate-layout", layout, 2);
         chosen_u64s("aura,hibernate-dt", &slot, 1);
-        chosen_u64s("aurora,ctxr-exec-window", win, 2);
-        assert(layout[0] == RAM && layout[1] == END && slot == SLOT && win[0] == FIXED &&
-               win[1] == FIXED_END - FIXED);
+        check_chosen_window(FIXED, FIXED_END - FIXED);
+        assert(layout[0] == RAM && layout[1] == END && slot == SLOT);
         uint64_t a, sz;
         int n = fdt_num_mem_rsv(input);
         assert(!fdt_get_mem_rsv(dt, n, &a, &sz) && a == RAM && a + sz == FIXED);
@@ -399,6 +404,7 @@ int main(void)
         }
         moving(load, &s, &e);
         assert(window(&base, &size) && base == s && base + size == e);
+        check_chosen_window(s, e - s);
         assert(strstr(log_text, outside[i].why) && strstr(log_text, "no fixed window"));
         assert(strstr(log_text, "the CTXR exec window is not at a fixed address") &&
                strstr(log_text, "Linux will not hibernate") && !hib_heap_end && !hib_dt_base);
@@ -455,7 +461,7 @@ int main(void)
     unsigned j616c_n = 0;
     u32 j616c_len = 0;
     for (u64 load = J616C_LOAD_MIN; load <= LOAD_MAX; load += SZ_16K, j616c_n++) {
-        u64 jl[2], js, jw[2];
+        u64 jl[2], js;
         uint64_t ra, rs;
         boot_j616c(load);
         kboot_request_hibernate_layout(true);
@@ -465,9 +471,8 @@ int main(void)
                hib_window_end == FIXED_END);
         chosen_u64s("aura,hibernate-layout", jl, 2);
         chosen_u64s("aura,hibernate-dt", &js, 1);
-        chosen_u64s("aurora,ctxr-exec-window", jw, 2);
-        assert(jl[0] == J616C.ram && jl[1] == END && js == SLOT && jw[0] == FIXED &&
-               jw[1] == FIXED_END - FIXED);
+        check_chosen_window(FIXED, FIXED_END - FIXED);
+        assert(jl[0] == J616C.ram && jl[1] == END && js == SLOT);
         int base_rsv = fdt_num_mem_rsv(input);
         assert(!fdt_get_mem_rsv(dt, base_rsv, &ra, &rs) && ra == J616C.ram && ra + rs == FIXED);
         assert(!fdt_get_mem_rsv(dt, base_rsv + 1, &ra, &rs) && ra == FIXED_END && ra + rs == END);
@@ -625,6 +630,7 @@ def build(tmp_path):
                     re.search(r"^static void ctxr_exec_check_expected\(bool confined\)\n\{.*?\n\}\n",
                               ctxr, re.M | re.S)[0],
         "raise_base": function(heap, "heapblock_raise_base"),
+        "emit_window": function(kboot, "dt_set_ctxr_exec_window"),
         "block": hibernation_block(kboot),
         "end_check": prepare_dt_end_check(kboot),
     }

@@ -591,34 +591,34 @@ typedef uint64_t fdt64_t;
 #define cpu_to_fdt64(x) (x)
 #define printf(...) ((void)0)
 static void *dt;
-static u64 base_v, size_v, written[2];
-static const char *written_name;
-static int props, fail;
+static u64 base_v, size_v;
+static const char *names[] = {"aurora,ctxr-exec-window", "linux,exec-window"};
+static int props, fail_at;
 static bool ctxr_exec_window(u64 *b, u64 *s)
 { if (!size_v) return false; *b = base_v; *s = size_v; return true; }
 static int fdt_setprop(void *p, int node, const char *name, const void *value, int length)
 {
-    if (fail) return -1;
-    props++; written_name = name;
-    assert(length == sizeof(written));
-    memcpy(written, value, length);
-    return 0;
+    const fdt64_t expected[] = {cpu_to_fdt64(base_v), cpu_to_fdt64(size_v)};
+    assert(props < 2 && !strcmp(name, names[props]));
+    assert(length == sizeof(expected) && !memcmp(value, expected, sizeof(expected)));
+    props++;
+    return props == fail_at ? -1 : 0;
 }
 ''' + "%s" + r'''
 #undef printf
 int main(void)
 {
-    /* No window, no property: a kernel on M1 to M3 sees the tree it always saw. */
+    /* Without a window neither property is written. */
     assert(!dt_set_ctxr_exec_window(0) && !props);
 
-    /* A real window, and nothing else. */
     base_v = 0x10006400000UL; size_v = 128UL << 20;
-    assert(!dt_set_ctxr_exec_window(0) && props == 1);
-    assert(!strcmp(written_name, "aurora,ctxr-exec-window"));
-    assert(written[0] == base_v && written[1] == size_v);
+    assert(!dt_set_ctxr_exec_window(0) && props == 2);
 
-    fail = 1;
-    assert(dt_set_ctxr_exec_window(0) == -1);
+    /* Stop at the first failed write, including a failure on linux,exec-window. */
+    for (fail_at = 1; fail_at <= 2; fail_at++) {
+        props = 0;
+        assert(dt_set_ctxr_exec_window(0) == -1 && props == fail_at);
+    }
     puts("ctxr exec window property OK");
     return 0;
 }
