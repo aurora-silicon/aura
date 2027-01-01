@@ -318,6 +318,7 @@ _MAC_BOARDS = (
     ("k116s", 0x6050, 0x16, "Mac17,12",       True,  True,  False),
     ("k114c", 0x6050, 0x04, "Mac17,11",       True,  True,  False),
     ("k116c", 0x6050, None, "Mac17,10",       True,  True,  False),
+    ("j416s", 0x6020, 0x06, "Mac14,10",       False, False, True),
     ("j516c", 0x6031, 0x46, "Mac15,9",        True,  True,  True),
     ("j514c", 0x6031, None, "Mac15,8",        True,  True,  True),
     ("j514m", 0x6034, None, "Mac15,10",       True,  True,  True),
@@ -933,6 +934,7 @@ def plan_profile(filename):
     require(not nested_el2 or chip in NV2_CHIPS,
             "nested_el2 requires a supported Apple Silicon FEAT_NV2 chip")
     if nested_el2:
+        pcie_handoff_config(pcie, nested_el2)
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
@@ -1427,6 +1429,7 @@ def prepare_n1_handoff(hv):
 
 
 from .windows_pcie_t6031 import (  # noqa: F401
+    pcie_handoff_config,
     prepare_j516c_pcie_handoff,
     prepare_j516c_pcie_power,
 )
