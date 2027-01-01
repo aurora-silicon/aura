@@ -211,6 +211,8 @@ def apcie(compatible, ports, per_port, shared, extra=0):
 @pytest.mark.parametrize("compatible, ports, per_port, expected", [
     # J516c (apcie,t6031, regs_t6031 shared 8): the indices the profile had fixed.
     ("apcie,t6031", 4, 5, [(8, 10), (13, 15)]),
+    # J416s (apcie,t6020, regs_t602x shared 8).
+    ("apcie,t6020", 4, 5, [(8, 10), (13, 15)]),
     # J514s (apcie,t6030, regs_t8122 shared 7).
     ("apcie,t6030", 4, 4, [(7, 9), (11, 13)]),
     ("apcie,t6030", 2, 4, [(7, 9), (11, 13)]),

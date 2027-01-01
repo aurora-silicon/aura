@@ -13,6 +13,13 @@ _T6031_TEMPLATE = {
     "apcie_path": "/arm-io/apcie0", "handoff_ports": 2,
     "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 136,
 }
+# The rail words are the ones the ADT names: /amfm function-reg_on (gP0d) and pci-bridge1's
+# function-sd_pwr_en (gP16), each with the on bit set. No GICv2m vectors: M2 has no FEAT_NV2, and
+# MSIMAP[136] does not hold a write here.
+_T6020_TEMPLATE = {
+    "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
+    "smc_writes": (("gP0d", 0x00800001), ("gP16", 0x00000001)), "v2m_spi_base": None,
+}
 _T6030_TEMPLATE = {
     "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
     "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 144,
@@ -32,6 +39,7 @@ def _profile(name, template, **overrides):
 
 
 _PCIE_PROFILES = {
+    "j416s-v1": _profile("J416s", _T6020_TEMPLATE),
     "j516c-v1": _profile("J516c", _T6031_TEMPLATE),
     "j514c-v1": _profile("J514c", _T6031_TEMPLATE),
     "j514m-v1": _profile("J514m", _T6031_TEMPLATE),
@@ -53,8 +61,9 @@ _PCIE_PROFILES = {
 }
 
 # Register entries the controller lists ahead of its per-port ones, by compatible: the
-# shared_reg_count of src/pcie.c's reg_info (regs_t6031, regs_t8122, and regs_t8132).
+# shared_reg_count of src/pcie.c's reg_info (regs_t602x, regs_t6031, regs_t8122, and regs_t8132).
 _APCIE_SHARED_REGS = {
+    "apcie,t6020": 8,
     "apcie,t6031": 8,
     "apcie,t6030": 7,
     "apcie,t8132": 7,
@@ -162,7 +171,8 @@ def apcie_port_regs(apcie, handoff_ports=_HANDOFF_PORTS, port_indices=None):
     """
     compat = next((c for c in getattr(apcie, "compatible", []) if c in _APCIE_SHARED_REGS), None)
     require(compat is not None,
-            "PCIe handoff needs an apcie,t6030, apcie,t6031, apcie,t8132, or apcie,t6040 controller")
+            "PCIe handoff needs an apcie,t6020, apcie,t6030, apcie,t6031, apcie,t8132, or "
+            "apcie,t6040 controller")
     shared = _APCIE_SHARED_REGS[compat]
     ports = apcie.getprop("#ports")
     entries = len(apcie.reg)
@@ -253,7 +263,7 @@ def prepare_j516c_pcie_handoff(hv):
     use_gicv2m = bool(getattr(hv, "windows_nested_el2", False))
     msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
     v2m_spi_base = cfg["v2m_spi_base"]
-    v2m_spi_count = 16
+    v2m_spi_count = 0 if v2m_spi_base is None else 16
 
     def _program_port_msi(pbase):
         p.write32(pbase + 0x16c, msi_addr)

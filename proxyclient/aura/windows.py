@@ -99,6 +99,7 @@ _MAC_BOARDS = (
     ("k116s", 0x6050, 0x16, "Mac17,12",       True,  True,  False),
     ("k114c", 0x6050, 0x04, "Mac17,11",       True,  True,  False),
     ("k116c", 0x6050, None, "Mac17,10",       True,  True,  False),
+    ("j416s", 0x6020, 0x06, "Mac14,10",       False, False, True),
     ("j516c", 0x6031, 0x46, "Mac15,9",        True,  True,  True),
     ("j514c", 0x6031, None, "Mac15,8",        True,  True,  True),
     ("j514m", 0x6034, None, "Mac15,10",       True,  True,  True),
