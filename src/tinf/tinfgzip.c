@@ -149,7 +149,9 @@ int tinf_gzip_uncompress(void *dest, unsigned int *destLen,
 	/* -- Check source length if available -- */
 
 	if (*sourceLen) {
-		if ((src + *sourceLen) - start < 8) {
+		/* 8 byte trailer behind at least 2 bytes of data: tinf_uncompress() takes a length
+		 * of 0 as "unknown" and would read on without a limit */
+		if ((src + *sourceLen) - start < 10) {
 			return TINF_DATA_ERROR;
 		}
 		sourceDataLen = (src + *sourceLen) - start - 8;
