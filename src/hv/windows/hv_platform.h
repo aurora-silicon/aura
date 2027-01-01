@@ -68,7 +68,10 @@ struct hv_soc_caps {
     bool restore_hpm_irqs;          /* Re-enable USB-C HPM IRQs for guest */
     bool restore_proxy_hpm_irqs;    /* Also restore proxy port's HPM IRQs (shared with AppleTypeC) */
     bool hide_notch;                /* Give the guest only the rows below the camera notch */
-    bool standalone_board_prep;     /* Standalone boot: power spi3, wake the USB-C HPMs (VBUS) */
+    bool standalone_board_prep;     /* Standalone boot: power spi3 (if present), wake USB-C HPMs */
+    bool standalone_mtp_handoff;    /* Standalone boot: clear stale MTP DART and enable MTP handoff */
+    bool standalone_map_armio_only; /* Standalone boot: map /arm-io ranges + RAM-LOW (no fabric holes) */
+    bool standalone_map_top_dram;   /* Standalone boot: map [mem_top, phys_top) less mcc_carveouts */
     bool map_el2_adt_alias;         /* Map EL2 ADT alias for Mu */
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */
     bool init_t6031_dapf;           /* Program dart-aop and preloaded dart-ave0/1 DAPFs */

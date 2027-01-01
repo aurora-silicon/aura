@@ -24,6 +24,7 @@
 #include "hv_exit_record.h"
 #include "hv_hib_layout.h"
 #include "hv_logstrip.h"
+#include "hv_pcie_t6030.h"
 #include "hv_platform.h"
 #include "hv_s2r.h"
 #include "hv_s2r_cpu.h"
@@ -1081,7 +1082,7 @@ int hv_init(void)
     // its DWC3 reset+clamped on DUMMY in host USB2 state before restoring HPM
     // IRQs and handing control to Mu/Windows.
     if (caps->release_non_proxy_usb)
-        usb_release_non_proxy_for_guest(uartproxy_iodev);
+        usb_release_non_proxy_for_guest(hv_standalone_mu_active() ? IODEV_MAX : uartproxy_iodev);
     // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
     // from ADT dapf-instance-0 before handing control to Mu/Windows.
     if (caps->init_t6031_dapf && adt_path_offset(adt, "/arm-io/dart-aop") >= 0) {
@@ -1480,7 +1481,7 @@ static void hv_standalone_prepare_board(void)
 
     if (!caps->standalone_board_prep)
         return;
-    if (pmgr_adt_power_enable("/arm-io/spi3") < 0)
+    if (adt_path_offset(adt, "/arm-io/spi3") >= 0 && pmgr_adt_power_enable("/arm-io/spi3") < 0)
         printf("HV: %s: /arm-io/spi3 not powered; no built-in keyboard or trackpad\n", caps->name);
     if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL) != HPM_FOREACH_MATCH)
         printf("HV: %s: no USB-C port controller to wake\n", caps->name);
@@ -2540,6 +2541,61 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+static int hv_standalone_map_hw_range(u64 pa, u64 size)
+{
+    u64 head = min(ALIGN_UP(pa, SZ_16K) - pa, size);
+    if (head && hv_map_sw(pa, pa, head) < 0)
+        return -1;
+    pa += head;
+    size -= head;
+    u64 body = ALIGN_DOWN(size, SZ_16K);
+    if (body && hv_map_hw(pa, pa, body) < 0)
+        return -1;
+    if (size > body && hv_map_sw(pa + body, pa + body, size - body) < 0)
+        return -1;
+    return 0;
+}
+
+static int hv_standalone_map_armio_and_low_ram(void)
+{
+    int node = adt_path_offset(adt, "/arm-io");
+    u32 len = 0, ac = 2, sc = 2, pac = 2;
+    if (node < 0)
+        return -1;
+    ADT_GETPROP(adt, node, "#address-cells", &ac);
+    ADT_GETPROP(adt, node, "#size-cells", &sc);
+    ADT_GETPROP(adt, 0, "#address-cells", &pac);
+    const u8 *r = adt_getprop(adt, node, "ranges", &len);
+    if (!r || !len || !ac || !pac || !sc || ac > 2 || pac > 2 || sc > 2)
+        return -1;
+    u32 ent = 4U * (ac + pac + sc);
+    if ((len % ent) != 0)
+        return -1;
+    for (u32 i = 0; i < len; i += ent) {
+        u64 pa = 0, size = 0;
+        memcpy(&pa, r + i + 4U * ac, 4U * pac);
+        memcpy(&size, r + i + 4U * (ac + pac), 4U * sc);
+        if (!size || pa > UINT64_MAX - size)
+            continue;
+        /* Keep the zero-page read hook at [0, SZ_16K) intact. */
+        if (pa < SZ_16K) {
+            if (pa + size <= SZ_16K)
+                continue;
+            size -= SZ_16K - pa;
+            pa = SZ_16K;
+        }
+        printf("HV: mapping /arm-io MMIO 0x%lx..0x%lx\n", pa, pa + size);
+        if (hv_standalone_map_hw_range(pa, size) < 0)
+            return -1;
+    }
+    if (ram_base && cur_boot_args.phys_base > ram_base) {
+        printf("HV: mapping RAM-LOW 0x%lx..0x%lx\n", ram_base, cur_boot_args.phys_base);
+        if (hv_standalone_map_hw_range(ram_base, cur_boot_args.phys_base - ram_base) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -2582,6 +2638,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         flags |= HV_WINDOWS_CPUFREQ;
     if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
+    if (caps->standalone_mtp_handoff && adt_path_offset(adt, "/arm-io/mtp") >= 0) {
+        hv_windows_mtp_clear_stale_dart();
+        flags |= HV_WINDOWS_MTP;
+    }
+
+    bool t6030_pcie_powered = false;
+    if (chip_id == T6030) {
+        if (hv_pcie_t6030_power_rails() == 0)
+            t6030_pcie_powered = true;
+        else
+            printf("HV: T6030 standalone PCIe power-on failed; continuing without PCIe\n");
+    }
+
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -2606,7 +2675,19 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
      * below the guest RAM window computed next.
      */
-    if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
+    if (caps->standalone_map_armio_only) {
+        /*
+         * Map only declared /arm-io ranges and low DRAM below phys_base so
+         * unpopulated fabric holes stay unmapped in Stage-2 (speculative or
+         * untranslated accesses into mapped fabric holes raise L2C SErrors
+         * on T6030).
+         */
+        if (hv_standalone_map_armio_and_low_ram() < 0) {
+            printf("HV: failed to map /arm-io MMIO and RAM-LOW\n");
+            standalone_mu_active = false;
+            return -1;
+        }
+    } else if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
         printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
         standalone_mu_active = false;
         return -1;
@@ -2641,6 +2722,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * mirroring proxyclient/aura/hv/__init__.py.
      */
     u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    u64 phys_top = (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual)
+                       ? (ram_base + mem_size_actual)
+                       : 0;
+    if (chip_id == T6030 && t6030_pcie_powered && phys_top) {
+        if (hv_pcie_t6030_handoff(mem_top, phys_top) < 0)
+            printf("HV: T6030 standalone PCIe handoff failed; continuing without PCIe\n");
+    }
     u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
     if (chip_id == T8152) {
         /*
@@ -2697,7 +2785,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     cursor += adt_cap;
     cursor = ALIGN_UP(cursor, 64UL << 10);
     void *mu_base = (void *)cursor;
-    cursor += ALIGN_UP(mu_size, SZ_16K);
+    /*
+     * Align the FD slot up to 2 MiB so platforms whose .fd omits trailing empty
+     * blocks (e.g. 0x1d88000 file for PcdFdSize=0x1e00000) never place guest_ba
+     * or nvstore_pa inside Mu's FD allocation or straddling FdTop.
+     */
+    size_t mu_slot = ALIGN_UP(mu_size, 2UL << 20);
+    cursor += mu_slot;
     struct boot_args *guest_ba = (struct boot_args *)cursor;
     cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
     u64 nvstore_pa = 0;
@@ -2715,6 +2809,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                mem_top);
         standalone_mu_active = false;
         return -1;
+    }
+    if (flags & HV_WINDOWS_MTP) {
+        u64 mtp_pa = hv_windows_mtp_stage_pa();
+        u64 mtp_end = mtp_pa + 0x200000UL;
+        if (mtp_pa < cursor && guest_phys_base < mtp_end) {
+            printf("HV: standalone guest payload [0x%lx, 0x%lx) overlaps MTP pool [0x%lx, 0x%lx)\n",
+                   guest_phys_base, cursor, mtp_pa, mtp_end);
+            standalone_mu_active = false;
+            return -1;
+        }
     }
 
     memset(guest_adt, 0, adt_cap);
@@ -2743,6 +2847,34 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           "aura,windows-cpufreq-v1", &one, sizeof(one))) {
             printf("HV: standalone failed to insert /chosen/aura,windows-cpufreq-v1\n");
+        }
+    }
+    if (caps->standalone_mtp_handoff) {
+        u32 disabled = (flags & HV_WINDOWS_MTP) ? 0U : 1U;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-mtp-disabled", &disabled,
+                                          sizeof(disabled))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-mtp-disabled\n");
+        }
+    }
+    if (chip_id == T6030) {
+        u32 one = 1;
+        if (board_id == 0x04) {
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              "aura,windows-usb-j514s-v1", &one, sizeof(one))) {
+                printf("HV: standalone failed to insert /chosen/aura,windows-usb-j514s-v1\n");
+            }
+        }
+        if (adt_path_offset(adt, "/arm-io/sgx") >= 0 &&
+            adt_path_offset(adt, "/arm-io/gfx-asc") >= 0 &&
+            adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
+            adt_path_offset(adt, "/arm-io/disp0") >= 0) {
+            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                              HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
+                                              sizeof(one))) {
+                printf("HV: standalone failed to insert /chosen/%s\n",
+                       HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
+            }
         }
     }
     {
@@ -2813,6 +2945,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         return -1;
     }
     memcpy(mu_base, mu_image, mu_size);
+    if (mu_slot > mu_size)
+        memset((u8 *)mu_base + mu_size, 0, mu_slot - mu_size);
 
     *guest_ba = cur_boot_args;
     guest_ba->phys_base = guest_phys_base;
@@ -2823,7 +2957,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     guest_ba->top_of_kernel_data = ALIGN_UP(cursor, SZ_16K);
 
     dc_civac_range(guest_adt, adt_cap);
-    dc_civac_range(mu_base, ALIGN_UP(mu_size, SZ_16K));
+    dc_civac_range(mu_base, mu_slot);
     dc_civac_range(guest_ba, ALIGN_UP(sizeof(*guest_ba), SZ_16K));
     sysop("dsb sy");
     ic_ialluis();
@@ -2835,6 +2969,22 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         standalone_mu_active = false;
         return -1;
+    }
+    if (caps->standalone_map_top_dram) {
+        u64 top_start = ALIGN_DOWN(mem_top, SZ_16K);
+        u64 top_end = ALIGN_DOWN(phys_top, SZ_16K);
+        if (top_end > top_start && hv_map_hw(top_start, top_start, top_end - top_start) < 0) {
+            printf("HV: failed to map top-of-DRAM carveouts [0x%lx, 0x%lx)\n", top_start, top_end);
+            standalone_mu_active = false;
+            return -1;
+        }
+        for (size_t i = 0; i < mcc_carveout_count; i++) {
+            if (mcc_carveouts[i].base && mcc_carveouts[i].size) {
+                printf("HV: unmap MCC carveout 0x%lx..0x%lx\n", mcc_carveouts[i].base,
+                       mcc_carveouts[i].base + mcc_carveouts[i].size - 1);
+                hv_unmap(mcc_carveouts[i].base, mcc_carveouts[i].size);
+            }
+        }
     }
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)

@@ -386,6 +386,67 @@ bool hv_windows_mtp_stop(void)
     return !__atomic_load_n(&mtp.failed, __ATOMIC_ACQUIRE);
 }
 
+u64 hv_windows_mtp_stage_pa(void)
+{
+    return mtp_stage_pa_for_soc(chip_id);
+}
+
+/*
+ * A restart from macOS leaves dart-mtp's MTP stream configured (TCR translate/remap, TTBR into
+ * macOS memory, or stream enabled) with the MTP ASC stopped. hv_windows_mtp_prepare() rejects
+ * inherited state so a tethered session never clobbers a live ASC. On standalone winmu= boots,
+ * tear down that stale macOS stream only while the ASC is stopped, the DART is unlocked, and
+ * TLBI is idle; anything else is left untouched for hv_windows_mtp_prepare() to reject.
+ */
+void hv_windows_mtp_clear_stale_dart(void)
+{
+    int mtp_node = adt_path_offset(adt, MTP_PATH);
+    int dart_node = adt_path_offset(adt, DART_PATH);
+    int mapper = adt_path_offset(adt, DART_PATH "/mapper-mtp");
+    if (mtp_node < 0 || dart_node < 0 || mapper < 0)
+        return;
+    if (!(adt_is_compatible(adt, mtp_node, "iop,ascwrap-v4") ||
+          adt_is_compatible(adt, mtp_node, "iop,ascwrap-v6")) ||
+        !adt_is_compatible(adt, dart_node, "dart,t8110"))
+        return;
+
+    u32 sid = 0;
+    u64 asc_base = 0, asc_size = 0, dart_base = 0, dart_size = 0;
+    if (!prop32(mapper, "reg", &sid) || sid >= 32 || !reg(MTP_PATH, 0, &asc_base, &asc_size) ||
+        asc_size < 0x4000 || !reg(DART_PATH, 0, &dart_base, &dart_size) || dart_size < 0x4000)
+        return;
+    if (!power(MTP_PATH) || !power(DART_PATH))
+        return;
+
+    int before = exc_count;
+    enum exc_guard_t saved = exc_guard;
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    u32 ctrl = read32(asc_base + 0x44);
+    u32 prot = read32(dart_base + DART_PROTECT);
+    u32 en = read32(dart_base + DART_ENABLE);
+    u32 tcr = read32(dart_base + DART_TCR + 4 * sid);
+    u32 ttbr = read32(dart_base + DART_TTBR + 4 * sid);
+    u32 tlbi = read32(dart_base + DART_TLBI);
+    bool stale = exc_count == before && !(ctrl & BIT(4)) && !(prot & 1) && !(tlbi & BIT(31)) &&
+                 ((tcr & ~1U) || (ttbr & 1) || (en & (u32)BIT(sid)));
+    if (stale) {
+        write32(dart_base + DART_TCR + 4 * sid, 0);
+        write32(dart_base + DART_TTBR + 4 * sid, 0);
+        write32(dart_base + DART_DISABLE, (u32)BIT(sid));
+        write32(dart_base + DART_TLBI, (1U << 8) | sid);
+        poll32(dart_base + DART_TLBI, BIT(31), 0, 100);
+        sysop("dsb sy");
+    }
+    u32 after_tcr = stale ? read32(dart_base + DART_TCR + 4 * sid) : tcr;
+    u32 after_ttbr = stale ? read32(dart_base + DART_TTBR + 4 * sid) : ttbr;
+    exc_guard = saved;
+    if (stale)
+        printf("mtp-handoff: cleared stale DART SID %u (TCR 0x%x TTBR 0x%x EN 0x%x -> "
+               "TCR 0x%x TTBR 0x%x)%s\n",
+               sid, tcr, ttbr, en, after_tcr, after_ttbr,
+               exc_count != before ? " with exceptions" : "");
+}
+
 bool hv_windows_mtp_prepare(void)
 {
     hv_windows_mtp_init();

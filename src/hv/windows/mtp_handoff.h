@@ -5,6 +5,10 @@
 #include "types.h"
 
 void hv_windows_mtp_init(void);
+/* Expected 2 MiB MTP staging carveout physical address for the current SoC. */
+u64 hv_windows_mtp_stage_pa(void);
+/* Clear a stale macOS dart-mtp stream left behind when the MTP ASC is stopped and unlocked. */
+void hv_windows_mtp_clear_stale_dart(void);
 bool hv_windows_mtp_prepare(void);
 bool hv_windows_mtp_map_guest(void);
 bool hv_windows_mtp_stop(void);
