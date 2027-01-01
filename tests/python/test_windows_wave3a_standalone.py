@@ -876,12 +876,12 @@ def test_wave3a_caps_and_standalone_lifecycle_contracts():
 
     rows = caps_rows((WIN / "hv_platform.c").read_text())
     expected_caps = {
-        "standalone_launcher_map": ["T8142", "T6050"],
+        "standalone_launcher_map": ["T8142", "T6030", "T6050"],
         "standalone_no_tso": ["T8142"],
         "standalone_guest_compat": ["T8142", "T6050"],
-        "standalone_mtp": ["T8142", "T6050"],
+        "standalone_mtp": ["T8142", "T6030", "T6050"],
         "standalone_n1": ["T8142", "T6050"],
-        "standalone_unified_display": ["T8142", "T6050"],
+        "standalone_unified_display": ["T8142", "T6030", "T6050"],
         "standalone_nested_el2": ["T6050"],
     }
     for name, want in expected_caps.items():
@@ -1122,6 +1122,7 @@ struct hv_exit_record {{ int kind; int cpu; }};
 
 static struct hv_soc_caps mock_caps;
 static u32 chip_id = T8142;
+static u32 board_id = 0;
 static u64 ram_base;
 static u64 mem_size_actual;
 static struct boot_args cur_boot_args;
@@ -1325,6 +1326,9 @@ static bool hv_windows_mtp_stop(void) {{ mtp_stop_calls++; return true; }}
 static void hv_windows_quarantine(void) {{ quarantine_calls++; }}
 static void hv_t6050_standalone_map_sgx_regions(const void *g, u64 b, u64 t)
 {{ (void)g; (void)b; (void)t; }}
+static int hv_pcie_t6030_power_rails(void) {{ return -1; }}
+static int hv_pcie_t6030_handoff(u64 gt, u64 pt) {{ (void)gt; (void)pt; return -1; }}
+static void hv_pcie_t6030_teardown(void) {{}}
 
 {is_fn}
 {ov_fn}

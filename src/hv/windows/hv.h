@@ -478,6 +478,8 @@ bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
 
 u64 hv_windows_active_tick_rate(void);
 bool hv_vuart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa);
+bool hv_standalone_uart_try_fast_access(struct exc_info *ctx, u64 esr, u64 ipa);
+u32 hv_standalone_uart_tail(void (*emit)(void *ctx, u8 c), void *ctx);
 
 struct boot_args;
 bool hv_fb_init(struct boot_args *gba);

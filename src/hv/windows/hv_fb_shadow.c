@@ -356,6 +356,9 @@ static u64 hv_fb_hidden_rows(const struct boot_args *gba)
     return hv_fb_notch_height(gba->video.width, gba->video.height);
 }
 
+static void hv_fb_alloc_dirty_cache(u32 height);
+static void hv_fb_reset_dirty_cache(void);
+
 bool hv_fb_init(struct boot_args *gba)
 {
     if (!(hv_windows_flags & HV_WINDOWS_FB_SHADOW))
@@ -386,10 +389,10 @@ bool hv_fb_init(struct boot_args *gba)
         printf("HV: cannot allocate BGRA shadow\n");
         return false;
     }
+    memset(hv_fb_shadow, 0, size);
     dc_civac_range(hv_fb_shadow, size);
     sysop("dsb sy");
     mmu_add_mapping((u64)hv_fb_shadow, (u64)hv_fb_shadow, size, MAIR_IDX_NORMAL_NC, PERM_RW);
-    memset(hv_fb_shadow, 0, size);
     if (hv_map_hw((u64)hv_fb_shadow, (u64)hv_fb_shadow, size) < 0) {
         printf("HV: cannot map BGRA shadow; guest entry refused\n");
         /* Keep the allocation reserved: its host mapping is now non-cacheable. */
@@ -412,6 +415,8 @@ bool hv_fb_init(struct boot_args *gba)
     }
     hv_fb_epoch = hv_host_counter();
     __atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE);
+    hv_fb_alloc_dirty_cache(height);
+    hv_fb_reset_dirty_cache();
     if (hidden) {
         memset((void *)gba->video.base, 0, hidden * gba->video.stride);
         printf("HV: %lu rows beside the notch hidden from the guest\n", hidden);
@@ -445,6 +450,95 @@ bool hv_fb_init(struct boot_args *gba)
  * atomically, so several cores just take different bands.
  */
 static u32 hv_fb_paused;
+#define HV_FB_COLD_SWEEP_PERIOD 6U
+#define HV_FB_HOT_FRAMES        6U
+#define HV_FB_HOT_MARGIN        16U
+static u64 *hv_fb_row_hash;
+static u8 *hv_fb_row_hash_valid;
+static u8 *hv_fb_row_hot;
+static u32 hv_fb_hash_rows;
+
+static void hv_fb_alloc_dirty_cache(u32 height)
+{
+    free(hv_fb_row_hash);
+    free(hv_fb_row_hash_valid);
+    free(hv_fb_row_hot);
+    hv_fb_row_hash = NULL;
+    hv_fb_row_hash_valid = NULL;
+    hv_fb_row_hot = NULL;
+    hv_fb_hash_rows = 0;
+
+    if (!height || height > 8192)
+        return;
+    u64 *hashes = calloc(height, sizeof(*hashes));
+    u8 *valid = calloc(height, sizeof(*valid));
+    u8 *hot = calloc(height, sizeof(*hot));
+    if (!hashes || !valid || !hot) {
+        free(hashes);
+        free(valid);
+        free(hot);
+        return;
+    }
+    hv_fb_row_hash = hashes;
+    hv_fb_row_hash_valid = valid;
+    hv_fb_row_hot = hot;
+    hv_fb_hash_rows = height;
+}
+
+static void hv_fb_reset_dirty_cache(void)
+{
+    if (hv_fb_row_hash_valid && hv_fb_hash_rows)
+        memset(hv_fb_row_hash_valid, 0, hv_fb_hash_rows);
+    if (hv_fb_row_hot && hv_fb_hash_rows)
+        memset(hv_fb_row_hot, 0, hv_fb_hash_rows);
+    __atomic_store_n(&hv_fb_cursor, 0, __ATOMIC_RELAXED);
+}
+
+static void hv_fb_invalidate_rows(u32 from, u32 to)
+{
+    if (!hv_fb_row_hash_valid || !hv_fb_row_hot || !hv_fb_hash_rows)
+        return;
+    if (to > hv_fb_hash_rows)
+        to = hv_fb_hash_rows;
+    for (u32 y = from; y < to; y++) {
+        __atomic_store_n(&hv_fb_row_hash_valid[y], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&hv_fb_row_hot[y], HV_FB_HOT_FRAMES, __ATOMIC_RELAXED);
+    }
+}
+
+static inline u64 hv_fb_hash_row(const u32 *src, u32 width_px)
+{
+    u32 h0 = 0xffffffffU;
+    u32 h1 = 0x12345678U;
+    u32 h2 = 0x9e3779b9U;
+    u32 h3 = 0x85ebca6bU;
+    const u64 *p = (const u64 *)src;
+    u32 pairs = width_px >> 1;
+    u32 i = 0;
+
+    for (; i + 3 < pairs; i += 4) {
+        u64 v0 = p[i];
+        u64 v1 = p[i + 1];
+        u64 v2 = p[i + 2];
+        u64 v3 = p[i + 3];
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(h0) : "r"(v0));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(h1) : "r"(v1));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(h2) : "r"(v2));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(h3) : "r"(v3));
+    }
+    for (; i < pairs; i++) {
+        u64 v = p[i];
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(h0) : "r"(v));
+    }
+    if (width_px & 1) {
+        u32 v = src[width_px - 1];
+        __asm__("crc32w %w0, %w0, %w1" : "+r"(h0) : "r"(v));
+    }
+    u64 mix_lo = ((u64)h2 << 32) | h3;
+    __asm__("crc32x %w0, %w0, %x1" : "+r"(h0) : "r"(mix_lo));
+    __asm__("crc32cx %w0, %w0, %x1" : "+r"(h1) : "r"(mix_lo));
+    return ((u64)h0 << 32) | h1;
+}
 
 /* Whether aura still copies the guest's framebuffer to the panel (not paused for DCP scanout). */
 bool hv_fb_shadow_running(void)
@@ -469,6 +563,7 @@ u64 hv_fb_shadow_ctl(u64 action)
         }
     } else if (action == HV_FB_SHADOW_CTL_RESUME) {
         if (__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED) != 0) {
+            hv_fb_reset_dirty_cache();
             __atomic_store_n(&hv_fb_tick_next_due, 0, __ATOMIC_RELEASE);
             if (__atomic_exchange_n(&hv_fb_paused, 0, __ATOMIC_RELEASE) != 0) {
                 if (caps->lower_tick_when_fb_paused) {
@@ -511,17 +606,41 @@ void hv_fb_convert_slice(u32 lines)
 {
     if (!hv_fb_shadow)
         return;
-    if (__atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
+    if (__atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE))
         return;
 
 #ifndef RELEASE
     struct hv_fb_cost *cost = &hv_fb_cost[smp_id()];
     u64 t0 = hv_host_counter();
 #endif
-    u32 start = __atomic_fetch_add(&hv_fb_cursor, lines, __ATOMIC_RELAXED) % hv_fb_height;
+    u64 cur = __atomic_fetch_add(&hv_fb_cursor, lines, __ATOMIC_RELAXED);
+    u64 pass = cur / hv_fb_height;
+    u32 start = (u32)(cur % hv_fb_height);
     u32 end = start + lines;
     if (end > hv_fb_height)
         end = hv_fb_height;
+
+    bool use_tier = hv_fb_source_cached && hv_fb_row_hash && hv_fb_row_hash_valid &&
+                    hv_fb_row_hot && hv_fb_height <= hv_fb_hash_rows;
+    bool full_sweep =
+        !use_tier || hv_soc_caps_get()->slow_primary_tick || (pass % HV_FB_COLD_SWEEP_PERIOD) == 0;
+    u32 logstrip_top = hv_fb_logstrip_top();
+    bool logstrip_vis = hv_logstrip_visible();
+    u32 scan_start = start;
+    u32 scan_end = end;
+    if (!full_sweep) {
+        u32 hmin = end;
+        u32 hmax = start;
+        for (u32 y = start; y < end; y++) {
+            if (__atomic_load_n(&hv_fb_row_hot[y], __ATOMIC_RELAXED)) {
+                if (hmin == end)
+                    hmin = y;
+                hmax = y + 1;
+            }
+        }
+        scan_start = hmin;
+        scan_end = hmax;
+    }
 
     /*
      * Read through the write-back alias, but never from a line cached before the guest's latest
@@ -531,25 +650,63 @@ void hv_fb_convert_slice(u32 lines)
      * maintenance complete before the first load. EL2 never writes the shadow, so this changes
      * nothing the guest can see. Boot 146 paid ~130 us per scanline reading the NC mapping.
      */
-    if (hv_fb_source_cached) {
-        dc_civac_range((void *)(hv_fb_source + (size_t)start * hv_fb_stride_px),
-                       (size_t)(end - start) * hv_fb_stride_px * sizeof(u32));
+    u32 maint_end = (logstrip_vis && scan_end > logstrip_top) ? logstrip_top : scan_end;
+    if (hv_fb_source_cached && scan_start < maint_end) {
+        dc_civac_range((void *)(hv_fb_source + (size_t)scan_start * hv_fb_stride_px),
+                       (size_t)(maint_end - scan_start) * hv_fb_stride_px * sizeof(u32));
         sysop("dsb sy");
     }
 #ifndef RELEASE
     u64 t1 = hv_host_counter();
 #endif
 
-    u32 logstrip_top = hv_logstrip_visible() ? hv_fb_logstrip_top() : ~0U;
-    u32 copy_end = end;
-    if (logstrip_top != ~0U && copy_end > logstrip_top)
-        copy_end = start < logstrip_top ? logstrip_top : start;
-
-    for (u32 y = start; y < copy_end; y++) {
+    for (u32 y = scan_start; y < scan_end; y++) {
+        if (logstrip_vis && y >= logstrip_top) {
+            if (use_tier) {
+                __atomic_store_n(&hv_fb_row_hash_valid[y], 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&hv_fb_row_hot[y], HV_FB_HOT_FRAMES, __ATOMIC_RELAXED);
+            }
+            continue;
+        }
+        if (!full_sweep && !__atomic_load_n(&hv_fb_row_hot[y], __ATOMIC_RELAXED))
+            continue;
         const u32 *src = hv_fb_source + (size_t)y * hv_fb_stride_px;
+        if (use_tier) {
+            u64 h = hv_fb_hash_row(src, hv_fb_stride_px);
+            if (__atomic_load_n(&hv_fb_row_hash_valid[y], __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&hv_fb_row_hash[y], __ATOMIC_RELAXED) == h) {
+                if (!full_sweep) {
+                    u8 hot = __atomic_load_n(&hv_fb_row_hot[y], __ATOMIC_RELAXED);
+                    if (hot)
+                        __atomic_compare_exchange_n(&hv_fb_row_hot[y], &hot, (u8)(hot - 1), true,
+                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+                }
+                continue;
+            }
+            __atomic_store_n(&hv_fb_row_hash[y], h, __ATOMIC_RELAXED);
+            __atomic_store_n(&hv_fb_row_hash_valid[y], 1, __ATOMIC_RELEASE);
+            u32 lo = y > HV_FB_HOT_MARGIN ? y - HV_FB_HOT_MARGIN : 0;
+            u32 hi = y + HV_FB_HOT_MARGIN + 1;
+            if (hi > hv_fb_height)
+                hi = hv_fb_height;
+            for (u32 hy = lo; hy < hi; hy++)
+                __atomic_store_n(&hv_fb_row_hot[hy], HV_FB_HOT_FRAMES, __ATOMIC_RELAXED);
+        }
         u32 *dst = hv_fb_scanout + (size_t)y * hv_fb_stride_px;
         u32 x = 0;
 
+        for (; x + 3 < hv_fb_stride_px; x += 4) {
+            u64 p0 = *(const u64 *)(src + x);
+            u64 p1 = *(const u64 *)(src + x + 2);
+            u64 o0 = ((p0 & 0x000000ff000000ffULL) << 2) |
+                     (((p0 >> 8) & 0x000000ff000000ffULL) << 12) |
+                     (((p0 >> 16) & 0x000000ff000000ffULL) << 22);
+            u64 o1 = ((p1 & 0x000000ff000000ffULL) << 2) |
+                     (((p1 >> 8) & 0x000000ff000000ffULL) << 12) |
+                     (((p1 >> 16) & 0x000000ff000000ffULL) << 22);
+            *(u64 *)(dst + x) = o0;
+            *(u64 *)(dst + x + 2) = o1;
+        }
         for (; x + 1 < hv_fb_stride_px; x += 2) {
             u64 pair = *(const u64 *)(src + x);
             u64 b = (pair & 0x000000ff000000ffULL) << 2;
@@ -564,15 +721,8 @@ void hv_fb_convert_slice(u32 lines)
     }
     if (hv_fb_banner_active && start < 128)
         hv_fb_stamp_banner_scanout();
-    if (logstrip_top != ~0U && end == hv_fb_height) {
-        static u64 last_logstrip_stamp;
-        u64 now = hv_host_counter();
-        u64 period = mrs(CNTFRQ_EL0) / 2;
-        if (!period || now - __atomic_load_n(&last_logstrip_stamp, __ATOMIC_RELAXED) >= period) {
-            __atomic_store_n(&last_logstrip_stamp, now, __ATOMIC_RELAXED);
-            hv_fb_stamp_logstrip_scanout();
-        }
-    }
+    if (logstrip_vis && end > logstrip_top)
+        hv_fb_stamp_logstrip_scanout();
 
 #ifndef RELEASE
     u64 t2 = hv_host_counter();
@@ -618,7 +768,7 @@ static bool hv_fb_idle_due(void)
  */
 void hv_fb_convert_idle(void)
 {
-    if (!hv_fb_shadow || __atomic_load_n(&hv_fb_paused, __ATOMIC_RELAXED))
+    if (!hv_fb_shadow || __atomic_load_n(&hv_fb_paused, __ATOMIC_ACQUIRE))
         return;
 
     for (u32 done = 0; done < HV_FB_SLICE_IDLE; done += HV_FB_SLICE_STEP) {
@@ -684,17 +834,16 @@ bool hv_fb_shadow_active(void)
 /*
  * Pace tick-driven shadow conversion on non-slow_primary_tick SoCs so a busy
  * single-core guest (Mu UEFI, winload.efi, winresume.efi) is not starved while
- * still delivering a smooth ~35 FPS boot screen when cached WB reads work:
- * - Use 320-line slices (~400 us on a 3024x1964 panel -> 7 ticks = 28 ms at
- *   250 Hz = 35.7 FPS, covering the boot spinner band in a single slice) when
- *   cached WB reads passed self-test, clamping at the bottom edge so
- *   wrap-around never skips top scanlines.
+ * keeping active boot animations smooth when cached WB reads work:
+ * - Use 256-line slices with per-row CRC32 dirty hashing and tiered hot/cold
+ *   scanning so unchanged bands cost zero cache-maintenance or scanout writes,
+ *   clamping at the bottom edge so wrap-around never skips top scanlines.
  * - Stay on HV_FB_SLICE_TICK (64 lines) for the slow NC fallback.
- * - Cap tick refresh at HV_FB_TICK_FPS (60 Hz) and <= 1/8 (12.5%) CPU duty
+ * - Cap tick refresh at HV_FB_TICK_FPS (32 Hz) and <= 1/8 (12.5%) CPU duty
  *   cycle based on the measured duration of the previous slice.
  */
-#define HV_FB_SLICE_TICK_CACHED 320
-#define HV_FB_TICK_FPS          60
+#define HV_FB_SLICE_TICK_CACHED 256
+#define HV_FB_TICK_FPS          32
 #define HV_FB_TICK_DUTY_DIVISOR 8
 
 void hv_fb_convert_tick(void)
@@ -733,8 +882,10 @@ void hv_fb_convert_tick(void)
     u64 freq = mrs(CNTFRQ_EL0);
     u64 slices_per_frame = (hv_fb_height + slice - 1) / slice;
     u64 fps_gap = (freq && slices_per_frame) ? freq / (HV_FB_TICK_FPS * slices_per_frame) : 0;
-    u64 gap = duty_gap > fps_gap ? duty_gap : fps_gap;
-    __atomic_store_n(&hv_fb_tick_next_due, end + gap, __ATOMIC_RELEASE);
+    u64 due_fps = now + fps_gap;
+    u64 due_duty = end + duty_gap;
+    __atomic_store_n(&hv_fb_tick_next_due, due_duty > due_fps ? due_duty : due_fps,
+                     __ATOMIC_RELEASE);
 }
 
 extern u8 _binary_build_font_retina_bin_start[];
@@ -797,6 +948,7 @@ static void hv_fb_stamp_logstrip_scanout(void)
     }
     for (u32 i = 0; i < n; i++)
         hv_fb_draw_text_row_scanout(top + 6 + i * HV_FB_LOGSTRIP_PITCH, rows[i]);
+    hv_fb_invalidate_rows(top, hv_fb_height);
     spin_unlock(&strip_lock);
 }
 

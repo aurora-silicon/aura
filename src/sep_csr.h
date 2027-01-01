@@ -241,6 +241,8 @@ int sep_csr_record_to(struct sep_csr_log *log, u32 event_type, u32 verdict, cons
 int sep_csr_record_digest_to(struct sep_csr_log *log, u32 event_type, u32 verdict,
                              const char *component, size_t data_len,
                              const u8 component_sha384[SEP_CSR_DIGEST_LEN]);
+int sep_csr_record_digest(u32 event_type, u32 verdict, const char *component, size_t data_len,
+                          const u8 component_sha384[SEP_CSR_DIGEST_LEN]);
 int sep_csr_finalize_log(struct sep_csr_log *log, u32 slot_flags, void *out_buf, size_t out_cap,
                          size_t *out_len);
 #ifdef SEP_CSR_HOST

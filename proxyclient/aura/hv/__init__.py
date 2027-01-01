@@ -1696,7 +1696,7 @@ class HV(Reloadable):
                                    MTP_PROFILES, ecpu_boot_state_khz,
                                    mtp_reserved_base, mtp_reserved_size,
                                    T8152_CHIP, T8152_PMU_UNDEF,
-                                   USB_ADT_PROFILES, NV2_CHIPS, CPUFREQ_BOOT_PROFILES,
+                                   USB_ADT_PROFILES, J416S_XHC1, NV2_CHIPS, CPUFREQ_BOOT_PROFILES,
                                    WindowsLaunchRefused, validate_capabilities)
             self.windows_t8152 = self.adt["/chosen"].chip_id == T8152_CHIP
             if self.windows_nested_el2:
@@ -1711,7 +1711,7 @@ class HV(Reloadable):
             elif (self.windows_gic_cpuif != "carrier" and
                   self.adt["/chosen"].chip_id not in NV2_CHIPS):
                 raise ValueError("gic_cpuif software is only supported on T8152 and FEAT_NV2 chips")
-            if self.windows_usb not in ("disabled", "passthrough-adt", *USB_ADT_PROFILES):
+            if self.windows_usb not in ("disabled", "passthrough-adt", J416S_XHC1, *USB_ADT_PROFILES):
                 raise ValueError("windows_usb must be disabled, passthrough-adt, or a known USB ADT profile")
             need_caps2 = (self.windows_t8152 or self.windows_nested_el2 or
                           self.windows_gic_cpuif != "carrier")
@@ -2073,8 +2073,14 @@ class HV(Reloadable):
             self.windows_usb_removed = []
             print(f"Windows USB {self.windows_usb}: preserving non-proxy USB-C/USB4 ADT nodes for guest")
             return
+        from ..windows_usb_t6020 import J416S_XHC1, validate_j416s_xhc1
+        left_only = self.windows_usb == J416S_XHC1
+        if left_only:
+            validate_j416s_xhc1(self.adt, self.iodev)
         removed = set()
         for node in list(self.adt["/arm-io"]):
+            if left_only and node.name in ("usb-drd1", "dart-usb1"):
+                continue
             if re.fullmatch(r"(?:usb-drd|dart-usb)\d+", node.name):
                 path = "/arm-io/" + node.name
                 del self.adt[path]
@@ -2116,11 +2122,15 @@ class HV(Reloadable):
         for key in ("stdout-path", "stdin-path", "linux,stdout-path"):
             if key in chosen._properties and removed_reference(chosen._properties[key]):
                 del chosen._properties[key]
-        chosen._properties[USB_DISABLED_PROPERTY] = 1
-        chosen._types[USB_DISABLED_PROPERTY] = (Int32ul, False)
+        if left_only:
+            chosen._properties.pop(USB_DISABLED_PROPERTY, None)
+            chosen._types.pop(USB_DISABLED_PROPERTY, None)
+        else:
+            chosen._properties[USB_DISABLED_PROPERTY] = 1
+            chosen._types[USB_DISABLED_PROPERTY] = (Int32ul, False)
         self.windows_usb_removed = sorted(removed) + ["/aliases/" + key for key in sorted(aliases_removed)]
         for path in self.windows_usb_removed:
-            print(f"Windows USB disabled: removed {path}")
+            print(f"Windows USB {self.windows_usb}: removed {path}")
 
     def set_windows_n1_handshake(self, value):
         """N1: after P_HV_WINDOWS_N1_PREPARE returned 0, add /chosen/aura,windows-n1-v1
@@ -2182,6 +2192,7 @@ class HV(Reloadable):
     def setup_adt(self):
         if self.windows:
             self._strip_windows_usb_nodes()
+            from ..windows_usb_t6020 import J416S_XHC1
             from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY, MTP_PROFILES,
                                    PSCI_SUSPEND_PROPERTY, S0IX_PROPERTY, HIBER_WRITE_PROPERTY,
                                    CPUFREQ_PROPERTY, cpufreq_handoff_marker,
@@ -2279,8 +2290,12 @@ class HV(Reloadable):
         # to re-enable XNU serial output for newer macOS versions
         self.adt["defaults"].serial_device = getattr(self.adt["/arm-io/uart0"], "AAPL,phandle")
 
-        if self.iodev >= IODEV.USB0:
-            idx = self.iodev - IODEV.USB0
+        hidden_ports = ()
+        if self.windows and self.windows_usb == J416S_XHC1:
+            hidden_ports = (0, 2)  # USB0 is the proxy and USB2 stays with the charger.
+        elif self.iodev >= IODEV.USB0:
+            hidden_ports = (self.iodev - IODEV.USB0,)
+        for idx in hidden_ports:
             shared_proxy_usb4 = False
             if self.windows:
                 from ..windows import USB_ADT_PROFILES
