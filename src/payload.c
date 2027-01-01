@@ -1003,7 +1003,7 @@ int payload_run(void)
         hv_s2r_extoff_boot();
         /* From here the PMU note says how far the start got. */
         pmu_set_win_note(PMU_WIN_START_STORAGE);
-        if (nvme_shutdown())
+        if (hv_nvme_shutdown_for_guest())
             hv_boot_windows_mu_standalone(mu_img, mu_size);
         free(mu_unpacked);
         if (mu_file)
