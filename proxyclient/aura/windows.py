@@ -689,6 +689,7 @@ def plan_profile(filename):
     require(not nested_el2 or chip in NV2_CHIPS,
             "nested_el2 requires a supported Apple Silicon FEAT_NV2 chip")
     if nested_el2:
+        pcie_handoff_config(pcie, nested_el2)
         gic_cpuif = "software"
     boot_args = profile.get("boot_args", "")
     require(isinstance(boot_args, str) and len(boot_args.encode("ascii")) <= 255 and "\0" not in boot_args,
@@ -1181,6 +1182,7 @@ def prepare_n1_handoff(hv):
 
 
 from .windows_pcie_t6031 import (  # noqa: F401
+    pcie_handoff_config,
     prepare_j516c_pcie_handoff,
     prepare_j516c_pcie_power,
 )

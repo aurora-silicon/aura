@@ -14,8 +14,8 @@ _T6031_TEMPLATE = {
     "smc_writes": _SMC_DUAL_RAIL, "v2m_spi_base": 136,
 }
 # The rail words are the ones the ADT names: /amfm function-reg_on (gP0d) and pci-bridge1's
-# function-sd_pwr_en (gP16), each with the on bit set. No GICv2m vectors: M2 has no FEAT_NV2, and
-# MSIMAP[136] does not hold a write here.
+# function-sd_pwr_en (gP16), each with the on bit set. On J416s, apcie,t6020 failed
+# readback at MSIMAP[136], so only the native MSI range is configured.
 _T6020_TEMPLATE = {
     "apcie_path": "/arm-io/apcie", "handoff_ports": 2,
     "smc_writes": (("gP0d", 0x00800001), ("gP16", 0x00000001)), "v2m_spi_base": None,
@@ -197,28 +197,58 @@ def bridge_perst_pin(adt, apcie_path, port):
     return fn.args[0]
 
 
-def prepare_j516c_pcie_power(hv):
-    """Power on T6031/T6034/T6030/M4 Wi-Fi/BT (gP13) and SDXC (gP19) rails via SMC before hv.init()."""
-    pcie_profile = getattr(hv, "windows_pcie", "disabled")
-    if pcie_profile in ("disabled", "passthrough-handoff") or pcie_profile in _T6000_PCIE_PROFILES:
-        return None
-    require(pcie_profile in _PCIE_PROFILES,
-            f"unsupported PCIe handoff profile: {pcie_profile!r}")
-    return smc_power_pcie_rails(hv, _PCIE_PROFILES[pcie_profile]["smc_writes"], 0.10)  # Tpvperl >= 100 ms
-
-
-def prepare_j516c_pcie_handoff(hv):
-    """Bring up T6031/J516c or T6030/J514s apcie (BCM4388 Wi-Fi/BT + GL9755 SDXC) and install NWH2 v2 DART handoff.
-
-    Runs after hv.init() because hv_init() unconditionally calls pcie_shutdown().
-    SMC rail power-on (gP13/gP19) already ran in prepare_j516c_pcie_power() before hv.init().
-    """
-    pcie_profile = getattr(hv, "windows_pcie", "disabled")
+def pcie_handoff_config(pcie_profile, nested_el2):
     if pcie_profile in ("disabled", "passthrough-handoff") or pcie_profile in _T6000_PCIE_PROFILES:
         return None
     require(pcie_profile in _PCIE_PROFILES,
             f"unsupported PCIe handoff profile: {pcie_profile!r}")
     cfg = _PCIE_PROFILES[pcie_profile]
+    require(not nested_el2 or cfg["v2m_spi_base"] is not None,
+            f"{pcie_profile} PCIe handoff with nested_el2 requires GICv2m vectors")
+    return cfg
+
+
+def prepare_j516c_pcie_power(hv):
+    """Power the board's PCIe rails via SMC before hv.init()."""
+    cfg = pcie_handoff_config(getattr(hv, "windows_pcie", "disabled"),
+                              getattr(hv, "windows_nested_el2", False))
+    if cfg is None:
+        return None
+    return smc_power_pcie_rails(hv, cfg["smc_writes"], 0.10)  # Tpvperl >= 100 ms
+
+
+def _program_port_msi(p, pbase, use_gicv2m, v2m_spi_base):
+    msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
+    v2m_spi_count = 0 if v2m_spi_base is None else 16
+    p.write32(pbase + 0x16c, msi_addr)
+    p.write32(pbase + 0x170, 0x0)
+    # Native MSI uses MessageData 0..31.
+    for vec in range(32):
+        p.write32(pbase + 0x3800 + 4 * vec, 0x80000000 | vec)
+    for vec in range(v2m_spi_count):
+        p.write32(pbase + 0x3800 + 4 * (v2m_spi_base + vec), 0x80000000 | vec)
+    require(p.read32(pbase + 0x16c) == msi_addr and p.read32(pbase + 0x170) == 0,
+            f"MSI doorbell readback mismatch on port {pbase:#x}")
+    for vec in range(32):
+        require(p.read32(pbase + 0x3800 + 4 * vec) == (0x80000000 | vec),
+                f"MSIMAP[{vec}] readback mismatch on port {pbase:#x}")
+    for vec in range(v2m_spi_count):
+        idx = v2m_spi_base + vec
+        require(p.read32(pbase + 0x3800 + 4 * idx) == (0x80000000 | vec),
+                f"MSIMAP[{idx}] readback mismatch on port {pbase:#x}")
+    p.write32(pbase + 0x124, 0x1)
+    require((p.read32(pbase + 0x124) & 0x1) != 0,
+            f"MSICFG enable readback mismatch on port {pbase:#x}")
+    p.write32(pbase + 0x100, 0xC0000)  # W1C MSI_ERR (18) | MSI_BAD_DATA (19)
+
+
+def prepare_j516c_pcie_handoff(hv):
+    """Bring up apcie and install the NWH2 v2 DART handoff after hv.init() shuts PCIe down."""
+    pcie_profile = getattr(hv, "windows_pcie", "disabled")
+    use_gicv2m = getattr(hv, "windows_nested_el2", False)
+    cfg = pcie_handoff_config(pcie_profile, use_gicv2m)
+    if cfg is None:
+        return None
     board_name = cfg["name"]
 
     p = hv.p
@@ -260,33 +290,7 @@ def prepare_j516c_pcie_handoff(hv):
     # 1. Initialize apcie root complex and PHYs (after hv.init()'s pcie_shutdown()).
     require(p.pcie_init() == 0, f"p.pcie_init() failed for {board_name} {cfg['apcie_path']}")
 
-    use_gicv2m = bool(getattr(hv, "windows_nested_el2", False))
-    msi_addr = 0xfffff040 if use_gicv2m else 0xfffff000
     v2m_spi_base = cfg["v2m_spi_base"]
-    v2m_spi_count = 0 if v2m_spi_base is None else 16
-
-    def _program_port_msi(pbase):
-        p.write32(pbase + 0x16c, msi_addr)
-        p.write32(pbase + 0x170, 0x0)
-        # Bare-metal EL1 native AIC3 HAL uses MessageData 0..31 -> AIC3 1854..1885.
-        for vec in range(32):
-            p.write32(pbase + 0x3800 + 4 * vec, 0x80000000 | vec)
-        # Hyper-V / FEAT_NV2 GICv2m uses MessageData 136..151 -> AIC3 1854..1869.
-        for vec in range(v2m_spi_count):
-            p.write32(pbase + 0x3800 + 4 * (v2m_spi_base + vec), 0x80000000 | vec)
-        require(p.read32(pbase + 0x16c) == msi_addr and p.read32(pbase + 0x170) == 0,
-                f"MSI doorbell readback mismatch on port {pbase:#x}")
-        for vec in range(32):
-            require(p.read32(pbase + 0x3800 + 4 * vec) == (0x80000000 | vec),
-                    f"MSIMAP[{vec}] readback mismatch on port {pbase:#x}")
-        for vec in range(v2m_spi_count):
-            idx = v2m_spi_base + vec
-            require(p.read32(pbase + 0x3800 + 4 * idx) == (0x80000000 | vec),
-                    f"MSIMAP[{idx}] readback mismatch on port {pbase:#x}")
-        p.write32(pbase + 0x124, 0x1)
-        require((p.read32(pbase + 0x124) & 0x1) != 0,
-                f"MSICFG enable readback mismatch on port {pbase:#x}")
-        p.write32(pbase + 0x100, 0xC0000)  # W1C MSI_ERR (18) | MSI_BAD_DATA (19)
 
     # 3. Release PERST#, train LTSSM, route secondary buses, and enable MSI on configured ports.
     port_results = {}
@@ -346,7 +350,7 @@ def prepare_j516c_pcie_handoff(hv):
                 "dart-apcie1 SID 1 failed to quiesce")
         p.write32(port1_base + 0x3000, 0x80010200)  # VALID | SID=1 | RID=02:00.0
         require(p.read32(port1_base + 0x3000) == 0x80010200, "port 1 RID2SID[0] readback mismatch")
-        _program_port_msi(port1_base)
+        _program_port_msi(p, port1_base, use_gicv2m, v2m_spi_base)
 
     # 5. Port 0 (BCM4388): derive canonical 64-KiB reservation at top of DRAM, verify free,
     #    install NWH2 ABI v2 page tables + descriptor, flush to DRAM, arm dart-apcie0 SID 1,
@@ -390,7 +394,7 @@ def prepare_j516c_pcie_handoff(hv):
     p.write32(port0_base + 0x3004, 0x80010101)
     require(p.read32(port0_base + 0x3000) == 0x80010100 and p.read32(port0_base + 0x3004) == 0x80010101,
             "port 0 RID2SID readback mismatch")
-    _program_port_msi(port0_base)
+    _program_port_msi(p, port0_base, use_gicv2m, v2m_spi_base)
 
     receipt = {
         "profile": pcie_profile,
