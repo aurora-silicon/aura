@@ -875,16 +875,17 @@ def test_wave3a_caps_and_standalone_lifecycle_contracts():
     assert "standalone_ans_running" not in plat_h
 
     rows = caps_rows((WIN / "hv_platform.c").read_text())
-    for name in (
-        "standalone_launcher_map",
-        "standalone_no_tso",
-        "standalone_guest_compat",
-        "standalone_mtp",
-        "standalone_n1",
-        "standalone_unified_display",
-    ):
+    expected_caps = {
+        "standalone_launcher_map": ["T8142", "T6030"],
+        "standalone_no_tso": ["T8142"],
+        "standalone_guest_compat": ["T8142"],
+        "standalone_mtp": ["T8142", "T6030"],
+        "standalone_n1": ["T8142"],
+        "standalone_unified_display": ["T8142", "T6030"],
+    }
+    for name, want in expected_caps.items():
         enabled = [field(r, "chip_id") for r in rows if field(r, name) == "true"]
-        assert enabled == ["T8142"], (name, enabled)
+        assert enabled == want, (name, enabled)
 
     t8142 = [r for r in rows if field(r, "chip_id") == "T8142"]
     assert len(t8142) == 1
@@ -1120,6 +1121,7 @@ struct hv_exit_record {{ int kind; int cpu; }};
 
 static struct hv_soc_caps mock_caps;
 static u32 chip_id = T8142;
+static u32 board_id = 0;
 static u64 ram_base;
 static u64 mem_size_actual;
 static struct boot_args cur_boot_args;
@@ -1321,6 +1323,9 @@ static void iodev_console_flush(void) {{}}
 static void flush_and_reboot(void) {{ reboot_calls++; }}
 static bool hv_windows_mtp_stop(void) {{ mtp_stop_calls++; return true; }}
 static void hv_windows_quarantine(void) {{ quarantine_calls++; }}
+static int hv_pcie_t6030_power_rails(void) {{ return -1; }}
+static int hv_pcie_t6030_handoff(u64 gt, u64 pt) {{ (void)gt; (void)pt; return -1; }}
+static void hv_pcie_t6030_teardown(void) {{}}
 
 {is_fn}
 {ov_fn}

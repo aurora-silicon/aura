@@ -24,6 +24,7 @@
 #include "hv_exit_record.h"
 #include "hv_hib_layout.h"
 #include "hv_logstrip.h"
+#include "hv_pcie_t6030.h"
 #include "hv_platform.h"
 #include "hv_s2r.h"
 #include "hv_s2r_cpu.h"
@@ -3093,6 +3094,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         hv_windows_mtp_clear_stale_dart();
         flags |= HV_WINDOWS_MTP;
     }
+
+    bool t6030_pcie_powered = false;
+    bool t6030_pcie_handed_off = false;
+    if (chip_id == T6030) {
+        if (hv_pcie_t6030_power_rails() == 0)
+            t6030_pcie_powered = true;
+        else
+            printf("HV: T6030 standalone PCIe power-on failed; continuing without PCIe\n");
+    }
+
     if (hv_windows_configure(flags) < 0) {
         printf("HV: standalone hv_windows_configure(0x%lx) failed\n", flags);
         standalone_mu_active = false;
@@ -3173,6 +3184,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
     u64 mem_top = orig_mem_top;
+    u64 phys_top = (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual)
+                       ? (ram_base + mem_size_actual)
+                       : 0;
+    if (chip_id == T6030 && t6030_pcie_powered && phys_top) {
+        if (hv_pcie_t6030_handoff(orig_mem_top, phys_top) == 0)
+            t6030_pcie_handed_off = true;
+        else
+            printf("HV: T6030 standalone PCIe handoff failed; continuing without PCIe\n");
+    }
     u64 hw = heapblock_high_water();
     if (hw > UINT64_MAX - HV_STANDALONE_HEAP_RESERVE) {
         printf("HV: standalone heap reserve overflows\n");
@@ -3314,7 +3334,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
         }
     }
-    if ((caps->standalone_unified_display || chip_id == T8152) && (!gpu_fw_required || gpu_fw_ok)) {
+    bool unified_disp_ok = !gpu_fw_required || gpu_fw_ok;
+    if (chip_id == T6030)
+        unified_disp_ok = adt_path_offset(adt, "/arm-io/sgx") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/gfx-asc") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/disp0") >= 0;
+    if ((caps->standalone_unified_display || chip_id == T8152) && unified_disp_ok) {
         u32 one = 1;
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one, sizeof(one))) {
@@ -3327,6 +3353,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
                                           "aura,windows-cpufreq-v1", &one, sizeof(one))) {
             printf("HV: standalone failed to insert /chosen/aura,windows-cpufreq-v1\n");
+        }
+    }
+    if (chip_id == T6030 && board_id == 0x04) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-usb-j514s-v1", &one, sizeof(one))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-usb-j514s-v1\n");
         }
     }
     {
@@ -3551,6 +3584,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     return ret;
 
 fail:
+    if (t6030_pcie_handed_off)
+        hv_pcie_t6030_teardown();
     /*
      * As in hv_start_session(): hv_init() may have started the MTP, which writes to its staging
      * pages, and Stage 2 may be half built. Stop the MTP, quarantine the session against any
