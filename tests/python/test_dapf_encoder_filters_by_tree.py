@@ -13,7 +13,7 @@ def test_tree_less_pass_skips_encoder_filters(tmp_path):
     # The boot pass of the SoCs without a handoff tree is the one that skips the encoders.
     assert ": dapf_init_all_but_encoders();" in kboot
     assert ": dapf_init_all();" not in kboot
-    entries = text[text.index("struct entry {"):text.index("static int dapf_init_j713(")]
+    entries = text[text.index("struct entry {"):text.index("static int dapf_init_if_halted(")]
     passes = text[text.index("static int dapf_init_entries("):]
     harness = r'''
 #include <assert.h>

@@ -9,7 +9,7 @@ import subprocess
 def test_j713_dapf_power_admission(tmp_path):
     repo = Path(__file__).resolve().parents[2]
     text = (repo / "src/dapf.c").read_text()
-    start = text.index("static int dapf_init_j713(")
+    start = text.index("static int dapf_init_if_halted(")
     production = text[start:text.index("static int dapf_init_entries(", start)]
     harness = r'''
 #include <assert.h>
@@ -17,6 +17,8 @@ def test_j713_dapf_power_admission(tmp_path):
 #include <stdio.h>
 #include <string.h>
 static void *adt;
+typedef unsigned int u32;
+static const void *adt_getprop(void *a, int n, const char *p, u32 *len) { return NULL; }
 typedef struct asc_dev asc_dev_t;
 static int requested, power, enable_error, requests_power, requests_halted, dapf_calls, enables,
     halted_calls, asc_present, cpu_running, asc_inits, asc_frees;
@@ -24,6 +26,7 @@ static asc_dev_t *asc_init(const char *p)
 { asc_inits++; return asc_present ? (asc_dev_t *)1 : NULL; }
 static void asc_free(asc_dev_t *asc) { assert(asc); asc_frees++; }
 static bool asc_cpu_running(asc_dev_t *asc) { assert(asc); return cpu_running; }
+static bool dapf_mtp_requested(void *dt) { (void)dt; return false; }
 static int fdt_path_offset(void *dt, const char *p) { return 1; }
 static void *fdt_getprop(void *dt, int n, const char *p, void *len)
 { return requested ? (void *)1 : NULL; }

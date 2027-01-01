@@ -92,44 +92,25 @@ bool pcie_radio_board_fdt(void *dt)
     return port == -FDT_ERR_NOTFOUND && radio;
 }
 
-static int pcie_fdt_endpoint_rid(void *dt, int port, u32 *rid)
+static int pcie_fdt_endpoint_rid(void *dt, int endpoint, u32 *rid)
 {
-    int endpoint;
+    int len;
+    const fdt32_t *reg = fdt_getprop(dt, endpoint, "reg", &len);
+    if (!reg || len <= 0 || len % (5 * sizeof(*reg)))
+        return -1;
 
-    /*
-     * AURORA_TODO: Represent and prepare every enabled function when future
-     * machines expose multifunction or more complex downstream topologies.
-     * J713 currently has one enabled endpoint below this port.
-     */
-    fdt_for_each_subnode(endpoint, dt, port)
-    {
-        int len;
-        const fdt32_t *reg;
-
-        if (!pcie_fdt_node_enabled(dt, endpoint))
-            continue;
-
-        reg = fdt_getprop(dt, endpoint, "reg", &len);
-        if (!reg || len <= 0 || len % (5 * sizeof(*reg)))
-            return -1;
-
-        *rid = (fdt32_ld(reg) >> 8) & 0xffff;
-        return 0;
-    }
-
-    return -1;
+    *rid = (fdt32_ld(reg) >> 8) & 0xffff;
+    return 0;
 }
 
-static int pcie_fdt_resolve_iommu(void *dt, int host, int port, u32 *phandle, u8 *sid)
+static int pcie_fdt_map_rid(void *dt, int host, u32 rid, u32 *phandle, u8 *sid)
 {
     int len, mask_len;
-    u32 rid;
     u32 mask = ~0U;
     const fdt32_t *map = fdt_getprop(dt, host, "iommu-map", &len);
     const fdt32_t *mask_prop = fdt_getprop(dt, host, "iommu-map-mask", &mask_len);
 
-    if (!map || len < 4 * (int)sizeof(*map) || len % (4 * sizeof(*map)) ||
-        pcie_fdt_endpoint_rid(dt, port, &rid))
+    if (!map || len < 4 * (int)sizeof(*map) || len % (4 * sizeof(*map)))
         return -1;
     if (mask_prop) {
         if (mask_len != (int)sizeof(*mask_prop))
@@ -173,6 +154,22 @@ static int pcie_fdt_resolve_iommu(void *dt, int host, int port, u32 *phandle, u8
         pos += 4;
     }
 
+    return -1;
+}
+
+static int pcie_fdt_resolve_iommu(void *dt, int host, int port, u32 *phandle, u8 *sid)
+{
+    /* One function identifies the port for the legacy pwren binding. */
+    int ep;
+    fdt_for_each_subnode(ep, dt, port)
+    {
+        u32 rid;
+        if (!pcie_fdt_node_enabled(dt, ep))
+            continue;
+        if (pcie_fdt_endpoint_rid(dt, ep, &rid))
+            return -1;
+        return pcie_fdt_map_rid(dt, host, rid, phandle, sid);
+    }
     return -1;
 }
 
@@ -252,31 +249,89 @@ static u8 pcie_hex_digit(u32 value)
     return value < 10 ? '0' + value : 'a' + value - 10;
 }
 
+/* Only the upper-case gP13 action has a qualified template. */
+static int pcie_fdt_radio_gpio(void *dt, const fdt32_t *spec, int len)
+{
+    if (!spec || len != 3 * (int)sizeof(*spec) || fdt32_ld(spec + 1) != 0x13 || fdt32_ld(spec + 2))
+        return -1;
+    int gpio = fdt_node_offset_by_phandle(dt, fdt32_ld(spec));
+    if (gpio < 0 || fdt_node_check_compatible(dt, gpio, "apple,smc-gpio"))
+        return -1;
+    return gpio;
+}
+
+static bool pcie_fdt_radio_sids(void *dt, int node)
+{
+    int len;
+    const fdt32_t *ids = fdt_getprop(dt, node, "apple,managed-sids", &len);
+    return ids && len == 2 * sizeof(*ids) && fdt32_ld(ids) == 1 && fdt32_ld(ids + 1) == 2;
+}
+
+/* Linux checks both functions and the idle streams before switching on this supply.
+ * Qualify the fixed regulator without opening an SMC session or driving its GPIO. */
+static bool pcie_fdt_cold_radio(void *dt, int host, int port, u32 *phandle)
+{
+    int len;
+    const fdt32_t *supply = fdt_getprop(dt, port, "vpcie3v3-supply", &len);
+    if (!supply || len != sizeof(*supply))
+        return false;
+    int reg = fdt_node_offset_by_phandle(dt, fdt32_ld(supply));
+    if (reg < 0 || !pcie_fdt_node_populated(dt, reg) ||
+        fdt_node_check_compatible(dt, reg, "regulator-fixed") ||
+        !fdt_getprop(dt, reg, "enable-active-high", NULL))
+        return false;
+    const fdt32_t *spec = fdt_getprop(dt, reg, "gpio", &len);
+    int gpio = pcie_fdt_radio_gpio(dt, spec, len);
+    if (gpio < 0 || !pcie_fdt_node_populated(dt, gpio))
+        return false;
+    const fdt32_t *cells = fdt_getprop(dt, gpio, "#gpio-cells", &len);
+    if (!cells || len != sizeof(*cells) || fdt32_ld(cells) != 2)
+        return false;
+
+    /* The managed radio occupies 01:00.0 and 01:00.1 on the same DART. */
+    const fdt32_t *mask = fdt_getprop(dt, host, "iommu-map-mask", &len);
+    if (!mask || len != sizeof(*mask) || fdt32_ld(mask) != 0xffff || !pcie_fdt_radio_sids(dt, host))
+        return false;
+    int ep;
+    u32 functions = 0;
+    *phandle = 0;
+    fdt_for_each_subnode(ep, dt, port)
+    {
+        if (!pcie_fdt_node_enabled(dt, ep))
+            continue;
+        u32 rid, provider;
+        u8 sid;
+        /* pcie_radio_board_fdt() already rejects duplicate or mixed endpoints. */
+        u32 fn = !fdt_node_check_compatible(dt, ep, "pci14e4,5f72");
+        if (pcie_fdt_endpoint_rid(dt, ep, &rid) || rid != 0x100 + fn ||
+            pcie_fdt_map_rid(dt, host, rid, &provider, &sid) || sid != fn + 1 ||
+            (*phandle && provider != *phandle))
+            return false;
+        *phandle = provider;
+        functions |= BIT(fn);
+    }
+    if (functions != (BIT(0) | BIT(1)))
+        return false;
+
+    int dart = fdt_node_offset_by_phandle(dt, *phandle);
+    return dart >= 0 && pcie_fdt_node_populated(dt, dart) &&
+           !fdt_node_check_compatible(dt, dart, "apple,t8132-dart") &&
+           pcie_fdt_radio_sids(dt, dart);
+}
+
 static int pcie_fdt_enable_pwren(void *dt, int port)
 {
     int len;
     const fdt32_t *pwren = fdt_getprop(dt, port, "pwren-gpios", &len);
     if (!pwren)
         return 0;
-    if (len != 3 * (int)sizeof(*pwren)) {
+    if (pcie_fdt_radio_gpio(dt, pwren, len) < 0) {
         printf("pcie: invalid pwren-gpios on %s\n", fdt_get_name(dt, port, NULL));
         return -1;
     }
 
-    int gpio = fdt_node_offset_by_phandle(dt, fdt32_ld(&pwren[0]));
-    if (gpio < 0)
-        return -1;
-
-    /* Only the upper-case gP13 action has a qualified template. */
-    if (fdt_node_check_compatible(dt, gpio, "apple,smc-gpio"))
-        return -1;
     u32 key = 0x67500000; /* gP00 */
-
     u32 line = fdt32_ld(&pwren[1]);
-    u32 flags = fdt32_ld(&pwren[2]);
-    if (line != 0x13 || flags)
-        return -1;
-
     key |= (u32)pcie_hex_digit(line >> 4) << 8;
     key |= pcie_hex_digit(line & 0xf);
 
@@ -313,7 +368,7 @@ int pcie_prepare_fdt(void *dt)
             u32 phandle;
             u8 sid;
 
-            if (!pcie_fdt_node_enabled(dt, port))
+            if (!pcie_fdt_node_enabled(dt, port) || !fdt_getprop(dt, port, "pwren-gpios", NULL))
                 continue;
             if (pcie_fdt_ordinary_port(dt, host, port)) {
                 printf("pcie: %s is an ordinary port; its rail stays the OS's\n",
@@ -351,10 +406,15 @@ int pcie_handoff_fdt(void *dt)
             u32 phandle;
             u8 sid;
 
-            if (!pcie_fdt_node_enabled(dt, port) || !fdt_getprop(dt, port, "pwren-gpios", NULL) ||
-                pcie_fdt_ordinary_port(dt, host, port))
+            if (!pcie_fdt_node_enabled(dt, port))
                 continue;
-            if (!pcie_fdt_t8132_port(dt, host, port, &phandle, &sid)) {
+            if (!fdt_getprop(dt, port, "pwren-gpios", NULL)) {
+                if (!pcie_fdt_cold_radio(dt, host, port, &phandle))
+                    continue;
+                sid = PCIE_STATIC_BYPASS_SID;
+            } else if (pcie_fdt_ordinary_port(dt, host, port)) {
+                continue;
+            } else if (!pcie_fdt_t8132_port(dt, host, port, &phandle, &sid)) {
                 printf("pcie: cannot resolve IOMMU mapping for described port %s\n",
                        fdt_get_name(dt, port, NULL));
                 return -1;

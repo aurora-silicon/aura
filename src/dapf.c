@@ -6,6 +6,8 @@
 #include "adt.h"
 #include "asc.h"
 #include "assert.h"
+#include "dart.h"
+#include "devicetree.h"
 #include "malloc.h"
 #include "memory.h"
 #include "pmgr.h"
@@ -13,6 +15,55 @@
 #include "utils.h"
 
 #include "libfdt/libfdt.h"
+
+static bool dapf_node_enabled(void *dt, int node)
+{
+    while (node >= 0) {
+        int len;
+        const char *status = fdt_getprop(dt, node, "status", &len);
+        if ((!status && len != -FDT_ERR_NOTFOUND) ||
+            (status && !(len == 5 && !memcmp(status, "okay", 5)) &&
+             !(len == 3 && !memcmp(status, "ok", 3))))
+            return false;
+        node = fdt_parent_offset(dt, node);
+    }
+    return node == -FDT_ERR_NOTFOUND;
+}
+
+/* Without a /chosen list, only the MTP's own DART ranges request a filter.
+ * The ranges identify the contract. The typed ADT bank supplies the actual writes. */
+static bool dapf_mtp_requested(void *dt)
+{
+    int mtp = -1;
+    while ((mtp = fdt_next_node(dt, mtp, NULL)) >= 0) {
+        if ((fdt_node_check_compatible(dt, mtp, "apple,t8132-mtp") &&
+             fdt_node_check_compatible(dt, mtp, "apple,mtp")) ||
+            !dapf_node_enabled(dt, mtp))
+            continue;
+
+        int len;
+        const fdt32_t *iommus = fdt_getprop(dt, mtp, "iommus", &len);
+        if (!iommus || len != 2 * sizeof(*iommus) || fdt32_ld(iommus + 1))
+            continue;
+        int dart = fdt_node_offset_by_phandle(dt, fdt32_ld(iommus));
+        if (dart < 0 || !dart_fdt_is_t8110(dt, dart) || !dapf_node_enabled(dt, dart))
+            continue;
+        const fdt32_t *cells = fdt_getprop(dt, dart, "#iommu-cells", &len);
+        if (!cells || len != sizeof(*cells) || fdt32_ld(cells) != 1)
+            continue;
+        const fdt64_t *ranges = fdt_getprop(dt, dart, "apple,dapf-ranges", &len);
+        if (!ranges || len <= 0 || len % (2 * sizeof(*ranges)))
+            continue;
+
+        int trace[8];
+        u64 base;
+        if (adt_path_offset_trace(adt, "/arm-io/dart-mtp", trace) >= 0 &&
+            !adt_get_reg(adt, trace, "reg", 0, &base, NULL) && base &&
+            dt_get_address(dt, dart) == base)
+            return true;
+    }
+    return false;
+}
 
 struct dapf_t8020_config {
     u64 start;
@@ -790,6 +841,21 @@ bool dapf_keeps_inherited(const char *path)
     return chip_id == T8140 && strcmp(path, "/arm-io/dart-mtp") && strcmp(path, "/arm-io/dart-pmp");
 }
 
+static int dapf_init_if_halted(const char *path, const char *consumer, int index)
+{
+    asc_dev_t *asc = asc_init(consumer);
+    bool running = !asc || asc_cpu_running(asc);
+
+    if (asc)
+        asc_free(asc);
+    if (running) {
+        printf("dapf: Skipping %s; %s is not seen halted\n", path, consumer);
+        return 0;
+    }
+    printf("dapf: Programming %s for the halted %s\n", path, consumer);
+    return dapf_init_t8132_halted(path, index) < 0 ? -1 : 1;
+}
+
 static int dapf_init_j713(void *dt)
 {
     int ret = 0;
@@ -809,8 +875,18 @@ static int dapf_init_j713(void *dt)
         chosen >= 0 && fdt_getprop(dt, chosen, "linux-enablement-mac,dapf-handoff", NULL);
 
     if (!described) {
-        printf("dapf: No J713 consumer handoff requested; preserving firmware state\n");
-        return 0;
+        if (!dt || !dapf_mtp_requested(dt))
+            return 0;
+
+        /* MTP can have no PMGR gates. If it has gates they must be active.
+         * In either case never rewrite the filter under a running helper. */
+        const char *consumer = "/arm-io/mtp";
+        int node = adt_path_offset(adt, consumer);
+        u32 len;
+        if (node < 0 || (adt_getprop(adt, node, "clock-gates", &len) && len &&
+                         pmgr_adt_is_powered(consumer) <= 0))
+            return 0;
+        return dapf_init_if_halted("/arm-io/dart-mtp", consumer, 1);
     }
 
     while (entry->path != NULL) {
@@ -853,23 +929,12 @@ static int dapf_init_j713(void *dt)
             if (powered <= 0 &&
                 fdt_stringlist_search(dt, chosen, "linux-enablement-mac,dapf-halted-handoff",
                                       entry->consumer) >= 0) {
-                /* Only a consumer whose CPU is seen stopped, as kboot checks the AOP's. */
-                asc_dev_t *asc = asc_init(entry->consumer);
-                bool running = !asc || asc_cpu_running(asc);
-
-                if (asc)
-                    asc_free(asc);
-                if (running) {
-                    printf("dapf: Skipping %s; %s is not seen halted\n", entry->path,
-                           entry->consumer);
-                    entry++;
-                    continue;
-                }
-                printf("dapf: Programming %s for the halted %s\n", entry->path, entry->consumer);
-                if (dapf_init_t8132_halted(entry->path, entry->index) < 0)
+                int result = dapf_init_if_halted(entry->path, entry->consumer, entry->index);
+                if (result < 0)
                     ret = -1;
+                else
+                    count += result;
                 entry++;
-                count++;
                 continue;
             }
             if (powered <= 0) {
@@ -898,11 +963,8 @@ static int dapf_init_entries(const void *fdt, bool encoders)
     dapf_nprogrammed = dapf_nfailed = 0;
     if (chip_id == T8132) {
         /*
-         * The tree states the handoff contract itself: /chosen's
-         * linux-enablement-mac,dapf-handoff names the consumers whose filters
-         * are handed off, and dapf_init_j713() preserves the firmware state
-         * of a tree that names none. No board list: a T8132 Mac whose tree
-         * carries the property gets the handoff with no change here.
+         * An explicit /chosen list takes precedence over the MTP DART binding.
+         * In the absence of either request, preserve the inherited state.
          */
         return fdt ? dapf_init_j713((void *)fdt) : 0;
     }

@@ -620,6 +620,32 @@ static void fdt_locked_immutable(void)
     assert(!live_objects);
 }
 
+static void fdt_t8110_layout(void)
+{
+    const char *compat[] = {"apple,t8110-dart", "apple,t8132-dart"};
+    for (unsigned int i = 0; i < ARRAY_SIZE(compat); i++) {
+        reset(false, 0, 0, false);
+        fdt_compat = compat[i];
+        assert(!dart_init_fdt_locked(NULL, 7, 16));
+        assert(dart_set_bypass_fdt(NULL, 7, 16) < 0 && !nwrites);
+        *reg(REGS + DART_T8110_PARAMS2) = DART_T8110_PARAMS2_BYPASS;
+        *reg(REGS + DART_T8110_PROTECT) = DART_T8110_PROTECT_TTBR_TCR;
+        assert(dart_set_bypass_fdt(NULL, 7, 16) < 0 && !nwrites);
+        dart_dev_t *dart = dart_init_fdt_locked(NULL, 7, 16);
+        assert(dart && dart->locked && dart->type == DART_T8110);
+        dart_shutdown(dart);
+        assert(!nwrites && !live_objects);
+        *reg(REGS + DART_T8110_PROTECT) = 0;
+        assert(!dart_set_bypass_fdt(NULL, 7, 16) && nwrites == 2);
+        assert(writes[0].addr == REGS + DART_T8110_ENABLE_STREAMS && writes[0].value == BIT(16));
+        assert(writes[1].addr == REGS + DART_T8110_TCR_OFF + 4 * 16);
+        assert(writes[1].value == (DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_BYPASS_DAPF));
+    }
+    reset(false, 0, 0, false);
+    fdt_compat = "apple,unknown-dart";
+    assert(dart_set_bypass_fdt(NULL, 7, 16) < 0 && !reg_reads && !nwrites);
+}
+
 /* ---- map and unmap on the view ---- */
 static void map_selected_root(void)
 {
@@ -986,6 +1012,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8110-untranslated-refused", t8110_untranslated_refused},
     {"generic-locked-immutable", generic_locked_immutable},
     {"fdt-locked-immutable", fdt_locked_immutable},
+    {"fdt-t8110-layout", fdt_t8110_layout},
     {"map-selected-root", map_selected_root},
     {"unmap-selected-root", unmap_selected_root},
     {"unmap-absent-allocates-nothing", unmap_absent_allocates_nothing},
@@ -1046,7 +1073,7 @@ CASES = (
     "refuse-untranslated-stream", "stock-unlocked-view", "other-chip-same-rule",
     "gen3-unchanged", "disp-path-same-rule", "t6000-locked-dcp", "t6000-locked-refusals",
     "t6000-device-range", "t8110-dapf-bypass-translates", "t8110-untranslated-refused",
-    "generic-locked-immutable", "fdt-locked-immutable",
+    "generic-locked-immutable", "fdt-locked-immutable", "fdt-t8110-layout",
     "map-selected-root", "unmap-selected-root", "unmap-absent-allocates-nothing",
     "map-absent-root-refused", "map-new-l2-in-present-root", "map-conflict-rolls-back",
     "map-misaligned-refused", "shutdown-retains-roots", "setup-refused-on-locked-view",
