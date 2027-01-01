@@ -55,6 +55,7 @@
 #include "utils.h"
 #include "wdt.h"
 #include "windows_gpu_fw.h"
+#include "windows_n1.h"
 #include "xnuboot.h"
 
 #define HV_SLOW_TICK_RATE         1
@@ -128,6 +129,18 @@ static int hv_tick_cpu_req = -1;
 static int hv_tick_cpu_last = -1; /* under bhl: the CPU of the last hv_tick() */
 
 static bool hv_has_ecv;
+extern u64 hv_windows_flags;
+
+u64 hv_windows_active_tick_rate(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+    if (caps->allows_no_fast_ipi && !hv_fast_ipi())
+        return HV_WFI_WAKE_RATE;
+    if (caps->lower_tick_when_fb_paused && hv_has_ecv && hv_fast_ipi())
+        return (hv_windows_flags & HV_WINDOWS_FB_SHADOW) ? HV_WFI_WAKE_RATE
+                                                         : HV_WINDOWS_IDLE_TICK_RATE;
+    return HV_TICK_RATE;
+}
 static bool hv_should_exit[MAX_CPUS];
 bool hv_started_cpus[MAX_CPUS];
 u64 hv_cpus_in_guest;
@@ -579,6 +592,18 @@ bool hv_guest_nvme_reset_close(void)
     return nvme_guest_controller_shutdown();
 }
 
+bool hv_nvme_shutdown_for_guest(void)
+{
+    if (!hv_soc_caps_get()->nvme_quiesce_for_guest)
+        return nvme_shutdown();
+
+    nvme_quiesce_for_next = true;
+    nvme_request_normal_shutdown();
+    bool ok = nvme_shutdown();
+    nvme_quiesce_for_next = false;
+    return ok;
+}
+
 bool hv_windows_can_prepare_device(void)
 {
     return hv_windows_ready && !hv_windows_entered && !hv_shutdown_failed;
@@ -739,6 +764,11 @@ static bool hv_csm_cnthctl_saved;
 bool hv_csm_power_prepared(void)
 {
     return hv_csm_cnthctl_saved && hv_csm_power_available();
+}
+
+bool hv_csm_power_prepared_cached(void)
+{
+    return hv_csm_cnthctl_saved && hv_csm_power_probed();
 }
 #endif
 
@@ -1049,7 +1079,7 @@ int hv_init(void)
         return -1;
     }
     if (!timer_prepare_windows()) {
-        printf("HV: T8142 counter frequency/rate qualification failed\n");
+        printf("HV: %s: counter frequency/rate qualification failed\n", caps->name);
         return -1;
     }
     hv_windows_initialized = true;
@@ -1060,29 +1090,30 @@ int hv_init(void)
         hv_t8103_prepare_board(hv_standalone_mu_active());
 
     /*
-     * T8132/T8142/T6050/T6051: Mu's AppleNANDStorageDxe wakes ANS as iBoot hands it over. An
-     * earlier aura stage that read its ESP (Stage 1 before a host chainload) powered ANS off;
-     * start it again and quiesce it for Mu. T6040/T6041 are intentionally omitted here because
-     * nvme_post_m4_keeps_live() keeps ANS running across stages on M4 Pro/Max without powering
-     * it off (and RTKit quiesce times out there). A failure is reported here and Mu reports its
-     * own storage bring-up.
+     * SoCs with nvme_quiesce_for_guest (T8132/T8140/T8142/T6050/T6051/T8152): Mu's
+     * AppleNANDStorageDxe wakes ANS as iBoot hands it over. An earlier aura stage that read its
+     * ESP (Stage 1 before a host chainload) powered ANS off; start it again and quiesce it for
+     * Mu. T6040/T6041 keep nvme_quiesce_for_guest false because nvme_post_m4_keeps_live() keeps
+     * ANS running across stages on M4 Pro/Max without powering it off (and RTKit quiesce times
+     * out there). A failure is reported here and Mu reports its own storage bring-up.
      */
-    if ((chip_id == T8132 || chip_id == T8142 || chip_id == T6050 || chip_id == T6051 ||
-         chip_id == T8152) &&
-        nvme_prepare_wake_handoff())
-        printf("HV: T%x: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
-               chip_id);
+    if (caps->nvme_quiesce_for_guest && nvme_prepare_wake_handoff())
+        printf("HV: %s: ANS could not be prepared for Mu's WAKE path; Mu may find no disk\n",
+               caps->name);
 
     if (chip_id != T8103)
         pcie_shutdown();
     // Make sure we wake up DCP if we put it to sleep, just quiesce it to match ADT
     if (display_is_external && display_start_dcp() >= 0)
         display_shutdown(DCP_QUIESCED);
-    // On T8142 and T6031, cleanly stop any non-proxy USB CDC gadget and park
+    // On tethered boots, cleanly stop any non-proxy USB CDC gadget and park
     // its DWC3 reset+clamped on DUMMY in host USB2 state before restoring HPM
-    // IRQs and handing control to Mu/Windows.
-    if (caps->release_non_proxy_usb)
-        usb_release_non_proxy_for_guest(hv_standalone_mu_active() ? IODEV_MAX : uartproxy_iodev);
+    // IRQs and handing control to Mu/Windows. Standalone winmu= boots defer
+    // all-port USB release until all fallible setup succeeds at the point of
+    // no return in hv_boot_windows_mu_standalone(), keeping USB recovery intact
+    // on early failure.
+    if (caps->release_non_proxy_usb && !hv_standalone_mu_active())
+        usb_release_non_proxy_for_guest(uartproxy_iodev);
     // On T6031 (J516c), iBoot leaves dart-aop's DAPF uninitialized; program it
     // from ADT dapf-instance-0 before handing control to Mu/Windows.
     if (caps->init_t6031_dapf && adt_path_offset(adt, "/arm-io/dart-aop") >= 0) {
@@ -1104,15 +1135,15 @@ int hv_init(void)
                 printf("HV: %s: warning: dapf_init(%s) failed\n", caps->name, ave_darts[i]);
         }
     }
-    // Re-enable HPM interrupts for the guest on platforms where USB-C is handed off.
-    if (caps->restore_hpm_irqs)
+    // Re-enable HPM interrupts for the guest on tethered platforms where USB-C is handed off.
+    // Standalone winmu= boots restore HPM IRQs at the point of no return after all-port release.
+    if (caps->restore_hpm_irqs && !hv_standalone_mu_active())
         usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     hv_windows_log_boot_ctxr();
     hv_sleep_init();
     /* Both the USB launcher and standalone Mu can resume a Windows image.
-     * Drivers compare this boot tag even when standby is disabled. */
-    if (chip_id == T8142)
-        hv_s2r_soc_tag_init();
+     * Drivers compare this boot tag across all SoCs even when standby is disabled. */
+    hv_s2r_soc_tag_init();
     hv_start_step(PMU_WIN_START_CPUS);
     if (smp_start_secondaries() < 0)
         return -1;
@@ -1601,10 +1632,11 @@ static void hv_t8103_prepare_board(bool standalone)
 #define SMC_MBSE_PHRA 0x70687261U /* phra */
 
 /*
- * The watchdog that bounds a restart. Outside the NVMe close every step is short (2 s SMC waits).
+ * The watchdog that bounds a restart and a power-off. Outside the NVMe close every step is short
+ * (2 s SMC waits).
  * The close of a session aura itself owns is not: 12 s for the controller lock, 30 s for the flush,
- * 2 s for the queues and up to 10 s of CC.SHN, then 5 s for a guest's own controller. A reset in
- * the middle of it would drop the writes it waits for, so it gets a budget of its own.
+ * 2 s for the queues and up to 10 s of CC.SHN, then up to 10 s for a guest's own controller. A
+ * reset in the middle of it would drop the writes it waits for, so it gets a budget of its own.
  */
 #define HV_WINDOWS_RESTART_BACKSTOP_S 20
 #define HV_WINDOWS_RESTART_NVME_S     90
@@ -1619,11 +1651,14 @@ static void hv_windows_standalone_power_off(void)
     if (hv_sleep_is_prepared())
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
-     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines.
+     * hv_windows_standalone_end() armed the watchdog for the NVMe close. */
     hv_exit_step(PMU_WIN_OFF);
     bool own_down = nvme_shutdown();
     bool guest_down = hv_guest_nvme_reset_close();
     bool nvme_down = own_down && guest_down;
+    /* flush_and_reboot() tries a close that failed once more. */
+    wdt_arm_backstop(nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
     if (!nvme_down) {
         hv_exit_step(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
@@ -2049,6 +2084,10 @@ static void hv_tick_stage(u8 stage)
 /* PSCI SYSTEM_RESET (2) restarts, SYSTEM_OFF (1) powers off (restarting if that fails). */
 static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
 {
+    /* Windows has closed its disks: from the first line, a step that hangs or faults ends in a
+     * reset, not in a Mac that stays on with a black panel. */
+    wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
+    reboot_set_guest_restart();
     /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
      * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
      * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
@@ -2104,6 +2143,63 @@ bool hv_windows_rtc_hvc(u64 *regs)
     }
 
     regs[1] = (u64)-22;
+    return true;
+}
+
+#define HV_AFE_RESET_NODE     "/arm-io/dockchannel-mtp/mtp-transport/multi-touch"
+#define HV_AFE_SMC_TIMEOUT_US (300 * 1000)
+
+static bool hv_windows_afe_reset_get(struct smc_adt_function *fn)
+{
+    return smc_adt_function_get(HV_AFE_RESET_NODE, "function-afe-reset", fn) == 0;
+}
+
+static bool hv_windows_afe_reset_offered(void)
+{
+    struct smc_adt_function fn;
+    return hv_windows_afe_reset_get(&fn);
+}
+
+bool hv_windows_afe_reset_hvc(u64 *regs)
+{
+    if (!regs || regs[0] != AURA_WIN_AFE_RESET_HVC_CALL)
+        return false;
+
+    u64 assert_reset = regs[1];
+    struct smc_adt_function fn;
+
+    regs[0] = AURA_WIN_AFE_RESET_HVC_ACK;
+    regs[1] = (u64)-19;
+    regs[2] = 0;
+    regs[3] = 0;
+
+    if (!hv_standalone_mu_active() || !hv_windows_afe_reset_get(&fn))
+        return true;
+    if (assert_reset > 1) {
+        regs[1] = (u64)-22;
+        return true;
+    }
+
+    /* The firmware runs no SMC driver, so this opens a session and leaves the SMC quiesced again,
+     * as at guest entry. If a session is live after all, use it and leave it running. Either call
+     * may adopt or open a session, so ask the handle which it was. */
+    smc_dev_t *smc = smc_init_timed(HV_AFE_SMC_TIMEOUT_US);
+    if (!smc)
+        smc = smc_init_adopt_timed(HV_AFE_SMC_TIMEOUT_US);
+    if (!smc) {
+        regs[1] = (u64)-5;
+        return true;
+    }
+    smc_set_timeout(smc, HV_AFE_SMC_TIMEOUT_US);
+    /* The function's level is logical: 1 asserts the reset. */
+    int ret = smc_adt_function_write(smc, &fn, assert_reset);
+    if (smc_is_adopted(smc))
+        smc_detach(smc);
+    else
+        smc_shutdown_timed(smc, HV_AFE_SMC_TIMEOUT_US);
+    if (ret)
+        printf("HV: trackpad AFE reset %s failed: %d\n", assert_reset ? "assert" : "release", ret);
+    regs[1] = ret ? (u64)-5 : 0;
     return true;
 }
 
@@ -2541,9 +2637,201 @@ static bool hv_windows_j313_gpu_handoff(u64 mem_top, struct hv_j313_gpu_regions 
     return true;
 }
 
+/*
+ * Allowlist ONLY hardware-off-limits /chosen/carveout-memory-map entries
+ * (matching Mu's mHardwareReservedCarveouts[] and Aura's mcc.c / kboot_mte.c):
+ *   - region-id-2:   MCC TrustZone TZ1 carveout
+ *   - region-id-4:   MCC TrustZone TZ0 carveout
+ *   - region-id-218: Hardware MTE2 tag storage at the top of region-id-24
+ *
+ * Real macOS ADTs also list dozens of XNU/iBoot/Exclave software sub-regions
+ * inside region-id-24 (e.g. region-id-45, 46..166, 167, 186, 195, 248, 353).
+ * Under Aura (as under Linux kboot.c), those interior region-id-24 entries are
+ * ordinary usable OS RAM and must never trim guest RAM or reject winhib=1.
+ */
+static bool hv_carveout_entry_applicable(const struct adt_property *prop, u64 phys_base,
+                                         u64 mem_size, u64 *start_out, u64 *end_out)
+{
+    if (!prop)
+        return false;
+    if (strcmp(prop->name, "region-id-2") != 0 && strcmp(prop->name, "region-id-4") != 0 &&
+        strcmp(prop->name, "region-id-218") != 0)
+        return false;
+
+    u64 r[2];
+    if (prop->size != sizeof(r))
+        return false;
+    memcpy(r, prop->value, sizeof(r));
+    if (!r[1] || r[0] > UINT64_MAX - r[1])
+        return false;
+
+    u64 orig_top = phys_base <= UINT64_MAX - mem_size ? phys_base + mem_size : UINT64_MAX;
+    u64 r_end = r[0] + r[1];
+    if ((r[0] == phys_base && r[1] == mem_size) || (r[0] <= phys_base && r_end >= orig_top))
+        return false;
+
+    *start_out = r[0];
+    *end_out = r_end;
+    return true;
+}
+
+static bool hv_windows_carveout_overlaps(u64 phys_base, u64 mem_size, u64 lo, u64 hi)
+{
+    if (lo >= hi)
+        return false;
+
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = mcc_carveouts[i].base;
+        u64 cs = mcc_carveouts[i].size;
+        if (!cs || cb > UINT64_MAX - cs)
+            continue;
+        if (cb < hi && cb + cs > lo)
+            return true;
+    }
+
+    if (!adt)
+        return false;
+
+    int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+    if (cnode < 0)
+        return false;
+
+    ADT_FOREACH_PROPERTY(adt, cnode, prop)
+    {
+        u64 r_start, r_end;
+        if (!hv_carveout_entry_applicable(prop, phys_base, mem_size, &r_start, &r_end))
+            continue;
+        if (r_start < hi && r_end > lo)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Trim [guest_phys_base, mem_top) clear of hardware-off-limits carveouts
+ * (mcc_carveouts[] and allowlisted /chosen/carveout-memory-map entries:
+ * region-id-2/4/218) at both window boundaries on all SoCs:
+ *   - Bottom boundary: advance guest_phys_base past any hardware carveout
+ *     overlapping the initial Aura->Mu boot placement window.
+ *   - Top boundary: pull mem_top below any hardware carveout overlapping the
+ *     top 128 MiB guard band (e.g. MTE2 tag storage region-id-218 or TZ).
+ *
+ * Bounded fixed-point iteration ensures property order in the ADT cannot leave
+ * a newly exposed adjacent hardware carveout untrimmed.
+ */
+static void hv_windows_trim_carveouts(u64 phys_base, u64 mem_size, u64 boot_span,
+                                      u64 *guest_phys_base_io, u64 *mem_top_io)
+{
+    const u64 top_guard = 128UL << 20;
+    const u64 align_16m = 16UL << 20;
+    int cnode = adt ? adt_path_offset(adt, "/chosen/carveout-memory-map") : -1;
+
+    if (cnode < 0 && !mcc_carveout_count)
+        return;
+
+    u64 orig_top = phys_base <= UINT64_MAX - mem_size ? phys_base + mem_size : UINT64_MAX;
+    u64 guest_phys_base = *guest_phys_base_io;
+    u64 mem_top = *mem_top_io;
+
+    for (unsigned iter = 0; iter < 64 && guest_phys_base < mem_top; iter++) {
+        bool changed = false;
+
+        for (size_t i = 0; i < mcc_carveout_count && guest_phys_base < mem_top; i++) {
+            u64 cb = mcc_carveouts[i].base;
+            u64 cs = mcc_carveouts[i].size;
+            if (!cs || cb > UINT64_MAX - cs)
+                continue;
+            u64 ce = cb + cs;
+            if ((cb == phys_base && cs == mem_size) || (cb <= phys_base && ce >= orig_top))
+                continue;
+            if (ce <= guest_phys_base || cb >= mem_top)
+                continue;
+
+            u64 boot_end = guest_phys_base <= UINT64_MAX - boot_span ? guest_phys_base + boot_span
+                                                                     : UINT64_MAX;
+            u64 top_floor = mem_top > top_guard ? mem_top - top_guard : 0;
+
+            if (cb < boot_end && ce > guest_phys_base) {
+                if (ce > UINT64_MAX - (align_16m - 1)) {
+                    guest_phys_base = mem_top;
+                } else {
+                    u64 next_base = ALIGN_UP(ce, align_16m);
+                    if (next_base > guest_phys_base)
+                        guest_phys_base = next_base;
+                }
+                changed = true;
+            } else if (cb < mem_top && ce > top_floor) {
+                u64 next_top = ALIGN_DOWN(cb, SZ_16K);
+                if (next_top < mem_top) {
+                    mem_top = next_top;
+                    changed = true;
+                }
+            }
+        }
+
+        if (cnode >= 0 && guest_phys_base < mem_top) {
+            ADT_FOREACH_PROPERTY(adt, cnode, prop)
+            {
+                u64 r_start, r_end;
+                if (!hv_carveout_entry_applicable(prop, phys_base, mem_size, &r_start, &r_end))
+                    continue;
+                if (r_end <= guest_phys_base || r_start >= mem_top)
+                    continue;
+
+                u64 boot_end = guest_phys_base <= UINT64_MAX - boot_span
+                                   ? guest_phys_base + boot_span
+                                   : UINT64_MAX;
+                u64 top_floor = mem_top > top_guard ? mem_top - top_guard : 0;
+
+                if (r_start < boot_end && r_end > guest_phys_base) {
+                    if (r_end > UINT64_MAX - (align_16m - 1)) {
+                        guest_phys_base = mem_top;
+                    } else {
+                        u64 next_base = ALIGN_UP(r_end, align_16m);
+                        if (next_base > guest_phys_base)
+                            guest_phys_base = next_base;
+                    }
+                    changed = true;
+                } else if (r_start < mem_top && r_end > top_floor) {
+                    u64 next_top = ALIGN_DOWN(r_start, SZ_16K);
+                    if (next_top < mem_top) {
+                        mem_top = next_top;
+                        changed = true;
+                    }
+                }
+                if (guest_phys_base >= mem_top)
+                    break;
+            }
+        }
+        if (!changed)
+            break;
+    }
+
+    *guest_phys_base_io = guest_phys_base;
+    *mem_top_io = mem_top;
+}
+
+/* How far aura's heap may still grow once a standalone boot has started hv_init(). */
+#define HV_STANDALONE_HEAP_RESERVE (64UL << 20)
+
+static bool hv_standalone_check_mtp_headroom(u64 mtp_stage)
+{
+    u64 hw = heapblock_high_water();
+    if (hw > UINT64_MAX - HV_STANDALONE_HEAP_RESERVE ||
+        hw + HV_STANDALONE_HEAP_RESERVE > mtp_stage) {
+        printf("HV: standalone heap end 0x%lx is too close to the MTP staging pages at 0x%lx\n", hw,
+               mtp_stage);
+        return false;
+    }
+    return true;
+}
+
 static int hv_standalone_map_hw_range(u64 pa, u64 size)
 {
-    u64 head = min(ALIGN_UP(pa, SZ_16K) - pa, size);
+    if (!size || pa > UINT64_MAX - size || ((pa | size) & 3ULL))
+        return -1;
+    u64 rem = pa & (SZ_16K - 1);
+    u64 head = rem ? min(SZ_16K - rem, size) : 0;
     if (head && hv_map_sw(pa, pa, head) < 0)
         return -1;
     pa += head;
@@ -2556,31 +2844,53 @@ static int hv_standalone_map_hw_range(u64 pa, u64 size)
     return 0;
 }
 
-static int hv_standalone_map_armio_and_low_ram(void)
+/* Read an optional u32 ADT cell-count property; absent keeps *out, malformed length fails. */
+static bool hv_adt_read_cells(int node, const char *name, u32 *out)
+{
+    u32 len = 0;
+    const void *p = adt_getprop(adt, node, name, &len);
+    if (!p)
+        return true;
+    if (len != sizeof(*out))
+        return false;
+    memcpy(out, p, sizeof(*out));
+    return true;
+}
+
+/*
+ * Map only declared /arm-io ranges (honoring ADT cell sizes, clipping [0, SZ_16K) to preserve
+ * the zero-page hook, and strictly bounded by mmio_ceiling) plus RAM-LOW [ram_base, phys_base)
+ * in its own hv_standalone_map_hw_range() call so hv_vm.c's CTRR L3-page boundary rule triggers.
+ * Unpopulated fabric holes stay unmapped in Stage 2 so speculative or stray accesses take a
+ * clean Stage-2 fault instead of an imprecise L2C SError.
+ */
+static bool hv_standalone_map_low(void)
 {
     int node = adt_path_offset(adt, "/arm-io");
     u32 len = 0, ac = 2, sc = 2, pac = 2;
     if (node < 0)
-        return -1;
-    ADT_GETPROP(adt, node, "#address-cells", &ac);
-    ADT_GETPROP(adt, node, "#size-cells", &sc);
-    ADT_GETPROP(adt, 0, "#address-cells", &pac);
+        return false;
+    if (!hv_adt_read_cells(node, "#address-cells", &ac) ||
+        !hv_adt_read_cells(node, "#size-cells", &sc) ||
+        !hv_adt_read_cells(0, "#address-cells", &pac))
+        return false;
     const u8 *r = adt_getprop(adt, node, "ranges", &len);
     if (!r || !len || !ac || !pac || !sc || ac > 2 || pac > 2 || sc > 2)
-        return -1;
+        return false;
     u32 ent = 4U * (ac + pac + sc);
     if ((len % ent) != 0)
-        return -1;
+        return false;
+    u64 mmio_ceiling = ram_base ? ram_base : cur_boot_args.phys_base;
+    u32 mapped = 0;
     for (u32 i = 0; i < len; i += ent) {
         u64 pa = 0, size = 0;
         memcpy(&pa, r + i + 4U * ac, 4U * pac);
         memcpy(&size, r + i + 4U * (ac + pac), 4U * sc);
         if (!size)
             continue;
-        if (pa > UINT64_MAX - size || pa + size > cur_boot_args.phys_base) {
-            printf("HV: /arm-io MMIO 0x%lx+0x%lx exceeds phys_base 0x%lx\n", pa, size,
-                   cur_boot_args.phys_base);
-            return -1;
+        if (pa > UINT64_MAX - size || pa + size > mmio_ceiling) {
+            printf("HV: /arm-io MMIO 0x%lx+0x%lx exceeds ceiling 0x%lx\n", pa, size, mmio_ceiling);
+            return false;
         }
         /* Keep the zero-page read hook at [0, SZ_16K) intact. */
         if (pa < SZ_16K) {
@@ -2589,16 +2899,98 @@ static int hv_standalone_map_armio_and_low_ram(void)
             size -= SZ_16K - pa;
             pa = SZ_16K;
         }
-        printf("HV: mapping /arm-io MMIO 0x%lx..0x%lx\n", pa, pa + size);
-        if (hv_standalone_map_hw_range(pa, size) < 0)
-            return -1;
+        printf("HV: standalone MMIO range [0x%lx, 0x%lx)\n", pa, pa + size);
+        if (hv_standalone_map_hw_range(pa, size) < 0) {
+            printf("HV: failed to map MMIO range [0x%lx, 0x%lx)\n", pa, pa + size);
+            return false;
+        }
+        mapped++;
+    }
+    if (!mapped) {
+        printf("HV: standalone: no /arm-io ranges to map\n");
+        return false;
     }
     if (ram_base && cur_boot_args.phys_base > ram_base) {
-        printf("HV: mapping RAM-LOW 0x%lx..0x%lx\n", ram_base, cur_boot_args.phys_base);
-        if (hv_standalone_map_hw_range(ram_base, cur_boot_args.phys_base - ram_base) < 0)
-            return -1;
+        if (hv_standalone_map_hw_range(ram_base, cur_boot_args.phys_base - ram_base) < 0) {
+            printf("HV: failed to map RAM-LOW [0x%lx, 0x%lx)\n", ram_base, cur_boot_args.phys_base);
+            return false;
+        }
+        printf("HV: standalone RAM-LOW [0x%lx, 0x%lx) mapped\n", ram_base, cur_boot_args.phys_base);
     }
-    return 0;
+    return true;
+}
+
+/*
+ * Map RAM-HIGH [ALIGN_DOWN(orig_mem_top, SZ_16K), phys_top) (iBoot's GPU/display firmware
+ * buffers above region-id-24) and unmap all MCC TZ carveouts plus hardware MTE2 tag storage
+ * (region-id-218) fail-closed so trimmed MTE storage is never mapped RW back into Stage 2.
+ */
+static bool hv_standalone_map_high_ram(u64 orig_mem_top)
+{
+    if (ram_base && mem_size_actual) {
+        if (mem_size_actual > UINT64_MAX - ram_base) {
+            printf("HV: invalid DRAM bounds 0x%lx+0x%lx\n", ram_base, mem_size_actual);
+            return false;
+        }
+        u64 top_start = ALIGN_DOWN(orig_mem_top, SZ_16K);
+        u64 top_end = ALIGN_DOWN(ram_base + mem_size_actual, SZ_16K);
+        if (top_end > top_start && hv_map_hw(top_start, top_start, top_end - top_start) < 0) {
+            printf("HV: failed to map RAM-HIGH [0x%lx, 0x%lx)\n", top_start, top_end);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < mcc_carveout_count; i++) {
+        u64 cb = mcc_carveouts[i].base;
+        u64 cs = mcc_carveouts[i].size;
+        if (!cs)
+            continue;
+        if (cb > UINT64_MAX - cs) {
+            printf("HV: invalid MCC carveout 0x%lx+0x%lx\n", cb, cs);
+            return false;
+        }
+        u64 ustart = ALIGN_DOWN(cb, SZ_16K);
+        u64 uend = ALIGN_UP(cb + cs, SZ_16K);
+        if (uend <= ustart) {
+            printf("HV: invalid MCC carveout alignment 0x%lx+0x%lx\n", cb, cs);
+            return false;
+        }
+        if (hv_unmap(ustart, uend - ustart) < 0) {
+            printf("HV: failed to unmap MCC carveout [0x%lx, 0x%lx)\n", ustart, uend);
+            return false;
+        }
+    }
+    if (adt) {
+        int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
+        if (cnode >= 0) {
+            u32 len = 0;
+            const void *prop = adt_getprop(adt, cnode, "region-id-218", &len);
+            if (prop) {
+                u64 r[2];
+                if (len != sizeof(r)) {
+                    printf("HV: malformed region-id-218 length %u\n", len);
+                    return false;
+                }
+                memcpy(r, prop, sizeof(r));
+                if (r[1]) {
+                    if (r[0] > UINT64_MAX - r[1]) {
+                        printf("HV: invalid MTE carveout 0x%lx+0x%lx\n", r[0], r[1]);
+                        return false;
+                    }
+                    u64 ustart = ALIGN_DOWN(r[0], SZ_16K);
+                    u64 uend = ALIGN_UP(r[0] + r[1], SZ_16K);
+                    if (uend <= ustart) {
+                        printf("HV: invalid MTE carveout alignment 0x%lx+0x%lx\n", r[0], r[1]);
+                        return false;
+                    }
+                    if (hv_unmap(ustart, uend - ustart) < 0) {
+                        printf("HV: failed to unmap MTE carveout [0x%lx, 0x%lx)\n", ustart, uend);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
@@ -2636,19 +3028,32 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_standalone_prepare_board();
 
     const struct hv_soc_caps *caps = hv_soc_caps_get();
-    u64 flags = HV_WINDOWS_TSO;
+    u64 flags = caps->standalone_no_tso ? 0 : HV_WINDOWS_TSO;
     if ((cur_boot_args.video.depth & 0xff) == 30)
         flags |= HV_WINDOWS_FB_SHADOW;
     if (caps->standalone_cpufreq_init)
         flags |= HV_WINDOWS_CPUFREQ;
     if (caps->supports_nv2 && !caps->soft_gic_cpuif && !caps->soft_gic_trapall)
         flags |= HV_WINDOWS_SOFT_GIC_TRAPALL;
-    if (caps->standalone_mtp_handoff && adt_path_offset(adt, "/arm-io/mtp") >= 0) {
+    if (caps->standalone_guest_compat && hv_absent_pmuv3())
+        flags |= HV_WINDOWS_GUEST_COMPAT;
+    if (caps->standalone_nested_el2 && caps->supports_nv2)
+        flags |= HV_WINDOWS_NESTED_EL2;
+    u64 mtp_stage = 0, mtp_stage_size = 0;
+    bool mtp_below_guest = false;
+    if (caps->standalone_mtp &&
+        hv_windows_mtp_reservation(&mtp_stage, &mtp_stage_size, &mtp_below_guest)) {
+        /* hv_init() lets the MTP write there; later allocations come out of this reserve. */
+        if (!hv_standalone_check_mtp_headroom(mtp_stage)) {
+            standalone_mu_active = false;
+            return -1;
+        }
         hv_windows_mtp_clear_stale_dart();
         flags |= HV_WINDOWS_MTP;
     }
 
     bool t6030_pcie_powered = false;
+    bool t6030_pcie_handed_off = false;
     if (chip_id == T6030) {
         if (hv_pcie_t6030_power_rails() == 0)
             t6030_pcie_powered = true;
@@ -2680,22 +3085,12 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * after it (a later hv_map_hw() replaces them), and the Stage-2 tables it allocates then sit
      * below the guest RAM window computed next.
      */
-    if (caps->standalone_map_armio_only) {
-        /*
-         * Map only declared /arm-io ranges and low DRAM below phys_base so
-         * unpopulated fabric holes stay unmapped in Stage-2 (speculative or
-         * untranslated accesses into mapped fabric holes raise L2C SErrors
-         * on T6030).
-         */
-        if (hv_standalone_map_armio_and_low_ram() < 0) {
-            printf("HV: failed to map /arm-io MMIO and RAM-LOW\n");
-            standalone_mu_active = false;
-            return -1;
-        }
+    if (caps->standalone_launcher_map) {
+        if (!hv_standalone_map_low())
+            goto fail;
     } else if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
         printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
-        standalone_mu_active = false;
-        return -1;
+        goto fail;
     }
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
@@ -2703,8 +3098,22 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
          * so guest Normal-NC (PAGE_WRITECOMBINE) BAR mappings combine to exact Device-nGnRE. */
         if (hv_map_hw_ngnre(0x6a0000000ULL, 0x6a0000000ULL, 0x60000000ULL) < 0) {
             printf("HV: failed to map T8103 PCIe BAR space as Device-nGnRE\n");
-            standalone_mu_active = false;
-            return -1;
+            goto fail;
+        }
+    }
+    u8 n1_desc[HV_WINDOWS_N1_DESCRIPTOR_SIZE];
+    bool n1_ok = false;
+    if (caps->standalone_n1) {
+        int n1_rc = hv_windows_n1_acquire(n1_desc, sizeof(n1_desc));
+        if (n1_rc == 0) {
+            n1_ok = true;
+            printf("HV: standalone N1 handoff acquired\n");
+        } else if (n1_rc == -2) {
+            printf("HV: standalone N1 handoff could not prove drain (rc=%d); quarantining\n",
+                   n1_rc);
+            goto fail;
+        } else {
+            printf("HV: standalone N1 handoff skipped (rc=%d)\n", n1_rc);
         }
     }
 #ifdef WINDOWS_AUDIO
@@ -2726,79 +3135,117 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      * stacks, and Stage-2 page tables) strictly below the guest RAM window,
      * mirroring proxyclient/aura/hv/__init__.py.
      */
-    u64 mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    if (cur_boot_args.phys_base > UINT64_MAX - cur_boot_args.mem_size) {
+        printf("HV: standalone boot_args RAM range overflows\n");
+        goto fail;
+    }
+    u64 orig_mem_top = cur_boot_args.phys_base + cur_boot_args.mem_size;
+    u64 mem_top = orig_mem_top;
     u64 phys_top = (ram_base && mem_size_actual && ram_base <= UINT64_MAX - mem_size_actual)
                        ? (ram_base + mem_size_actual)
                        : 0;
-    bool t6030_pcie_handed_off = false;
     if (chip_id == T6030 && t6030_pcie_powered && phys_top) {
-        if (hv_pcie_t6030_handoff(mem_top, phys_top) == 0)
+        if (hv_pcie_t6030_handoff(orig_mem_top, phys_top) == 0)
             t6030_pcie_handed_off = true;
         else
             printf("HV: T6030 standalone PCIe handoff failed; continuing without PCIe\n");
     }
-    u64 guest_phys_base = ALIGN_UP(heapblock_high_water() + (64UL << 20), 16UL << 20);
-    if (chip_id == T8152) {
-        /*
-         * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
-         * entries (e.g. MTE tag storage region-id-218 at the top of RAM) so
-         * neither Mu's PrePi stack nor Windows uses firmware-reserved RAM.
-         */
-        int cnode = adt_path_offset(adt, "/chosen/carveout-memory-map");
-        if (cnode >= 0) {
-            ADT_FOREACH_PROPERTY(adt, cnode, prop)
-            {
-                u64 r[2];
-                if (prop->size != sizeof(r))
-                    continue;
-                memcpy(r, prop->value, sizeof(r));
-                if (!r[1] || r[0] + r[1] < r[0] ||
-                    (r[0] == cur_boot_args.phys_base && r[1] == cur_boot_args.mem_size))
-                    continue;
-                u64 r_end = r[0] + r[1];
-                if (r[0] <= cur_boot_args.phys_base && r_end >= mem_top)
-                    continue;
-                if (r[0] <= guest_phys_base && r_end > guest_phys_base)
-                    guest_phys_base = ALIGN_UP(r_end, 16UL << 20);
-                else if (r[0] > guest_phys_base && r[0] < mem_top)
-                    mem_top = ALIGN_DOWN(r[0], SZ_16K);
-            }
-        }
+    u64 hw = heapblock_high_water();
+    if (hw > UINT64_MAX - HV_STANDALONE_HEAP_RESERVE) {
+        printf("HV: standalone heap reserve overflows\n");
+        goto fail;
     }
-    size_t adt_cap = ALIGN_UP(cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    u64 heap_end = hw + HV_STANDALONE_HEAP_RESERVE;
+    u64 guest_phys_base = heap_end;
+    if ((flags & HV_WINDOWS_MTP) && mtp_stage > UINT64_MAX - mtp_stage_size)
+        goto fail;
+    if ((flags & HV_WINDOWS_MTP) && mtp_below_guest) {
+        /* The staging pages are aura's: its heap ends below, guest RAM starts above them. */
+        if (guest_phys_base > mtp_stage) {
+            printf("HV: standalone heap end 0x%lx is past the MTP staging pages at 0x%lx\n",
+                   guest_phys_base, mtp_stage);
+            goto fail;
+        }
+        if (guest_phys_base < mtp_stage + mtp_stage_size)
+            guest_phys_base = mtp_stage + mtp_stage_size;
+    }
+    if (guest_phys_base > UINT64_MAX - ((16UL << 20) - 1))
+        goto fail;
+    guest_phys_base = ALIGN_UP(guest_phys_base, 16UL << 20);
+    size_t adt_cap = ALIGN_UP((u64)cur_boot_args.devtree_size + SZ_16K, SZ_16K);
+    /*
+     * Align the FD slot up to 2 MiB (and at least standalone_mu_slot_min_mb) so
+     * platforms whose .fd omits trailing empty blocks never place guest_ba or
+     * nvstore_pa inside Mu's FD allocation or straddling FdTop.
+     */
+    const u64 mu_slot_align = 2UL << 20;
+    if (mu_size > UINT64_MAX - (mu_slot_align - 1)) {
+        printf("HV: standalone Mu image size 0x%lx overflows\n", (unsigned long)mu_size);
+        goto fail;
+    }
+    u64 mu_slot = ALIGN_UP((u64)mu_size, mu_slot_align);
+    u64 min_mu_slot = (u64)caps->standalone_mu_slot_min_mb << 20;
+    if (mu_slot < min_mu_slot)
+        mu_slot = ALIGN_UP(min_mu_slot, mu_slot_align);
+    u64 fixed_overhead = (16UL << 20) + (64UL << 10) + ALIGN_UP(sizeof(struct boot_args), SZ_16K) +
+                         ALIGN_UP(AURA_AUTHVARS_STORE_SIZE, SZ_16K);
+    if (mu_slot > UINT64_MAX - fixed_overhead ||
+        adt_cap > UINT64_MAX - (fixed_overhead + mu_slot) ||
+        HV_WINDOWS_HIB_ADT_CAP > UINT64_MAX - (fixed_overhead + mu_slot)) {
+        printf("HV: standalone boot span overflows\n");
+        goto fail;
+    }
+    u64 boot_span = fixed_overhead + adt_cap + mu_slot;
+    u64 raw_guest_base = guest_phys_base;
+    u64 raw_mem_top = mem_top;
+    /*
+     * Trim [guest_phys_base, mem_top) clear of /chosen/carveout-memory-map
+     * regions on all SoCs so neither Mu's PrePi stack nor Aura's initial Mu
+     * placement touches firmware-reserved RAM (e.g. MTE tag storage or TZ).
+     */
+    hv_windows_trim_carveouts(cur_boot_args.phys_base, cur_boot_args.mem_size, boot_span,
+                              &guest_phys_base, &mem_top);
+    if (guest_phys_base != raw_guest_base || mem_top != raw_mem_top)
+        printf("HV: trimmed guest RAM for /chosen/carveout-memory-map: "
+               "[0x%lx, 0x%lx) -> [0x%lx, 0x%lx)\n",
+               raw_guest_base, raw_mem_top, guest_phys_base, mem_top);
     hv_windows_hib_fb = 0;
     if (hv_windows_hib_requested) {
-        struct hv_hib_layout l = hv_hib_layout(ram_base);
+        u64 hib_span = fixed_overhead + HV_WINDOWS_HIB_ADT_CAP + mu_slot;
+        struct hv_hib_layout l = hv_hib_layout(ram_base, mtp_stage, mtp_stage_size, hib_span);
         u64 fb_size = (flags & HV_WINDOWS_FB_SHADOW)
                           ? hv_hib_fb_size(cur_boot_args.video.stride, cur_boot_args.video.height)
                           : 0;
         /* guest_phys_base is past aura's heap and any reserved range below it. */
-        if (guest_phys_base <= l.fb_slot && l.fb_slot >= cur_boot_args.phys_base &&
-            l.guest_base < mem_top && adt_cap <= HV_WINDOWS_HIB_ADT_CAP &&
-            fb_size <= HV_WINDOWS_HIB_FB_SLOT) {
+        if (guest_phys_base <= l.fb_slot && heap_end <= l.heap_limit &&
+            l.fb_slot >= cur_boot_args.phys_base && l.guest_base < mem_top &&
+            l.guest_base <= UINT64_MAX - hib_span && hib_span < mem_top - l.guest_base &&
+            adt_cap <= HV_WINDOWS_HIB_ADT_CAP && fb_size <= HV_WINDOWS_HIB_FB_SLOT &&
+            !hv_windows_carveout_overlaps(cur_boot_args.phys_base, cur_boot_args.mem_size,
+                                          l.fb_slot, l.guest_base + hib_span)) {
             guest_phys_base = l.guest_base;
             hv_windows_hib_fb = l.fb_slot;
             adt_cap = HV_WINDOWS_HIB_ADT_CAP;
         } else {
-            printf("HV: winhib: no hibernation on this boot (guest RAM could start at 0x%lx, "
+            printf("HV: winhib: no hibernation on this boot (heap end 0x%lx, limit 0x%lx, "
                    "framebuffer slot 0x%lx, framebuffer size 0x%lx, device tree 0x%lx)\n",
-                   guest_phys_base, l.fb_slot, fb_size, adt_cap);
+                   heap_end, l.heap_limit, l.fb_slot, fb_size, adt_cap);
         }
         printf("HV: winhib: guest RAM [0x%lx, 0x%lx), RAM [0x%lx, +0x%lx)\n", guest_phys_base,
                mem_top, cur_boot_args.phys_base, cur_boot_args.mem_size);
     }
     size_t guest_adt_size = cur_boot_args.devtree_size;
+    u64 active_span = fixed_overhead + adt_cap + mu_slot;
+    if (guest_phys_base >= mem_top || active_span >= mem_top - guest_phys_base) {
+        printf("HV: standalone guest RAM window [0x%lx, 0x%lx) too small\n", guest_phys_base,
+               mem_top);
+        goto fail;
+    }
     u64 cursor = guest_phys_base + (16UL << 20);
     void *guest_adt = (void *)cursor;
     cursor += adt_cap;
     cursor = ALIGN_UP(cursor, 64UL << 10);
     void *mu_base = (void *)cursor;
-    /*
-     * Align the FD slot up to 2 MiB so platforms whose .fd omits trailing empty
-     * blocks (e.g. 0x1d88000 file for PcdFdSize=0x1e00000) never place guest_ba
-     * or nvstore_pa inside Mu's FD allocation or straddling FdTop.
-     */
-    size_t mu_slot = ALIGN_UP(mu_size, 2UL << 20);
     cursor += mu_slot;
     struct boot_args *guest_ba = (struct boot_args *)cursor;
     cursor += ALIGN_UP(sizeof(*guest_ba), SZ_16K);
@@ -2808,8 +3255,13 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     if (has_nvstore || hv_windows_hib_requested) {
         u32 reserve_size = has_nvstore ? nvstore_size : AURA_AUTHVARS_STORE_SIZE;
         cursor = ALIGN_UP(cursor, SZ_16K);
+        if (reserve_size > AURA_AUTHVARS_STORE_SIZE &&
+            ALIGN_UP((u64)reserve_size, SZ_16K) >= mem_top - cursor) {
+            printf("HV: standalone nvstore reservation exceeds guest RAM\n");
+            goto fail;
+        }
         nvstore_pa = has_nvstore ? cursor : 0;
-        cursor += ALIGN_UP(reserve_size, SZ_16K);
+        cursor += ALIGN_UP((u64)reserve_size, SZ_16K);
     }
 
     if (guest_phys_base >= mem_top || cursor >= mem_top) {
@@ -2817,35 +3269,40 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
                mem_top);
         goto fail;
     }
-    if (flags & HV_WINDOWS_MTP) {
-        u64 mtp_pa = hv_windows_mtp_stage_pa();
-        u64 mtp_end = mtp_pa + 0x200000UL;
-        if (mtp_pa < cursor && guest_phys_base < mtp_end) {
-            printf("HV: standalone guest payload [0x%lx, 0x%lx) overlaps MTP pool [0x%lx, 0x%lx)\n",
-                   guest_phys_base, cursor, mtp_pa, mtp_end);
-            goto fail;
-        }
+    if ((flags & HV_WINDOWS_MTP) && mtp_stage_size && mtp_stage < cursor &&
+        guest_phys_base < mtp_stage + mtp_stage_size) {
+        printf("HV: standalone guest payload [0x%lx, 0x%lx) overlaps MTP pool [0x%lx, 0x%lx)\n",
+               guest_phys_base, cursor, mtp_stage, mtp_stage + mtp_stage_size);
+        goto fail;
     }
 
     memset(guest_adt, 0, adt_cap);
     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
-    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051 || chip_id == T8152) {
+    bool gpu_fw_required =
+        (chip_id == T8142 || chip_id == T6050 || chip_id == T6051 || chip_id == T8152);
+    bool gpu_fw_ok = false;
+    if (gpu_fw_required) {
         struct windows_gpu_fw gpu_fw;
         if (hv_windows_gpu_fw_measure(&gpu_fw)) {
-            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                              HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw,
-                                              sizeof(gpu_fw))) {
+            gpu_fw_ok =
+                hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                             HV_WINDOWS_GPU_FW_PROPERTY, &gpu_fw, sizeof(gpu_fw));
+            if (!gpu_fw_ok)
                 printf("HV: standalone failed to insert /chosen/%s\n", HV_WINDOWS_GPU_FW_PROPERTY);
-            }
-            if (chip_id == T8152) {
-                u32 one = 1;
-                if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                                  HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
-                                                  sizeof(one))) {
-                    printf("HV: standalone failed to insert /chosen/%s\n",
-                           HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
-                }
-            }
+        }
+    }
+    bool unified_disp_ok = !gpu_fw_required || gpu_fw_ok;
+    if (chip_id == T6030)
+        unified_disp_ok = adt_path_offset(adt, "/arm-io/sgx") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/gfx-asc") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
+                          adt_path_offset(adt, "/arm-io/disp0") >= 0;
+    if ((caps->standalone_unified_display || chip_id == T8152) && unified_disp_ok) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one, sizeof(one))) {
+            printf("HV: standalone failed to insert /chosen/%s\n",
+                   HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
         }
     }
     if (caps->standalone_cpufreq_marker) {
@@ -2855,32 +3312,11 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("HV: standalone failed to insert /chosen/aura,windows-cpufreq-v1\n");
         }
     }
-    if (caps->standalone_mtp_handoff) {
-        u32 disabled = (flags & HV_WINDOWS_MTP) ? 0U : 1U;
-        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                          "aura,windows-mtp-disabled", &disabled,
-                                          sizeof(disabled))) {
-            printf("HV: standalone failed to insert /chosen/aura,windows-mtp-disabled\n");
-        }
-    }
-    if (chip_id == T6030) {
+    if (chip_id == T6030 && board_id == 0x04) {
         u32 one = 1;
-        if (board_id == 0x04) {
-            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                              "aura,windows-usb-j514s-v1", &one, sizeof(one))) {
-                printf("HV: standalone failed to insert /chosen/aura,windows-usb-j514s-v1\n");
-            }
-        }
-        if (adt_path_offset(adt, "/arm-io/sgx") >= 0 &&
-            adt_path_offset(adt, "/arm-io/gfx-asc") >= 0 &&
-            adt_path_offset(adt, "/arm-io/dcp") >= 0 &&
-            adt_path_offset(adt, "/arm-io/disp0") >= 0) {
-            if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
-                                              HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &one,
-                                              sizeof(one))) {
-                printf("HV: standalone failed to insert /chosen/%s\n",
-                       HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY);
-            }
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-usb-j514s-v1", &one, sizeof(one))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-usb-j514s-v1\n");
         }
     }
     {
@@ -2925,9 +3361,31 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
+    if (hv_windows_afe_reset_offered()) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,mtp-afe-reset-hvc-v1", &one, sizeof(one)))
+            printf("HV: standalone failed to insert /chosen/aura,mtp-afe-reset-hvc-v1\n");
+    }
     if (chip_id == T8142) {
         hv_soc_sleep_init();
         hv_s2r_init();
+    }
+    if (n1_ok && !hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                               "aura,windows-n1-v1", n1_desc, sizeof(n1_desc)))
+        printf("HV: standalone failed to insert /chosen/aura,windows-n1-v1; no N1\n");
+    if (caps->standalone_mtp) {
+        /*
+         * 1 on a Mac without an MTP: Mu takes an absent property for a handoff and would publish
+         * MTP0 with nothing behind. A handoff that failed has already ended the boot in hv_init().
+         */
+        u32 mtp_disabled = (flags & HV_WINDOWS_MTP) ? 0U : 1U;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-mtp-disabled", &mtp_disabled,
+                                          sizeof(mtp_disabled))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-mtp-disabled\n");
+            goto fail;
+        }
     }
     struct hv_j313_gpu_regions j313_gpu;
     bool j313_gpu_handoff = false;
@@ -2974,35 +3432,6 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         goto fail;
     }
-    if (caps->standalone_map_top_dram) {
-        u64 top_start = ALIGN_DOWN(mem_top, SZ_16K);
-        u64 top_end = ALIGN_DOWN(phys_top, SZ_16K);
-        if (top_end > top_start && hv_map_hw(top_start, top_start, top_end - top_start) < 0) {
-            printf("HV: failed to map top-of-DRAM carveouts [0x%lx, 0x%lx)\n", top_start, top_end);
-            goto fail;
-        }
-        for (size_t i = 0; i < mcc_carveout_count; i++) {
-            u64 cb = mcc_carveouts[i].base;
-            u64 cs = mcc_carveouts[i].size;
-            if (!cs)
-                continue;
-            if (cb > UINT64_MAX - cs) {
-                printf("HV: invalid MCC carveout 0x%lx+0x%lx\n", cb, cs);
-                goto fail;
-            }
-            u64 ustart = ALIGN_DOWN(cb, SZ_16K);
-            u64 uend = ALIGN_UP(cb + cs, SZ_16K);
-            if (uend < ustart) {
-                printf("HV: invalid MCC carveout alignment 0x%lx+0x%lx\n", cb, cs);
-                goto fail;
-            }
-            printf("HV: unmap MCC carveout 0x%lx..0x%lx\n", ustart, uend - 1);
-            if (hv_unmap(ustart, uend - ustart) < 0) {
-                printf("HV: failed to unmap MCC carveout [0x%lx, 0x%lx)\n", ustart, uend);
-                goto fail;
-            }
-        }
-    }
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
          * (specifically the four top-of-RAM UAT regions above mem_top) into Stage-2. */
@@ -3035,6 +3464,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             }
         }
     }
+    if (caps->standalone_launcher_map && !hv_standalone_map_high_ram(orig_mem_top))
+        goto fail;
 
     /* Native 32bpp BGRA needs no 250 Hz shadow conversion tick: use 100 Hz for housekeeping. */
     hv_tick_interval = mrs(CNTFRQ_EL0) / ((flags & HV_WINDOWS_FB_SHADOW) ? 250 : 100);
@@ -3059,39 +3490,16 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     sysop("isb");
 
     /*
-     * Point of no return: all fallible setup has succeeded. Retire Aura's USB
-     * device-mode gadget, park T8103 USB-C controllers for Mu host bring-up,
+     * Point of no return: all fallible setup has succeeded. Release all USB-C
+     * ports (including USB0) for Mu/Windows host ownership, restore HPM IRQs,
      * and disarm Aura's boot watchdog right before entering the guest.
      * Any return from hv_start() reboots cleanly rather than returning to
      * ordinary payload failure handling without USB or watchdog recovery.
      */
-    if (chip_id == T8103) {
-        usb_iodev_shutdown();
-        for (int idx = 0; idx < 2; idx++) {
-            char path[32];
-            int drd_path[8];
-            u64 pipe_base = 0;
-
-            snprintf(path, sizeof(path), "/arm-io/atc-phy%d", idx);
-            pmgr_adt_power_enable(path);
-            snprintf(path, sizeof(path), "/arm-io/dart-usb%d", idx);
-            pmgr_adt_power_enable(path);
-            snprintf(path, sizeof(path), "/arm-io/usb-drd%d", idx);
-            pmgr_adt_power_enable(path);
-
-            if (adt_path_offset_trace(adt, path, drd_path) > 0 &&
-                adt_get_reg(adt, drd_path, "reg", 3, &pipe_base, NULL) == 0 && pipe_base) {
-                /* Hold DWC3 reset + force clamp (AON_GEN +0x1C: clear BIT0, set BIT4) */
-                clear32(pipe_base + 0x1c, BIT(0));
-                set32(pipe_base + 0x1c, BIT(4));
-                /* Park PIPE mux on DUMMY (MUX_CTRL +0x0C = 0x22) */
-                write32(pipe_base + 0x0c, 0x22);
-                sysop("dsb sy");
-                printf("HV: T8103 usb-drd%d parked for Mu USB-C host bringup (pipe=0x%lx)\n",
-                       idx, pipe_base);
-            }
-        }
-    }
+    if (caps->release_non_proxy_usb)
+        usb_release_non_proxy_for_guest(IODEV_MAX);
+    if (caps->restore_hpm_irqs)
+        usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
 
     wdt_disarm_boot();
     if (!hv_windows_trial_start())
@@ -3134,8 +3542,103 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 fail:
     if (t6030_pcie_handed_off)
         hv_pcie_t6030_teardown();
+    /*
+     * As in hv_start_session(): hv_init() may have started the MTP, which writes to its staging
+     * pages, and Stage 2 may be half built. Stop the MTP, quarantine the session against any
+     * later guest entry, and clear standalone/hibernation state.
+     */
+    hv_windows_mtp_stop();
+    hv_windows_quarantine();
+    hv_windows_hib_fb = 0;
     standalone_mu_active = false;
     return -1;
+}
+
+static u64 adt_el2_pa;
+static u64 adt_el2_size;
+static u64 adt_el2_window_size;
+
+static int hv_map_el2_adt_alias(const struct hv_soc_caps *caps)
+{
+    adt_el2_pa = 0;
+    adt_el2_size = 0;
+    adt_el2_window_size = 0;
+
+    if (!caps->map_el2_adt_alias)
+        return 0;
+
+    u64 devtree_size = cur_boot_args.devtree_size;
+    if (!adt || !devtree_size || devtree_size > UINT64_MAX - (SZ_16K - 1)) {
+        printf("HV: invalid devtree_size 0x%lx for EL2 ADT alias\n", (unsigned long)devtree_size);
+        return -1;
+    }
+
+    u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
+    u64 adt_size = ALIGN_UP(devtree_size, SZ_16K);
+    if (hv_map_hw(adt_base, (u64)adt, adt_size) < 0) {
+        printf("HV: cannot map the Mu ADT alias\n");
+        return -1;
+    }
+
+    u64 backed = adt_size;
+    /*
+     * Back what legacy drivers map past the end of the tree (up to ADT_EL2_WINDOW_SIZE).
+     * Windows cleans the cache of every page of a dropped mapping once it tracks 2 GiB
+     * of them, read or not, and an unmapped page is fatal. Larger ADTs (> ADT_EL2_WINDOW_SIZE)
+     * are already backed across their full ALIGN_UP(devtree_size, SZ_16K) span.
+     */
+    if (adt_size < ADT_EL2_WINDOW_SIZE) {
+        void *filler = memalign(SZ_16K, SZ_16K);
+        if (filler) {
+            memset(filler, 0, SZ_16K);
+            dc_civac_range(filler, SZ_16K);
+            sysop("dsb sy");
+        }
+        for (u64 off = adt_size; off < ADT_EL2_WINDOW_SIZE; off += SZ_16K) {
+            if (!filler || hv_map_hw(adt_base + off, (u64)filler, SZ_16K) < 0) {
+                printf("HV: ADT alias ends at 0x%lx, short of the drivers' window\n", off);
+                break;
+            }
+            backed = off + SZ_16K;
+        }
+    }
+
+    adt_el2_pa = adt_base;
+    adt_el2_size = adt_size;
+    adt_el2_window_size = backed;
+    return 0;
+}
+
+bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out)
+{
+    if (!adt_el2_pa || !adt_el2_size) {
+        if (pa_out)
+            *pa_out = 0;
+        if (size_out)
+            *size_out = 0;
+        if (window_out)
+            *window_out = 0;
+        return false;
+    }
+    if (pa_out)
+        *pa_out = adt_el2_pa;
+    if (size_out)
+        *size_out = adt_el2_size;
+    if (window_out)
+        *window_out = adt_el2_window_size;
+    return true;
+}
+
+/*
+ * What a session ended with.  A CPU or the MTP handoff that did not stop in time is an error to a
+ * host, which must not start another guest.  A standalone boot starts none: there the guest's own
+ * SYSTEM_OFF (1) or SYSTEM_RESET (2) stands, or a shutdown would end as a restart.
+ */
+static int hv_session_status(int result, int exit_reason, bool standalone)
+{
+    if (standalone && (exit_reason == 1 || exit_reason == 2))
+        return exit_reason;
+    return result ? result : exit_reason;
 }
 
 static int hv_start_session(void *entry, u64 regs[4])
@@ -3265,6 +3768,11 @@ static int hv_start_session(void *entry, u64 regs[4])
     if (caps->slow_primary_tick) {
         hv_tick_interval = mrs(CNTFRQ_EL0) / HV_SLOW_TICK_RATE;
         printf("HV: %s: arming safe primary EL2 liveness tick\n", caps->name);
+    } else if (caps->lower_tick_when_fb_paused && hv_has_ecv && hv_fast_ipi()) {
+        u64 rate = hv_windows_active_tick_rate();
+        hv_tick_interval = mrs(CNTFRQ_EL0) / rate;
+        printf("HV: %s: ECV + Fast-IPI active; primary host tick set to %lu Hz\n",
+               caps->name, rate);
     } else {
         printf("HV: Arming primary host tick\n");
     }
@@ -3272,14 +3780,7 @@ static int hv_start_session(void *entry, u64 regs[4])
     hv_want_cpu = -1;
     hv_cpus_in_guest = BIT(smp_id());
 
-    u64 adt_base = caps->adt_36bit_va ? ADT_EL2_36_BIT : ADT_EL2_42_BIT;
-
-    u64 adt_size = ALIGN_UP(cur_boot_args.devtree_size, SZ_16K);
-    int adt_mapped = 0;
-    if (caps->map_el2_adt_alias)
-        adt_mapped = hv_map_hw(adt_base, (u64)adt, adt_size);
-    if (adt_mapped < 0) {
-        printf("HV: cannot map the Mu ADT alias\n");
+    if (hv_map_el2_adt_alias(caps) < 0) {
         hv_windows_mtp_stop();
         hv_windows_quarantine();
         return -1;
@@ -3299,13 +3800,13 @@ static int hv_start_session(void *entry, u64 regs[4])
 
 #ifdef WINDOWS_AUDIO
     /*
-     * AOP audio on a host-launched J813 (hv_audio_j813.c): the RO handoff page and the dart-aop
+     * AOP audio on a host-launched boot (hv_audio_j813.c): the RO handoff page and the AOP DART
      * DMA arena for AppleAopAudio, on top of the host's mappings, as the standalone boot does.
      * Its buffers come from Aura's heap, below guest RAM. J8MEDCAP reports it to the driver
      * only once it is ready. Not fatal.
      */
-    if (chip_id == T8142 && !hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
-        printf("HV: T8142: audio setup failed (non-fatal)\n");
+    if (!hv_standalone_mu_active() && hv_audio_j813_prepare() < 0)
+        printf("HV: %s: audio setup failed (non-fatal)\n", caps->name);
 #endif
 
 #ifdef WINDOWS_TOUCHID
@@ -3320,16 +3821,8 @@ static int hv_start_session(void *entry, u64 regs[4])
             if (!started_here || nvme_init()) {
                 if (hv_sep_j804_snapshot_xart_nvme() < 0)
                     printf("HV: Touch ID xART snapshot unavailable (non-fatal)\n");
-                if (started_here) {
-                    if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051) {
-                        nvme_quiesce_for_next = true;
-                        nvme_request_normal_shutdown();
-                        (void)nvme_shutdown();
-                        nvme_quiesce_for_next = false;
-                    } else {
-                        (void)nvme_shutdown();
-                    }
-                }
+                if (started_here)
+                    (void)hv_nvme_shutdown_for_guest();
             } else {
                 printf("HV: NVMe init failed during Touch ID xART snapshot (non-fatal)\n");
             }
@@ -3401,8 +3894,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     }
     /* Once, drained or not; see docs/windows-tlbi-trap-count.md. */
     hv_report_tlbi_traps();
-    int status = result ? result : __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE);
-    return status;
+    return hv_session_status(result, __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE),
+                             standalone_mu_active);
 }
 
 static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
@@ -3694,13 +4187,13 @@ void hv_windows_system_exit(bool reset)
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2
     /* Keep the strip on the panel from here to the reset: a stall names its step. */
-    if (!hv_soc_caps_get()->standalone_hide_logstrip)
+    if (!(hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip))
         hv_logstrip_force();
 #endif
     printf("HV: Windows requested SYSTEM_%s on CPU %d; draining guest CPUs\n",
            reset ? "RESET" : "OFF", smp_id());
 #ifdef ESP_STAGE2
-    if (!hv_soc_caps_get()->standalone_hide_logstrip)
+    if (!(hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip))
         hv_fb_logstrip_refresh();
 #endif
     hv_exit_guest();
@@ -4296,13 +4789,10 @@ void hv_tick(struct exc_info *ctx)
     hv_tick_stage(HV_EXIT_STAGE_FB);
     /*
      * A floor, not the main path: this runs with the big hypervisor lock held,
-     * so it converts only a band. Idle cores parking in WFI do the bulk of the
-     * work, unlocked. See hv_fb_convert_slice().
+     * so it converts only a paced band. Idle cores parking in WFI do the bulk
+     * of the work, unlocked. See hv_fb_convert_tick().
      */
-    if (hv_soc_caps_get()->slow_primary_tick)
-        hv_fb_convert_tick();
-    else
-        hv_fb_convert_slice(HV_FB_SLICE_TICK);
+    hv_fb_convert_tick();
     hv_tick_stage(HV_EXIT_STAGE_REPORT);
     /* Same budget rationale as the slice above: bounded work on an exit that
      * was happening anyway. One tile row is 40 tiles of 64x64 on this panel. */

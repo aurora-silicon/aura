@@ -984,6 +984,15 @@ bool hv_handle_msr_unlocked(struct exc_info *ctx, u64 iss)
 
 bool hv_handle_aura_call(struct exc_info *ctx) {
     if (ctx->regs[0] == HV_FB_SHADOW_CTL_MAGIC) {
+        if (ctx->regs[1] == HV_FB_SHADOW_CTL_QUERY_ADT) {
+            u64 pa = 0, size = 0, window = 0;
+            bool ok = hv_adt_el2_info(&pa, &size, &window);
+            ctx->regs[0] = HV_AURA_CAP_VALID | (ok ? 1ULL : 0ULL);
+            ctx->regs[1] = pa;
+            ctx->regs[2] = size;
+            ctx->regs[3] = window;
+            return true;
+        }
         ctx->regs[0] = hv_fb_shadow_ctl(ctx->regs[1]);
         return true;
     }
@@ -1069,8 +1078,7 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             ctx->regs[0] = HV_CSM_CTL_ACK;
             return true;
         }
-        if (ctx->regs[1] == HV_CSM_CTL_OP_POWER_CLOSE && hv_csm_power_available()) {
-            hv_csm_power_close();
+        if (ctx->regs[1] == HV_CSM_CTL_OP_POWER_CLOSE && hv_csm_power_close()) {
             ctx->regs[0] = HV_CSM_CTL_ACK;
             return true;
         }
@@ -1098,10 +1106,22 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
         ctx->regs[1] = output;
         return true;
     }
-    if (ctx->regs[0] == HV_TIMER_REFLECT_CALL_MAGIC &&
-        (ctx->regs[1] == 17 || ctx->regs[1] == 18)) {
-        hv_timer_reflect_guest_rearm(ctx->regs[1] == 17, false, 0, true);
-        return true;
+    if (ctx->regs[0] == HV_TIMER_REFLECT_CALL_MAGIC) {
+        u64 p_intid = hv_gic_timer_p_intid();
+        u64 v_intid = hv_gic_timer_v_intid();
+        /*
+         * Mu's AppleAicV2Dxe always completes reflected timers using its logical
+         * IDs 17 (physical) / 18 (virtual) across all SoC families, while newer
+         * callers may pass the GTDT PPI returned by hv_gic_timer_{p,v}_intid()
+         * (30/27 on M1-M3, 17/18 on M4-M6). All valid timer IDs are < 0x100,
+         * disjoint from the 0x100+ REPOST/CONTROLLER_READY/PROGRESS opcodes.
+         */
+        bool is_p = (ctx->regs[1] == p_intid || ctx->regs[1] == 17);
+        bool is_v = (ctx->regs[1] == v_intid || ctx->regs[1] == 18);
+        if (is_p || is_v) {
+            hv_timer_reflect_guest_rearm(is_p, false, 0, true);
+            return true;
+        }
     }
     if (ctx->regs[0] == HV_TIMER_REFLECT_CALL_MAGIC &&
         (ctx->regs[1] == HV_TIMER_REFLECT_CALL_REPOST_P ||
@@ -1120,6 +1140,9 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             if (step == NTASI_STEP_LOCAL_UNIT_READY)
                 native_aic_local_unit_ready[cpu] = true;
         }
+        if (step == NTASI_STEP_IOUNIT_ENTER) {
+            __atomic_store_n(&native_aic_iounit_entered, true, __ATOMIC_RELEASE);
+        }
         printf("HV: ntasi-step: %ld (CPU %d, phase active=%d ready=%d)\n",
                ctx->regs[2], smp_id(), hv_native_aic_windows_active(),
                hv_native_aic_windows_ready());
@@ -1136,15 +1159,24 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
          * rather than silently accepted.
          */
         if (cpu < MAX_CPUS && !hv_native_aic_windows_ready() &&
+            !__atomic_load_n(&native_aic_iounit_entered, __ATOMIC_ACQUIRE) &&
             native_aic_local_unit_ready[cpu] &&
             native_aic_last_progress[cpu] == NTASI_STEP_LOCAL_UNIT_READY) {
             /*
-             * The v5 AIC3 HAL emits this same leaf at two readiness boundaries.
-             * At step 35 Windows still calls ICC_IAR1_EL1; moving the timer to
-             * native EVENT here creates a permanent spurious-IAR interrupt
-             * loop. A later call, after step 23 (IOUNIT_ENTER), falls through
-             * and performs the real one-shot handoff.
+             * Both the deployed v5 AIC3 HAL (on cold boot and S4 resume) and
+             * current AicHal (on S4 resume, where Context->Initialized is
+             * already TRUE) emit CONTROLLER_READY at step 35 before
+             * InitializeIoUnit runs. At step 35 Windows still calls
+             * ICC_IAR1_EL1; moving the timer to native EVENT here creates a
+             * permanent spurious-IAR interrupt loop. Record the deferred
+             * readiness here: on cold boot InitializeIoUnit completes its
+             * MASK_SET sweep and emits CONFIG enable / CONTROLLER_READY before
+             * returning; on S4 resume InitializeIoUnit returns early without
+             * another CONTROLLER_READY, and hv_native_aic_complete_deferred_s4_handoff()
+             * completes handoff on the BSP right before the first PSCI CPU_ON
+             * (or first post-IoUnit EVENT read on a 1-CPU boot).
              */
+            __atomic_store_n(&native_aic_ready_deferred_step35[cpu], true, __ATOMIC_RELEASE);
             ctx->regs[0] = HV_TIMER_REFLECT_READY_ACCEPTED;
             return true;
         }

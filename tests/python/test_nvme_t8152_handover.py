@@ -19,8 +19,9 @@ from host_compiler import host_cc
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / "tests/nvme_t8152_host"
 
-HEADERS = ("adt.h", "asc.h", "assert.h", "dart.h", "iova.h", "malloc.h", "memory.h", "pcie.h",
-           "pmgr.h", "sart.h", "smp.h", "soc.h", "string.h", "types.h", "utils.h", "xnuboot.h")
+HEADERS = ("adt.h", "asc.h", "assert.h", "dart.h", "exception.h", "iova.h", "malloc.h",
+           "memory.h", "pcie.h", "pmgr.h", "sart.h", "smp.h", "soc.h", "string.h", "types.h",
+           "utils.h", "xnuboot.h")
 STAGES = {"stage1": "", "stage2": "#define ESP_STAGE2\n"}
 
 

@@ -1,21 +1,66 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Optional J516c legacy-boot telemetry. The BSP owns a fresh RTKit session.
+ * Optional legacy-boot battery and fan SMC telemetry for fanned laptops.
+ * The BSP owns a fresh RTKit session discovered via live ADT (/arm-io/smc)
+ * and runtime SMC key probing (BUIC + FNum >= 1).
  * The guest cannot select a key, supply a pointer or set fan targets.
  */
+#include "adt.h"
 #include "hv.h"
 #include "smc.h"
 #include "smp.h"
-#include "soc.h"
 #include "utils.h"
 
 static smc_dev_t *controller;
 static bool failed;
 static u64 next_read;
+/* 0 = unprobed, 1 = runtime-supported (BUIC + FNum >= 1), -1 = unsupported. */
+static int probe_state;
+
+static bool csm_smc_adt_present(void)
+{
+    return adt && adt_path_offset(adt, "/arm-io/smc") >= 0;
+}
+
+static bool probe_smc_support(smc_dev_t *smc)
+{
+    u8 buic = 0, fnum = 0;
+
+    if (smc_read_key(smc, 0x42554943u, &buic, 1) != 0 || buic > 100u)
+        return false;
+    if (smc_read_key(smc, 0x464e756du, &fnum, 1) != 0 || fnum < 1u)
+        return false;
+    return true;
+}
+
+bool hv_csm_power_probed(void)
+{
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    return controller != NULL || probe_state > 0;
+}
 
 bool hv_csm_power_available(void)
 {
-    return chip_id == T6031 && board_id == 0x46 && smp_id() == boot_cpu_idx;
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    if (controller)
+        return true;
+    if (probe_state != 0)
+        return probe_state > 0;
+    if (!csm_smc_adt_present())
+        return false;
+
+    smc_dev_t *s = smc_init_timed(300000);
+    if (!s) {
+        probe_state = -1;
+        return false;
+    }
+    smc_set_timeout(s, 10000);
+    bool ok = probe_smc_support(s);
+    smc_shutdown_timed(s, 100000);
+    probe_state = ok ? 1 : -1;
+    return ok;
 }
 
 #ifdef AURA_CSM_BOOST
@@ -33,7 +78,7 @@ static struct {
     u32 maximum[2];
     u32 poll;
     u64 relock_deadline;
-    u64 unlock_deadline, spin_deadline, cool_deadline, ramp_deadline;
+    u64 unlock_deadline, spin_deadline, confirm_deadline, cool_deadline, ramp_deadline;
 } boost;
 
 static bool command_ok(int ret)
@@ -131,7 +176,7 @@ static void release_fans(bool closing)
         if (failed || rejected)
             goto unconfirmed;
         boost.relock_deadline = timeout_calculate(6000000);
-        boost.unlock_deadline = boost.spin_deadline = 0;
+        boost.unlock_deadline = boost.spin_deadline = boost.confirm_deadline = 0;
         boost.cool_deadline = boost.ramp_deadline = 0;
         boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     }
@@ -162,7 +207,7 @@ unconfirmed:
     boost.disabled = true;
     boost.unconfirmed = true;
     boost.relock_deadline = boost.unlock_deadline = boost.spin_deadline = 0;
-    boost.cool_deadline = boost.ramp_deadline = 0;
+    boost.confirm_deadline = boost.cool_deadline = boost.ramp_deadline = 0;
     boost.owned = 0;
     boost.unlocked = boost.cold = boost.stopped = boost.spinup = boost.saw_auto = false;
     printf("HV: CSM fan release unconfirmed\n");
@@ -209,6 +254,7 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         return false;
     }
 
+    const bool ac = (flags & (BIT(1) | BIT(24))) == (BIT(1) | BIT(24));
     if (boost.owned == 3) {
         if (mode0 != 1 || mode1 != 1)
             goto abort;
@@ -232,7 +278,9 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
                 at_speed = false;
             }
         }
-        if (hot > 650)
+        /* Keep the nine-degree gap to the stopped-fan start point.
+         * The original 20 s dwell and all release checks still apply. */
+        if (hot > (ac ? 590u : 650u))
             boost.cool_deadline = 0;
         else if (!boost.cool_deadline)
             boost.cool_deadline = timeout_calculate(20000000);
@@ -246,11 +294,20 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
     bool stopped = !rpm0 && !rpm1 && mode0 == 3 && mode1 == 3;
     bool stable_stop = stopped && boost.stopped;
     boost.stopped = stopped;
-    if (rpm0 < 1000 || rpm1 < 1000)
+    if (rpm0 < 1000 || rpm1 < 1000) {
         boost.spinup = true;
-    /* Start at the stopped-rotor guard threshold. Finish a pending wake
-     * across a small temperature dip, but cancel it after cooldown. */
-    if (hot < (boost.unlocked ? 700 : stable_stop ? 740 : 750)) {
+        boost.confirm_deadline = 0;
+    }
+    /* On the powered J516c, request cooling while the chip is still
+     * below the stopped-rotor throttle. Mu keeps the conservative worker
+     * budget until both tachometers actually report movement. */
+    u32 start = stable_stop ? 740 : 750;
+    u32 cancel = 700;
+    if (ac) {
+        start = stable_stop ? 680 : 690;
+        cancel = 620;
+    }
+    if (hot < (boost.unlocked ? cancel : start)) {
         if (boost.unlocked) {
             if (boost.cold)
                 printf("HV: CSM wake cancel poll=%u hot=%u rpm=%u/%u\n", boost.poll, hot, rpm0,
@@ -263,7 +320,10 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         goto abort;
 
     if (boost.unlocked) {
-        if (timeout_expired(boost.spin_deadline ? boost.spin_deadline : boost.unlock_deadline))
+        /* Both rotors must reach speed within the original spin window.
+         * Only the next consecutive good sample may cross its boundary. */
+        if (timeout_expired(boost.spin_deadline ? boost.spin_deadline : boost.unlock_deadline) &&
+            (!boost.confirm_deadline || timeout_expired(boost.confirm_deadline)))
             goto abort;
         if (!boost.saw_auto && (mode0 == 3 || mode1 == 3))
             return false;
@@ -305,6 +365,8 @@ static bool boost_step(u32 hot, u32 mode0, u32 mode1, u64 data, u64 flags, u64 l
         }
         if (boost.spinup) {
             boost.spinup = false;
+            if (boost.cold)
+                boost.confirm_deadline = timeout_calculate(2000000);
             printf("HV: CSM fans spinning, deferring acquisition for one poll\n");
             return false;
         }
@@ -346,10 +408,15 @@ abort:
 }
 #endif
 
-void hv_csm_power_close(void)
+bool hv_csm_power_close(void)
 {
-    if (!hv_csm_power_available())
-        return;
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    if (!controller) {
+        next_read = 0;
+        failed = false;
+        return csm_smc_adt_present() && probe_state >= 0;
+    }
 #ifdef AURA_CSM_BOOST
     release_fans(true);
     boost = (typeof(boost)){0};
@@ -358,6 +425,7 @@ void hv_csm_power_close(void)
     controller = NULL;
     next_read = 0;
     failed = false;
+    return true;
 }
 
 static bool read_sensor(const char name[5], u32 width, u32 *value)
@@ -407,16 +475,28 @@ void hv_csm_power_read(u64 *out)
     u64 flags = 0, data = 0, limits = 0;
 
     out[0] = out[1] = out[2] = 0;
-    if (!hv_csm_power_available() || failed || (next_read && !timeout_expired(next_read)))
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx || failed || probe_state < 0 ||
+        !csm_smc_adt_present() || (next_read && !timeout_expired(next_read)))
         return;
     next_read = timeout_calculate(1000000);
     if (!controller) {
         controller = smc_init_timed(300000);
         if (!controller) {
             failed = true;
+            if (probe_state == 0)
+                probe_state = -1;
             return;
         }
         smc_set_timeout(controller, 10000);
+        if (probe_state == 0) {
+            if (!probe_smc_support(controller)) {
+                probe_state = -1;
+                smc_shutdown_timed(controller, 100000);
+                controller = NULL;
+                return;
+            }
+            probe_state = 1;
+        }
     }
 
     /* x1 low 16 bits are independent validity flags. The next four bytes
@@ -445,25 +525,41 @@ void hv_csm_power_read(u64 *out)
     }
     /* x2 holds two signed deci-C values and the two tachometers.
      * x3 holds both hardware RPM limits. All slots are 16 bits. */
-    if (read_sensor("FNum", 1, &v) && v == 2) {
-        if (read_sensor("F0Md", 1, &mode0) && read_sensor("F1Md", 1, &mode1) &&
-            (mode0 == 0 || mode0 == 3) && (mode1 == 0 || mode1 == 3))
-            flags |= BIT(3) | BIT(40);
-        for (u32 i = 0; i < ARRAY_SIZE(fans); i++) {
-            if (!read_float(fans[i], 1, &v) || v > 20000 || (i >= 2 && !v))
-                continue;
-            flags |= BIT(6 + i);
-            if (i < 2)
-                data |= (u64)v << (32 + 16 * i);
-            else
-                limits |= (u64)v << (16 * (i - 2));
+    u32 fnum = 0;
+    if (read_sensor("FNum", 1, &fnum) && (fnum == 1 || fnum == 2)) {
+        if (fnum == 2) {
+            if (read_sensor("F0Md", 1, &mode0) && read_sensor("F1Md", 1, &mode1) &&
+                (mode0 == 0 || mode0 == 3) && (mode1 == 0 || mode1 == 3))
+                flags |= BIT(3) | BIT(40);
+            for (u32 i = 0; i < ARRAY_SIZE(fans); i++) {
+                if (!read_float(fans[i], 1, &v) || v > 20000 || (i >= 2 && !v))
+                    continue;
+                flags |= BIT(6 + i);
+                if (i < 2)
+                    data |= (u64)v << (32 + 16 * i);
+                else
+                    limits |= (u64)v << (16 * (i - 2));
+            }
+        } else {
+            if (read_sensor("F0Md", 1, &mode0) && (mode0 == 0 || mode0 == 3))
+                flags |= BIT(3) | BIT(40);
+            if (read_float("F0Ac", 1, &v) && v <= 20000) {
+                flags |= BIT(6);
+                data |= (u64)v << 32;
+            }
+            if (read_float("F0Mx", 1, &v) && v > 0 && v <= 20000) {
+                flags |= BIT(8);
+                limits |= (u64)v;
+            }
         }
     }
 #ifdef AURA_CSM_BOOST
-    if (boost_step(hottest, mode0, mode1, data, flags, limits))
-        flags = (flags & ~(0xffULL << 40)) | BIT(3) | BIT(41);
-    else if (boost.unlocked || boost.owned || boost.unconfirmed)
-        flags &= ~(BIT(3) | BIT(40));
+    if (fnum == 2 || boost.owned || boost.unlocked || boost.relock_deadline) {
+        if (boost_step(hottest, mode0, mode1, data, flags, limits))
+            flags = (flags & ~(0xffULL << 40)) | BIT(3) | BIT(41);
+        else if (boost.unlocked || boost.owned || boost.unconfirmed)
+            flags &= ~(BIT(3) | BIT(40));
+    }
 #endif
     if (!failed) {
         out[0] = flags;

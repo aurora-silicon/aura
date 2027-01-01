@@ -238,3 +238,187 @@ def test_t8152_pmu_undef_and_nv2_config_bits():
         windows.CONFIG_SOFT_GIC_TRAPALL)
     flags_nv2 = [t[1] for t in run("nv2").trace if isinstance(t, tuple) and t[0] == "config"]
     assert len(flags_nv2) == 1 and (flags_nv2[0] & windows.CONFIG_NESTED_EL2)
+
+
+def test_ascwrap_v8_mtp_running_pmgr2_t8152_layout():
+    """Real pmgr2,t8152 layout: flags.no_ps on real MTP_* domains + service-ID clock-gates."""
+    asc_base = 0x314600000
+    nub_addr = 0x3082802c0
+    mtp_base = 0x30828c000
+    dcs0_addr = 0x300700100
+    virt_base = 0x300700000
+
+    class FakeDev:
+        def __init__(self, did, name, *, no_ps, group, offset, parents, addr):
+            self.id2 = did
+            self.name = name
+            self.flags = SimpleNamespace(no_ps=no_ps)
+            self.group = group
+            self.offset = offset
+            self.parents = parents
+            self.addr = addr
+
+    mtp_names = [
+        "MTP_FABRIC", "MTP_GPIO", "MTP_BASE", "MTP_PERIPH", "MTP_CPU", "MTP_DMA",
+        "MTP_SHIM_PCLK", "MTP_SCM_FABRIC", "MTP_SPI0", "MTP_SPI1", "MTP_I2CM0",
+        "MTP_UART0", "MTP_SRAM",
+    ]
+    devs = [
+        # Unrelated powered-on domain colliding with PMGR2 service ID 0x1!
+        FakeDev(0x001, "DCS0", no_ps=False, group=0, offset=0x100, parents=(0, 0), addr=dcs0_addr),
+        # Parent NUB_FABRIC (pmgr2 real domain with flags.no_ps=True, group=1, offset=0x2c0).
+        FakeDev(0x0db, "NUB_FABRIC", no_ps=True, group=1, offset=0x2c0, parents=(0, 0),
+                addr=nub_addr),
+        # True virtual entry (flags.no_ps=True, group=0, offset=0): must NEVER read virt_base!
+        FakeDev(0x1f0, "MTP_VIRT-V", no_ps=True, group=0, offset=0, parents=(0x121, 0),
+                addr=virt_base),
+    ]
+    for idx, name in enumerate(mtp_names):
+        parent = 0x0db if idx == 0 else 0x121
+        devs.append(FakeDev(0x121 + idx, name, no_ps=True, group=1,
+                            offset=0xc000 + idx * 0x20, parents=(parent, 0),
+                            addr=mtp_base + idx * 0x20))
+
+    class FakeMtp:
+        compatible = ["iop,ascwrap-v8"]
+        # Poisoned PMGR2 service ID colliding with powered-on DCS0 (id2=0x001).
+        clock_gates = [0x001]
+        def get_reg(self, idx):
+            assert idx == 0
+            return (asc_base, 0x4000)
+        def __iter__(self):
+            return iter(())
+
+    class FakePmgr2:
+        compatible = ["pmgr2,t8152"]
+        edt_property_ver = 2
+        devices = devs
+        ps_groups = [object(), object()]
+
+    class FakePmgr2ADT:
+        _pmgr_path = "/arm-io/pmgr-child"
+        _pmgr_use_group_and_offset = True
+        def __getitem__(self, key):
+            if key == "/arm-io/mtp":
+                return FakeMtp()
+            if key == "/arm-io/pmgr-child":
+                return FakePmgr2()
+            if key == "/arm-io/pmgr":
+                return SimpleNamespace(compatible=["pmgr2,arch"])
+            raise KeyError(key)
+        def pmgr_dev_get_id(self, d): return d.id2
+        def pmgr_dev_get_parents(self, d): return d.parents
+        def pmgr_dev_get_addr(self, d): return d.addr
+
+    adt = FakePmgr2ADT()
+
+    # 1. DCS0 on, MTP_* off: must NOT read ASC_CPU_CONTROL, DCS0, or virt_base.
+    reads = []
+    regs = {dcs0_addr: 0xf0, nub_addr: 0xf0, asc_base + 0x44: 0x10}
+    def reader(addr):
+        reads.append(addr)
+        assert addr != virt_base, "must not read true virtual group=0/offset=0"
+        assert addr != dcs0_addr, "must not index PMGR2 devices[].id2 with service ID clock-gates"
+        return regs.get(addr, 0x00)
+    running, _detail = windows.ascwrap_v8_mtp_running(adt, reader)
+    assert running is False
+    assert (asc_base + 0x44) not in reads
+
+    # 2. 12 of 13 MTP_* on, MTP_SRAM off: must NOT read ASC_CPU_CONTROL.
+    reads.clear()
+    for i in range(12):
+        regs[mtp_base + i * 0x20] = 0xf0
+    regs[mtp_base + 12 * 0x20] = 0x00
+    running, _detail = windows.ascwrap_v8_mtp_running(adt, reader)
+    assert running is False
+    assert (asc_base + 0x44) not in reads
+
+    # 3. All 13 MTP_* + NUB_FABRIC on and ASC_CPU_CONTROL RUN set -> True (refuse chainload).
+    reads.clear()
+    regs[mtp_base + 12 * 0x20] = 0xf0
+    running, _detail = windows.ascwrap_v8_mtp_running(adt, reader)
+    assert running is True
+    assert (asc_base + 0x44) in reads
+
+    # 4. All domains on, RUN clear -> False.
+    reads.clear()
+    regs[asc_base + 0x44] = 0x00
+    running, _detail = windows.ascwrap_v8_mtp_running(adt, reader)
+    assert running is False
+    assert (asc_base + 0x44) in reads
+
+
+def test_m5_max_j714c_j716c_accept_both_6050_and_6051(tmp_path):
+    """Live J714c/J716c run on 0x6050; explicit profiles also accept 0x6051 without breaking 0x6050."""
+    import hashlib
+    import json
+
+    fd = tmp_path / "mu.fd"
+    fd.write_bytes(bytes(range(256)) * 64)
+    digest = hashlib.sha256(fd.read_bytes()).hexdigest()
+
+    for slug, bid, model in (("j714c", 0x0a, "Mac17,7"), ("j716c", 0x0e, "Mac17,6")):
+        for chip in (0x6050, 0x6051):
+            pfile = tmp_path / f"{slug}_{chip:x}.json"
+            pfile.write_text(json.dumps({
+                "schema": "aura.windows.boot.v1",
+                "name": f"{slug}-{chip:x}",
+                "target": {"chip_id": f"{chip:#x}", "model": model},
+                "mu": {"path": fd.name, "sha256": digest, "entry_offset": "0x0"},
+                "guest_compatibility": "t8142-experimental",
+                "usb": f"{slug}-v1",
+                "mtp": f"{slug}-v1",
+                "cpufreq": f"{slug}-boot-v1",
+                "unified_display": f"{slug}-v1",
+            }))
+            plan = windows.plan_profile(pfile)
+            assert plan.usb == f"{slug}-v1"
+            assert plan.mtp == f"{slug}-v1"
+            assert plan.cpufreq == f"{slug}-boot-v1"
+            assert plan.unified_display == f"{slug}-v1"
+            assert windows.cpufreq_handoff_marker(f"{slug}-boot-v1", chip, bid, model) is None
+            assert windows.unified_display_marker(f"{slug}-v1", chip, bid, model) == struct.pack("<I", 1)
+
+            # HV.setup_adt() must also accept j714c-v1/j716c-v1 on both 0x6050 and 0x6051.
+            blob, _args = fixture()
+            adt = load_adt(blob)
+            adt.model = model
+            adt["/chosen"].chip_id = chip
+            adt["/chosen"].board_id = bid
+            hv = HV.__new__(HV)
+            hv.adt = adt
+            hv.iface = SimpleNamespace()
+            hv.iodev = IODEV.UART
+            hv.emulate_sprr = False
+            hv.windows = True
+            hv.windows_usb = f"{slug}-v1"
+            hv.windows_mtp = f"{slug}-v1"
+            hv.windows_cpufreq = f"{slug}-boot-v1"
+            hv.windows_unified_display = f"{slug}-v1"
+            hv.windows_n1 = "disabled"
+            hv.windows_winsleep = False
+            hv.windows_winhib = False
+            hv.wdt_cpu = None
+            hv.smp = True
+            hv.setup_adt()
+            assert adt["/chosen"].getprop(windows.UNIFIED_DISPLAY_PROPERTY) == struct.pack("<I", 1)
+            assert adt["/chosen"].getprop(f"aura,windows-usb-{slug}-v1") == 1
+
+        # Generic tokens on real 0x6050 auto-resolve to j714c/j716c; 0x6051 keeps generic tokens.
+        p_gen = tmp_path / f"{slug}_6050_gen.json"
+        p_gen.write_text(json.dumps({
+            "schema": "aura.windows.boot.v1",
+            "name": f"{slug}-gen",
+            "target": {"chip_id": "0x6050", "model": model},
+            "mu": {"path": fd.name, "sha256": digest, "entry_offset": "0x0"},
+            "guest_compatibility": "t8142-experimental",
+            "usb": "passthrough-adt",
+            "mtp": "rtkit-handoff",
+            "cpufreq": "boot-dvfs",
+            "unified_display": "direct-dcp-gpu",
+        }))
+        plan_gen = windows.plan_profile(p_gen)
+        assert plan_gen.usb == f"{slug}-v1"
+        assert plan_gen.mtp == f"{slug}-v1"
+        assert plan_gen.cpufreq == f"{slug}-boot-v1"
+        assert plan_gen.unified_display == f"{slug}-v1"

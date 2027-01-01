@@ -1206,6 +1206,14 @@ class HV(Reloadable):
                 self.log(f"Guest exception context: code at PA {base:#x}: {text}")
         except Exception as e:
             self.log(f"Guest exception context: could not read the frame at {info:#x}: {e!r}")
+            return
+
+        if os.environ.get("AURA_WINDOWS_STACK") == "1":
+            try:
+                from ..windows_stack import log_stack
+                log_stack(self, ctx)
+            except Exception as exc:  # Diagnostics must not prevent EXIT_GUEST.
+                self.log(f"Guest stack: read failed: {exc!r}")
 
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
         if base is None:
@@ -2171,7 +2179,8 @@ class HV(Reloadable):
             from ..windows import (N1_BYTES, N1_PROPERTY, MTP_DISABLED_PROPERTY, MTP_PROFILES,
                                    PSCI_SUSPEND_PROPERTY, S0IX_PROPERTY, HIBER_WRITE_PROPERTY,
                                    CPUFREQ_PROPERTY, cpufreq_handoff_marker,
-                                   UNIFIED_DISPLAY_PROPERTY, unified_display_marker)
+                                   UNIFIED_DISPLAY_PROPERTY, unified_display_marker,
+                                   _board_chip_matches)
             chosen = self.adt["/chosen"]
             opp_tables = None
             if self.windows_cpufreq in ("j813-manual-v1", "j815-manual-v1",
@@ -2207,7 +2216,8 @@ class HV(Reloadable):
                 else:
                     expected_mtp = MTP_PROFILES.get(self.windows_mtp)
                     if not expected_mtp or (
-                            chosen.chip_id != expected_mtp["chip_id"] or
+                            not _board_chip_matches(self.windows_mtp, chosen.chip_id,
+                                                    expected_mtp["chip_id"]) or
                             self.adt.model != expected_mtp["model"]):
                         raise ValueError(f"MTP handoff profile {self.windows_mtp!r} does not match target")
             chosen._properties[MTP_DISABLED_PROPERTY] = 1

@@ -209,7 +209,7 @@ int main(void)
 def test_mtp_clear_stale_dart_guards_and_stage_pa(tmp_path):
     mtp_src = (WIN / "mtp_handoff.c").read_text()
     stage_fn = extract_c_fn(mtp_src, "static u64 mtp_stage_pa_for_soc(u32 soc_chip_id)")
-    pub_stage_fn = extract_c_fn(mtp_src, "u64 hv_windows_mtp_stage_pa(void)")
+    res_fn = extract_c_fn(mtp_src, "bool hv_windows_mtp_reservation(")
     clear_fn = extract_c_fn(mtp_src, "void hv_windows_mtp_clear_stale_dart(void)")
 
     harness = tmp_path / "mtp_stale_host.c"
@@ -227,6 +227,8 @@ _Static_assert(sizeof(u64) == 8, "u64 must be 64-bit");
 #define BIT(x) (1ULL << (x))
 #define MTP_PATH "/arm-io/mtp"
 #define DART_PATH "/arm-io/dart-mtp"
+#define MTP_RESERVE_SIZE 0x200000ULL
+#define MTP_V8_RESERVE_SIZE 0x1000000ULL
 #define DART_PROTECT 0x200
 #define DART_ENABLE  0xc00
 #define DART_DISABLE 0xc20
@@ -318,10 +320,10 @@ static int poll32(u64 addr, u32 mask, u32 target, u32 timeout)
     (void)timeout;
     return (read32(addr) & mask) != target;
 }}
-static void sysop(const char *op) {{ assert(!strcmp(op, "dsb sy")); }}
+static void sysop(const char *op) {{ assert(!strcmp(op, "dsb sy") || !strcmp(op, "isb")); }}
 
 {stage_fn}
-{pub_stage_fn}
+{res_fn}
 {clear_fn}
 
 static void reset_state(void)
@@ -336,10 +338,14 @@ static void reset_state(void)
 
 int main(void)
 {{
+    u64 base = 0, sz = 0;
+    bool below = false;
     chip_id = T6030;
-    assert(hv_windows_mtp_stage_pa() == 0x10100000000ULL);
+    assert(hv_windows_mtp_reservation(&base, &sz, &below) &&
+           base == 0x10100000000ULL && sz == 0x200000ULL && !below);
     chip_id = T8142;
-    assert(hv_windows_mtp_stage_pa() == 0x10020000000ULL);
+    assert(hv_windows_mtp_reservation(&base, &sz, &below) &&
+           base == 0x10020000000ULL && sz == 0x200000ULL && below);
 
     /* Case 1: Stale macOS TCR + TTBR + ENABLE cleared when ASC stopped & DART unlocked. */
     reset_state();
@@ -409,25 +415,26 @@ def test_t6030_standalone_caps_and_wiring():
     t6030 = [r for r in rows if field(r, "chip_id") == "T6030" and field(r, "board_id") == "0"]
     assert len(t6030) == 1
     row = t6030[0]
-    for cap in ("standalone_board_prep", "standalone_mtp_handoff", "standalone_map_armio_only",
-                "standalone_map_top_dram", "standalone_hide_logstrip", "standalone_cpufreq_init",
+    for cap in ("standalone_board_prep", "standalone_mtp", "standalone_launcher_map",
+                "standalone_unified_display", "standalone_hide_logstrip", "standalone_cpufreq_init",
                 "guest_owns_ans", "release_non_proxy_usb", "restore_hpm_irqs",
                 "restore_proxy_hpm_irqs", "alias_port2_axi2af"):
         assert field(row, cap) == "true", cap
 
-    # T8142 and T8152 keep T6030 standalone-only caps off.
-    for chip in ("T8142", "T8152"):
-        for r in [x for x in rows if field(x, "chip_id") == chip]:
-            assert field(r, "standalone_mtp_handoff") != "true", chip
-            assert field(r, "standalone_map_armio_only") != "true", chip
-            assert field(r, "standalone_map_top_dram") != "true", chip
-            assert field(r, "standalone_hide_logstrip") != "true", chip
+    # T8152 keeps T6030 standalone-only caps off; T8142 keeps standalone_hide_logstrip off.
+    for r in [x for x in rows if field(x, "chip_id") == "T8152"]:
+        assert field(r, "standalone_mtp") != "true"
+        assert field(r, "standalone_launcher_map") != "true"
+        assert field(r, "standalone_hide_logstrip") != "true"
+    for r in [x for x in rows if field(x, "chip_id") == "T8142"]:
+        assert field(r, "standalone_hide_logstrip") != "true"
 
     hv_c = no_comments((WIN / "hv.c").read_text())
 
-    # hv_init() releases all USB ports (including port 0) on standalone winmu= boots.
+    # hv_init() leaves standalone USB release to point-of-no-return in hv_boot_windows_mu_standalone().
     hv_init_fn = extract_c_fn(hv_c, "int hv_init(void)")
-    assert "usb_release_non_proxy_for_guest(hv_standalone_mu_active() ? IODEV_MAX : uartproxy_iodev);" in hv_init_fn
+    assert "if (caps->release_non_proxy_usb && !hv_standalone_mu_active())" in hv_init_fn
+    assert "usb_release_non_proxy_for_guest(uartproxy_iodev);" in hv_init_fn
 
     # src/usb.c resets ATC0_USB / ATC0_USB_AON too when port 0 is released (keep != IODEV_USB0).
     usb_c = no_comments((REPO / "src/usb.c").read_text())
@@ -447,22 +454,24 @@ def test_t6030_standalone_caps_and_wiring():
     i_pcie_pwr = boot_fn.index("hv_pcie_t6030_power_rails()")
     i_cfg = boot_fn.index("hv_windows_configure(flags)")
     i_init = boot_fn.index("hv_init()")
-    i_armio = boot_fn.index("hv_standalone_map_armio_and_low_ram()")
+    i_armio = boot_fn.index("hv_standalone_map_low()")
     i_pcie_ho = boot_fn.index("hv_pcie_t6030_handoff(")
-    i_mu_slot = boot_fn.index("size_t mu_slot = ALIGN_UP(mu_size, 2UL << 20);")
-    i_mtp_ovl = boot_fn.index("hv_windows_mtp_stage_pa()")
+    i_mu_slot = boot_fn.index("u64 mu_slot = ALIGN_UP((u64)mu_size, mu_slot_align);")
+    i_mtp_ovl = boot_fn.index("mtp_stage < cursor")
     i_usb_prop = boot_fn.index('"aura,windows-usb-j514s-v1"')
     i_disp_prop = boot_fn.index("HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY")
-    i_top_dram = boot_fn.index("caps->standalone_map_top_dram")
-    i_mcc = boot_fn.index("mcc_carveout_count")
+    i_top_dram = boot_fn.index("hv_standalone_map_high_ram(orig_mem_top)")
+    i_usb_rel = boot_fn.index("usb_release_non_proxy_for_guest(IODEV_MAX);")
     assert i_mtp_clear < i_mtp_flag < i_pcie_pwr < i_cfg < i_init < i_armio < i_pcie_ho
-    assert i_pcie_ho < i_mu_slot < i_mtp_ovl < i_usb_prop < i_top_dram < i_mcc
+    assert i_pcie_ho < i_mu_slot < i_mtp_ovl < i_usb_prop < i_top_dram < i_usb_rel
     assert '"aura,windows-mtp-disabled"' in boot_fn
+    assert '"aura,mtp-afe-reset-hvc-v1"' in boot_fn
     assert "memset((u8 *)mu_base + mu_size, 0, mu_slot - mu_size);" in boot_fn
     assert "if (!caps->standalone_hide_logstrip)" in boot_fn
-    assert "if (hv_unmap(ustart, uend - ustart) < 0)" in boot_fn
     assert "hv_pcie_t6030_teardown();" in boot_fn
     assert i_disp_prop < i_top_dram
+    high_fn = extract_c_fn(hv_c, "static bool hv_standalone_map_high_ram(u64 orig_mem_top)")
+    assert "if (hv_unmap(ustart, uend - ustart) < 0)" in high_fn
 
     # PCIe handoff quiesces dart-apcie0 SID 1 before zeroing rsv on fail, uses poll32() for TLBI,
     # and validates minimum MMIO window sizes.
@@ -481,10 +490,10 @@ def test_t6030_standalone_caps_and_wiring():
 
     # Clean exit respects standalone_hide_logstrip while fatal paths still force the strip.
     exit_fn = extract_c_fn(hv_c, "void hv_windows_system_exit(bool reset)")
-    assert "if (!hv_soc_caps_get()->standalone_hide_logstrip)" in exit_fn
+    assert "if (!(hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip))" in exit_fn
     fb_c = no_comments((WIN / "hv_fb_shadow.c").read_text())
     fatal_fn = extract_c_fn(fb_c, "void hv_fb_logstrip_fatal(u32 seconds)")
-    i_clean_hide = fatal_fn.index("if (hv_logstrip_exit_was_clean() && hv_soc_caps_get()->standalone_hide_logstrip)")
+    i_clean_hide = fatal_fn.index("hv_logstrip_exit_was_clean() && hv_standalone_mu_active()")
     i_force = fatal_fn.index("hv_logstrip_force();")
     assert i_clean_hide < i_force
 
@@ -492,7 +501,8 @@ def test_t6030_standalone_caps_and_wiring():
 def test_standalone_map_armio_and_low_ram_host(tmp_path):
     hv_c = (WIN / "hv.c").read_text()
     hw_fn = extract_c_fn(hv_c, "static int hv_standalone_map_hw_range(u64 pa, u64 size)")
-    map_fn = extract_c_fn(hv_c, "static int hv_standalone_map_armio_and_low_ram(void)")
+    cells_fn = extract_c_fn(hv_c, "static bool hv_adt_read_cells(int node, const char *name, u32 *out)")
+    map_fn = extract_c_fn(hv_c, "static bool hv_standalone_map_low(void)")
 
     harness = tmp_path / "armio_map_host.c"
     harness.write_text(f"""
@@ -536,15 +546,19 @@ static const void *adt_getprop(const void *t, int node, const char *name, u32 *l
         if (len) *len = ranges_len;
         return ranges_len ? ranges_buf : NULL;
     }}
+    if (node == 1 && !strcmp(name, "#address-cells")) {{
+        if (len) *len = 4;
+        return &prop_ac;
+    }}
+    if (node == 1 && !strcmp(name, "#size-cells")) {{
+        if (len) *len = 4;
+        return &prop_sc;
+    }}
+    if (node == 0 && !strcmp(name, "#address-cells")) {{
+        if (len) *len = 4;
+        return &prop_pac;
+    }}
     return NULL;
-}}
-#define ADT_GETPROP(t, node, name, dst) adt_getprop_u32((node), (name), (dst))
-static int adt_getprop_u32(int node, const char *name, u32 *dst)
-{{
-    if (node == 1 && !strcmp(name, "#address-cells")) {{ *dst = prop_ac; return 4; }}
-    if (node == 1 && !strcmp(name, "#size-cells")) {{ *dst = prop_sc; return 4; }}
-    if (node == 0 && !strcmp(name, "#address-cells")) {{ *dst = prop_pac; return 4; }}
-    return -1;
 }}
 static int hv_map_hw(u64 ipa, u64 pa, u64 size)
 {{
@@ -562,6 +576,7 @@ static int hv_map_sw(u64 ipa, u64 pa, u64 size)
 }}
 
 {hw_fn}
+{cells_fn}
 {map_fn}
 
 static void add_range(u64 child, u64 parent, u64 size)
@@ -579,7 +594,7 @@ int main(void)
     add_range(0x0, 0x2000, 0x6000);                /* clipped to 0x4000..0x8000 */
     add_range(0x210000000ULL, 0x210000000ULL, 0x190000000ULL);
     add_range(0x700001000ULL, 0x700001000ULL, 0x9000ULL); /* 3K sw + 4K hw + 2K sw */
-    assert(hv_standalone_map_armio_and_low_ram() == 0);
+    assert(hv_standalone_map_low());
     assert(call_count == 6);
     assert(!calls[0].sw && calls[0].pa == 0x4000ULL && calls[0].size == 0x4000ULL);
     assert(!calls[1].sw && calls[1].pa == 0x210000000ULL && calls[1].size == 0x190000000ULL);
@@ -588,20 +603,20 @@ int main(void)
     assert(calls[4].sw && calls[4].pa == 0x700008000ULL && calls[4].size == 0x2000ULL);
     assert(!calls[5].sw && calls[5].pa == 0x10000000000ULL && calls[5].size == 0x1f98000ULL);
 
-    /* 2. Reject /arm-io range overlapping cur_boot_args.phys_base or wrapping u64. */
+    /* 2. Reject /arm-io range overlapping ram_base / cur_boot_args.phys_base or wrapping u64. */
     ranges_len = 0; call_count = 0;
-    add_range(0x10001f90000ULL, 0x10001f90000ULL, 0x10000ULL);
-    assert(hv_standalone_map_armio_and_low_ram() == -1);
+    add_range(0x10000000000ULL, 0x10000000000ULL, 0x10000ULL);
+    assert(!hv_standalone_map_low());
     ranges_len = 0; call_count = 0;
     add_range(0, 0xfffffffffffff000ULL, 0x4000ULL);
-    assert(hv_standalone_map_armio_and_low_ram() == -1);
+    assert(!hv_standalone_map_low());
 
     /* 3. Reject invalid cells / truncated ranges / missing /arm-io. */
     ranges_len = 0; add_range(0x210000000ULL, 0x210000000ULL, 0x4000ULL);
-    prop_ac = 0; assert(hv_standalone_map_armio_and_low_ram() == -1);
-    prop_ac = 3; assert(hv_standalone_map_armio_and_low_ram() == -1);
-    prop_ac = 2; ranges_len -= 4; assert(hv_standalone_map_armio_and_low_ram() == -1);
-    ranges_len += 4; armio_node = -1; assert(hv_standalone_map_armio_and_low_ram() == -1);
+    prop_ac = 0; assert(!hv_standalone_map_low());
+    prop_ac = 3; assert(!hv_standalone_map_low());
+    prop_ac = 2; ranges_len -= 4; assert(!hv_standalone_map_low());
+    ranges_len += 4; armio_node = -1; assert(!hv_standalone_map_low());
 
     puts("PASS armio_map_host");
     return 0;

@@ -45,19 +45,15 @@ def test_j514s_caps_row():
         assert field(row, name) == "true", name
 
 
-def test_only_explicit_guest_ans_boards_claim_guest_owns_ans():
-    # The flag makes the reset path park unless CC.SHN completes: only SoCs with explicit
-    # guest ANS ownership (including unified T8152) set it.
-    rows = [r for r in caps_rows(PLATFORM.read_text()) if field(r, "guest_owns_ans") == "true"]
-    assert [(field(r, "chip_id"), field(r, "board_id")) for r in rows] == [
-        ("T8142", "0"),
-        ("T6030", "0"),
-        ("T8122", "0"),
-        ("T8152", "0"),
-        ("T8132", "0x2a"), ("T8132", "0"),
-        ("T6040", "0"),
-        ("T6041", "0"),
-    ]
+def test_all_windows_socs_claim_guest_owns_ans():
+    # Every Windows SoC maps /arm-io/ans directly to the guest, so every caps row defaults
+    # guest_owns_ans = true (nvme_guest_controller_shutdown() is ADT-driven and safe/no-op
+    # when ANS is powered off or disabled).
+    all_rows = caps_rows(PLATFORM.read_text())
+    assert len(all_rows) >= 21
+    missing = [(field(r, "chip_id"), field(r, "board_id"))
+               for r in all_rows if field(r, "guest_owns_ans") != "true"]
+    assert missing == [], f"SoCs missing guest_owns_ans = true: {missing}"
 
 
 # ---- profile ----------------------------------------------------------------------------------
