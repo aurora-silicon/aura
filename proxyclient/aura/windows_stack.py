@@ -32,11 +32,15 @@ def _image(read, base, pc):
             if not entry:
                 break
             kind, count, rva = struct.unpack_from('<III', entry, 12)
-            if kind != 2 or count <= 24 or rva + count > size:
+            # A zero RVA means the record is not mapped with the image.
+            if kind != 2 or count <= 24 or not rva or rva + count > size:
                 continue
-            record = read(base + rva, min(count, 224))
+            record = read(base + rva, min(count, 1024))
             if record and record.startswith(b'RSDS'):
-                name = record[24:].split(b'\0', 1)[0].replace(b'\\', b'/').rsplit(b'/', 1)[-1]
+                path, end, _ = record[24:].partition(b'\0')
+                if not end:  # cut off, so the last component is not the name
+                    continue
+                name = path.replace(b'\\', b'/').rsplit(b'/', 1)[-1]
                 if name and all(32 <= c < 127 for c in name):
                     return base + size, name.decode('ascii')
     return base + size, '?'
@@ -44,7 +48,9 @@ def _image(read, base, pc):
 
 def log_stack(hv, ctx):
     """Read frames first so symbol lookup cannot starve the walk or delay exit indefinitely."""
-    if ctx.elr < KERNEL or getattr(hv, 'guest_base', None) is None:
+    # Windows also owns the RAM between phys_base and the image at guest_base.
+    bottom = getattr(hv, 'phys_base', None)
+    if ctx.elr < KERNEL or bottom is None:
         return
     deadline = time.monotonic() + 2
     top = hv.u.ba.phys_base + hv.u.ba.mem_size
@@ -59,9 +65,12 @@ def log_stack(hv, ctx):
                 return None
             n = min(size, 0x1000 - (va & 0xfff))
             pa = hv.p.hv_translate(va, False, False)
-            if pa < hv.guest_base or pa + n > top or time.monotonic() >= deadline:
+            if pa < bottom or pa + n > top or time.monotonic() >= deadline:
                 return None
-            data.extend(hv.iface.readmem(pa, n))
+            chunk = hv.iface.readmem(pa, n)
+            if len(chunk) != n:
+                return None
+            data.extend(chunk)
             va += n
             size -= n
         return data
@@ -73,7 +82,7 @@ def log_stack(hv, ctx):
     # upper translation range and bit 47 must be in Windows kernel space.
     if lr & KERNEL_LR_BITS == KERNEL_LR_BITS:
         pcs.append(lr | 0xffff000000000000)
-    while len(pcs) < 32 and frame >= KERNEL and not frame & 15:
+    while len(pcs) < 32 and frame >= KERNEL and not frame & 7:
         pair = read(frame, 16)
         if not pair:
             break
