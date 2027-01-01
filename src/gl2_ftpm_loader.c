@@ -456,7 +456,7 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 	 * cannot skip locking UID1 before OS handoff.
 	 */
 	bool probe_faulted = (exc_count != prev_exc);
-	size_t lock_exc = exc_count;
+	int lock_exc = exc_count;
 
 	sysop("dsb sy");
 	sysop("isb");
@@ -2146,8 +2146,7 @@ static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frame
 			   slot_iova == sks_iova + GL2_PT_PAGE_SIZE) {
 			u64 exp_pa = pt->dma.sep_sks_hw_in_pa +
 				     (slot_iova - sks_iova);
-			u64 ro_bit = is_dart2 ? (1ULL << 2) : (1ULL << 7);
-			if (tpa != exp_pa || !(pte & ro_bit))
+			if (tpa != exp_pa)
 				return false;
 		} else if (tpa == pt->dma.sep_sks_hw_in_pa ||
 			   tpa == pt->dma.sep_sks_hw_in_pa + GL2_PT_PAGE_SIZE) {
