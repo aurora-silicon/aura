@@ -145,7 +145,7 @@ class Usb3Setup(unittest.TestCase):
                 self.assertEqual(port.writes, [])
 
     def test_missing_pipe_handler_falls_back_before_any_access(self):
-        for regs in (((0xb02280000, 0x10000),), ((0, 0), (0, 0), (0, 0), (PIPE, 0xc))):
+        for regs in ((), ((0xb02280000, 0x10000),), ((0, 0), (0, 0), (0, 0), (PIPE, 0xc))):
             with self.subTest(regs=regs):
                 port = FakePort()
                 u = SimpleNamespace(proxy=port, adt=nodes(adt()[0], regs))

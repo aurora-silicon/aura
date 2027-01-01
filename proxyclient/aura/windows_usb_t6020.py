@@ -77,7 +77,7 @@ class Usb3SetupError(Exception):
 
 def _phy_windows(phy):
     """Match translated ADT ranges, not a presumed AXI2AF index."""
-    regs = phy.getprop("reg", [])
+    regs = phy.getprop("reg") or []  # an empty property decodes to None
     if len(regs) <= CORE_REG:
         raise Usb3SetupError("missing PHY core")
     core, span = phy.get_reg(CORE_REG)
@@ -91,7 +91,7 @@ def _phy_windows(phy):
 
 
 def _pipe_handler(drd):
-    if len(drd.getprop("reg", [])) <= PIPE_REG:
+    if len(drd.getprop("reg") or []) <= PIPE_REG:
         raise Usb3SetupError("missing PIPE handler")
     pipe, span = drd.get_reg(PIPE_REG)
     if span < PIPE_MUX_CTRL + 4:
@@ -112,7 +112,7 @@ def validate_j416s_xhc1(adt, iodev):
             ("dart-usb1", 1, 0xb02f80000, 0x4000),
             ("atc-phy1", 0, 0xb02a90000, 0x4000)):
         path = "/arm-io/" + name
-        if path not in adt or len(adt[path].getprop("reg", [])) <= index:
+        if path not in adt or len(adt[path].getprop("reg") or []) <= index:
             raise ValueError(f"J416s XHC1 missing {name} reg[{index}]")
         addr, span = adt[path].get_reg(index)
         if addr != base or span < size:
@@ -183,6 +183,7 @@ def power_off(p, core):
 
 
 def setup_usb3(p, core, axi2af, axi_tunables, core_tunables, swapped):
+    """atcphy_configure() for USB 3, up to the PIPE switch that Mu does."""
     p.set32(core + MISC, MISC_RESET_N)
     p.set32(core + POWER_CTRL, SLEEP_SMALL)
     wait_stat(p, core, SLEEP_SMALL)

@@ -481,7 +481,8 @@ def test_j416s_setup_reads_properties_as_load_adt_decodes_them(tmp_path):
         bus.return_value.read_reg.assert_called_once_with(0x3f, 0x1a, 5)
 
 
-@pytest.mark.parametrize("bad", ["proxy", "board", "missing-board", "irq", "dart", "phy", "axi", "span"])
+@pytest.mark.parametrize("bad", [
+    "proxy", "board", "missing-board", "irq", "dart", "phy", "axi", "span", "empty-dart", "empty-phy"])
 def test_j416s_refuses_bad_usb_layout_before_pruning(tmp_path, bad):
     from aura.proxy import IODEV
 
@@ -500,6 +501,9 @@ def test_j416s_refuses_bad_usb_layout_before_pruning(tmp_path, bad):
         hv.adt["/arm-io/usb-drd1"].interrupts = [1292]
     elif bad == "dart":
         del hv.adt["/arm-io/dart-usb1"]
+    elif bad.startswith("empty-"):
+        node = {"empty-dart": "dart-usb1", "empty-phy": "atc-phy1"}[bad]
+        hv.adt["/arm-io/" + node]._properties["reg"] = None
     else:
         hv.adt["/arm-io/atc-phy1"].reg[3].size = 0x1000
     with pytest.raises(ValueError, match="J416s XHC1"):
