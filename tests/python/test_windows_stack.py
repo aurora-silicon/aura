@@ -89,6 +89,14 @@ def test_unmapped_debug_record_is_not_read_from_the_image_base():
     assert reads == [(0, 0x400), (0x600, 28)]
 
 
+@pytest.mark.parametrize('optional_size, symbol', [(0x38, '?'), (0x3c, '?+0x400')])
+def test_image_size_must_fit_in_the_optional_header(optional_size, symbol):
+    lines = []
+    stack.log_stack(guest(debug_image(b'C:\\driver.pdb\0', optional_size=optional_size), lines),
+                    SimpleNamespace(elr=BASE + 0x400, regs=[0] * 31))
+    assert [line.split()[-1] for line in lines] == [symbol]
+
+
 def test_eight_byte_aligned_frame_crosses_a_page():
     image = bytearray(0x4000)
     struct.pack_into('<QQ', image, 0x2ff8, 0, BASE + 0x420)

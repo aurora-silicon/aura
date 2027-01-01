@@ -17,12 +17,14 @@ def _image(read, base, pc):
         return None
     if struct.unpack_from('<H', head, pe + 0x18)[0] != 0x20b:
         return None
+    # Fields must fit in the optional header, not just in the bytes we
+    # happened to read: first SizeOfImage, then debug directory entry 6.
+    optional_size, = struct.unpack_from('<H', head, pe + 0x14)
+    if optional_size < 0x3c:
+        return None
     size, = struct.unpack_from('<I', head, pe + 0x50)
     if pc - base >= size:
         return None
-    # PE32+ debug directory (entry 6) must be declared and fit in the
-    # optional header, not just in the bytes we happened to read.
-    optional_size, = struct.unpack_from('<H', head, pe + 0x14)
     if optional_size < 0xa8 or struct.unpack_from('<I', head, pe + 0x84)[0] <= 6:
         return base + size, '?'
     debug, length = struct.unpack_from('<II', head, pe + 0xb8)
