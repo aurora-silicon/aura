@@ -121,6 +121,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .standalone_mtp_handoff = true,
         .standalone_map_armio_only = true,
         .standalone_map_top_dram = true,
+        .standalone_hide_logstrip = true,
         .map_el2_adt_alias = true,
         .init_t6031_dapf = true,
         .alias_port2_axi2af = true,

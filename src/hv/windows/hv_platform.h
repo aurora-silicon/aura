@@ -72,6 +72,7 @@ struct hv_soc_caps {
     bool standalone_mtp_handoff;    /* Standalone boot: clear stale MTP DART and enable MTP handoff */
     bool standalone_map_armio_only; /* Standalone boot: map /arm-io ranges + RAM-LOW (no fabric holes) */
     bool standalone_map_top_dram;   /* Standalone boot: map [mem_top, phys_top) less mcc_carveouts */
+    bool standalone_hide_logstrip;  /* Standalone boot: keep AURA HV LOG hidden on normal boot/clean exit */
     bool map_el2_adt_alias;         /* Map EL2 ADT alias for Mu */
     bool adt_36bit_va;              /* Use 36-bit ADT alias VA (T8103/T8112) */
     bool init_t6031_dapf;           /* Program dart-aop and preloaded dart-ave0/1 DAPFs */

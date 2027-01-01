@@ -405,9 +405,9 @@ def test_t6030_standalone_caps_and_wiring():
     assert len(t6030) == 1
     row = t6030[0]
     for cap in ("standalone_board_prep", "standalone_mtp_handoff", "standalone_map_armio_only",
-                "standalone_map_top_dram", "standalone_cpufreq_init", "guest_owns_ans",
-                "release_non_proxy_usb", "restore_hpm_irqs", "restore_proxy_hpm_irqs",
-                "alias_port2_axi2af"):
+                "standalone_map_top_dram", "standalone_hide_logstrip", "standalone_cpufreq_init",
+                "guest_owns_ans", "release_non_proxy_usb", "restore_hpm_irqs",
+                "restore_proxy_hpm_irqs", "alias_port2_axi2af"):
         assert field(row, cap) == "true", cap
 
     # T8142 and T8152 keep T6030 standalone-only caps off.
@@ -416,6 +416,7 @@ def test_t6030_standalone_caps_and_wiring():
             assert field(r, "standalone_mtp_handoff") != "true", chip
             assert field(r, "standalone_map_armio_only") != "true", chip
             assert field(r, "standalone_map_top_dram") != "true", chip
+            assert field(r, "standalone_hide_logstrip") != "true", chip
 
     hv_c = no_comments((WIN / "hv.c").read_text())
 
@@ -453,7 +454,17 @@ def test_t6030_standalone_caps_and_wiring():
     assert i_pcie_ho < i_mu_slot < i_mtp_ovl < i_usb_prop < i_top_dram < i_mcc
     assert '"aura,windows-mtp-disabled"' in boot_fn
     assert "memset((u8 *)mu_base + mu_size, 0, mu_slot - mu_size);" in boot_fn
+    assert "if (!caps->standalone_hide_logstrip)" in boot_fn
     assert i_disp_prop < i_top_dram
+
+    # Clean exit respects standalone_hide_logstrip while fatal paths still force the strip.
+    exit_fn = extract_c_fn(hv_c, "void hv_windows_system_exit(bool reset)")
+    assert "if (!hv_soc_caps_get()->standalone_hide_logstrip)" in exit_fn
+    fb_c = no_comments((WIN / "hv_fb_shadow.c").read_text())
+    fatal_fn = extract_c_fn(fb_c, "void hv_fb_logstrip_fatal(u32 seconds)")
+    i_clean_hide = fatal_fn.index("if (hv_logstrip_exit_was_clean() && hv_soc_caps_get()->standalone_hide_logstrip)")
+    i_force = fatal_fn.index("hv_logstrip_force();")
+    assert i_clean_hide < i_force
 
 
 def test_standalone_map_armio_and_low_ram_host(tmp_path):
