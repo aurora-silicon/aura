@@ -5,7 +5,7 @@ from construct import *
 from ..asm import ARMAsm
 from ..tgtypes import *
 from ..proxy import (IODEV, START, EVENT, EXC, EXC_RET, ExcInfo, UartTimeout, UartError,
-                     ProxyReplyError)
+                     ProxyError, ProxyReplyError)
 from ..utils import *
 from ..sysreg import *
 from ..macho import MachO
@@ -1206,6 +1206,14 @@ class HV(Reloadable):
                 self.log(f"Guest exception context: code at PA {base:#x}: {text}")
         except Exception as e:
             self.log(f"Guest exception context: could not read the frame at {info:#x}: {e!r}")
+            return
+
+        if os.environ.get("AURA_WINDOWS_STACK") == "1":
+            from ..windows_stack import log_stack
+            try:
+                log_stack(self, ctx)
+            except (UartError, ProxyError, OSError) as exc:
+                self.log(f"Guest stack: read failed: {exc!r}")
 
     def attach_virtio(self, dev, base=None, irq=None, verbose=False):
         if base is None:

@@ -190,6 +190,14 @@ matching Mu build must also consume that property and set USB ACPI device
 status to zero; older Mu builds with static present USB devices are unsuitable
 for this profile. This policy preserves unrelated display nodes.
 
+Set `AURA_WINDOWS_STACK=1` on the launcher to request a best-effort ARM64
+kernel stack on a forwarded guest exception. The host logs up to 32 addresses
+and, where available, PDB basenames and image offsets. It follows frame
+pointers, not Windows unwind metadata. Missing frames and unknown modules
+are expected. The host stops starting new probes after two seconds; an
+in-flight proxy request can still take its normal transport timeout.
+Leave this off when sharing logs that must not contain kernel addresses.
+
 `serial` defaults to `disabled`. Set `"serial": "capture"` to collect outbound
 guest UART bytes over framed events on the existing proxy connection, including
 KIS/DockChannel. This produces `guest-serial.bin` and an escaped, readable
