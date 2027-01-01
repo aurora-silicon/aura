@@ -258,6 +258,8 @@ static u32 native_irq_rearm_release_count[MAX_CPUS];
  */
 u32 native_aic_last_progress[MAX_CPUS];
 bool native_aic_local_unit_ready[MAX_CPUS];
+bool native_aic_ready_deferred_step35[MAX_CPUS];
+bool native_aic_iounit_entered;
 
 static bool hv_native_aic_carrier_local_ready(void)
 {
@@ -408,6 +410,7 @@ static bool hv_carrier_irq_pending(void);
 static void hv_native_aic_exception_entry(void)
 {
     native_irq_entry_epoch[smp_id()]++;
+    hv_t8152_gic_drain_el1_reset();
 }
 
 void hv_exit_guest(void) __attribute__((noreturn));
@@ -614,6 +617,8 @@ void hv_timer_reflect_init(void)
 #endif
     memset(native_aic_last_progress, 0, sizeof(native_aic_last_progress));
     memset(native_aic_local_unit_ready, 0, sizeof(native_aic_local_unit_ready));
+    memset(native_aic_ready_deferred_step35, 0, sizeof(native_aic_ready_deferred_step35));
+    __atomic_store_n(&native_aic_iounit_entered, false, __ATOMIC_RELEASE);
     memset(carrier_active, 0, sizeof(carrier_active));
     for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         PERCPU_N(cpu, ipi_queued) = 0;
@@ -3143,7 +3148,9 @@ void hv_exc_irq(struct exc_info *ctx)
      * hv_gic_cpuif_active() is false until the guest enables Group 1, so Mu,
      * which does drive the AIC itself, keeps the native path unchanged.
      */
-    if (hv_native_aic_active() && !hv_gic_cpuif_active()) {
+    bool trapall_was_owned = hv_t8152_gic_owned();
+    bool gic_cpuif_was_active = trapall_was_owned || hv_gic_cpuif_active();
+    if (hv_native_aic_active() && !gic_cpuif_was_active) {
         if (hv_native_aic_windows_ready() && PERCPU(carrier_irq_active)) {
             /*
              * The carrier IAR has already been returned to EL1.  Preserve the
@@ -3205,7 +3212,7 @@ void hv_exc_irq(struct exc_info *ctx)
      * AIC EOI path that can clear the SW-pending bit, so the same event would
      * be acknowledged and injected forever.
      */
-    if ((!hv_native_aic_active() || hv_gic_cpuif_active()) && hv_timer_swirq_is_reserved(irq)) {
+    if ((!hv_native_aic_active() || gic_cpuif_was_active) && hv_timer_swirq_is_reserved(irq)) {
         aic_set_mask(irq, true);
         aic_set_sw(irq, false);
         hv_native_aic_trace_record(HV_NATIVE_AIC_TRACE_EVENT_RESERVED, irq, reason);
@@ -3245,14 +3252,14 @@ void hv_exc_irq(struct exc_info *ctx)
      * software interface; EVENT already acknowledged and auto-masked it, and
      * the guest's completion unmasks it (hv_handle_t8152_gic_cpuif).
      */
-    if (hv_t8152_gic_owned()) {
+    if (trapall_was_owned || hv_t8152_gic_owned()) {
         if (type == AIC_EVENT_TYPE_HW) {
             u32 guest_irq = hv_aic_alias_to_published(irq);
-            if (!hv_vgic3_spi_enabled(guest_irq)) {
-                aic_set_mask(irq, true);
+            if (!hv_t8152_gic_owned() || !hv_vgic3_spi_enabled(guest_irq) ||
+                !hv_t8152_gic_set_pending_checked(guest_irq)) {
+                hv_t8152_gic_mask_and_record_hw_irq(irq);
                 return;
             }
-            hv_gic_cpuif_set_pending(guest_irq);
             if (!gic_cpuif_aic_logged[smp_id()]) {
                 gic_cpuif_aic_logged[smp_id()] = true;
                 printf("HV: %s: AIC line %u -> INTID %u at EL2 on CPU %d (irouter=0x%lx)\n",

@@ -106,6 +106,7 @@ bool hv_t8152_gic(void);
 bool hv_t8152_gic_owned(void);
 void hv_t8152_gic_claim(const char *why);
 void hv_t8152_gic_release(void);
+void hv_t8152_gic_release_post_publish(void);
 bool hv_t8152_gic_enter_cpu(bool os_phase);
 void hv_t8152_gic_cpu_start(void);
 /* Withdraw or migrate pending hardware SPIs after GICD_ICENABLER / GICD_IROUTER writes. */
@@ -191,6 +192,8 @@ bool hv_pt_nonvm_is_writable(u64 ipa);
 bool hv_pt_get_hw_leaf(u64 ipa, u64 *pte_out, bool *is_l2_out);
 int hv_pt_remap_page_attrs(u64 ipa, u64 pa, bool readable, bool writable, bool executable,
                            bool flush_tlb);
+/* Restore a 16 KiB hv_map_hw() identity MMIO page whose sole L4 hooks match expected_hook. */
+int hv_pt_restore_hooked_hw_page(u64 ipa, hv_hook_t *expected_hook);
 bool hv_emulate_store_pa(struct exc_info *ctx, u32 insn, u64 far, u64 pa, u64 *bytes_out);
 u64 hv_translate(u64 addr, bool s1only, bool w, u64 *par_out);
 u64 hv_translate_el(u64 addr, bool s1only, bool w, u64 el, u64 *par_out);
@@ -533,6 +536,7 @@ void hv_native_aic_enter_cpu(void);
  * that actually performed the transition.
  */
 bool hv_native_aic_windows_controller_ready(const char *source);
+bool hv_native_aic_complete_deferred_s4_handoff(const char *source);
 void hv_native_aic_delivery_report(void);
 
 /*
