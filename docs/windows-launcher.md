@@ -203,7 +203,10 @@ For a tethered J416s (Mac14,10, board 0x06) with the proxy on USB0, select
 PIPE mask `0x2`). This hands the lower-left port to Windows and hides the
 proxy and right-side ports. Connect the device before launch. The host
 reads plug orientation and prepares the PHY; Mu completes the PIPE switch.
-An empty port, missing tunables or a PHY wake timeout leaves USB 2 only.
+The launcher rejects an unexpected PHY or AXI2AF register window before
+setup. It resets an already active PHY before switching lanes. An empty
+port, unreadable plug orientation, missing tunables or a PHY timeout
+leaves USB 2 only.
 Generic `passthrough-adt` does not request this initialization.
 
 `serial` defaults to `disabled`. Set `"serial": "capture"` to collect outbound

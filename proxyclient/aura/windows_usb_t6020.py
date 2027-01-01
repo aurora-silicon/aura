@@ -22,6 +22,7 @@ XHC1_SIZE = 0x10000
 PORT = 1
 CORE = 0xb03000000
 AXI2AF = 0xb00000000
+AXI2AF_SIZE = 0x4000
 CORE_REG = 3  # reg index of the PHY core in /arm-io/atc-phyN
 
 CFG0 = 0x08
@@ -71,32 +72,54 @@ class Usb3SetupError(Exception):
     pass
 
 
+def _phy_windows(phy):
+    """Match translated ADT ranges, not a presumed AXI2AF index."""
+    regs = phy.getprop("reg", [])
+    if len(regs) <= CORE_REG:
+        raise Usb3SetupError("missing PHY core")
+    core, span = phy.get_reg(CORE_REG)
+    if core != CORE or span < 0x49000:
+        raise Usb3SetupError("unexpected PHY core window")
+    for i in range(len(regs)):
+        addr, span = phy.get_reg(i)
+        if addr == AXI2AF and span >= AXI2AF_SIZE:
+            return core, addr
+    raise Usb3SetupError("missing or short PHY AXI2AF window")
+
+
 def validate_j416s_xhc1(adt, iodev):
     """Check Mu's static resources during read-only launcher preflight."""
     from .proxy import IODEV
     chosen = adt["/chosen"]
     if (adt.model != "Mac14,10" or chosen.chip_id != 0x6020 or
-            chosen.board_id != 0x06 or iodev != IODEV.USB0):
+            getattr(chosen, "board_id", None) != 0x06 or iodev != IODEV.USB0):
         raise ValueError("J416s XHC1 requires T6020 Mac14,10 board 0x06 with the proxy on USB0")
     for name, index, base, size in (
             ("usb-drd1", 0, XHC1, XHC1_SIZE),
             ("dart-usb1", 0, 0xb02f00000, 0x4000),
             ("dart-usb1", 1, 0xb02f80000, 0x4000),
-            ("atc-phy1", 0, 0xb02a90000, 0x4000),
-            ("atc-phy1", CORE_REG, CORE, 0x49000)):
+            ("atc-phy1", 0, 0xb02a90000, 0x4000)):
         path = "/arm-io/" + name
         if path not in adt or len(adt[path].getprop("reg", [])) <= index:
             raise ValueError(f"J416s XHC1 missing {name} reg[{index}]")
         addr, span = adt[path].get_reg(index)
         if addr != base or span < size:
             raise ValueError(f"J416s XHC1 unexpected {name} reg[{index}]")
-    if adt["/arm-io/usb-drd1"].getprop("interrupts", [])[:1] != [1274]:
+    try:
+        _phy_windows(adt["/arm-io/atc-phy1"])
+    except Usb3SetupError as exc:
+        raise ValueError(f"J416s XHC1 {exc}") from exc
+    interrupts = adt["/arm-io/usb-drd1"].getprop("interrupts", [])
+    if not interrupts or interrupts[0] != 1274:
         raise ValueError("J416s XHC1 requires AIC 1274")
 
 
 def prepare_j416s_usb_handoff(hv):
     """The J41x XHC1 resource is a low IPA, GSIV 37 aliases AIC 1274."""
+    from .hv.types import TraceMode
+    from .utils import irange
     hv.map_hw(XHC1_ALIAS, XHC1, XHC1_SIZE)
+    hv.add_tracer(irange(XHC1_ALIAS, XHC1_SIZE), "J416s XHC1", TraceMode.RESERVED)
     print(f"J416s USB 3: {prepare_j416s_usb3(hv.u)}", flush=True)
 
 
@@ -123,14 +146,15 @@ def collect(node, swapped):
     for tables, span in ((COMMON, 0x4000), ((*LANE_USB[usb], LANE_DPTX[dp]), 0x1000)):
         for name, offset in tables:
             core.extend((offset + reg, mask, value) for reg, mask, value in tunable(node, name, span))
-    return tunable(node, "tunable_ATC0AXI2AF", 0x4000), core
+    return tunable(node, "tunable_ATC0AXI2AF", AXI2AF_SIZE), core
 
 
-def wait_stat(p, core, bit):
+def wait_stat(p, core, bit, *, awake=True):
     end = time.monotonic() + 0.2
-    while not p.read32(core + POWER_STAT) & bit:
+    while bool((stat := p.read32(core + POWER_STAT)) & bit) != awake:
         if time.monotonic() > end:
-            raise Usb3SetupError(f"PHY did not wake up (stat {p.read32(core + POWER_STAT):#x})")
+            action = "wake up" if awake else "power down"
+            raise Usb3SetupError(f"PHY did not {action} (stat {stat:#x})")
 
 
 def power_off(p, core):
@@ -139,7 +163,9 @@ def power_off(p, core):
     p.clear32(core + MISC, MISC_RESET_N | MISC_LANE_SWAP)
     p.clear32(core + POWER_CTRL, APB_RESET_N)
     p.clear32(core + POWER_CTRL, SLEEP_BIG)
+    wait_stat(p, core, SLEEP_BIG, awake=False)
     p.clear32(core + POWER_CTRL, SLEEP_SMALL)
+    wait_stat(p, core, SLEEP_SMALL, awake=False)
 
 
 def setup_usb3(p, core, axi2af, axi_tunables, core_tunables, swapped):
@@ -162,7 +188,7 @@ def setup_usb3(p, core, axi2af, axi_tunables, core_tunables, swapped):
         p.set32(core + CFG0, 1 << bit)
     for shift in (6, 2, 10):  # TX small, big, clamp
         p.set32(core + SLEEP_CTRL, 3 << shift)
-    for shift in (12, 8, 16):  # RX big, small, clamp
+    for shift in (12, 8, 16):  # RX big before small, then clamp (atcphy_power_on)
         p.set32(core + CFG0, 3 << shift)
 
     p.set32(core + CIO3PLL_CLK_CTRL, 1 << 1)
@@ -195,16 +221,18 @@ def plug_status(u):
     bus = "/arm-io/i2c0"
     try:
         hpm = u.adt[f"{bus}/hpmBusManager/hpm{PORT}"]
+        addr = hpm.getprop("hpm-iic-addr")
     except KeyError as exc:
-        raise Usb3SetupError("no USB-C controller") from exc
-    addr = hpm.getprop("hpm-iic-addr")
+        raise Usb3SetupError("no USB-C controller or address") from exc
     if addr != 0x3f:
         raise Usb3SetupError(f"unexpected USB-C controller address {addr!r}")
     # The bus is switched off again once Aura has set up its own ports.
-    if u.proxy.pmgr_adt_power_enable(bus) < 0:
+    if u.proxy.pmgr_adt_power_enable(bus) != 0:
         raise Usb3SetupError("no power for i2c0")
     try:
         data = bytes(I2C(u, bus).read_reg(addr, 0x1a, 5))
+    except Exception as exc:  # I2C._fifo_read raises plain Exception on timeout.
+        raise Usb3SetupError(f"USB-C status read failed: {exc}") from exc
     finally:
         u.proxy.pmgr_adt_power_disable(bus)
     if len(data) != 5 or data[0] < 4:
@@ -216,21 +244,31 @@ def prepare_j416s_usb3(u):
     """Returns a one-line result. The port keeps USB 2 whenever this does not work out."""
     p = u.proxy
     phy = u.adt[f"/arm-io/atc-phy{PORT}"]
-    core, axi2af = CORE, AXI2AF
     try:
-        if phy.get_reg(CORE_REG)[0] != core:
-            raise Usb3SetupError(f"PHY core at {phy.get_reg(CORE_REG)[0]:#x}")
+        core, axi2af = _phy_windows(phy)
         status = plug_status(u)
         if not status & 1:
             return "nothing plugged in, port left on USB 2"
         swapped = bool(status & 1 << 4)
         axi_tunables, core_tunables = collect(phy, swapped)
+        # Same order as src/usb.c. Leave these domains on for Mu. PMGR's
+        # negative error return is decoded as an unsigned proxy result.
+        for path in ("/arm-io/atc-phy1", "/arm-io/dart-usb1", "/arm-io/usb-drd1"):
+            if p.pmgr_adt_power_enable(path) != 0:
+                raise Usb3SetupError(f"no power for {path}")
+        # A previous boot may have left the PHY live or partially awake.
+        if (p.read32(core + POWER_CTRL) & (PHY_RESET_N | APB_RESET_N | SLEEP_BIG | SLEEP_SMALL)
+                or p.read32(core + POWER_STAT) & (SLEEP_BIG | SLEEP_SMALL)):
+            power_off(p, core)
     except Usb3SetupError as e:
         return f"not set up ({e}), port left on USB 2"
     try:
         setup_usb3(p, core, axi2af, axi_tunables, core_tunables, swapped)
     except Usb3SetupError as e:
-        power_off(p, core)
+        try:
+            power_off(p, core)
+        except Usb3SetupError as shutdown:
+            return f"failed ({e}; {shutdown}), port left on USB 2"
         return f"failed ({e}), PHY off, port left on USB 2"
     return (f"PHY ready, plug {'swapped' if swapped else 'normal'}, "
             f"power {p.read32(core + POWER_CTRL):#x} crossbar {p.read32(core + CROSSBAR):#x} "

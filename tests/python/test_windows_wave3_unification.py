@@ -402,7 +402,9 @@ def j416s_usb_guest(tmp_path):
     arm.create_node("dart-usb1").reg = [
         Container(addr=addr, size=0x4000) for addr in (0xb02f00000, 0xb02f80000)]
     arm.create_node("atc-phy1").reg = [
-        Container(addr=addr, size=0x4c000) for addr in (0xb02a90000, 0, 0, 0xb03000000)]
+        Container(addr=addr, size=size) for addr, size in (
+            (0xb02a90000, 0x4000), (0xb00000000, 0x4000), (0xb02a84000, 0x4000),
+            (0xb03000000, 0x4c000))]
     for name in ("usb-drd2", "dart-usb2", "atc-phy2", "acio2"):
         arm.create_node(name)
     hv.iodev = IODEV.USB0
@@ -422,6 +424,7 @@ def test_j416s_xhc1_is_explicit_and_exclusive(tmp_path):
     with pytest.raises(ValueError, match="requires T6020"):
         windows.plan_profile(write_profile(tmp_path, "0x6020", "Mac14,9", usb="j416s-xhc1-v1"))
     hv = j416s_usb_guest(tmp_path)
+    hv.adt["/arm-io/usb-drd1"].interrupts = (1274,)
     hv.setup_adt()
     guest = load_adt(hv.adt.build())
     for name in ("usb-drd", "dart-usb", "atc-phy"):
@@ -434,9 +437,17 @@ def test_j416s_xhc1_is_explicit_and_exclusive(tmp_path):
     hv.u.proxy = None  # No Type-C controller: USB 2 still needs the alias.
     prepare_j416s_usb_handoff(hv)
     assert maps == [(0x60000000, 0xb02280000, 0x10000)]
+    hv.u.ba = SimpleNamespace(phys_base=0x800000000, mem_size_actual=0x400000000)
+    hv.u.inst = lambda _insn: None
+    hv.print_tracer = SimpleNamespace(log_file=None)
+    hv.pt_update()
+    for ipa in (0x60000000, 0x6000c000):
+        assert any("XHC1" in reason for reason in hv.xfer_doorbell_conflicts(ipa))
+    assert not hv.xfer_doorbell_conflicts(0x60010000)
+    assert len(maps) == 1
 
 
-@pytest.mark.parametrize("bad", ["proxy", "board", "irq", "dart", "phy"])
+@pytest.mark.parametrize("bad", ["proxy", "board", "missing-board", "irq", "dart", "phy", "axi", "span"])
 def test_j416s_refuses_bad_usb_layout_before_pruning(tmp_path, bad):
     from aura.proxy import IODEV
 
@@ -445,6 +456,12 @@ def test_j416s_refuses_bad_usb_layout_before_pruning(tmp_path, bad):
         hv.iodev = IODEV.USB1
     elif bad == "board":
         hv.adt["/chosen"].board_id = 4
+    elif bad == "missing-board":
+        del hv.adt["/chosen"]._properties["board-id"]
+    elif bad == "axi":
+        hv.adt["/arm-io/atc-phy1"].reg[1].addr += 0x4000
+    elif bad == "span":
+        hv.adt["/arm-io/atc-phy1"].reg[1].size = 0x3fff
     elif bad == "irq":
         hv.adt["/arm-io/usb-drd1"].interrupts = [1292]
     elif bad == "dart":
