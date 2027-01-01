@@ -2244,13 +2244,15 @@ static bool stage2_sks_info_ready(void)
            stage2_gl2_info.sks_stage_pa;
 }
 
-static bool stage2_sks_rebind_dart(u64 target_pa)
+static bool stage2_sks_rebind_dart(u64 target_pa, bool ro)
 {
     u64 dart_iova = stage2_gl2_info.sks_in_dart_iova;
 
     dart_unmap(stage2_sep_dart, dart_iova, SEP_HANDOFF_SKS_SIZE);
-    return !dart_has_failed(stage2_sep_dart) &&
-           !dart_map(stage2_sep_dart, dart_iova, (void *)target_pa, SEP_HANDOFF_SKS_SIZE);
+    if (dart_has_failed(stage2_sep_dart))
+        return false;
+    return ro ? !dart_map_ro(stage2_sep_dart, dart_iova, (void *)target_pa, SEP_HANDOFF_SKS_SIZE)
+              : !dart_map(stage2_sep_dart, dart_iova, (void *)target_pa, SEP_HANDOFF_SKS_SIZE);
 }
 
 static int stage2_sks_set_reg(void *dt, int node, u64 pa)
@@ -2267,7 +2269,7 @@ int sep_csr_stage2_restore_sks_stage(void *dt, int dt_bufsize)
 
     u64 hw_pa = stage2_gl2_info.sks_hw_in_pa;
     u64 stg_pa = stage2_gl2_info.sks_stage_pa;
-    int rc = stage2_sks_rebind_dart(stg_pa) ? 0 : -1;
+    int rc = stage2_sks_rebind_dart(stg_pa, false) ? 0 : -1;
 
     if (!dt || dt_bufsize <= 0 || fdt_open_into(dt, dt, dt_bufsize))
         return -1;
@@ -2312,8 +2314,8 @@ int sep_csr_stage2_remap_sks_hw_in(void *dt, int dt_bufsize)
     memset((void *)hw_pa, 0, SEP_HANDOFF_SKS_SIZE);
     dc_cvac_range((void *)hw_pa, SEP_HANDOFF_SKS_SIZE);
 
-    if (!stage2_sks_rebind_dart(hw_pa)) {
-        (void)stage2_sks_rebind_dart(stg_pa);
+    if (!stage2_sks_rebind_dart(hw_pa, true)) {
+        (void)stage2_sks_rebind_dart(stg_pa, false);
         goto err_pack;
     }
 

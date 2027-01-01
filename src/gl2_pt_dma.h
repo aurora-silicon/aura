@@ -47,6 +47,15 @@
 					 GL2_TTBR_PIN_IDX_MASK | \
 					 GL2_TTBR_PIN_OFF_MASK)
 
+/* Packed tlbi_pins[] and uat.ttbat_pins[] / uat.tlbi_pins[] encoding */
+#define GL2_TLBI_PIN_PFN_MASK		0x3FFFFFFFU
+#define GL2_TLBI_PIN_DART_PT		(1U << 30)
+#define GL2_TLBI_PIN_AUX		(1U << 31)
+#define GL2_UAT_TLBI_PIN_AUX		(1U << 31)
+#define GL2_UAT_TLBI_PIN_PFN_MASK	0x3FFFFFFFU
+#define GL2_UAT_TTB_PIN_VALID		(1ULL << 63)
+#define GL2_UAT_TTB_PIN_PFN_MASK	0x000000003FFFFFFFULL
+
 /* Lock-free overlap checks used by Stage-1/Stage-2 leaf validators and RETYPE */
 GL2_UNITY_HELPER bool gl2_pt_dma_mmio_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
 GL2_UNITY_HELPER bool gl2_pt_dma_sep_mbox_overlaps(const struct gl2_pt_state *pt, uint64_t pa, uint64_t size);
@@ -197,6 +206,9 @@ GL2_UNITY_HELPER void gl2_pt_dma_prepare_sleep(struct gl2_pt_state *pt);
 
 /* Quiesce live mediated DART, non-boot SART, and NVMMU DMA before S4 restore */
 GL2_UNITY_HELPER int gl2_pt_dma_hib_quiesce(struct gl2_pt_state *pt);
+GL2_UNITY_HELPER void gl2_dma_release_tlbi_pin_range(struct gl2_pt_state *pt,
+						     uint32_t pfn_and_kind,
+						     uint16_t count);
 
 /* Abort cleanup hook: release pt->dma.lock if held by the faulting CPU */
 GL2_UNITY_HELPER void gl2_pt_dma_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);

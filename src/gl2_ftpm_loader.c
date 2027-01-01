@@ -450,18 +450,31 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 		}
 	}
 
-	/* Always lock UID1 before OS handoff regardless of mode or derivation outcome. */
-	if (exc_count == prev_exc) {
-		if (key_enabled) {
+	/*
+	 * Always execute the UID1 lockout sequence unconditionally with its own
+	 * isolated fault counter so an earlier DART or SIO AES probe exception
+	 * cannot skip locking UID1 before OS handoff.
+	 */
+	bool probe_faulted = (exc_count != prev_exc);
+	size_t lock_exc = exc_count;
+
+	sysop("dsb sy");
+	sysop("isb");
+	dis_after = read32(dis_pa + uid1_off);
+	if (exc_count == lock_exc) {
+		bool still_enabled = split_dis ? (dis_after == SIO_AES_DIS_ENABLED_MAGIC)
+					       : ((dis_after & 1U) == 0U);
+		if (still_enabled) {
 			if (split_dis)
 				write32(dis_pa + uid1_off, SIO_AES_DIS_LOCK_MAGIC);
 			else
-				write32(dis_pa + uid1_off, dis_before | 1U);
+				write32(dis_pa + uid1_off, dis_after | 1U);
 			sysop("dsb sy");
+			dis_after = read32(dis_pa + uid1_off);
 		}
-		dis_after = read32(dis_pa + uid1_off);
-		locked = split_dis ? (dis_after != SIO_AES_DIS_ENABLED_MAGIC)
-				   : ((dis_after & 1U) != 0U);
+		locked = (exc_count == lock_exc) &&
+			 (split_dis ? (dis_after != SIO_AES_DIS_ENABLED_MAGIC)
+				    : ((dis_after & 1U) != 0U));
 	}
 
 	if (dma_buf) {
@@ -472,7 +485,7 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 		if (mapped)
 			dart_unmap_checked(dart, SIO_AES_STAGE2_IOVA, SZ_16K);
 		bool shut_ok = dart_shutdown_checked(dart);
-		if (shut_ok && exc_count == prev_exc) {
+		if (shut_ok && !probe_faulted && exc_count == lock_exc) {
 			/*
 			 * dart_shutdown() leaves TCR in bypass mode; restore
 			 * translation-off with stream disabled so the page-table
@@ -492,7 +505,7 @@ static bool gl2_ftpm_probe_hw_uid1(struct gl2_ftpm_state *st, bool isolate_full)
 
 	sysop("dsb sy");
 	sysop("isb");
-	bool faulted = (exc_count != prev_exc);
+	bool faulted = probe_faulted || (exc_count != lock_exc);
 	exc_guard = prev_guard;
 
 	free(dma_buf);
@@ -2133,7 +2146,8 @@ static bool gl2_pt_pretype_sep_dart_tbl(struct gl2_pt_state *pt, uint64_t *frame
 			   slot_iova == sks_iova + GL2_PT_PAGE_SIZE) {
 			u64 exp_pa = pt->dma.sep_sks_hw_in_pa +
 				     (slot_iova - sks_iova);
-			if (tpa != exp_pa)
+			u64 ro_bit = is_dart2 ? (1ULL << 2) : (1ULL << 7);
+			if (tpa != exp_pa || !(pte & ro_bit))
 				return false;
 		} else if (tpa == pt->dma.sep_sks_hw_in_pa ||
 			   tpa == pt->dma.sep_sks_hw_in_pa + GL2_PT_PAGE_SIZE) {
@@ -2433,7 +2447,10 @@ static bool gl2_pt_loader_init(struct gl2_pt_state *pt,
 
 		if (sep_info && sep_info->sks_ool_live && sep_info->sks_hw_in_pa &&
 		    sep_info->sep_dart_pa) {
-			if (sep_csr_stage2_remap_sks_hw_in(fdt, fdt_bufsize) != 0) {
+			if ((sep_info->sks_in_dart_iova & GL2_PT_PAGE_MASK) != 0ULL ||
+			    ((sep_info->sks_in_dart_iova >> 14) & 0x7FFU) >
+			    (GL2_PT_ENTRIES_PER_PAGE - 2U) ||
+			    sep_csr_stage2_remap_sks_hw_in(fdt, fdt_bufsize) != 0) {
 				printf("GL2-PTMon: failed to remap SEP SKS hw-in DMA buffer\n");
 				goto fail;
 			}

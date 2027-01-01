@@ -740,6 +740,14 @@ struct gl2_pt_dma_state {
 	uint64_t sep_sks_hw_in_pa;
 	uint64_t sep_sks_mon_pa;
 	uint64_t sep_sks_in_iova;
+#define GL2_SEP_MAX_EP_OUT	16U
+	struct gl2_pt_sep_ep_out {
+		uint32_t iova4k;
+		uint32_t size;
+		uint8_t ep;
+		uint8_t flags;
+		uint16_t pad;
+	} sep_ep_out[GL2_SEP_MAX_EP_OUT];
 	struct gl2_pt_dma_nvmmu_status_inv nvmmu_inv_status[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_nvmmu_ctrl nvmmu[GL2_PT_MAX_DMA_NVMMU];
 	struct gl2_pt_dma_uat_state {
@@ -1190,7 +1198,16 @@ GL2_UNITY_HELPER bool gl2_pt_scan_pt_for_mmio_alias(struct gl2_pt_state *pt, uin
 /* Abort cleanup: rolls back in-progress adopt and releases per-CPU held locks */
 GL2_UNITY_HELPER void gl2_pt_abort_cleanup(struct gl2_pt_state *pt, uint32_t cpu_id);
 
-/* Helpers shared with gl2_pt_hib.c */
+/* Helpers shared with gl2_pt_dma.c and gl2_pt_hib.c */
+GL2_UNITY_HELPER bool gl2_pt_pte_is_ro_nx(const struct gl2_pt_state *pt, uint64_t pte);
+GL2_UNITY_HELPER bool gl2_pt_overlaps_mon_carveouts(const struct gl2_pt_state *pt,
+						    uint64_t pa, uint64_t size);
+GL2_UNITY_HELPER int gl2_pt_walk_kernel_va(const struct gl2_pt_state *pt,
+					   uint64_t va, int tbl_attr_err,
+					   uint64_t *pa_out, uint64_t *pte_out);
+GL2_UNITY_HELPER int gl2_pt_copy_non_mon_ram(const struct gl2_pt_state *pt,
+					     uint64_t pa, size_t len,
+					     void *dst, int mon_err);
 GL2_UNITY_HELPER int gl2_pt_hib_refreeze_monitor_window(struct gl2_pt_state *pt,
 							uint64_t root_pa,
 							uint64_t monitor_va_base);
@@ -1300,9 +1317,11 @@ gl2_pt_dma_leaf_mmio_insert(struct gl2_pt_dma_leaf_mmio *arr,
 	return 0;
 }
 
+#ifndef GL2_PTMON_UNITY
 GL2_UNITY_HELPER int gl2_pt_dma_hib_map_mmio(struct gl2_pt_state *pt, uint64_t pa_base,
 					     uint64_t size, bool ro, uint32_t *mon_va_off_out);
 GL2_UNITY_HELPER int gl2_pt_dma_hib_map_usb_pd(struct gl2_pt_state *pt, uint32_t mmio_idx);
+#endif
 
 void gl2_hib_sha256_init(struct gl2_pt_hib_sha_state *ctx);
 void gl2_hib_sha256_update(struct gl2_pt_hib_sha_state *ctx, const void *data, size_t len);

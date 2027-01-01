@@ -15337,11 +15337,11 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	pt->dma.sep_sks_in_iova = sks_iova;
 	pt->dma.sep_flags |= GL2_SEP_F_SKS_OOL_LIVE;
 
-	/* Pre-populate Stage 2's live dart-sep L2 (PFN 350) -> L3 (PFN 351) mapping sks_iova -> hw_in_pa */
+	/* Pre-populate Stage 2's live dart-sep L2 (PFN 350) -> L3 (PFN 351) mapping sks_iova -> hw_in_pa (RO = 0x4) */
 	const uint32_t l3_slot = (uint32_t)((sks_iova >> 14) & 0x7FFU);
 	pfn_va(env, 350)[0] = mk_dart2_pte(pfn_pa(351));
-	pfn_va(env, 351)[l3_slot] = mk_dart2_pte(hw_in_pa);
-	pfn_va(env, 351)[l3_slot + 1U] = mk_dart2_pte(hw_in_pa + GL2_PT_PAGE_SIZE);
+	pfn_va(env, 351)[l3_slot] = mk_dart2_pte(hw_in_pa) | 0x4ULL;
+	pfn_va(env, 351)[l3_slot + 1U] = mk_dart2_pte(hw_in_pa + GL2_PT_PAGE_SIZE) | 0x4ULL;
 	env->frames[350] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 2U, 1U, true, 0ULL, 1U, 0U);
 	env->frames[351] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 3U, 1U, false,
 				       1ULL | (350ULL << 1), 2U, 0U);
@@ -15420,18 +15420,21 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(352), 0,
 					   mk_dart2_pte(pfn_pa(353)), 2) == GL2_PT_OK);
-	/* Offline tree with hw_in_pa at l3_slot cannot be installed on non-SEP oth_dart TTBR! */
+	/* RW (!PROT_NO_WRITE) PTE to hw_in_pa at l3_slot MUST be rejected; RO (0x4) offline succeeds,
+	 * and offline tree with RO hw_in_pa at l3_slot cannot be installed on non-SEP oth_dart TTBR! */
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot,
-					   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_OK);
+					   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot,
+					   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_OK);
 	uint32_t ttbr_352 = 1U | ((uint32_t)(pfn_pa(352) >> 14) << 2);
 	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 2ULL * GL2_PT_PAGE_SIZE + 0x1400ULL,
 					    ttbr_352, 0) == GL2_PT_ERR_ACCES);
-	/* Clear l3_slot, pin 352 on oth_dart TTBR, then live edit of hw_in_pa onto oth_dart MUST fail! */
+	/* Clear l3_slot, pin 352 on oth_dart TTBR, then live edit of RO hw_in_pa onto oth_dart MUST fail! */
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot, 0ULL, 3) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 2ULL * GL2_PT_PAGE_SIZE + 0x1400ULL,
 					    ttbr_352, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot,
-					   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+					   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_ERR_ACCES);
 
 	/* Verify sleep-prepare STT|FLUSH_SID (0xa102) and sleep-restore kept boot config (0x800005f7) */
 	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + GL2_PT_PAGE_SIZE + 0x80ULL,
@@ -16143,9 +16146,11 @@ test_review_1018_regressions(void)
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(350), l2_idx,
 						   mk_dart1_pte(pfn_pa(351)), 2) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(351), exp_l3,
-						   mk_dart1_pte(hw_in_pa), 3) == GL2_PT_OK);
+						   mk_dart1_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(351), exp_l3,
+						   mk_dart1_pte(hw_in_pa) | 0x80ULL, 3) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(351), exp_l3 + 1U,
-						   mk_dart1_pte(hw_in_pa + GL2_PT_PAGE_SIZE),
+						   mk_dart1_pte(hw_in_pa + GL2_PT_PAGE_SIZE) | 0x80ULL,
 						   3) == GL2_PT_OK);
 
 		assert(gl2_pt_retype(pt, 0, pfn_pa(352), GL2_PT_FRAME_DART_PT, 2,
@@ -16155,7 +16160,7 @@ test_review_1018_regressions(void)
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(352), l2_idx,
 						   mk_dart2_pte(pfn_pa(353)), 2) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), exp_l3,
-						   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_OK);
+						   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_OK);
 
 		uint32_t ttbr_d1 = (1U << 31) | (uint32_t)(pfn_pa(350) >> 12);
 		uint32_t ttbr_d2 = (1U << 31) | (uint32_t)(pfn_pa(352) >> 12);
@@ -16192,11 +16197,11 @@ test_review_1018_regressions(void)
 		assert(gl2_pt_dma_dart_write_mmio32(pt, 0, t8020_va + 0x204ULL, /* TTBR1 != 0 */
 						    ttbr_clean, 0) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(355), exp_l3,
-						   mk_dart1_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+						   mk_dart1_pte(hw_in_pa) | 0x80ULL, 3) == GL2_PT_ERR_ACCES);
 		uint64_t fail_idx = 0ULL;
 		assert(gl2_pt_dma_dart_write_range(pt, 0, pfn_pa(355),
 						   (uint64_t)exp_l3 | (2ULL << 32),
-						   mk_dart1_pte(hw_in_pa), GL2_PT_PAGE_SIZE,
+						   mk_dart1_pte(hw_in_pa) | 0x80ULL, GL2_PT_PAGE_SIZE,
 						   GL2_PT_DART_RANGE_SET, &fail_idx) ==
 		       GL2_PT_ERR_ACCES);
 
@@ -16208,7 +16213,7 @@ test_review_1018_regressions(void)
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(356), l2_idx ^ 1U,
 						   mk_dart2_pte(pfn_pa(357)), 2) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(357), exp_l3,
-						   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+						   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_ERR_ACCES);
 
 		assert(gl2_pt_retype(pt, 0, pfn_pa(358), GL2_PT_FRAME_DART_PT, 1,
 				     GL2_PT_RETYPE_DART2 | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
@@ -16221,7 +16226,7 @@ test_review_1018_regressions(void)
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(359), l2_idx,
 						   mk_dart2_pte(pfn_pa(360)), 2) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(360), exp_l3,
-						   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
+						   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_ERR_ACCES);
 
 		/* Fix 5: Exhaustive 256-value EP_SKS (0x12) selector allowlist sweep */
 		static const uint8_t allowed_sks[] = {
@@ -16278,10 +16283,47 @@ test_review_1018_regressions(void)
 			}
 		}
 
+		/* Cross-endpoint CTL_OUT_ADDR / CTL_OUT_SIZE / CTL_IN_ADDR / EP_SHMEM overlap with sks_iova rejected! */
+		{
+			uint64_t sks_iova4k = sks_iova >> 12;
+			/* EP_XARM (0x13) CTL_OUT_ADDR (0x03) overlapping sks_iova before OUT_SIZE -> rejected */
+			uint64_t m_out_overlap = 0x00ULL | (1ULL << 8) | (0x03ULL << 16) |
+						 (0x13ULL << 24) | ((sks_iova4k - 4ULL) << 32);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, send0_pa, m_out_overlap, 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_ACCES);
+			/* Non-overlapping OUT_SIZE (0x4000) + OUT_ADDR (sks_iova - 0x4000) -> allowed,
+			 * then growing OUT_SIZE to 0x8000 (which now reaches sks_iova) -> rejected! */
+			uint64_t m_sz_ok = 0x00ULL | (2ULL << 8) | (0x05ULL << 16) |
+					   (0x13ULL << 24) | (0x4000ULL << 32);
+			uint64_t m_ad_ok = 0x00ULL | (3ULL << 8) | (0x03ULL << 16) |
+					   (0x13ULL << 24) | ((sks_iova4k - 4ULL) << 32);
+			uint64_t m_sz_grow = 0x00ULL | (4ULL << 8) | (0x05ULL << 16) |
+					     (0x13ULL << 24) | (0x8000ULL << 32);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, send0_pa, m_sz_ok, 0ULL,
+							attest_digest, &attest_valid) == GL2_PT_OK);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, send0_pa, m_ad_ok, 0ULL,
+							attest_digest, &attest_valid) == GL2_PT_OK);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, send0_pa, m_sz_grow, 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_ACCES);
+			/* EP_XARM CTL_IN_ADDR (0x02) overlapping sks_iova -> rejected */
+			uint64_t m_in_overlap = 0x00ULL | (5ULL << 8) | (0x02ULL << 16) |
+						(0x13ULL << 24) | (sks_iova4k << 32);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, send0_pa, m_in_overlap, 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_ACCES);
+			/* EP_SHMEM (0xFE) overlapping sks_iova -> rejected */
+			uint64_t m_shm_overlap = 0xFEULL | (0x10ULL << 16) |
+						 ((sks_iova4k - 8ULL) << 32);
+			assert(gl2_pt_dma_sep_mbox_send(pt, 0, send0_pa, m_shm_overlap, 0ULL,
+							attest_digest, &attest_valid) ==
+			       GL2_PT_ERR_ACCES);
+		}
+
 		env_destroy(env);
 		free(env);
 	}
-
 	/*
 	 * Part B: Fix 2 (os_uuid S4 binding & mismatch refusal) + Fix 4
 	 * (hib_process_dma_snap MMIO/USB-PD mapping failures, nvmmu_slot_bytes
@@ -16725,6 +16767,294 @@ test_review_1018_regressions(void)
 		       pt->dma.sart_pins[1].mmio_idx == 0U &&
 		       pt->dma.sart_pins[1].entry_idx == 1U &&
 		       pt->dma.sart_pins[1].pa_start == pfn_pa(281));
+
+		env_destroy(env);
+		free(env);
+	}
+	/*
+	 * Part C: Review 6584127357 regressions:
+	 *   1. GL2_FR_UAT_RESERVED rejected as orig_pa in gl2_pt_hib_hash() and
+	 *      dst_pa in gl2_pt_hib_restore(), u->mon_slots zeroed + child ref
+	 *      released by gl2_pt_dma_hib_quiesce(), and Boot A snapshot
+	 *      mon_slots/ttbat_pins unpinned cleanly across gl2_pt_hib_restore().
+	 *   2. dart-sep (GL2_SEP_F_SKS_OOL_LIVE): Boot B live frozen dart-sep pin
+	 *      P_B preserved in ttbr_pins[] with aux_cnt == 1 while Boot A
+	 *      non-frozen dart-sep pin P_A is stripped and its aux_cnt -> 0.
+	 *   3. gl2_pt_arm_cpu() aborts in-progress hibernation snapshot, and
+	 *      gl2_pt_hib_finalize() returns GL2_PT_ERR_BUSY (and aborts) if a
+	 *      secondary CPU transitions back to GL2_PT_CPU_ARMED before finalize.
+	 */
+	{
+		struct test_env *env = calloc(1, sizeof(*env));
+		assert(env != NULL);
+		env_init_pre_activate(env);
+		struct gl2_pt_state *pt = &env->pt;
+
+		const uint64_t hmac_pa = pfn_pa(6108);
+		assert(gl2_pt_mark_monitor_range(pt, hmac_pa, 4ULL * GL2_PT_PAGE_SIZE) ==
+		       GL2_PT_OK);
+		pt->boot.mon_hib_ttbr1_pa = hmac_pa;
+		gl2_pt_register_cpu(pt, 0);
+		gl2_pt_register_cpu(pt, 1);
+		pt->parked_cpu_mask = 1U << 1;
+		assert(gl2_pt_set_layout(pt, 0ULL, TEST_SPRR_EL1) == GL2_PT_OK);
+
+		const uint64_t l0 = 100, l1 = 101, l2 = 102, l3 = 103;
+		const uint64_t kexec_pfn = 200, data0_pfn = 201;
+		const uint64_t snap0_pfn = 210, snap1_pfn = 211;
+		const uint64_t req_pfn = 220, desc_pfn = 221, hdr_pfn = 222;
+		const uint64_t pbe_list_pfn = 230, pbe_pg_pfn = 231;
+		const uint64_t rng_list_pfn = 232, rng_pg_pfn = 233, copy_data0_pfn = 240;
+		const uint64_t uat_res_pfn = 300, uat_ttbat_pfn = 301;
+		const uint64_t uat_child_a = 302, uat_root_a = 303, sep_root_a = 304;
+		const uint64_t uat_child_b = 305, uat_root_b = 306, sep_root_b = 307;
+		const uint64_t mon_va = 0xFFFF000000000000ULL;
+		const uint64_t kexec_va = mon_va + (64ULL << GL2_PT_PAGE_SHIFT);
+		const uint64_t sep_dart_pa = 0x241008000ULL;
+
+		pfn_va(env, l0)[0] = mk_table_pte(pfn_pa(l1));
+		pfn_va(env, l1)[0] = mk_table_pte(pfn_pa(l2));
+		pfn_va(env, l2)[0] = mk_table_pte(pfn_pa(l3));
+		map_valid_monitor_window(env, l3, 0);
+		uint32_t *kw = (uint32_t *)pfn_va(env, kexec_pfn);
+		for (size_t i = 0; i < GL2_PT_PAGE_SIZE / 4; i++)
+			kw[i] = 0xD503201FU;
+		pfn_va(env, l3)[64] = mk_l3_pte(pfn_pa(kexec_pfn), PTE_SLOT10_KRX);
+		pfn_va(env, l3)[65] = mk_l3_pte(pfn_pa(data0_pfn), PTE_SLOT3_KRW);
+
+		assert(gl2_pt_activate_and_adopt(pt, 0, pfn_pa(l0),
+						 GL2_PT_ADOPT_KERNEL | GL2_PT_ADOPT_PIN_ROOT |
+						 GL2_PT_ADOPT_ALLOW_MONITOR_GL,
+						 mon_va) == GL2_PT_OK);
+		struct gl2_pt_arm_regs hregs = make_valid_host_regs(pfn_pa(l0), false);
+		hregs.vbar_el1 = kexec_va;
+		assert(gl2_pt_arm_cpu(pt, 0, 0ULL, &hregs, host_arm_hw, env) == GL2_PT_OK);
+
+		const uint8_t uuid_a[16] = {
+			0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+		};
+		uint8_t hib_key[32], nonce[16];
+		memset(hib_key, 0x42, sizeof(hib_key));
+		memset(nonce, 0x37, sizeof(nonce));
+		memcpy(pt->hib.os_uuid, uuid_a, 16U);
+		memset(pfn_va(env, data0_pfn), 0x5AU, GL2_PT_PAGE_SIZE);
+
+		struct gl2_pt_hib_begin_req *breq =
+			(struct gl2_pt_hib_begin_req *)pfn_va(env, req_pfn);
+		memset(breq, 0, sizeof(*breq));
+		breq->snap_page_count = 2U;
+		breq->snap_pages[0] = pfn_pa(snap0_pfn);
+		breq->snap_pages[1] = pfn_pa(snap1_pfn);
+		uint64_t snap_bytes = 0ULL;
+
+		/*
+		 * (3) gl2_pt_arm_cpu() on secondary CPU 1 aborts an in-progress
+		 * hibernation snapshot, and gl2_pt_hib_finalize() returns
+		 * GL2_PT_ERR_BUSY (and aborts) if CPU 1 returns to ARMED.
+		 */
+		assert(gl2_pt_hib_begin(pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+		       GL2_PT_OK);
+		assert(pt->hib.in_progress == 1U);
+		assert(gl2_pt_arm_cpu(pt, 1, 0ULL, &hregs, host_arm_hw, env) == GL2_PT_OK);
+		assert(pt->hib.in_progress == 0U);
+
+		assert(gl2_pt_prepare_sleep(pt, 1, 0ULL) == GL2_PT_OK);
+		assert(gl2_pt_hib_begin(pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+		       GL2_PT_OK);
+		assert(pt->hib.in_progress == 1U);
+		pt->cpus[1].cpu_state = GL2_PT_CPU_ARMED;
+		pt->armed_cpu_mask |= (1U << 1);
+		assert(gl2_pt_hib_finalize(pt, 0, pfn_pa(hdr_pfn), 0ULL, hib_key, nonce) ==
+		       GL2_PT_ERR_BUSY);
+		assert(pt->hib.in_progress == 0U);
+		pt->cpus[1].cpu_state = GL2_PT_CPU_PARKED_SLEEP;
+		pt->armed_cpu_mask = 1U;
+		pt->hib.parked_cpu_mask = 1U << 1;
+
+		/*
+		 * Configure Boot A GPU UAT (reserved L2 + TTBAT, monitor-owned slot
+		 * pointing to uat_child_a, TTBAT ctx 1 pin pointing to uat_root_a)
+		 * and dart-sep (GL2_SEP_F_SKS_OOL_LIVE) with non-frozen pin P_A.
+		 */
+		struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+		u->ttbat_pa = pfn_pa(uat_ttbat_pfn);
+		u->res_base[0] = pfn_pa(uat_res_pfn);
+		u->res_size[0] = GL2_PT_PAGE_SIZE;
+		u->res_count = 1U;
+		u->adopted = 1U;
+		u->active = 1U;
+		env->frames[uat_res_pfn] =
+			gl2_fr_make(GL2_PT_FRAME_GPU_UAT_PT, 2U, 1U, false, 0U, 0U, 1U) |
+			GL2_FR_UAT_RESERVED;
+		env->frames[uat_ttbat_pfn] =
+			gl2_fr_make(GL2_PT_FRAME_GPU_UAT_PT, 0U, 0U, false, 0U, 0U, 1U) |
+			GL2_FR_UAT_RESERVED;
+
+		assert(gl2_pt_retype(pt, 0, pfn_pa(uat_child_a), GL2_PT_FRAME_GPU_UAT_PT,
+				     1, 0) == GL2_PT_OK);
+		env->frames[uat_child_a] = gl2_fr_with_ref_cnt(env->frames[uat_child_a], 1ULL);
+		u->mon_slots[0] = (7ULL << 32) | uat_child_a;
+		u->mon_slot_count = 1U;
+		pfn_va(env, uat_res_pfn)[7] = pfn_pa(uat_child_a) | 3ULL;
+
+		assert(gl2_pt_retype(pt, 0, pfn_pa(uat_root_a), GL2_PT_FRAME_GPU_UAT_PT,
+				     2, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		env->frames[uat_root_a] += (1ULL << GL2_FR_AUX_SHIFT);
+		u->ttbat_pins[1][0] = GL2_UAT_TTB_PIN_VALID | uat_root_a;
+		pfn_va(env, uat_ttbat_pfn)[2] = pfn_pa(uat_root_a) | 1ULL;
+
+		env->mmio_bank_base[0] = sep_dart_pa;
+		pt->dma.mmio_count = 1U;
+		pt->dma.mmio[0] = (struct gl2_pt_dma_mmio_range){
+			.pa_base = sep_dart_pa, .size = GL2_PT_PAGE_SIZE,
+			.kind = GL2_PT_DMA_MMIO_KIND_DART,
+			.state = GL2_DMA_MMIO_S_BOOT_INV | GL2_DMA_MMIO_S_READY |
+				 GL2_DMA_MMIO_S_MON_MAPPED,
+			.mon_va_off = 0x4000U,
+		};
+		pt->dma.sep_dart_pa = sep_dart_pa;
+		pt->dma.sep_flags = GL2_SEP_F_SKS_OOL_LIVE;
+
+		assert(gl2_pt_retype(pt, 0, pfn_pa(sep_root_a), GL2_PT_FRAME_DART_PT,
+				     2, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		env->frames[sep_root_a] += (1ULL << GL2_FR_AUX_SHIFT);
+		pt->dma.ttbr_pins[0] = GL2_TTBR_PIN_USED |
+				       (0ULL << GL2_TTBR_PIN_IDX_SHIFT) |
+				       (0x200ULL << GL2_TTBR_PIN_OFF_SHIFT) |
+				       (sep_root_a << GL2_TTBR_PIN_PFN_SHIFT);
+		pt->dma.ttbr_pin_count = 1U;
+
+		/* (1a) GL2_FR_UAT_RESERVED frame rejected as orig_pa in gl2_pt_hib_hash() */
+		assert(gl2_pt_hib_begin(pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+		       GL2_PT_OK);
+		struct gl2_pt_hib_hash_entry *hdesc =
+			(struct gl2_pt_hib_hash_entry *)pfn_va(env, desc_pfn);
+		hdesc[0] = (struct gl2_pt_hib_hash_entry){
+			.orig_pa = pfn_pa(uat_res_pfn), .data_pa = pfn_pa(uat_res_pfn),
+		};
+		uint64_t total_hashed = 0ULL;
+		assert(gl2_pt_hib_hash(pt, 0, pfn_pa(desc_pfn), 1U, &total_hashed) ==
+		       GL2_PT_ERR_ACCES);
+		assert(pt->hib.in_progress == 0U);
+
+		/* Capture valid Boot A hibernation image */
+		assert(gl2_pt_hib_begin(pt, 0, pfn_pa(req_pfn), 0ULL, NULL, 0U, &snap_bytes) ==
+		       GL2_PT_OK);
+		uint64_t saved_pfns[] = {
+			l0, l1, l2, l3, kexec_pfn, data0_pfn, snap0_pfn, snap1_pfn,
+			uat_child_a, uat_root_a, sep_root_a,
+		};
+		size_t n_saved = sizeof(saved_pfns) / sizeof(saved_pfns[0]);
+		for (size_t i = 0; i < n_saved; i++) {
+			hdesc[i].orig_pa = pfn_pa(saved_pfns[i]);
+			hdesc[i].data_pa = pfn_pa(saved_pfns[i]);
+		}
+		assert(gl2_pt_hib_hash(pt, 0, pfn_pa(desc_pfn), n_saved, &total_hashed) ==
+		       GL2_PT_OK);
+		struct gl2_pt_hib_header *hdr = (struct gl2_pt_hib_header *)pfn_va(env, hdr_pfn);
+		memset(hdr, 0, sizeof(*hdr));
+		hdr->target_ttbr1 = pfn_pa(l0);
+		hdr->reenter_va = kexec_va;
+		assert(gl2_pt_hib_finalize(pt, 0, pfn_pa(hdr_pfn), 0ULL, hib_key, nonce) ==
+		       GL2_PT_OK);
+		struct gl2_pt_hib_header orig_hdr = *hdr;
+
+		/*
+		 * Simulate Boot B before restore:
+		 *   - Live Boot B UAT mon_slots[0] -> uat_child_b & ttbat_pins[1][0] -> uat_root_b
+		 *   - Live Boot B frozen dart-sep pin P_B -> sep_root_b (aux_cnt == 1)
+		 */
+		memcpy(pfn_va(env, copy_data0_pfn), pfn_va(env, data0_pfn), GL2_PT_PAGE_SIZE);
+		memset(pfn_va(env, data0_pfn), 0xEEU, GL2_PT_PAGE_SIZE);
+
+		assert(gl2_pt_retype(pt, 0, pfn_pa(uat_child_b), GL2_PT_FRAME_GPU_UAT_PT,
+				     1, 0) == GL2_PT_OK);
+		env->frames[uat_child_b] = gl2_fr_with_ref_cnt(env->frames[uat_child_b], 1ULL);
+		u->mon_slots[0] = (7ULL << 32) | uat_child_b;
+		u->mon_slot_count = 1U;
+		pfn_va(env, uat_res_pfn)[7] = pfn_pa(uat_child_b) | 3ULL;
+		env->frames[uat_res_pfn] =
+			gl2_fr_make(GL2_PT_FRAME_GPU_UAT_PT, 2U, 1U, false, 0U, 0U, 1U) |
+			GL2_FR_UAT_RESERVED;
+
+		assert(gl2_pt_retype(pt, 0, pfn_pa(uat_root_b), GL2_PT_FRAME_GPU_UAT_PT,
+				     2, GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
+		env->frames[uat_root_b] += (1ULL << GL2_FR_AUX_SHIFT);
+		u->ttbat_pins[1][0] = GL2_UAT_TTB_PIN_VALID | uat_root_b;
+		pfn_va(env, uat_ttbat_pfn)[2] = pfn_pa(uat_root_b) | 1ULL;
+
+		env->frames[sep_root_b] =
+			gl2_fr_make(GL2_PT_FRAME_DART_PT, 2U, 1U, true, 0U, 0U, 1U) |
+			GL2_FR_FROZEN;
+		pt->dma.ttbr_pins[0] = GL2_TTBR_PIN_USED |
+				       (0ULL << GL2_TTBR_PIN_IDX_SHIFT) |
+				       (0x204ULL << GL2_TTBR_PIN_OFF_SHIFT) |
+				       (sep_root_b << GL2_TTBR_PIN_PFN_SHIFT);
+		pt->dma.ttbr_pin_count = 1U;
+
+		/* (1b) gl2_pt_dma_hib_quiesce() zeroes mon_slots PTE, releases child ref & unpins TTBAT */
+		assert(gl2_pt_dma_hib_quiesce(pt) == GL2_PT_OK);
+		assert(pfn_va(env, uat_res_pfn)[7] == 0ULL);
+		assert(gl2_fr_valid_cnt(env->frames[uat_res_pfn]) == 0U);
+		assert(gl2_fr_ref_cnt(env->frames[uat_child_b]) == 0ULL);
+		assert(u->mon_slot_count == 0U);
+		assert(pfn_va(env, uat_ttbat_pfn)[2] == 0ULL);
+		assert(gl2_fr_aux_cnt(env->frames[uat_root_b]) == 0U);
+		assert(gl2_fr_aux_cnt(env->frames[sep_root_b]) == 1U);
+		assert(pt->dma.ttbr_pin_count == 1U);
+
+		struct gl2_pt_hib_pbe *pbes = (struct gl2_pt_hib_pbe *)pfn_va(env, pbe_pg_pfn);
+		pfn_va(env, pbe_list_pfn)[0] = pfn_pa(pbe_pg_pfn);
+		struct gl2_pt_hib_range *rgs = (struct gl2_pt_hib_range *)pfn_va(env, rng_pg_pfn);
+		rgs[0] = (struct gl2_pt_hib_range){ pfn_pa(l0), 4ULL };
+		rgs[1] = (struct gl2_pt_hib_range){ pfn_pa(kexec_pfn), 2ULL };
+		rgs[2] = (struct gl2_pt_hib_range){ pfn_pa(snap0_pfn), 2ULL };
+		rgs[3] = (struct gl2_pt_hib_range){ pfn_pa(uat_child_a), 3ULL };
+		pfn_va(env, rng_list_pfn)[0] = pfn_pa(rng_pg_pfn);
+
+		struct gl2_pt_hib_restore_req *rreq =
+			(struct gl2_pt_hib_restore_req *)pfn_va(env, req_pfn);
+		memset(rreq, 0, sizeof(*rreq));
+		rreq->hdr = orig_hdr;
+		rreq->pbe_pages_pa = pfn_pa(pbe_list_pfn);
+		rreq->pbe_page_count = 1U;
+		rreq->pbe_count = 1U;
+		rreq->range_pages_pa = pfn_pa(rng_list_pfn);
+		rreq->range_page_count = 1U;
+		rreq->range_count = 4U;
+		uint64_t caller_ctx[6] = { 0 };
+
+		/* (1c) GL2_FR_UAT_RESERVED frame rejected as dst_pa in gl2_pt_hib_restore() */
+		pbes[0] = (struct gl2_pt_hib_pbe){ pfn_pa(uat_res_pfn), pfn_pa(copy_data0_pfn) };
+		assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+					  NULL, 0U, NULL) == GL2_PT_ERR_ACCES);
+		assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0xEEU);
+
+		/*
+		 * (1d) + (2) Full gl2_pt_hib_restore():
+		 *   - Boot A snapshot mon_slots (uat_child_a) & ttbat_pins (uat_root_a) unpinned
+		 *   - Boot B frozen dart-sep pin P_B (sep_root_b) preserved with aux_cnt == 1
+		 *   - Boot A non-frozen dart-sep pin P_A (sep_root_a) stripped with aux_cnt == 0
+		 */
+		pbes[0] = (struct gl2_pt_hib_pbe){ pfn_pa(data0_pfn), pfn_pa(copy_data0_pfn) };
+		assert(gl2_pt_hib_restore(pt, 0, pfn_pa(req_pfn), 0ULL, hib_key, caller_ctx,
+					  NULL, 0U, NULL) == GL2_PT_OK);
+		assert(((uint8_t *)pfn_va(env, data0_pfn))[0] == 0x5AU);
+		assert(gl2_fr_ref_cnt(env->frames[uat_child_a]) == 0ULL);
+		assert(gl2_fr_aux_cnt(env->frames[uat_root_a]) == 0U);
+		assert(gl2_pt_retype(pt, 0, pfn_pa(uat_child_a), GL2_PT_FRAME_ORDINARY,
+				     0, 0) == GL2_PT_OK);
+		assert(gl2_pt_retype(pt, 0, pfn_pa(uat_root_a), GL2_PT_FRAME_ORDINARY,
+				     0, 0) == GL2_PT_OK);
+
+		assert(pt->dma.ttbr_pin_count == 1U);
+		assert((pt->dma.ttbr_pins[0] & GL2_TTBR_PIN_USED) != 0ULL &&
+		       (pt->dma.ttbr_pins[0] >> GL2_TTBR_PIN_PFN_SHIFT) == sep_root_b);
+		assert(gl2_fr_aux_cnt(env->frames[sep_root_b]) == 1U);
+		assert(gl2_fr_aux_cnt(env->frames[sep_root_a]) == 0U);
+		assert(gl2_pt_retype(pt, 0, pfn_pa(sep_root_a), GL2_PT_FRAME_ORDINARY,
+				     0, 0) == GL2_PT_OK);
 
 		env_destroy(env);
 		free(env);

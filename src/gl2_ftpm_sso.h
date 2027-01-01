@@ -153,15 +153,27 @@ static struct gl2_ftpm_persist *ftpm_find_persist(struct gl2_ftpm_state *st, uin
 	return (st->persist[i].used && st->persist[i].handle == h) ? &st->persist[i] : NULL;
 }
 
-static struct gl2_ftpm_obj *ftpm_find_obj(struct gl2_ftpm_state *st, uint32_t h)
+static uint8_t ftpm_kind(const struct gl2_ftpm_obj *obj);
+
+static __attribute__((noinline)) struct gl2_ftpm_obj *
+ftpm_find_obj_kind(struct gl2_ftpm_state *st, uint32_t h, uint8_t want_kind)
 {
+	struct gl2_ftpm_obj *obj;
+
 	if ((h & 0xff000000U) == GL2_FTPM_PERSIST_BASE) {
 		struct gl2_ftpm_persist *p = ftpm_find_persist(st, h);
 
-		return p && p->obj.pub_len ? &p->obj : NULL;
+		obj = p && p->obj.pub_len ? &p->obj : NULL;
+	} else {
+		obj = ftpm_find_transient_obj(st, h);
 	}
-	return ftpm_find_transient_obj(st, h);
+	uint8_t k = ftpm_kind(obj);
+
+	if (!k || (want_kind && k != want_kind))
+		return NULL;
+	return obj;
 }
+#define ftpm_find_obj(st, h) ftpm_find_obj_kind((st), (h), 0U)
 
 static struct gl2_ftpm_session *ftpm_find_session(struct gl2_ftpm_state *st, uint32_t h)
 {
@@ -209,7 +221,8 @@ static const uint8_t *ftpm_take_2b(struct ftpm_reader *r, uint16_t *size)
 	return data;
 }
 
-static int ftpm_pad_be32(const uint8_t *in, uint16_t len, uint8_t out[32])
+static GL2_VCAVE(4) int
+ftpm_pad_be32(const uint8_t *in, uint16_t len, uint8_t out[32])
 {
 	if (!in || len == 0 || len > 32)
 		return 0;
@@ -380,46 +393,43 @@ static GL2_VCAVE(15) void ftpm_qualified_name(const struct gl2_ftpm_obj *obj, ui
 _Static_assert(sizeof(struct gl2_ftpm_obj) == FTPM_RECORD_LEN, "object must be padding-free");
 _Static_assert(FTPM_WRAPPED_LEN + 512 < GL2_FTPM_MAX_TPM_BUF, "object reply too large");
 
-static void ftpm_record_key(struct gl2_ftpm_state *st, uint8_t purpose, uint8_t context,
-			    const uint8_t *nonce, uint8_t key[32])
+static __attribute__((noinline)) void
+ftpm_record_op(struct gl2_ftpm_state *st, uint8_t purpose, uint32_t header,
+	       const uint8_t *buf, const uint8_t *src, uint8_t *dst)
 {
-	uint8_t label[24] = { 'G', 'L', '2', 'O', 'B', '2', purpose, context };
+	uint8_t label[24] = { 'G', 'L', '2', 'O', 'B', '2', purpose, (uint8_t)header };
+	uint8_t key[32];
 
-	ftpm_memcpy(label + 8, nonce, 16);
+	ftpm_memcpy(label + 8, buf + header, 16);
 	ftpm_hmac_sha256(st->sk, label, sizeof(label), key);
+	if (purpose == 'E')
+		ftpm_xor_stream(key, src, dst, FTPM_RECORD_LEN);
+	else
+		ftpm_hmac_sha256(key, buf, header + 16 + FTPM_RECORD_LEN, dst);
+	ftpm_zero(key, sizeof(key));
 }
 
 static void ftpm_wrap(struct gl2_ftpm_state *st, const struct gl2_ftpm_obj *obj,
 		      uint8_t *out, uint32_t header)
 {
-	uint8_t key[32];
-	uint8_t *nonce = out + header;
-
-	ftpm_drbg_bytes(st, nonce, 16);
-	ftpm_record_key(st, 'E', (uint8_t)header, nonce, key);
-	ftpm_xor_stream(key, (const uint8_t *)obj, nonce + 16, FTPM_RECORD_LEN);
-	ftpm_record_key(st, 'M', (uint8_t)header, nonce, key);
-	ftpm_hmac_sha256(key, out, header + 16 + FTPM_RECORD_LEN, nonce + 16 + FTPM_RECORD_LEN);
-	ftpm_zero(key, sizeof(key));
+	ftpm_drbg_bytes(st, out + header, 16);
+	ftpm_record_op(st, 'E', header, out, (const uint8_t *)obj, out + header + 16);
+	ftpm_record_op(st, 'M', header, out, NULL, out + header + 16 + FTPM_RECORD_LEN);
 }
 
 static int ftpm_unwrap(struct gl2_ftpm_state *st, struct gl2_ftpm_obj *obj,
 		       const uint8_t *in, uint32_t header)
 {
-	uint8_t key[32], mac[32];
-	const uint8_t *nonce = in + header;
+	uint8_t mac[32];
 
-	ftpm_record_key(st, 'M', (uint8_t)header, nonce, key);
-	ftpm_hmac_sha256(key, in, header + 16 + FTPM_RECORD_LEN, mac);
-	int ok = ftpm_ct_eq(mac, nonce + 16 + FTPM_RECORD_LEN, 32);
+	ftpm_record_op(st, 'M', header, in, NULL, mac);
+	int ok = ftpm_ct_eq(mac, in + header + 16 + FTPM_RECORD_LEN, 32);
 
+	ftpm_zero(mac, sizeof(mac));
 	if (ok) {
-		ftpm_record_key(st, 'E', (uint8_t)header, nonce, key);
-		ftpm_xor_stream(key, nonce + 16, (uint8_t *)obj, FTPM_RECORD_LEN);
+		ftpm_record_op(st, 'E', header, in, in + header + 16, (uint8_t *)obj);
 		ok = ftpm_kind(obj) != FTPM_KIND_NONE;
 	}
-	ftpm_zero(key, sizeof(key));
-	ftpm_zero(mac, sizeof(mac));
 	return ok;
 }
 
@@ -436,25 +446,24 @@ static int ftpm_install(struct gl2_ftpm_state *st, const struct gl2_ftpm_obj *ob
 	return 0;
 }
 
-/* Compute cpHash = SHA-256(be32(cc) || name0 [|| name1] || params). */
-static void ftpm_compute_cphash(uint32_t cc,
-				const uint8_t *name0, uint32_t name0_len,
-				const uint8_t *name1, uint32_t name1_len,
-				const uint8_t *params, uint32_t params_len,
-				uint8_t out[32])
+/* Compute SHA-256([pre ||] be32(cc) [|| b1] [|| b2]). */
+static __attribute__((noinline)) void
+ftpm_sha256_cc(const void *pre, uint32_t pre_len, uint32_t cc,
+	       const void *b1, uint32_t l1,
+	       const void *b2, uint32_t l2, uint8_t out[32])
 {
 	struct ftpm_sha256_ctx ctx;
 	uint8_t cc_be[4];
 
 	ftpm_put_be32(cc_be, cc);
 	ftpm_sha256_init(&ctx);
+	if (pre_len)
+		ftpm_sha256_update(&ctx, pre, pre_len);
 	ftpm_sha256_update(&ctx, cc_be, 4);
-	if (name0_len)
-		ftpm_sha256_update(&ctx, name0, name0_len);
-	if (name1_len)
-		ftpm_sha256_update(&ctx, name1, name1_len);
-	if (params_len)
-		ftpm_sha256_update(&ctx, params, params_len);
+	if (l1)
+		ftpm_sha256_update(&ctx, b1, l1);
+	if (l2)
+		ftpm_sha256_update(&ctx, b2, l2);
 	ftpm_sha256_final(&ctx, out);
 }
 
@@ -624,9 +633,7 @@ ftpm_verify_auth(struct gl2_ftpm_state *st,
 		exp_auth = obj->auth;
 		exp_auth_len = obj->auth_len;
 	}
-	req->auth_len = exp_auth_len;
-	if (exp_auth_len)
-		ftpm_memcpy(req->auth_val, exp_auth, exp_auth_len);
+	req->auth_len = 0;
 
 	int check_pw = 0, check_hmac = 0;
 
@@ -697,6 +704,9 @@ ftpm_verify_auth(struct gl2_ftpm_state *st,
 			return TPM2_RC_AUTH_FAIL;
 		req->want_resp_hmac = 1;
 	}
+	req->auth_len = exp_auth_len;
+	if (exp_auth_len)
+		ftpm_memcpy(req->auth_val, exp_auth, exp_auth_len);
 	return TPM2_RC_SUCCESS;
 }
 
@@ -724,8 +734,8 @@ ftpm_auth_single(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		 struct ftpm_reader *r, struct ftpm_auth_req *auth)
 {
 	struct ftpm_reader ar;
-	uint8_t hname[34], cphash[32];
-	uint32_t hname_len;
+	uint8_t names[68], cphash[32];
+	uint32_t names_len;
 
 	if (!ftpm_split_auth_area(r, &ar))
 		return no_params ? TPM2_RC_SIZE : TPM2_RC_AUTH_FAIL;
@@ -734,14 +744,17 @@ ftpm_auth_single(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	if (!ftpm_parse_one_auth(&ar, auth) || ar.left)
 		return TPM2_RC_AUTH_FAIL;
 	if (obj) {
-		ftpm_compute_name(obj->pub, obj->pub_len, hname);
-		hname_len = 34;
+		ftpm_compute_name(obj->pub, obj->pub_len, names);
+		names_len = 34;
 	} else {
-		ftpm_put_be32(hname, TPM2_RH_OWNER);
-		hname_len = 4;
+		ftpm_put_be32(names, TPM2_RH_OWNER);
+		names_len = 4;
 	}
-	ftpm_compute_cphash(cc, hname, hname_len, name1, name1 ? 34 : 0,
-			    r->p, r->left, cphash);
+	if (name1) {
+		ftpm_memcpy(names + names_len, name1, 34);
+		names_len += 34;
+	}
+	ftpm_sha256_cc(NULL, 0, cc, names, names_len, r->p, r->left, cphash);
 	return ftpm_verify_auth(st, ro, auth, cc, cphash, obj,
 				cc == TPM2_CC_OBJECT_CHANGE_AUTH);
 }
@@ -758,10 +771,10 @@ ftpm_get_ecc_pub(struct gl2_ftpm_state *st, uint32_t handle, int allow_ak,
 			ftpm_memcpy(name_out, st->ak_name, 34);
 		return 1;
 	}
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, handle);
+	struct gl2_ftpm_obj *obj = ftpm_find_obj_kind(st, handle, 0);
 	struct ftpm_pub_info info;
 
-	if (!obj || !ftpm_kind(obj) ||
+	if (!obj ||
 	    (obj->kind != FTPM_KIND_ECDH && obj->kind != FTPM_KIND_PRIMARY &&
 	     !(allow_sign && obj->kind == FTPM_KIND_SIGNING)) ||
 	    !ftpm_parse_pub(obj->pub, obj->pub_len, 1, &info))
@@ -784,16 +797,10 @@ static int ftpm_finish_sess_reply(struct gl2_ftpm_state *st, uint8_t *resp,
 
 	ftpm_put_be32(resp + param_start - 4, param_len);
 	if (need_rphash) {
-		struct ftpm_sha256_ctx ctx;
-		uint8_t hdr[8];
+		uint8_t rc_be[4] = { 0, 0, 0, 0 }; /* TPM2_RC_SUCCESS */
 
-		ftpm_put_be32(hdr, TPM2_RC_SUCCESS);
-		ftpm_put_be32(hdr + 4, cc);
-		ftpm_sha256_init(&ctx);
-		ftpm_sha256_update(&ctx, hdr, 8);
-		if (param_len)
-			ftpm_sha256_update(&ctx, resp + param_start, param_len);
-		ftpm_sha256_final(&ctx, rphash);
+		ftpm_sha256_cc(rc_be, 4, cc, resp + param_start, param_len,
+			       NULL, 0, rphash);
 	}
 
 	uint32_t pos = param_end;
@@ -809,58 +816,54 @@ static int ftpm_finish_sess_reply(struct gl2_ftpm_state *st, uint8_t *resp,
 			ftpm_memset(resp + pos, 0, 5);
 			resp[pos + 2] = a->attrs;
 			pos += 5;
-			ftpm_zero(a->auth_val, sizeof(a->auth_val));
-			continue;
-		}
-		struct gl2_ftpm_session *s = a->sess;
-		uint8_t new_nonce[32];
-		uint8_t nlen = s->nonce_len;
+		} else {
+			struct gl2_ftpm_session *s = a->sess;
+			uint8_t new_nonce[32];
+			uint8_t nlen = s->nonce_len;
 
-		ftpm_drbg_bytes(st, new_nonce, nlen);
-		pos += ftpm_put_2b(resp + pos, new_nonce, nlen);
-		resp[pos++] = a->attrs;
-		if (a->want_resp_hmac) {
-			ftpm_put_be16(resp + pos, 32);
-			ftpm_session_auth_hmac(a->auth_val, a->auth_len, rphash,
-					       new_nonce, nlen,
-					       a->nonce_caller, a->nonce_len,
-					       a->attrs, resp + pos + 2);
-			pos += 34;
-		} else {
-			ftpm_put_be16(resp + pos, 0);
-			pos += 2;
-		}
-		if (!a->attrs) {
-			ftpm_zero(s, sizeof(*s));
-		} else {
-			ftpm_memcpy(s->nonce_tpm, new_nonce, nlen);
-			if (s->type == FTPM_SESS_POLICY) {
-				/* A policy authorizes one command; reset digest/flags. */
-				ftpm_zero(s->digest, sizeof(s->digest));
-				s->bound = 0;
-				s->stale = 0;
-				s->pcr_gen = 0;
-				s->cmd_code = 0;
+			ftpm_drbg_bytes(st, new_nonce, nlen);
+			pos += ftpm_put_2b(resp + pos, new_nonce, nlen);
+			resp[pos++] = a->attrs;
+			if (a->want_resp_hmac) {
+				ftpm_put_be16(resp + pos, 32);
+				ftpm_session_auth_hmac(a->auth_val, a->auth_len, rphash,
+						       new_nonce, nlen,
+						       a->nonce_caller, a->nonce_len,
+						       a->attrs, resp + pos + 2);
+				pos += 34;
+			} else {
+				ftpm_put_be16(resp + pos, 0);
+				pos += 2;
 			}
+			if (!a->attrs) {
+				ftpm_zero(s, sizeof(*s));
+			} else {
+				ftpm_memcpy(s->nonce_tpm, new_nonce, nlen);
+				if (s->type == FTPM_SESS_POLICY) {
+					/* A policy authorizes one command; reset digest/flags. */
+					ftpm_zero(s->digest, sizeof(s->digest));
+					s->bound = 0;
+					s->stale = 0;
+					s->pcr_gen = 0;
+					s->cmd_code = 0;
+				}
+			}
+			ftpm_zero(new_nonce, sizeof(new_nonce));
 		}
-		ftpm_zero(new_nonce, sizeof(new_nonce));
 		ftpm_zero(a->auth_val, sizeof(a->auth_val));
 	}
 
 	if (need_rphash)
 		ftpm_zero(rphash, sizeof(rphash));
 
-	ftpm_put_be16(resp, TPM2_ST_SESSIONS);
-	ftpm_put_be32(resp + 2, pos);
-	ftpm_put_be32(resp + 6, TPM2_RC_SUCCESS);
-	return (int)pos;
+	return ftpm_reply_opt_sess(resp, TPM2_ST_SESSIONS, pos, 0U);
 }
 
 static int ftpm_object_public(struct gl2_ftpm_state *st, uint32_t h, uint8_t *resp)
 {
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, h);
+	struct gl2_ftpm_obj *obj = ftpm_find_obj_kind(st, h, 0);
 
-	if (!ftpm_kind(obj))
+	if (!obj)
 		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
 	uint32_t pos = 10;
 
@@ -1057,7 +1060,7 @@ static int ftpm_load_child(struct gl2_ftpm_state *st, struct gl2_ftpm_obj *obj,
 	if (!priv || priv_len != FTPM_WRAPPED_LEN || !pub || r.left)
 		return ftpm_tpm2_err(resp, TPM2_RC_SIZE);
 	ftpm_qualified_name(parent, qn);
-	if (!ftpm_unwrap(st, obj, priv, 0) || ftpm_kind(obj) == FTPM_KIND_PRIMARY ||
+	if (!ftpm_unwrap(st, obj, priv, 0) || obj->kind == FTPM_KIND_PRIMARY ||
 	    !ftpm_ct_eq(qn, obj->parent_qn, 34) || pub_len != obj->pub_len ||
 	    !ftpm_ct_eq(pub, obj->pub, pub_len))
 		return ftpm_tpm2_err(resp, TPM2_RC_INTEGRITY);
@@ -1078,10 +1081,9 @@ static GL2_CLANG_SINGLE int
 ftpm_create_load(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		 uint32_t cc, uint32_t handle, struct ftpm_reader r, uint8_t *resp)
 {
-	struct gl2_ftpm_obj *parent = ftpm_find_obj(st, handle);
+	struct gl2_ftpm_obj *parent = ftpm_find_obj_kind(st, handle, FTPM_KIND_PRIMARY);
 
-	if (cc == TPM2_CC_CREATE_PRIMARY ? handle != TPM2_RH_OWNER :
-	    ftpm_kind(parent) != FTPM_KIND_PRIMARY)
+	if (cc == TPM2_CC_CREATE_PRIMARY ? handle != TPM2_RH_OWNER : !parent)
 		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
 
 	struct ftpm_auth_req auth;
@@ -1106,9 +1108,9 @@ ftpm_auth_obj(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	      struct ftpm_reader *r, struct ftpm_auth_req *auth,
 	      struct gl2_ftpm_obj **obj_out)
 {
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, handle);
+	struct gl2_ftpm_obj *obj = ftpm_find_obj_kind(st, handle, want_kind);
 
-	if (ftpm_kind(obj) != want_kind)
+	if (!obj)
 		return TPM2_RC_HANDLE;
 	*obj_out = obj;
 	return ftpm_auth_single(st, ro, cc, obj, NULL, no_params, r, auth);
@@ -1268,11 +1270,10 @@ ftpm_tpm2_object_change_auth(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro
 			     uint32_t obj_h, uint32_t parent_h, struct ftpm_reader r,
 			     uint8_t *resp)
 {
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, obj_h);
-	struct gl2_ftpm_obj *parent = ftpm_find_obj(st, parent_h);
+	struct gl2_ftpm_obj *obj = ftpm_find_obj_kind(st, obj_h, 0);
+	struct gl2_ftpm_obj *parent = ftpm_find_obj_kind(st, parent_h, FTPM_KIND_PRIMARY);
 
-	if (!ftpm_kind(obj) || obj->kind == FTPM_KIND_PRIMARY ||
-	    ftpm_kind(parent) != FTPM_KIND_PRIMARY)
+	if (!obj || obj->kind == FTPM_KIND_PRIMARY || !parent)
 		return ftpm_tpm2_err(resp, TPM2_RC_HANDLE);
 
 	uint8_t pqn[34], pname[34];
@@ -1314,7 +1315,7 @@ ftpm_tpm2_object_change_auth(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro
 				      14, 16 + FTPM_WRAPPED_LEN, &auth, NULL);
 }
 
-static __attribute__((noinline)) uint32_t
+static GL2_CLANG_SINGLE uint32_t
 ftpm_certify_prep(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		  struct gl2_ftpm_obj *obj, struct gl2_ftpm_obj *signer,
 		  int use_ak, struct ftpm_reader r,
@@ -1323,7 +1324,8 @@ ftpm_certify_prep(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		  uint8_t *resp, uint32_t *pos_out, uint8_t digest_out[32])
 {
 	struct ftpm_reader ar;
-	uint8_t oname[34], sname[34];
+	uint8_t names[68];
+	uint8_t *oname = names, *sname = names + 34;
 	uint32_t erc;
 
 	if (!ftpm_split_auth_area(&r, &ar) ||
@@ -1337,8 +1339,8 @@ ftpm_certify_prep(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	else
 		ftpm_compute_name(signer->pub, signer->pub_len, sname);
 
-	ftpm_compute_cphash(TPM2_CC_CERTIFY, oname, 34, sname, 34,
-			    r.p, r.left, digest_out);
+	ftpm_sha256_cc(NULL, 0, TPM2_CC_CERTIFY, names, 68,
+		       r.p, r.left, digest_out);
 
 	if ((erc = ftpm_verify_auth(st, ro, auth_obj, TPM2_CC_CERTIFY, digest_out, obj, 1)) ||
 	    (erc = ftpm_verify_auth(st, ro, auth_sign, TPM2_CC_CERTIFY, digest_out, signer, 0)))
@@ -1383,18 +1385,13 @@ ftpm_tpm2_certify(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 		  uint32_t obj_h, uint32_t sign_h, struct ftpm_reader r,
 		  uint8_t *resp)
 {
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, obj_h);
+	struct gl2_ftpm_obj *obj = ftpm_find_obj_kind(st, obj_h, 0);
 	struct gl2_ftpm_obj *signer = NULL;
 	int use_ak = (sign_h == GL2_FTPM_AK_HANDLE);
 	uint32_t erc = TPM2_RC_HANDLE;
 
-	if (!ftpm_kind(obj))
+	if (!obj || (!use_ak && !(signer = ftpm_find_obj_kind(st, sign_h, FTPM_KIND_SIGNING))))
 		goto err;
-	if (!use_ak) {
-		signer = ftpm_find_obj(st, sign_h);
-		if (ftpm_kind(signer) != FTPM_KIND_SIGNING)
-			goto err;
-	}
 
 	struct ftpm_auth_req auth_obj, auth_sign;
 	uint8_t digest[32];
@@ -1461,13 +1458,10 @@ ftpm_tpm2_verify_sig(struct gl2_ftpm_state *st, uint32_t handle,
 	uint16_t dlen;
 	const uint8_t *digest = ftpm_take_2b(&r, &dlen);
 
-	if (!digest || dlen != 32 || r.left < 4)
+	if (!digest || dlen != 32 || r.left < 4 ||
+	    ftpm_get_be16(r.p) == TPM2_ALG_NULL ||
+	    !ftpm_consume_ecdsa_scheme(&r))
 		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
-	if (ftpm_get_be16(r.p) != TPM2_ALG_ECDSA ||
-	    ftpm_get_be16(r.p + 2) != TPM2_ALG_SHA256)
-		return ftpm_tpm2_err(resp, TPM2_RC_VALUE);
-	r.p += 4;
-	r.left -= 4;
 
 	uint8_t rb[32], sb[32];
 
@@ -1530,13 +1524,18 @@ err:
 	return ftpm_tpm2_err(resp, erc);
 }
 
-static GL2_VCAVE(4) void
-ftpm_hash_pcrs_raw(const struct gl2_ftpm_state *st, uint32_t mask,
-		   uint8_t out[32])
+static __attribute__((noinline)) void
+ftpm_hash_pcrs_ex(const struct gl2_ftpm_state *st, uint32_t mask,
+		  int with_hdr, uint8_t out[32])
 {
 	struct ftpm_sha256_ctx ctx;
+	uint8_t mbuf[4];
 
 	ftpm_sha256_init(&ctx);
+	if (with_hdr) {
+		ftpm_put_be32(mbuf, mask);
+		ftpm_sha256_update(&ctx, mbuf, 4);
+	}
 	for (uint32_t p = 0; p < GL2_FTPM_PCR_COUNT; p++) {
 		if (mask & (1U << p))
 			ftpm_sha256_update(&ctx, st->pcrs[p], 32);
@@ -1544,24 +1543,10 @@ ftpm_hash_pcrs_raw(const struct gl2_ftpm_state *st, uint32_t mask,
 	ftpm_sha256_final(&ctx, out);
 }
 
-static __attribute__((noinline)) void
-ftpm_policy_extend(struct gl2_ftpm_session *sess, uint32_t cc,
-		   const uint8_t *d1, uint32_t l1,
-		   const uint8_t *d2, uint32_t l2)
-{
-	struct ftpm_sha256_ctx ctx;
-	uint8_t cc_be[4];
+#define ftpm_hash_pcrs_raw(st, m, out) ftpm_hash_pcrs_ex((st), (m), 0, (out))
 
-	ftpm_put_be32(cc_be, cc);
-	ftpm_sha256_init(&ctx);
-	ftpm_sha256_update(&ctx, sess->digest, 32);
-	ftpm_sha256_update(&ctx, cc_be, 4);
-	if (l1)
-		ftpm_sha256_update(&ctx, d1, l1);
-	if (l2)
-		ftpm_sha256_update(&ctx, d2, l2);
-	ftpm_sha256_final(&ctx, sess->digest);
-}
+#define ftpm_policy_extend(sess, cc, d1, l1, d2, l2) \
+	ftpm_sha256_cc((sess)->digest, 32, (cc), (d1), (l1), (d2), (l2), (sess)->digest)
 
 static int
 ftpm_policy(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
@@ -1714,12 +1699,12 @@ static GL2_VCAVE(7) void ftpm_session_mac(struct gl2_ftpm_state *st, const uint8
 
 static int ftpm_context_save(struct gl2_ftpm_state *st, uint32_t h, uint8_t *resp)
 {
-	struct gl2_ftpm_obj *obj = ftpm_find_obj(st, h);
+	struct gl2_ftpm_obj *obj = ftpm_find_obj_kind(st, h, 0);
 	struct gl2_ftpm_session *s = ftpm_find_session(st, h);
 	uint8_t *ctx = resp + 10;
 	uint32_t size = s ? 32 : FTPM_WRAPPED_LEN;
 
-	if (!ftpm_kind(obj) && (!s || s->saved))
+	if (!obj && (!s || s->saved))
 		return ftpm_tpm2_err(resp, TPM2_RC_REFERENCE_H0);
 	if (st->context_seq == UINT64_MAX)
 		return ftpm_tpm2_err(resp, TPM2_RC_FAILURE);
@@ -1777,10 +1762,10 @@ ftpm_tpm2_evict_control(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view
 			uint32_t auth_h, uint32_t obj_h,
 			struct ftpm_reader r, uint8_t *resp)
 {
-	struct gl2_ftpm_obj *src_obj = ftpm_find_obj(st, obj_h);
+	struct gl2_ftpm_obj *src_obj = ftpm_find_obj_kind(st, obj_h, 0);
 	uint32_t erc = TPM2_RC_HANDLE;
 
-	if (auth_h != TPM2_RH_OWNER || !ftpm_kind(src_obj))
+	if (auth_h != TPM2_RH_OWNER || !src_obj)
 		goto err;
 
 	uint8_t obj_name[34];

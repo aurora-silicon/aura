@@ -1419,6 +1419,13 @@ int dart_map(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
     return dart_map_flags(dart, iova, bfr, len, 0);
 }
 
+int dart_map_ro(dart_dev_t *dart, uintptr_t iova, void *bfr, size_t len)
+{
+    u32 ro_flag = (dart->type == DART_T8110 || dart->type == DART_GEN3) ? BIT(2) : BIT(7);
+
+    return dart_map_flags(dart, iova, bfr, len, ro_flag);
+}
+
 static void dart_unmap_page(dart_dev_t *dart, uintptr_t iova)
 {
     u32 ttbr;

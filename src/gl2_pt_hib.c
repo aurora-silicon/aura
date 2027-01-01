@@ -59,7 +59,7 @@ void gl2_hib_hmac_sha256(const uint8_t key[32], const void *data, size_t len, ui
 #endif
 
 #ifdef GL2_PTMON_UNITY
-static __attribute__((noreturn, noinline)) void hib_fatal_halt(void)
+static GL2_VCAVE(0) __attribute__((noreturn)) void hib_fatal_halt(void)
 #else
 static __attribute__((noreturn, noinline)) void hib_fatal_halt(void)
 #endif
@@ -195,10 +195,10 @@ static inline uint64_t *hib_frames(const struct gl2_pt_state *pt)
 
 static inline bool hib_pa_in_ram(const struct gl2_pt_state *pt, uint64_t pa)
 {
-#ifdef GL2_PTMON_UNITY
-	return gl2_pt_pa_in_ram(pt, pa);
-#else
 	return (pa & GL2_PT_PAGE_MASK) == 0ULL &&
+#ifdef GL2_PTMON_UNITY
+	       gl2_pt_pa_in_ram(pt, pa);
+#else
 	       pa >= pt->boot.ram_base &&
 	       (pa - pt->boot.ram_base) < pt->boot.ram_size;
 #endif
@@ -211,7 +211,10 @@ static inline bool hib_fr_is_hw_frozen(uint64_t fr)
 
 static __attribute__((noinline)) bool hib_fr_is_boot_fixed(uint64_t fr)
 {
-	return gl2_fr_type(fr) == GL2_PT_FRAME_MONITOR || hib_fr_is_hw_frozen(fr);
+	uint32_t t = gl2_fr_type(fr);
+
+	return t == GL2_PT_FRAME_MONITOR || hib_fr_is_hw_frozen(fr) ||
+	       (t == GL2_PT_FRAME_GPU_UAT_PT && gl2_fr_is_uat_reserved(fr));
 }
 
 static __attribute__((noinline)) bool
@@ -227,6 +230,13 @@ hib_pa_allowed(const struct gl2_pt_state *pt, uint64_t pa, bool reject_hw_frozen
 #define hib_pa_non_monitor(pt, pa)           hib_pa_allowed((pt), (pa), false)
 #define hib_pa_non_mon_or_hw_frozen(pt, pa)  hib_pa_allowed((pt), (pa), true)
 
+#ifdef GL2_PTMON_UNITY
+static inline bool hib_range_in_ram(const struct gl2_pt_state *pt, uint64_t pa, size_t len)
+{
+	return len != 0U &&
+	       gl2_pt_copy_non_mon_ram(pt, pa, len, NULL, GL2_PT_ERR_ACCES) == GL2_PT_OK;
+}
+#else
 static __attribute__((noinline)) bool hib_range_in_ram(const struct gl2_pt_state *pt, uint64_t pa, size_t len)
 {
 	if (len == 0U || pa < pt->boot.ram_base)
@@ -245,6 +255,7 @@ static __attribute__((noinline)) bool hib_range_in_ram(const struct gl2_pt_state
 	}
 	return true;
 }
+#endif
 
 static __attribute__((noinline)) int hib_load_pa_list(const struct gl2_pt_state *pt, uint64_t src_pa,
 			    uint64_t *dst, uint32_t count)
@@ -356,14 +367,110 @@ static __attribute__((noinline)) int hib_snap_io(struct hib_snap_stream *s, void
 	return GL2_PT_OK;
 }
 
-static GL2_VCAVE(12) void hib_uat_io(struct hib_snap_stream *s,
-						 struct gl2_pt_dma_state *d,
-						 bool apply)
+static __attribute__((noinline)) bool
+hib_uat_check_unpin_pfn(struct hib_snap_stream *s, struct gl2_pt_state *pt,
+			uint64_t pfn, bool is_aux, bool apply, bool fail_oob)
 {
+	if (pfn >= pt->boot.frame_count) {
+		if (fail_oob)
+			s->err = GL2_PT_ERR_ACCES;
+		return !fail_oob;
+	}
+	if (apply) {
+		uint64_t *fr = hib_frames(pt);
+		uint64_t cur = fr[pfn];
+
+		if (!hib_fr_is_boot_fixed(cur)) {
+			if (is_aux) {
+				if (gl2_fr_type(cur) == GL2_PT_FRAME_GPU_UAT_PT &&
+				    gl2_fr_aux_cnt(cur) > 0U)
+					fr[pfn] = cur - (1ULL << GL2_FR_AUX_SHIFT);
+			} else if (gl2_fr_ref_cnt(cur) > 0ULL) {
+				fr[pfn] = gl2_fr_with_ref_cnt(cur,
+							      gl2_fr_ref_cnt(cur) - 1ULL);
+			}
+		}
+	}
+	return true;
+}
+
+static __attribute__((noinline)) int
+hib_uat_io(struct hib_snap_stream *s, struct gl2_pt_state *pt, bool apply)
+{
+	struct gl2_pt_dma_uat_state *u = &pt->dma.uat;
+
+	if (s->is_write) {
+		HIB_NOUNROLL
+		for (uint32_t i = 0; i < (uint32_t)(sizeof(hib_uat_spans) / sizeof(hib_uat_spans[0])); i++)
+			(void)hib_snap_io(s, (uint8_t *)u + hib_uat_spans[i].off,
+					  hib_uat_spans[i].len);
+		return s->err;
+	}
+
+	const uint64_t *ref0 = (const uint64_t *)&u->ttbat_pa;
+	uint64_t diff0 = 0ULL;
+	uint32_t snap_tlbi_cnt = 0U;
+	uint8_t hdr2[offsetof(struct gl2_pt_dma_uat_state, mon_slots) -
+		     offsetof(struct gl2_pt_dma_uat_state, res_count)];
+
 	HIB_NOUNROLL
-	for (uint32_t i = 0; i < (uint32_t)(sizeof(hib_uat_spans) / sizeof(hib_uat_spans[0])); i++)
-		(void)hib_snap_io(s, apply ? ((uint8_t *)&d->uat + hib_uat_spans[i].off) : NULL,
-				  hib_uat_spans[i].len);
+	for (uint32_t i = 0U; i < (uint32_t)((offsetof(struct gl2_pt_dma_uat_state, inv_base) -
+					      offsetof(struct gl2_pt_dma_uat_state, ttbat_pa)) / 8U); i++) {
+		uint64_t w = 0ULL;
+
+		if (hib_snap_io(s, &w, sizeof(w)) != GL2_PT_OK)
+			return s->err;
+		diff0 |= w ^ ref0[i];
+	}
+	if (hib_snap_io(s, &snap_tlbi_cnt, sizeof(snap_tlbi_cnt)) != GL2_PT_OK ||
+	    hib_snap_io(s, hdr2, sizeof(hdr2)) != GL2_PT_OK)
+		return s->err;
+
+	uint16_t snap_mon_cnt = (uint16_t)hdr2[6] | ((uint16_t)hdr2[7] << 8);
+
+	if (snap_tlbi_cnt > GL2_PT_UAT_MAX_TLBI_PINS ||
+	    snap_mon_cnt > GL2_PT_UAT_MAX_OWNED_SLOTS)
+		return (s->err = GL2_PT_ERR_INVAL);
+	if (hdr2[1] != u->adopted || hdr2[4] != u->unmediated ||
+	    (hdr2[1] && (hdr2[0] != u->res_count || diff0 != 0ULL)))
+		return (s->err = GL2_PT_ERR_ACCES);
+
+	HIB_NOUNROLL
+	for (uint32_t i = 0U; i < GL2_PT_UAT_MAX_OWNED_SLOTS + GL2_PT_UAT_MAX_CTX * 2U; i++) {
+		uint64_t w = 0ULL;
+
+		if (hib_snap_io(s, &w, sizeof(w)) != GL2_PT_OK)
+			return s->err;
+		if (i < GL2_PT_UAT_MAX_OWNED_SLOTS) {
+			if (apply && i < snap_mon_cnt)
+				(void)hib_uat_check_unpin_pfn(
+					s, pt, w & 0xFFFFFFFFULL, false, true, false);
+		} else if ((w & GL2_UAT_TTB_PIN_VALID) &&
+			   !hib_uat_check_unpin_pfn(s, pt, w & GL2_UAT_TTB_PIN_PFN_MASK,
+						    true, apply, true)) {
+			return s->err;
+		}
+	}
+
+	HIB_NOUNROLL
+	for (uint32_t i = 0U; i < GL2_PT_UAT_MAX_TLBI_PINS; i++) {
+		uint32_t tpin = 0U;
+
+		if (hib_snap_io(s, &tpin, sizeof(tpin)) != GL2_PT_OK)
+			return s->err;
+		if (i < snap_tlbi_cnt &&
+		    !hib_uat_check_unpin_pfn(s, pt,
+					     (uint64_t)(tpin & GL2_UAT_TLBI_PIN_PFN_MASK),
+					     (tpin & GL2_UAT_TLBI_PIN_AUX) != 0U,
+					     apply, true))
+			return s->err;
+	}
+
+	if (apply && hdr2[1]) {
+		u->active = hdr2[2];
+		u->clean_poc = hdr2[3];
+	}
+	return GL2_PT_OK;
 }
 
 static __attribute__((noinline)) void hib_sha_stream(struct gl2_pt_hib_sha_state *sha,
@@ -427,8 +534,12 @@ hib_header_hmac(const uint8_t hib_key[32], const uint8_t os_uuid[16],
 
 	hib_hmac(hib_key, os_uuid, 16U, subkey);
 	hib_hmac(subkey, hdr, offsetof(struct gl2_pt_hib_header, tag), out);
+#ifdef GL2_PTMON_UNITY
+	ftpm_zero(subkey, sizeof(subkey));
+#else
 	for (size_t i = 0; i < sizeof(subkey); i++)
 		((volatile uint8_t *)subkey)[i] = 0U;
+#endif
 }
 
 static bool hib_sha_verify(struct gl2_pt_hib_sha_state *sha, const uint8_t expect[32])
@@ -453,12 +564,9 @@ static __attribute__((noinline)) void hib_sha_page(struct gl2_pt_hib_sha_state *
 	}
 }
 
-static bool hib_frame_is_tracked_ram(uint64_t fr)
+static GL2_VCAVE(12) bool hib_frame_is_tracked_ram(uint64_t fr)
 {
-	uint32_t t = gl2_fr_type(fr);
-
-	return t != GL2_PT_FRAME_ORDINARY && !hib_fr_is_boot_fixed(fr) &&
-	       !(t == GL2_PT_FRAME_GPU_UAT_PT && gl2_fr_is_uat_reserved(fr));
+	return gl2_fr_type(fr) != GL2_PT_FRAME_ORDINARY && !hib_fr_is_boot_fixed(fr);
 }
 
 #ifndef GL2_PTMON_UNITY
@@ -630,6 +738,7 @@ static __attribute__((noinline)) void hib_clean_inval_poc(void *va, size_t len)
 }
 #endif
 
+#ifndef GL2_PTMON_UNITY
 static inline bool hib_uuid_nonzero(const uint8_t u[16])
 {
 	uint8_t acc = 0U;
@@ -638,17 +747,22 @@ static inline bool hib_uuid_nonzero(const uint8_t u[16])
 		acc |= u[i];
 	return acc != 0U;
 }
+#endif
 
 static __attribute__((noinline)) int hib_check_ready(const struct gl2_pt_state *pt, uint32_t cpu_id,
 						     uint64_t flags, uint64_t req_pa, size_t req_len)
 {
+#ifdef GL2_PTMON_UNITY
+	(void)cpu_id;
+#else
 	if (!pt || pt->magic != GL2_PT_STATE_MAGIC || !pt->active ||
 	    pt->mode != GL2_PT_MODE_FULL || !pt->frame_table_va ||
 	    !hib_uuid_nonzero(pt->hib.os_uuid))
 		return GL2_PT_ERR_OPNOTSUPP;
-	if (cpu_id != 0U || flags != 0ULL)
+	if (cpu_id != 0U)
 		return GL2_PT_ERR_INVAL;
-	if (req_len && !hib_range_in_ram(pt, req_pa, req_len))
+#endif
+	if (flags != 0ULL || (req_len && !hib_range_in_ram(pt, req_pa, req_len)))
 		return GL2_PT_ERR_INVAL;
 	return GL2_PT_OK;
 }
@@ -658,7 +772,7 @@ static __attribute__((noinline)) uint64_t hib_ft_norm_snap(const uint64_t *snap_
 {
 	uint32_t t = gl2_fr_type(raw);
 
-	if (t == GL2_PT_FRAME_MONITOR || (gl2_fr_is_frozen(raw) && t != GL2_PT_FRAME_PT))
+	if (hib_fr_is_boot_fixed(raw))
 		return GL2_PT_HIB_FT_MON_SENTINEL;
 	raw &= ~GL2_PT_HIB_FT_LOCK_MASK;
 	if (t == GL2_PT_FRAME_ORDINARY && raw >= (1ULL << GL2_FR_REF_SHIFT)) {
@@ -830,7 +944,7 @@ GL2_CLANG_HELPER int64_t gl2_pt_hib_begin(struct gl2_pt_state *pt, uint32_t cpu_
 	(void)hib_snap_io(&s, pt->dma.ttbr_pins,
 			  offsetof(struct gl2_pt_dma_state, tunables) -
 			  offsetof(struct gl2_pt_dma_state, ttbr_pins));
-	hib_uat_io(&s, &pt->dma, true);
+	(void)hib_uat_io(&s, pt, true);
 	uint32_t elen = ext_buf ? ext_len : 0U;
 
 	(void)hib_snap_io(&s, &elen, sizeof(elen));
@@ -951,11 +1065,22 @@ GL2_UNITY_HELPER int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t c
 
 	if (rc != GL2_PT_OK)
 		return rc;
-	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 1U)
+	gl2_pt_hib_adopt_lock(pt, cpu_id);
+	if (__atomic_load_n(&pt->hib.in_progress, __ATOMIC_ACQUIRE) != 1U) {
+		gl2_pt_hib_adopt_unlock(pt);
 		return GL2_PT_ERR_INVAL;
+	}
+	if (!hib_cpus_idle(pt, false)) {
+		rc = GL2_PT_ERR_BUSY;
+		goto out_abort;
+	}
 	if (flags != 0ULL ||
 	    !hib_range_in_ram(pt, hdr_pa, sizeof(struct gl2_pt_hib_header)) ||
-	    pt->hib.fixmap_slot_active || !hib_key || !nonce) {
+	    pt->hib.fixmap_slot_active
+#ifndef GL2_PTMON_UNITY
+	    || !hib_key || !nonce
+#endif
+	   ) {
 		rc = GL2_PT_ERR_INVAL;
 		goto out_abort;
 	}
@@ -1028,6 +1153,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_hib_finalize(struct gl2_pt_state *pt, uint32_t c
 	rc = GL2_PT_OK;
 out_abort:
 	gl2_pt_hib_abort(pt);
+	gl2_pt_hib_adopt_unlock(pt);
 	return rc;
 }
 
@@ -1119,67 +1245,104 @@ hib_remap_mmio_idx(const struct gl2_pt_dma_state *d, const uint16_t *idx_map,
 	return true;
 }
 
+static __attribute__((noinline)) bool
+hib_pin_frozen_root(struct gl2_pt_state *pt, uint64_t rpfn, bool apply)
+{
+	uint64_t *fr = hib_frames(pt);
+
+	if (rpfn >= pt->boot.frame_count ||
+	    !hib_fr_is_hw_frozen(fr[rpfn]) ||
+	    !gl2_fr_is_root(fr[rpfn]))
+		return false;
+	if (apply && gl2_fr_aux_cnt(fr[rpfn]) < (uint32_t)GL2_FR_AUX_MAX)
+		fr[rpfn] += (1ULL << GL2_FR_AUX_SHIFT);
+	return true;
+}
+
 static __attribute__((noinline)) int
 hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 		     struct gl2_pt_hib_host_snap *hs_out, bool apply)
 {
 	struct gl2_pt_dma_state *d = &pt->dma;
 	uint16_t *idx_map = d->adopt_orig_state;
-	uint32_t hdr_words[8];
 	uint32_t need_slots = 0U;
+	union {
+		uint32_t hdr_words[8];
+		struct {
+			struct {
+				uint64_t pa;
+				uint32_t off;
+			} old_st[GL2_PT_MAX_DMA_NVMMU];
+			union {
+				struct gl2_pt_hib_mmio_snap ms;
+				struct gl2_pt_hib_nvmmu_hdr nh;
+			} io;
+		} p1;
+		struct {
+			uint64_t boot_sep_pins[16];
+			uint64_t sep_slot_mask[4];
+			uint64_t used_slot_mask[4];
+			struct gl2_pt_dma_tlbi_pin tmp_tp;
+		} p2;
+		struct {
+			uint8_t boot_idx[GL2_PT_MAX_DMA_SART_PINS];
+			struct gl2_pt_dma_sart_pin sp;
+		} p3;
+	} u;
 
-	if (hib_snap_io(s, hdr_words, sizeof(hdr_words)) != GL2_PT_OK ||
-	    hdr_words[0] != GL2_PT_HIB_DMA_MAGIC ||
-	    hdr_words[1] != GL2_PT_HIB_DMA_VERSION ||
-	    hdr_words[2] > GL2_PT_MAX_DMA_MMIO ||
-	    hdr_words[3] > GL2_PT_MAX_DMA_TTBR_PINS ||
-	    hdr_words[4] > GL2_PT_MAX_DMA_TLBI_PINS ||
-	    hdr_words[5] > GL2_PT_MAX_DMA_SART_PINS ||
-	    hdr_words[6] > GL2_PT_MAX_DMA_NVMMU ||
-	    hdr_words[7] != GL2_PT_HIB_DMA_LAYOUT_COOKIE ||
+	if (hib_snap_io(s, u.hdr_words, sizeof(u.hdr_words)) != GL2_PT_OK ||
+	    u.hdr_words[0] != GL2_PT_HIB_DMA_MAGIC ||
+	    u.hdr_words[1] != GL2_PT_HIB_DMA_VERSION ||
+	    u.hdr_words[2] > GL2_PT_MAX_DMA_MMIO ||
+	    u.hdr_words[3] > GL2_PT_MAX_DMA_TTBR_PINS ||
+	    u.hdr_words[4] > GL2_PT_MAX_DMA_TLBI_PINS ||
+	    u.hdr_words[5] > GL2_PT_MAX_DMA_SART_PINS ||
+	    u.hdr_words[6] > GL2_PT_MAX_DMA_NVMMU ||
+	    u.hdr_words[7] != GL2_PT_HIB_DMA_LAYOUT_COOKIE ||
 	    hib_snap_io(s, hs_out, sizeof(*hs_out)) != GL2_PT_OK)
 		return GL2_PT_ERR_INVAL;
+	uint32_t snap_mmio_cnt = u.hdr_words[2];
+	uint32_t snap_tlbi_cnt = u.hdr_words[4];
+	uint32_t snap_nvmmu_cnt = u.hdr_words[6];
+
 	if (!hib_ct_eq(hs_out->os_uuid, pt->hib.os_uuid, 16U))
 		return GL2_PT_ERR_ACCES;
 
-	struct {
-		uint64_t pa;
-		uint32_t off;
-	} old_st[GL2_PT_MAX_DMA_NVMMU];
+	const uint64_t sep_pa = (d->sep_flags & GL2_SEP_F_SKS_OOL_LIVE) ?
+				d->sep_dart_pa : 0ULL;
 	uint32_t old_st_cnt = 0U;
 
 	HIB_NOUNROLL
 	for (uint32_t n = 0; n < d->nvmmu_count && n < GL2_PT_MAX_DMA_NVMMU; n++) {
 		if (d->nvmmu[n].has_status) {
-			old_st[old_st_cnt].pa = d->nvmmu[n].status_pa;
-			old_st[old_st_cnt].off = d->nvmmu[n].status_mon_va_off;
+			u.p1.old_st[old_st_cnt].pa = d->nvmmu[n].status_pa;
+			u.p1.old_st[old_st_cnt].off = d->nvmmu[n].status_mon_va_off;
 			old_st_cnt++;
 		}
 	}
 
 	HIB_NOUNROLL
-	for (uint32_t m = 0; m < hdr_words[2]; m++) {
-		struct gl2_pt_hib_mmio_snap ms;
-
-		if (hib_snap_io(s, &ms, sizeof(ms)) != GL2_PT_OK)
+	for (uint32_t m = 0; m < snap_mmio_cnt; m++) {
+		if (hib_snap_io(s, &u.p1.io.ms, sizeof(u.p1.io.ms)) != GL2_PT_OK)
 			return s->err;
-		uint16_t j = hib_find_mmio_idx(d, ms.pa_base, ms.kind, ms.size);
+		uint16_t j = hib_find_mmio_idx(d, u.p1.io.ms.pa_base,
+					       u.p1.io.ms.kind, u.p1.io.ms.size);
 
 		idx_map[m] = j;
 		if (j == 0xFFFFU) {
-			if (ms.state & GL2_DMA_MMIO_S_READY)
+			if (u.p1.io.ms.state & GL2_DMA_MMIO_S_READY)
 				return GL2_PT_ERR_ACCES;
 			continue;
 		}
 		struct gl2_pt_dma_mmio_range *r = &d->mmio[j];
 
-		if ((r->state ^ ms.state) &
+		if ((r->state ^ u.p1.io.ms.state) &
 		    (GL2_DMA_MMIO_S_UNMEDIATED | GL2_DMA_MMIO_S_RO_ONLY))
 			return GL2_PT_ERR_ACCES;
 		uint16_t mapped = r->state & GL2_DMA_MMIO_S_MON_MAPPED;
-		bool need_map = (ms.state & (GL2_DMA_MMIO_S_MON_MAPPED |
-					     GL2_DMA_MMIO_S_READY)) != 0U &&
-				!(ms.state & GL2_DMA_MMIO_S_UNMEDIATED);
+		bool need_map = (u.p1.io.ms.state & (GL2_DMA_MMIO_S_MON_MAPPED |
+						     GL2_DMA_MMIO_S_READY)) != 0U &&
+				!(u.p1.io.ms.state & GL2_DMA_MMIO_S_UNMEDIATED);
 		if (need_map && !mapped) {
 			uint32_t np = r->size >> GL2_PT_PAGE_SHIFT;
 
@@ -1200,7 +1363,7 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 			}
 		}
 		if (r->kind == GL2_PT_DMA_MMIO_KIND_DART &&
-		    (ms.state & GL2_DMA_MMIO_S_READY) &&
+		    (u.p1.io.ms.state & GL2_DMA_MMIO_S_READY) &&
 		    gl2_usb_pd_tracked(&d->usb_pd[j])) {
 			if (!apply) {
 				for (uint32_t k = 0; k < r->pd_count; k++) {
@@ -1219,16 +1382,18 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 			}
 		}
 		if (apply) {
-			if ((ms.state & GL2_DMA_MMIO_S_READY) && !mapped)
+			if ((u.p1.io.ms.state & GL2_DMA_MMIO_S_READY) && !mapped)
 				return GL2_PT_ERR_ACCES;
-			r->state = (uint16_t)((ms.state & ~GL2_DMA_MMIO_S_MON_MAPPED) |
-					      mapped);
-			r->flags = ms.flags;
-			r->tlbi_pending = ms.tlbi_pending;
-			r->stream_select = ms.stream_select;
-			r->remap_targets = ms.remap_targets;
-			r->reason = ms.reason;
-			d->mmio_version[j] = ms.version;
+			if (sep_pa == 0ULL || r->pa_base != sep_pa) {
+				r->state = (uint16_t)((u.p1.io.ms.state & ~GL2_DMA_MMIO_S_MON_MAPPED) |
+						      mapped);
+				r->flags = u.p1.io.ms.flags;
+				r->tlbi_pending = u.p1.io.ms.tlbi_pending;
+				r->stream_select = u.p1.io.ms.stream_select;
+				r->remap_targets = u.p1.io.ms.remap_targets;
+				r->reason = u.p1.io.ms.reason;
+				d->mmio_version[j] = u.p1.io.ms.version;
+			}
 		}
 	}
 
@@ -1239,17 +1404,15 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 	if (apply)
 		d->nvmmu_count = 0U;
 	HIB_NOUNROLL
-	for (uint32_t n = 0; n < hdr_words[6]; n++) {
-		struct gl2_pt_hib_nvmmu_hdr nh;
-
-		if (hib_snap_io(s, &nh, sizeof(nh)) != GL2_PT_OK)
+	for (uint32_t n = 0; n < snap_nvmmu_cnt; n++) {
+		if (hib_snap_io(s, &u.p1.io.nh, sizeof(u.p1.io.nh)) != GL2_PT_OK)
 			return s->err;
-		if (!nh.active)
+		if (!u.p1.io.nh.active)
 			continue;
 		if (nvmmu_slot_bytes > s->limit - s->pos)
 			return (s->err = GL2_PT_ERR_INVAL);
 		void *slot_dst = NULL;
-		uint16_t midx = hib_find_mmio_idx(d, nh.mmio_pa,
+		uint16_t midx = hib_find_mmio_idx(d, u.p1.io.nh.mmio_pa,
 						  GL2_PT_DMA_MMIO_KIND_NVMMU, 0U);
 		if (midx == 0xFFFFU)
 			return (s->err = GL2_PT_ERR_ACCES);
@@ -1263,13 +1426,13 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 				const struct gl2_pt_dma_nvmmu_status_inv *inv =
 					&d->nvmmu_inv_status[k];
 
-				if (inv->nvmmu_pa != nh.mmio_pa)
+				if (inv->nvmmu_pa != u.p1.io.nh.mmio_pa)
 					continue;
 				coh = inv->coherent;
 				st_pa = inv->status_pa;
 				for (uint32_t q = 0; q < old_st_cnt; q++) {
-					if (old_st[q].pa == st_pa) {
-						soff = old_st[q].off;
+					if (u.p1.old_st[q].pa == st_pa) {
+						soff = u.p1.old_st[q].off;
 						have_soff = true;
 					}
 				}
@@ -1297,10 +1460,10 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 				hib_memset(nc, 0,
 					   offsetof(struct gl2_pt_dma_nvmmu_ctrl, slots));
 				nc->mmio_idx = midx;
-				nc->tcb_pa[0] = nh.tcb_pa[0];
-				nc->tcb_pa[1] = nh.tcb_pa[1];
-				nc->active = nh.active;
-				nc->num_tcbs = nh.num_tcbs;
+				nc->tcb_pa[0] = u.p1.io.nh.tcb_pa[0];
+				nc->tcb_pa[1] = u.p1.io.nh.tcb_pa[1];
+				nc->active = u.p1.io.nh.active;
+				nc->num_tcbs = u.p1.io.nh.num_tcbs;
 				nc->coherent = coh;
 				if (st_pa && have_soff) {
 					nc->status_pa = st_pa;
@@ -1327,13 +1490,36 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 
 	if (hib_snap_io(s, &seq, sizeof(seq)) != GL2_PT_OK)
 		return s->err;
-	if (apply) {
+	if (apply)
 		d->tlbi_seq = seq;
-		d->ttbr_pin_count = hdr_words[3];
-		d->tlbi_pin_count = hdr_words[4];
-	}
 
 	uint64_t *fr = hib_frames(pt);
+	uint32_t boot_sep_cnt = 0U;
+	uint32_t active_ttbr_cnt = 0U;
+
+	hib_memset(u.p2.sep_slot_mask, 0,
+		   sizeof(u.p2.sep_slot_mask) + sizeof(u.p2.used_slot_mask));
+
+	if (sep_pa != 0ULL) {
+		HIB_NOUNROLL
+		for (uint32_t i = 0; i < GL2_PT_MAX_DMA_TTBR_PINS; i++) {
+			uint64_t lpin = d->ttbr_pins[i];
+
+			if (!(lpin & GL2_TTBR_PIN_USED) || (lpin & GL2_TTBR_PIN_ZOMBIE))
+				continue;
+			uint32_t lmidx = (uint32_t)((lpin & GL2_TTBR_PIN_IDX_MASK) >>
+						    GL2_TTBR_PIN_IDX_SHIFT);
+			if (lmidx < d->mmio_count && d->mmio[lmidx].pa_base == sep_pa) {
+				if (!hib_pin_frozen_root(pt, lpin >> GL2_TTBR_PIN_PFN_SHIFT, apply))
+					return GL2_PT_ERR_BUSY;
+				if (boot_sep_cnt >= 16U)
+					return GL2_PT_ERR_OVERFLOW;
+				u.p2.boot_sep_pins[boot_sep_cnt++] = lpin;
+				if (apply)
+					d->ttbr_pins[i] = 0ULL;
+			}
+		}
+	}
 
 	HIB_NOUNROLL
 	for (uint32_t i = 0; i < GL2_PT_MAX_DMA_TTBR_PINS; i++) {
@@ -1346,72 +1532,125 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 						    GL2_TTBR_PIN_IDX_SHIFT);
 			uint16_t new_j = 0U;
 
-			if (!hib_remap_mmio_idx(d, idx_map, hdr_words[2], old_m,
+			if (!hib_remap_mmio_idx(d, idx_map, snap_mmio_cnt, old_m,
 						GL2_PT_DMA_MMIO_KIND_DART, &new_j))
 				return GL2_PT_ERR_ACCES;
-			pin = (pin & ~GL2_TTBR_PIN_IDX_MASK) |
-			      ((uint64_t)new_j << GL2_TTBR_PIN_IDX_SHIFT);
-			if (apply) {
-				uint64_t rpfn = pin >> GL2_TTBR_PIN_PFN_SHIFT;
+			uint64_t rpfn = pin >> GL2_TTBR_PIN_PFN_SHIFT;
 
-				if (!(pin & GL2_TTBR_PIN_ZOMBIE) &&
+			if (sep_pa != 0ULL && d->mmio[new_j].pa_base == sep_pa) {
+				u.p2.sep_slot_mask[i >> 6] |= 1ULL << (i & 63U);
+				if (apply && !(pin & GL2_TTBR_PIN_ZOMBIE) &&
 				    rpfn < pt->boot.frame_count &&
-				    hib_fr_is_hw_frozen(fr[rpfn]) &&
-				    gl2_fr_is_root(fr[rpfn]) &&
-				    gl2_fr_aux_cnt(fr[rpfn]) < (uint32_t)GL2_FR_AUX_MAX)
-					fr[rpfn] += (1ULL << GL2_FR_AUX_SHIFT);
+				    !hib_fr_is_boot_fixed(fr[rpfn]) &&
+				    gl2_fr_type(fr[rpfn]) == GL2_PT_FRAME_DART_PT &&
+				    gl2_fr_aux_cnt(fr[rpfn]) > 0U)
+					fr[rpfn] -= (1ULL << GL2_FR_AUX_SHIFT);
+				pin = 0ULL;
+			} else {
+				pin = (pin & ~GL2_TTBR_PIN_IDX_MASK) |
+				      ((uint64_t)new_j << GL2_TTBR_PIN_IDX_SHIFT);
+				u.p2.used_slot_mask[i >> 6] |= 1ULL << (i & 63U);
+				if (!(pin & GL2_TTBR_PIN_ZOMBIE)) {
+					active_ttbr_cnt++;
+					(void)hib_pin_frozen_root(pt, rpfn, apply);
+				}
 			}
 		}
 		if (apply)
 			d->ttbr_pins[i] = pin;
 	}
 
+	uint32_t out_tlbi_cnt = 0U;
+
 	HIB_NOUNROLL
-	for (uint32_t i = 0; i < hdr_words[4]; i++) {
-		struct gl2_pt_dma_tlbi_pin tmp_tp;
-		struct gl2_pt_dma_tlbi_pin *tp = apply ? &d->tlbi_pins[i] : &tmp_tp;
+	for (uint32_t i = 0; i < snap_tlbi_cnt; i++) {
 		uint64_t new_ctc[2] = { 0ULL, 0ULL };
 
-		if (hib_snap_io(s, tp, sizeof(*tp)) != GL2_PT_OK)
+		if (hib_snap_io(s, &u.p2.tmp_tp, sizeof(u.p2.tmp_tp)) != GL2_PT_OK)
 			return s->err;
 		HIB_NOUNROLL
+		for (uint32_t w = 0U; w < 4U; w++)
+			u.p2.tmp_tp.need_pins[w] &= ~u.p2.sep_slot_mask[w];
+		HIB_NOUNROLL
 		for (uint32_t w = 0U; w < 2U; w++) {
-			uint64_t bits = tp->need_ctc[w];
+			uint64_t bits = u.p2.tmp_tp.need_ctc[w];
 
 			while (bits) {
 				uint32_t b = (uint32_t)__builtin_ctzll(bits);
 				uint16_t new_j = 0U;
 
 				bits &= bits - 1ULL;
-				if (!hib_remap_mmio_idx(d, idx_map, hdr_words[2],
+				if (!hib_remap_mmio_idx(d, idx_map, snap_mmio_cnt,
 							(w << 6) | b,
 							GL2_PT_DMA_MMIO_KIND_DART,
 							&new_j))
 					return GL2_PT_ERR_ACCES;
-				new_ctc[new_j >> 6] |= 1ULL << (new_j & 63U);
+				if (sep_pa == 0ULL || d->mmio[new_j].pa_base != sep_pa)
+					new_ctc[new_j >> 6] |= 1ULL << (new_j & 63U);
 			}
 		}
-		tp->need_ctc[0] = new_ctc[0];
-		tp->need_ctc[1] = new_ctc[1];
+		u.p2.tmp_tp.need_ctc[0] = new_ctc[0];
+		u.p2.tmp_tp.need_ctc[1] = new_ctc[1];
+		if ((u.p2.tmp_tp.need_pins[0] | u.p2.tmp_tp.need_pins[1] |
+		     u.p2.tmp_tp.need_pins[2] | u.p2.tmp_tp.need_pins[3] |
+		     new_ctc[0] | new_ctc[1]) == 0ULL) {
+			if (apply) {
+				uint64_t spfn = (uint64_t)(u.p2.tmp_tp.pfn_and_kind &
+							   GL2_TLBI_PIN_PFN_MASK);
+				uint64_t cnt = u.p2.tmp_tp.count ?
+					       (uint64_t)u.p2.tmp_tp.count : 1ULL;
+
+				if (spfn < pt->boot.frame_count &&
+				    cnt <= pt->boot.frame_count - spfn)
+					gl2_dma_release_tlbi_pin_range(
+						pt, u.p2.tmp_tp.pfn_and_kind,
+						u.p2.tmp_tp.count);
+			}
+			continue;
+		}
+		HIB_NOUNROLL
+		for (uint32_t w = 0U; w < 4U; w++)
+			u.p2.used_slot_mask[w] |= u.p2.tmp_tp.need_pins[w];
+		if (apply)
+			d->tlbi_pins[out_tlbi_cnt] = u.p2.tmp_tp;
+		out_tlbi_cnt++;
 	}
 	{
-		size_t tail_bytes = (size_t)(GL2_PT_MAX_DMA_TLBI_PINS - hdr_words[4]) *
+		size_t tail_bytes = (size_t)(GL2_PT_MAX_DMA_TLBI_PINS - snap_tlbi_cnt) *
 				    sizeof(d->tlbi_pins[0]);
 
 		if (hib_snap_io(s, NULL, tail_bytes) != GL2_PT_OK)
 			return s->err;
-		if (apply)
-			hib_memset(&d->tlbi_pins[hdr_words[4]], 0, tail_bytes);
+		if (apply) {
+			hib_memset(&d->tlbi_pins[out_tlbi_cnt], 0,
+				   (size_t)(GL2_PT_MAX_DMA_TLBI_PINS - out_tlbi_cnt) *
+				   sizeof(d->tlbi_pins[0]));
+			d->tlbi_pin_count = out_tlbi_cnt;
+		}
 	}
+
+	uint32_t placed_sep = 0U;
+
+	HIB_NOUNROLL
+	for (uint32_t i = 0; i < GL2_PT_MAX_DMA_TTBR_PINS && placed_sep < boot_sep_cnt; i++) {
+		if (u.p2.used_slot_mask[i >> 6] & (1ULL << (i & 63U)))
+			continue;
+		if (apply)
+			d->ttbr_pins[i] = u.p2.boot_sep_pins[placed_sep];
+		placed_sep++;
+	}
+	if (placed_sep < boot_sep_cnt)
+		return GL2_PT_ERR_OVERFLOW;
+	if (apply)
+		d->ttbr_pin_count = active_ttbr_cnt + boot_sep_cnt;
 
 	uint32_t boot_cnt = 0U;
 	uint32_t active = 0U;
-	uint8_t boot_idx[GL2_PT_MAX_DMA_SART_PINS];
 
 	HIB_NOUNROLL
 	for (uint32_t i = 0; i < GL2_PT_MAX_DMA_SART_PINS; i++) {
 		if (d->sart_pins[i].flags & GL2_SART_PIN_BOOT) {
-			boot_idx[boot_cnt] = (uint8_t)i;
+			u.p3.boot_idx[boot_cnt] = (uint8_t)i;
 			if (apply) {
 				d->sart_pins[boot_cnt] = d->sart_pins[i];
 				active += (d->sart_pins[boot_cnt].flags &
@@ -1424,32 +1663,32 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 
 	HIB_NOUNROLL
 	for (uint32_t i = 0; i < GL2_PT_MAX_DMA_SART_PINS; i++) {
-		struct gl2_pt_dma_sart_pin sp;
 		uint16_t new_j = 0U;
 		bool clash = false;
 
-		if (hib_snap_io(s, &sp, sizeof(sp)) != GL2_PT_OK)
+		if (hib_snap_io(s, &u.p3.sp, sizeof(u.p3.sp)) != GL2_PT_OK)
 			return s->err;
-		if (!(sp.flags & GL2_SART_PIN_ACTIVE) || (sp.flags & GL2_SART_PIN_BOOT))
+		if (!(u.p3.sp.flags & GL2_SART_PIN_ACTIVE) ||
+		    (u.p3.sp.flags & GL2_SART_PIN_BOOT))
 			continue;
-		if (!hib_remap_mmio_idx(d, idx_map, hdr_words[2], sp.mmio_idx,
+		if (!hib_remap_mmio_idx(d, idx_map, snap_mmio_cnt, u.p3.sp.mmio_idx,
 					GL2_PT_DMA_MMIO_KIND_SART, &new_j))
 			return GL2_PT_ERR_ACCES;
-		sp.mmio_idx = new_j;
+		u.p3.sp.mmio_idx = new_j;
 		HIB_NOUNROLL
 		for (uint32_t b = 0; b < boot_cnt; b++) {
 			const struct gl2_pt_dma_sart_pin *bp =
-				&d->sart_pins[apply ? b : boot_idx[b]];
+				&d->sart_pins[apply ? b : u.p3.boot_idx[b]];
 
-			if (bp->mmio_idx == sp.mmio_idx &&
-			    bp->entry_idx == sp.entry_idx)
+			if (bp->mmio_idx == u.p3.sp.mmio_idx &&
+			    bp->entry_idx == u.p3.sp.entry_idx)
 				clash = true;
 		}
 		if (!clash) {
 			if (dst >= GL2_PT_MAX_DMA_SART_PINS)
 				return GL2_PT_ERR_OVERFLOW;
 			if (apply) {
-				d->sart_pins[dst] = sp;
+				d->sart_pins[dst] = u.p3.sp;
 				active++;
 			}
 			dst++;
@@ -1460,8 +1699,7 @@ hib_process_dma_snap(struct gl2_pt_state *pt, struct hib_snap_stream *s,
 			   (GL2_PT_MAX_DMA_SART_PINS - dst) * sizeof(d->sart_pins[0]));
 		d->sart_pin_count = active;
 	}
-	hib_uat_io(s, d, apply);
-	return s->err ? s->err : GL2_PT_OK;
+	return hib_uat_io(s, pt, apply);
 }
 
 static __attribute__((noinline)) int hib_ft_rle_pass(struct gl2_pt_state *pt,
@@ -1848,9 +2086,13 @@ GL2_UNITY_LOCAL int64_t gl2_pt_hib_restore(struct gl2_pt_state *pt, uint32_t cpu
 #endif
 
 	if (hs.cpu0_user_root_pa != 0ULL) {
+#ifdef GL2_PTMON_UNITY
+		uint64_t tg0 = gl2_pt_tg0_for_granule(hs.cpu0_user_granule);
+#else
 		uint64_t tg0 = (hs.cpu0_user_granule == GL2_PT_GRANULE_4K) ? GL2_TCR_TG0_4K :
 			       (hs.cpu0_user_granule == GL2_PT_GRANULE_64K) ? GL2_TCR_TG0_64K :
 			       GL2_TCR_TG0_16K;
+#endif
 
 		caller_ctx[0] = hs.cpu0_user_root_pa;
 		caller_ctx[1] = (pt->host_tcr_el1 &
