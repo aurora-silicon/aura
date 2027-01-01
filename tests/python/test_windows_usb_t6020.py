@@ -55,7 +55,7 @@ def adt(missing=None, core=usb.CORE):
     # Every table writes its own number to a register of its own.
     props = {n: struct.pack("<III", 32 << 24 | 0x700 + 4 * i, 0xffffffff, 0x100 + i)
              for i, n in enumerate(names) if n != missing}
-    props["reg"] = [(0xb02a90000, 0x4000), (usb.AXI2AF, 0x4000), (0, 0), (core, 0x4c000)]
+    props["reg"] = [(0xb02a90000, 0x4000), (usb.AXI2AF, 0x4000), (0, 0), (core, 0x4000)]
     return SimpleNamespace(_properties=props, getprop=props.get, get_reg=props["reg"].__getitem__), names
 
 

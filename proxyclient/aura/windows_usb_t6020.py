@@ -24,6 +24,7 @@ CORE = 0xb03000000
 AXI2AF = 0xb00000000
 AXI2AF_SIZE = 0x4000
 CORE_REG = 3  # reg index of the PHY core in /arm-io/atc-phyN
+CORE_REG_SIZE = 0x4000
 PIPE = 0xb02a84000
 PIPE_REG = 3  # reg index of the PIPE handler in /arm-io/usb-drdN, as in src/usb.c and Mu
 PIPE_MUX_CTRL = 0x0c
@@ -81,8 +82,9 @@ def _phy_windows(phy):
     regs = phy.getprop("reg") or []  # an empty property decodes to None
     if len(regs) <= CORE_REG:
         raise Usb3SetupError("missing PHY core")
+    # The ADT splits the core into many windows; J416s has 0x4000 in this one.
     core, span = phy.get_reg(CORE_REG)
-    if core != CORE or span < 0x49000:
+    if core != CORE or span < CORE_REG_SIZE:
         raise Usb3SetupError("unexpected PHY core window")
     for i in range(len(regs)):
         addr, span = phy.get_reg(i)
