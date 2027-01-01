@@ -15337,11 +15337,11 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 	pt->dma.sep_sks_in_iova = sks_iova;
 	pt->dma.sep_flags |= GL2_SEP_F_SKS_OOL_LIVE;
 
-	/* Pre-populate Stage 2's live dart-sep L2 (PFN 350) -> L3 (PFN 351) mapping sks_iova -> hw_in_pa (RO = 0x4) */
+	/* Pre-populate Stage 2's live dart-sep L2 (PFN 350) -> L3 (PFN 351) mapping sks_iova -> hw_in_pa */
 	const uint32_t l3_slot = (uint32_t)((sks_iova >> 14) & 0x7FFU);
 	pfn_va(env, 350)[0] = mk_dart2_pte(pfn_pa(351));
-	pfn_va(env, 351)[l3_slot] = mk_dart2_pte(hw_in_pa) | 0x4ULL;
-	pfn_va(env, 351)[l3_slot + 1U] = mk_dart2_pte(hw_in_pa + GL2_PT_PAGE_SIZE) | 0x4ULL;
+	pfn_va(env, 351)[l3_slot] = mk_dart2_pte(hw_in_pa);
+	pfn_va(env, 351)[l3_slot + 1U] = mk_dart2_pte(hw_in_pa + GL2_PT_PAGE_SIZE);
 	env->frames[350] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 2U, 1U, true, 0ULL, 1U, 0U);
 	env->frames[351] = gl2_fr_make(GL2_PT_FRAME_DART_PT, 3U, 1U, false,
 				       1ULL | (350ULL << 1), 2U, 0U);
@@ -15420,31 +15420,19 @@ test_phase22_sep_mbox_tx_and_dart_sep_mediation(void)
 			     GL2_PT_RETYPE_DART2) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(352), 0,
 					   mk_dart2_pte(pfn_pa(353)), 2) == GL2_PT_OK);
-	/* RW (!PROT_NO_WRITE) PTE to hw_in_pa at l3_slot is forced RO (0x4) in RAM by GL2
-	 * (matching Linux of_iommu_get_resv_regions() direct mappings while enforcing DART RO),
-	 * and offline tree with hw_in_pa at l3_slot cannot be installed on non-SEP oth_dart TTBR! */
+	/* Offline tree with RW hw_in_pa at l3_slot succeeds (SEP SKS scrubs sks_in_iova via DMA),
+	 * and cannot be installed on non-SEP oth_dart TTBR! */
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot,
 					   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_OK);
-	assert((pfn_va(env, 353)[l3_slot] & 0x4ULL) != 0ULL);
-	assert(gl2_pt_dma_dart_write_range(pt, 0, pfn_pa(353),
-					   (uint64_t)l3_slot | (2ULL << 32),
-					   mk_dart2_pte(hw_in_pa), GL2_PT_PAGE_SIZE,
-					   GL2_PT_DART_RANGE_SET, NULL) == GL2_PT_OK);
-	assert((pfn_va(env, 353)[l3_slot] & 0x4ULL) != 0ULL);
-	assert((pfn_va(env, 353)[l3_slot + 1U] & 0x4ULL) != 0ULL);
-	assert(gl2_pt_dma_dart_write_range(pt, 0, pfn_pa(353),
-					   (uint64_t)(l3_slot + 1U) | (1ULL << 32),
-					   0ULL, 0ULL,
-					   GL2_PT_DART_RANGE_CLEAR, NULL) == GL2_PT_OK);
 	uint32_t ttbr_352 = 1U | ((uint32_t)(pfn_pa(352) >> 14) << 2);
 	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 2ULL * GL2_PT_PAGE_SIZE + 0x1400ULL,
 					    ttbr_352, 0) == GL2_PT_ERR_ACCES);
-	/* Clear l3_slot, pin 352 on oth_dart TTBR, then live edit of RO hw_in_pa onto oth_dart MUST fail! */
+	/* Clear l3_slot, pin 352 on oth_dart TTBR, then live edit of hw_in_pa onto oth_dart MUST fail! */
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot, 0ULL, 3) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + 2ULL * GL2_PT_PAGE_SIZE + 0x1400ULL,
 					    ttbr_352, 0) == GL2_PT_OK);
 	assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), l3_slot,
-					   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_ERR_ACCES);
+					   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_ERR_ACCES);
 
 	/* Verify sleep-prepare STT|FLUSH_SID (0xa102) and sleep-restore kept boot config (0x800005f7) */
 	assert(gl2_pt_dma_dart_write_mmio32(pt, 0, va + GL2_PT_PAGE_SIZE + 0x80ULL,
@@ -16157,11 +16145,9 @@ test_review_1018_regressions(void)
 						   mk_dart1_pte(pfn_pa(351)), 2) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(351), exp_l3,
 						   mk_dart1_pte(hw_in_pa), 3) == GL2_PT_OK);
-		assert((pfn_va(env, 351)[exp_l3] & 0x80ULL) != 0ULL);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(351), exp_l3 + 1U,
 						   mk_dart1_pte(hw_in_pa + GL2_PT_PAGE_SIZE),
 						   3) == GL2_PT_OK);
-		assert((pfn_va(env, 351)[exp_l3 + 1U] & 0x80ULL) != 0ULL);
 
 		assert(gl2_pt_retype(pt, 0, pfn_pa(352), GL2_PT_FRAME_DART_PT, 2,
 				     GL2_PT_RETYPE_DART2 | GL2_PT_RETYPE_IS_ROOT) == GL2_PT_OK);
@@ -16170,7 +16156,7 @@ test_review_1018_regressions(void)
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(352), l2_idx,
 						   mk_dart2_pte(pfn_pa(353)), 2) == GL2_PT_OK);
 		assert(gl2_pt_dma_dart_write_entry(pt, 0, pfn_pa(353), exp_l3,
-						   mk_dart2_pte(hw_in_pa) | 0x4ULL, 3) == GL2_PT_OK);
+						   mk_dart2_pte(hw_in_pa), 3) == GL2_PT_OK);
 
 		uint32_t ttbr_d1 = (1U << 31) | (uint32_t)(pfn_pa(350) >> 12);
 		uint32_t ttbr_d2 = (1U << 31) | (uint32_t)(pfn_pa(352) >> 12);
