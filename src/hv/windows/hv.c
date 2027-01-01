@@ -2175,10 +2175,10 @@ bool hv_windows_afe_reset_hvc(u64 *regs)
     }
 
     /* The firmware runs no SMC driver, so this opens a session and leaves the SMC quiesced again,
-     * as at guest entry. If a session is live after all, use it and leave it running. */
+     * as at guest entry. If a session is live after all, use it and leave it running. Either call
+     * may adopt or open a session, so ask the handle which it was. */
     smc_dev_t *smc = smc_init_timed(HV_AFE_SMC_TIMEOUT_US);
-    bool adopted = !smc;
-    if (adopted)
+    if (!smc)
         smc = smc_init_adopt_timed(HV_AFE_SMC_TIMEOUT_US);
     if (!smc) {
         regs[1] = (u64)-5;
@@ -2187,7 +2187,7 @@ bool hv_windows_afe_reset_hvc(u64 *regs)
     smc_set_timeout(smc, HV_AFE_SMC_TIMEOUT_US);
     /* The function's level is logical: 1 asserts the reset. */
     int ret = smc_adt_function_write(smc, &fn, assert_reset);
-    if (adopted)
+    if (smc_is_adopted(smc))
         smc_detach(smc);
     else
         smc_shutdown_timed(smc, HV_AFE_SMC_TIMEOUT_US);

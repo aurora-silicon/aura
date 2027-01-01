@@ -28,16 +28,18 @@ typedef uint32_t u32;
 #define AURA_WIN_AFE_RESET_HVC_CALL 0x4155524146450000ULL
 #define AURA_WIN_AFE_RESET_HVC_ACK  0x415552414F4B0000ULL
 struct smc_adt_function { u32 key, lo, hi; bool wide; };
-typedef struct { int unused; } smc_dev_t;
+typedef struct { bool adopted; } smc_dev_t;
 static smc_dev_t dev;
-static bool active, busy, dead;
+static bool active, dead;
+static bool first_fails, first_adopts, second_adopts;
 static int get_rc, write_rc, writes, shutdowns, detaches;
 static u32 level_seen;
 static bool hv_standalone_mu_active(void) { return active; }
 static int smc_adt_function_get(const char *n, const char *p, struct smc_adt_function *fn)
 { (void)n; (void)p; *fn = (struct smc_adt_function){0}; return get_rc; }
-static smc_dev_t *smc_init_timed(u32 t) { assert(t); return busy || dead ? NULL : &dev; }
-static smc_dev_t *smc_init_adopt_timed(u32 t) { assert(t); return dead ? NULL : &dev; }
+static smc_dev_t *smc_init_timed(u32 t) { assert(t); dev.adopted = first_adopts; return first_fails || dead ? NULL : &dev; }
+static smc_dev_t *smc_init_adopt_timed(u32 t) { assert(t); dev.adopted = second_adopts; return dead ? NULL : &dev; }
+static bool smc_is_adopted(const smc_dev_t *s) { return s->adopted; }
 static void smc_set_timeout(smc_dev_t *s, u32 t) { (void)s; assert(t); }
 static int smc_adt_function_write(smc_dev_t *s, const struct smc_adt_function *fn, u32 level)
 { (void)s; (void)fn; writes++; level_seen = level; return write_rc; }
@@ -63,8 +65,14 @@ int main(void)
     assert(call(2) == -22 && !writes);
     assert(call(1) == 0 && writes == 1 && level_seen == 1 && shutdowns == 1 && !detaches);
     assert(call(0) == 0 && writes == 1 && level_seen == 0 && shutdowns == 1 && !detaches);
-    busy = true; /* a live session is used and left running */
+    /* a live session is used and left running, whichever call took it over */
+    first_adopts = true; /* T8152 */
     assert(call(0) == 0 && writes == 1 && detaches == 1 && !shutdowns);
+    first_adopts = false;
+    first_fails = second_adopts = true;
+    assert(call(0) == 0 && writes == 1 && detaches == 1 && !shutdowns);
+    second_adopts = false; /* the second call opened its own session: quiesce it */
+    assert(call(0) == 0 && writes == 1 && shutdowns == 1 && !detaches);
     write_rc = -1;
     assert(call(1) == -5);
     dead = true;
