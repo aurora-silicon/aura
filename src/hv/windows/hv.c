@@ -1626,10 +1626,11 @@ static void hv_t8103_prepare_board(bool standalone)
 #define SMC_MBSE_PHRA 0x70687261U /* phra */
 
 /*
- * The watchdog that bounds a restart. Outside the NVMe close every step is short (2 s SMC waits).
+ * The watchdog that bounds a restart and a power-off. Outside the NVMe close every step is short
+ * (2 s SMC waits).
  * The close of a session aura itself owns is not: 12 s for the controller lock, 30 s for the flush,
- * 2 s for the queues and up to 10 s of CC.SHN, then 5 s for a guest's own controller. A reset in
- * the middle of it would drop the writes it waits for, so it gets a budget of its own.
+ * 2 s for the queues and up to 10 s of CC.SHN, then up to 10 s for a guest's own controller. A
+ * reset in the middle of it would drop the writes it waits for, so it gets a budget of its own.
  */
 #define HV_WINDOWS_RESTART_BACKSTOP_S 20
 #define HV_WINDOWS_RESTART_NVME_S     90
@@ -1644,11 +1645,14 @@ static void hv_windows_standalone_power_off(void)
     if (hv_sleep_is_prepared())
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
     /* PSCI SYSTEM_OFF: power off like Linux macsmc-reboot (MBSE = offw, PMU shutdown flag,
-     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines. */
+     * then MBSE = off1). Fall back to clearing the PMU flag and rebooting if SMC declines.
+     * hv_windows_standalone_end() armed the watchdog for the NVMe close. */
     hv_exit_step(PMU_WIN_OFF);
     bool own_down = nvme_shutdown();
     bool guest_down = hv_guest_nvme_reset_close();
     bool nvme_down = own_down && guest_down;
+    /* flush_and_reboot() tries a close that failed once more. */
+    wdt_arm_backstop(nvme_down ? HV_WINDOWS_RESTART_BACKSTOP_S : HV_WINDOWS_RESTART_NVME_S);
     if (!nvme_down) {
         hv_exit_step(PMU_WIN_OFF_NVME);
         printf("HV: standalone power-off skipped: NVMe close not confirmed\n");
@@ -2074,6 +2078,10 @@ static void hv_tick_stage(u8 stage)
 /* PSCI SYSTEM_RESET (2) restarts, SYSTEM_OFF (1) powers off (restarting if that fails). */
 static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
 {
+    /* Windows has closed its disks: from the first line, a step that hangs or faults ends in a
+     * reset, not in a Mac that stays on with a black panel. */
+    wdt_arm_backstop(HV_WINDOWS_RESTART_NVME_S);
+    reboot_set_guest_restart();
     /* Windows blanks the display before SYSTEM_OFF / SYSTEM_RESET, which can trigger
      * HV_SLEEP_CTL_PREPARE (turning SLC off and setting s2idle_aon_auto on NUB_SPMI0).
      * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
@@ -3518,6 +3526,18 @@ bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out)
     return true;
 }
 
+/*
+ * What a session ended with.  A CPU or the MTP handoff that did not stop in time is an error to a
+ * host, which must not start another guest.  A standalone boot starts none: there the guest's own
+ * SYSTEM_OFF (1) or SYSTEM_RESET (2) stands, or a shutdown would end as a restart.
+ */
+static int hv_session_status(int result, int exit_reason, bool standalone)
+{
+    if (standalone && (exit_reason == 1 || exit_reason == 2))
+        return exit_reason;
+    return result ? result : exit_reason;
+}
+
 static int hv_start_session(void *entry, u64 regs[4])
 {
     if (boot_cpu_idx == -1) {
@@ -3771,8 +3791,8 @@ static int hv_start_session(void *entry, u64 regs[4])
     }
     /* Once, drained or not; see docs/windows-tlbi-trap-count.md. */
     hv_report_tlbi_traps();
-    int status = result ? result : __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE);
-    return status;
+    return hv_session_status(result, __atomic_load_n(&hv_windows_exit_reason, __ATOMIC_ACQUIRE),
+                             standalone_mu_active);
 }
 
 static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
