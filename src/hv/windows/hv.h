@@ -442,6 +442,17 @@ bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out);
 #define AURA_RTC_HVC_OP_GET   0ULL
 #define AURA_RTC_HVC_OP_SET   1ULL
 
+/*
+ * Vendor HVC for the trackpad AFE reset, for a guest firmware without an SMC driver:
+ *   x0 = AURA_WIN_AFE_RESET_HVC_CALL, x1 = 1 to assert the reset, 0 to release it
+ *   Returns: x0 = AURA_WIN_AFE_RESET_HVC_ACK, x1 = 0 on success (or negative error)
+ * A standalone boot offers it as /chosen/aura,mtp-afe-reset-hvc-v1 when the ADT's
+ * multi-touch/function-afe-reset is an SMC function; without one the call gets -ENODEV.
+ */
+#define AURA_WIN_AFE_RESET_HVC_CALL 0x4155524146450000ULL /* "AURAFE\0\0" */
+#define AURA_WIN_AFE_RESET_HVC_ACK  0x415552414F4B0000ULL /* "AURAOK\0\0" */
+bool hv_windows_afe_reset_hvc(u64 *regs);
+
 #define HV_RTC_BASE 0xf70044000UL
 #define HV_RTC_SIZE 0x4000UL
 
@@ -452,8 +463,10 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);
 #ifdef AURA_CSM_SMC
+bool hv_csm_power_probed(void);
 bool hv_csm_power_available(void);
 bool hv_csm_power_prepared(void);
+bool hv_csm_power_prepared_cached(void);
 void hv_csm_power_read(u64 *out);
 bool hv_csm_power_close(void);
 #endif

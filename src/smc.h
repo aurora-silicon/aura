@@ -53,6 +53,9 @@ void smc_shutdown(smc_dev_t *smc);
 void smc_shutdown_timed(smc_dev_t *smc, u32 timeout_usec);
 /* Release host SMC handle without quiescing RTKit (keeps a guest's SMC session awake). */
 void smc_detach(smc_dev_t *smc);
+/* Whether the handle took over a running session (release it with smc_detach()), rather than
+ * opening one with the handshake. */
+bool smc_is_adopted(const smc_dev_t *smc);
 /* Bound every later command's wait for its answer (0: wait as long as it takes, the default). */
 void smc_set_timeout(smc_dev_t *smc, u32 usec);
 
