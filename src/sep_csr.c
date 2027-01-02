@@ -16,6 +16,13 @@
 #include "sep_csr.h"
 #include "sep_xarm.h"
 
+#if defined(SEP_CSR_HOST)
+/* The host harness links the actual Stage 2 secboot policy implementation. */
+extern bool secboot_refuses_unverified(void);
+#elif defined(ESP_STAGE2)
+#include "secboot.h"
+#endif
+
 #ifdef SEP_CSR_HOST
 #include <stdio.h>
 #include <string.h>
@@ -1925,6 +1932,11 @@ static bool payload_takes_sep_handoff(const void *dt)
 static void stage2_attach_policy(const void *dt, int chosen, bool *required, u32 *flags)
 {
     *required = fdt_getprop(dt, chosen, "aurora,sep-csr-required", NULL) != NULL;
+#if defined(ESP_STAGE2) || defined(SEP_CSR_HOST)
+    /* An enforcing boot chain must not silently lose its hardware measurement.
+     * The payload may request a stronger posture but cannot relax this one. */
+    *required |= secboot_refuses_unverified();
+#endif
     *flags = prop_in(dt, chosen, "aurora,sep-csr-attach", "ro\0once\0") ? SEP_CSR_FLAG_NONE
                                                                         : SEP_CSR_FLAG_RACHET_LOCK;
 }
