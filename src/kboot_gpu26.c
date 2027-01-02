@@ -588,7 +588,7 @@ static int gpu26_publish_version(void *dt, const struct gpu26_target *t,
     int gpu = gpu26_node(dt, t);
     if (gpu < 0 || firmware_set_fdt(dt, gpu, "apple,firmware-compat", image) ||
         firmware_set_fdt(dt, gpu, "apple,firmware-version", image))
-        bail("FDT: GPU: %s cannot set the 27.2 firmware version\n", t->tag);
+        bail("FDT: GPU: %s cannot set the GPU firmware version\n", t->tag);
     return 0;
 }
 
@@ -1194,6 +1194,17 @@ int dt_set_gpu_g14g_handoff(void *dt, const struct fw_version_info *image)
 
     if (gpu26_read_adt(target, &h.fw))
         return -1;
+#if !defined(CHAINLOADING) || defined(ESP_STAGE2)
+    /*
+     * The nub identifies the 26C62 G13C image. Check its three segments
+     * before publishing the new ABI. fw-data includes the shared RO tail.
+     */
+    if (image->version == V27_3 &&
+        (target != &g13c_target || os_firmware.version != image->version || h.fw.segments != 3 ||
+         h.fw.size[T8122_GPU_UAT] != 0x54000 || h.fw.size[T8122_GPU_UAT + 1] != 0xa4000 ||
+         h.fw.vas[2] - h.fw.vas[1] != 0x9c000))
+        bail("FDT: GPU: %s incompatible 27.3 firmware handoff\n", target->tag);
+#endif
     h.sram = adt_getprop(adt, sgx, "perf-states-sram", &h.sram_len);
     if (!target->sram_optional && (!h.sram || !h.sram_len))
         bail("ADT: GPU: %s perf-states-sram missing; handoff refused\n", target->tag);
