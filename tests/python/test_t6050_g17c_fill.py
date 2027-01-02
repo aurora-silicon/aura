@@ -145,6 +145,8 @@ static u32 raw_count, raw_tables, die_count;
 static bool has_die_count, missing_sram;
 static u32 aon[6][3];
 static u32 aon_count;
+static u32 mcc[2]; /* active-mcc-bit-vector, of mcc_len bytes; 0 for none */
+static size_t mcc_len;
 
 static int adt_path_offset(void *tree, const char *path)
 {
@@ -182,6 +184,12 @@ static int adt_copy(int node, const char *name, void *out, size_t size)
     u32 value;
     if (node == 5 && !strcmp(name, "die-count") && has_die_count) value = die_count;
     else if (node != 1) return -1;
+    else if (!strcmp(name, "active-mcc-bit-vector")) {
+        /* As adt_getprop_copy(): a property of another length than the caller's is an error */
+        if (!mcc_len || size != mcc_len) return -1;
+        memcpy(out, mcc, size);
+        return size;
+    }
     else if (!strcmp(name, "perf-state-count")) value = raw_count;
     else if (!strcmp(name, "perf-state-table-count")) value = raw_tables;
     else {
@@ -383,6 +391,7 @@ static void build(void)
     };
     memcpy(aon, records, sizeof(aon));
     aon_count = 6;
+    mcc_len = 0;
 }
 
 static void world(enum shape shape) { config(shape); build(); }
@@ -504,6 +513,15 @@ static void expect_refused(const char *what)
     const fdt32_t *floor = fdt_getprop(dt, gpu, "apple,csafr-min-sram-microvolt", NULL);
     assert(!floor || !fdt32_ld(floor));
     printf("PASS refused: %s\n", what);
+}
+
+/* The fill accepts the tree and the GPU node has @want as its controller mask, or none if 0 */
+static void expect_mcc(const char *what, u32 want)
+{
+    int len;
+    expect_accepted(what);
+    const fdt32_t *v = fdt_getprop(dt, node(GPU_PATH), "apple,active-mcc-bit-vector", &len);
+    assert(want ? v && len == 4 && fdt32_ld(v) == want : !v);
 }
 
 /* The GPU node starts enabled: "okay", or no status at all */
@@ -772,6 +790,56 @@ int main(void)
               (const u32[]){0x11110000, 0x22220000, 0x33330000}, 3);
     expect_accepted("no leakage window, stale words in the tree");
 
+    /*
+     * The controller mask is the part's own. Without a plausible one the tree is byte for byte
+     * what the fill writes for an ADT that has none, and the mask itself changes nothing else.
+     */
+    static unsigned char plain[sizeof(blob)];
+    world(COMPATIBLE);
+    expect_mcc("no controller mask in the ADT", 0);
+    memcpy(plain, blob, sizeof(blob));
+    static const u32 good[] = {0xff, 0x3f, 0xb7, 0x01};
+    for (size_t m = 0; m < ARRAY_SIZE(good); m++) {
+        world(COMPATIBLE);
+        mcc[0] = good[m]; mcc_len = 4;
+        expect_mcc("controller mask", good[m]);
+        assert(!fdt_delprop(dt, node(GPU_PATH), "apple,active-mcc-bit-vector"));
+        assert(!fdt_pack(dt));
+        memcpy(before, blob, sizeof(blob));
+        memcpy(blob, plain, sizeof(blob));
+        assert(!fdt_pack(dt));
+        /* fdt_delprop() leaves the property's name in the strings block, so compare structure */
+        assert(fdt_size_dt_struct(dt) == fdt_size_dt_struct(before) &&
+               !memcmp(blob + fdt_off_dt_struct(dt), before + fdt_off_dt_struct(before),
+                       fdt_size_dt_struct(dt)));
+    }
+    static const struct { u32 v[2]; size_t len; const char *what; } bad_mcc[] = {
+        {{0, 0}, 4, "controller mask of zero"},
+        {{0x1ff, 0}, 4, "controller mask with a ninth controller"},
+        {{0xffffffff, 0}, 4, "controller mask of all ones"},
+        {{0x3f, 0}, 8, "controller mask of eight bytes"},
+        {{0x3f, 0}, 1, "controller mask of one byte"},
+    };
+    for (size_t m = 0; m < ARRAY_SIZE(bad_mcc); m++) {
+        world(COMPATIBLE);
+        memcpy(mcc, bad_mcc[m].v, sizeof(mcc)); mcc_len = bad_mcc[m].len;
+        expect_mcc(bad_mcc[m].what, 0);
+        assert(!memcmp(plain, blob, sizeof(blob)));
+    }
+    /* A mask already in the tree was not read from this part */
+    world(COMPATIBLE);
+    assert(!fdt_setprop_u32(dt, node(GPU_PATH), "apple,active-mcc-bit-vector", 0x0f));
+    expect_mcc("no controller mask in the ADT, a stale one in the tree", 0);
+    world(COMPATIBLE);
+    assert(!fdt_setprop_u32(dt, node(GPU_PATH), "apple,active-mcc-bit-vector", 0x0f));
+    mcc[0] = 0x3f; mcc_len = 4;
+    expect_mcc("controller mask replaces a stale one", 0x3f);
+    /* No room for the mask costs the mask, not the GPU */
+    world(COMPATIBLE);
+    room(need);
+    mcc[0] = 0x3f; mcc_len = 4;
+    expect_mcc("room for everything but the controller mask", 0);
+
     /* dt_set_gpu() routes apple,agx-g17c by compatible regardless of chip_id. */
     static const u32 chips[] = {T6051, T8140, 0};
     for (size_t c = 0; c < ARRAY_SIZE(chips); c++) {
@@ -867,4 +935,4 @@ def test_t6050_g17c_fill(tmp_path):
     assert built.returncode == 0, built.stdout + built.stderr
     result = subprocess.run([str(binary)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.count("PASS") == 82, result.stdout
+    assert result.stdout.count("PASS") == 95, result.stdout
