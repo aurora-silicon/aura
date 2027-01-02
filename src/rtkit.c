@@ -38,6 +38,9 @@
 #define RTKIT_EP_DEBUG    3
 #define RTKIT_EP_IOREPORT 4
 #define RTKIT_EP_OSLOG    8
+#ifdef AURA_WINDOWS
+#define RTKIT_EP_TRACEKIT 0x0a
+#endif
 
 #define MGMT_TYPE GENMASK(59, 52)
 
@@ -45,7 +48,11 @@
 
 #define MSG_BUFFER_REQUEST      1
 #define MSG_BUFFER_REQUEST_SIZE GENMASK(51, 44)
+#ifdef AURA_WINDOWS
+#define MSG_BUFFER_REQUEST_IOVA GENMASK(43, 0)
+#else
 #define MSG_BUFFER_REQUEST_IOVA GENMASK(41, 0)
+#endif
 
 #define MSG_SYSLOG_INIT           8
 #define MSG_SYSLOG_INIT_ENTRYSIZE GENMASK(39, 24)
@@ -158,11 +165,37 @@ struct rtkit_dev {
     void *app_ctx;
     u64 pool_base, pool_dva;
     size_t pool_size, pool_used;
+    u64 oslog_phys_base;
+    size_t oslog_phys_size;
+    struct rtkit_buffer tracekit_bfr;
+    u32 self_ack_usec;
+    u8 boot_stage;
+    u8 boot_fail_ep;
+    u8 boot_fail_type;
+    u8 boot_fail_sub;
     struct rtkit_rejection rejection;
     struct rtkit_notification_counts notifications;
     u32 ap_power_answers; /* AP power answers taken by the service (rtkit_get_ap_power()) */
 #endif
 };
+
+#ifdef AURA_WINDOWS
+enum rtkit_buf_fail_sub {
+    RTKIT_BFR_FAIL_NONE = 0,
+    RTKIT_BFR_FAIL_ADDR_UNMAPPED = 1,
+    RTKIT_BFR_FAIL_DART_LOCKED = 2,
+    RTKIT_BFR_FAIL_IOVA_ALLOC = 3,
+    RTKIT_BFR_FAIL_DART_MAP = 4,
+    RTKIT_BFR_FAIL_MEMALIGN = 5,
+    RTKIT_BFR_FAIL_ASC_SEND = 6,
+    RTKIT_BFR_FAIL_BAD_SIZE = 7,
+    RTKIT_BFR_FAIL_DART_FAILED = 8,
+    RTKIT_BFR_FAIL_NO_DART = 9,
+    RTKIT_BFR_FAIL_OSLOG_OUTSIDE = 10,
+    RTKIT_BFR_FAIL_SRAM_BOUNDS = 11,
+    RTKIT_BFR_FAIL_DUPLICATE = 12,
+};
+#endif
 
 /* The IOVA bits the session's DART translates: its buffer addresses are never cut below them. */
 static u64 rtkit_iova_mask(const rtkit_dev_t *rtk)
@@ -279,14 +312,71 @@ static bool rtkit_windows_grants(const rtkit_dev_t *rtk)
 bool rtkit_set_phys_window(rtkit_dev_t *rtk, u64 base, size_t size)
 {
     if (!rtkit_windows_configurable(rtk) || rtk->pool_premapped || !base || !size ||
-        base > UINT64_MAX - size ||
-        rtk->phys_window_size ||
+        base > UINT64_MAX - size || rtk->phys_window_size ||
         (rtk->pool_size && base < rtk->pool_base + rtk->pool_size && rtk->pool_base < base + size))
         return false;
     rtk->windows_mode = true;
     rtk->phys_window_base = base;
     rtk->phys_window_size = size;
     return true;
+}
+
+bool rtkit_set_oslog_phys(rtkit_dev_t *rtk, u64 base, size_t size)
+{
+    if (!rtk || rtk->boot_started || !base || !size || base > UINT64_MAX - size ||
+        rtk->oslog_phys_size || rtk->oslog_bfr.bfr)
+        return false;
+    rtk->oslog_phys_base = base;
+    rtk->oslog_phys_size = size;
+    return true;
+}
+
+bool rtkit_is_crashed(const rtkit_dev_t *rtk)
+{
+    return rtk && rtk->crashed;
+}
+
+void rtkit_get_boot_diag(const rtkit_dev_t *rtk, u16 *sub_out, u32 *detail_out)
+{
+    if (!rtk) {
+        if (sub_out)
+            *sub_out = 0;
+        if (detail_out)
+            *detail_out = 0;
+        return;
+    }
+
+    u8 flags = 0;
+    if (rtk->crashed)
+        flags |= BIT(0);
+    if (rtk->no_hello)
+        flags |= BIT(1);
+    if (rtk->iop_wait_silent)
+        flags |= BIT(2);
+    if (rtk->dart && dart_has_failed(rtk->dart))
+        flags |= BIT(3);
+    if (rtk->have_epmap)
+        flags |= BIT(4);
+    if (rtk->iop_power_reported)
+        flags |= BIT(5);
+    if (rtk->asc && asc_cpu_running(rtk->asc))
+        flags |= BIT(6);
+    if (rtk->asc && (asc_cpu_status(rtk->asc) & BIT(1)))
+        flags |= BIT(7);
+
+    u8 ep = rtk->boot_fail_ep;
+    u8 type = rtk->boot_fail_type;
+    if (!ep && !type && rtk->rx_count) {
+        ep = (u8)(rtk->last_rx.msg1 & 0xffU);
+        type = (u8)(FIELD_GET(MGMT_TYPE, rtk->last_rx.msg0) & 0xffU);
+    }
+    if (rtk->boot_stage == 16U && rtk->boot_fail_sub)
+        type = (u8)(((rtk->boot_fail_sub & 0x0fU) << 4) | (type & 0x0fU));
+
+    if (sub_out)
+        *sub_out = ((u16)rtk->boot_stage << 8) | (u16)flags;
+    if (detail_out)
+        *detail_out = ((u32)ep << 16) | ((u32)type << 8) | ((u32)rtk->iop_power & 0xffU);
 }
 
 bool rtkit_set_buffer_pool(rtkit_dev_t *rtk, u64 base, size_t size)
@@ -363,6 +453,9 @@ void rtkit_free(rtkit_dev_t *rtk)
     ok &= rtkit_free_buffer(rtk, &rtk->crashlog_bfr);
     ok &= rtkit_free_buffer(rtk, &rtk->ioreport_bfr);
     ok &= rtkit_free_buffer(rtk, &rtk->oslog_bfr);
+#ifdef AURA_WINDOWS
+    ok &= rtkit_free_buffer(rtk, &rtk->tracekit_bfr);
+#endif
     if (!ok)
         return;
 #ifdef AURA_WINDOWS
@@ -391,6 +484,8 @@ bool rtkit_has_owned_buffers(const rtkit_dev_t *rtk)
 #ifdef AURA_WINDOWS
     if (rtk && rtk->pool_mapped)
         return true;
+    if (rtk && rtk->tracekit_bfr.owned)
+        return true;
 #endif
     return rtk && (rtk->syslog_bfr.owned || rtk->crashlog_bfr.owned || rtk->ioreport_bfr.owned ||
                    rtk->oslog_bfr.owned);
@@ -411,15 +506,30 @@ bool rtkit_map(rtkit_dev_t *rtk, void *phys, size_t sz, u64 *dva)
         *dva = (u64)phys;
         return true;
     } else if (rtk->dart) {
-        if (dart_has_failed(rtk->dart))
+        if (dart_has_failed(rtk->dart)) {
+#ifdef AURA_WINDOWS
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_DART_FAILED;
+#endif
             return false;
+        }
         u64 iova = iova_alloc(rtk->dart_iovad, sz);
         if (!iova) {
+#ifdef AURA_WINDOWS
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_IOVA_ALLOC;
+#endif
             rtkit_printf("failed to alloc iova (size 0x%lx)\n", sz);
             return false;
         }
 
         if (dart_map(rtk->dart, iova, phys, sz) < 0) {
+#ifdef AURA_WINDOWS
+            if (dart_has_failed(rtk->dart))
+                rtk->boot_fail_sub = RTKIT_BFR_FAIL_DART_FAILED;
+            else if (dart_is_locked(rtk->dart))
+                rtk->boot_fail_sub = RTKIT_BFR_FAIL_DART_LOCKED;
+            else
+                rtk->boot_fail_sub = RTKIT_BFR_FAIL_DART_MAP;
+#endif
             rtkit_printf("failed to DART map (size 0x%lx)\n", sz);
             /* After a failed invalidation the pages may be live: keep the IOVA. */
             if (dart_has_failed(rtk->dart))
@@ -432,6 +542,9 @@ bool rtkit_map(rtkit_dev_t *rtk, void *phys, size_t sz, u64 *dva)
         *dva = iova | rtk->dva_base;
         return true;
     } else {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_NO_DART;
+#endif
         rtkit_printf("TODO: implement no IOMMU buffers\n");
         return false;
     }
@@ -460,17 +573,27 @@ bool rtkit_unmap(rtkit_dev_t *rtk, u64 dva, size_t sz)
 
 bool rtkit_alloc_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr, size_t sz)
 {
-    if (rtk->dart && dart_has_failed(rtk->dart))
+    if (rtk->dart && dart_has_failed(rtk->dart)) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_DART_FAILED;
+#endif
         return false;
-    if (!sz || sz > (size_t)-1 - (SZ_16K - 1))
+    }
+    if (!sz || sz > (size_t)-1 - (SZ_16K - 1)) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_BAD_SIZE;
+#endif
         return false;
+    }
 
     size_t alloc_sz = ALIGN_UP(sz, SZ_16K);
 #ifdef AURA_WINDOWS
     if (rtk->windows_mode) {
         if (rtk->windows_failed || !rtk->pool_mapped || bfr->bfr ||
-            rtk->pool_used > rtk->pool_size || alloc_sz > rtk->pool_size - rtk->pool_used)
+            rtk->pool_used > rtk->pool_size || alloc_sz > rtk->pool_size - rtk->pool_used) {
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_IOVA_ALLOC;
             return false;
+        }
         bfr->bfr = (void *)(rtk->pool_base + rtk->pool_used);
         bfr->dva = rtk->pool_dva + rtk->pool_used;
         bfr->sz = alloc_sz;
@@ -484,6 +607,9 @@ bool rtkit_alloc_buffer(rtkit_dev_t *rtk, struct rtkit_buffer *bfr, size_t sz)
 #endif
     bfr->bfr = memalign(SZ_16K, alloc_sz);
     if (!bfr->bfr) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_MEMALIGN;
+#endif
         rtkit_printf("unable to allocate %zu buffer\n", sz);
         return false;
     }
@@ -541,7 +667,21 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
     size_t n_4kpages = FIELD_GET(MSG_BUFFER_REQUEST_SIZE, msg->msg);
     size_t sz = n_4kpages << 12;
     u64 addr = FIELD_GET(MSG_BUFFER_REQUEST_IOVA, msg->msg);
+#ifdef AURA_WINDOWS
+    rtk->boot_fail_sub = RTKIT_BFR_FAIL_NONE;
+#endif
 
+#ifdef AURA_WINDOWS
+    if (bfr->bfr || bfr->sz || !sz) {
+        if (rtk->phys_window_size) {
+            rtk->boot_fail_sub = !sz ? RTKIT_BFR_FAIL_BAD_SIZE : RTKIT_BFR_FAIL_DUPLICATE;
+            return false;
+        }
+        rtkit_printf("ignoring %s buffer request (ep 0x%x, size 0x%zx)\n",
+                     (bfr->bfr || bfr->sz) ? "duplicate" : "zero-size", msg->ep, sz);
+        return true;
+    }
+#else
     if (bfr->bfr || !sz) {
         if (rtk->phys_window_size)
             return false;
@@ -549,6 +689,7 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
                      bfr->bfr ? "duplicate" : "zero-size", msg->ep, sz);
         return true;
     }
+#endif
 
 #ifdef AURA_WINDOWS
     if (rtk->windows_mode && addr && rtk->pool_premapped) {
@@ -564,8 +705,10 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
     if (rtk->windows_mode && addr) {
         if (!rtk->phys_window_size || addr < rtk->phys_window_base ||
             addr - rtk->phys_window_base >= rtk->phys_window_size ||
-            sz > rtk->phys_window_size - (addr - rtk->phys_window_base))
+            sz > rtk->phys_window_size - (addr - rtk->phys_window_base)) {
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_SRAM_BOUNDS;
             return false;
+        }
         *bfr = (struct rtkit_buffer){.bfr = (void *)addr, .dva = addr, .sz = sz};
         return true;
     }
@@ -576,6 +719,9 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
                       (addr < rtk->phys_window_base ||
                        addr - rtk->phys_window_base >= rtk->phys_window_size ||
                        sz > rtk->phys_window_size - (addr - rtk->phys_window_base)))) {
+#ifdef AURA_WINDOWS
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_SRAM_BOUNDS;
+#endif
             rtkit_printf("SRAM buffers needs to be provided by the IOP\n");
             return false;
         }
@@ -585,11 +731,35 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
         bfr->owned = false;
         return true;
     } else if (addr) {
-        if (!rtk->dart)
+        if (!rtk->dart) {
+#ifdef AURA_WINDOWS
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_NO_DART;
+#endif
             return false;
+        }
         u64 dva = addr & ~rtk->dva_base;
         void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
         if (!phys) {
+#ifdef AURA_WINDOWS
+            /*
+             * Match Linux apple_rtkit_crashlog_rx() / ioreport_rx() / syslog_rx(): firmware
+             * (such as T6031 PMP 27.2) may place crashlog or diagnostic buffers in its own
+             * SRAM/private memory outside the host DART. During handshake outside windows_mode,
+             * accept the firmware-owned placement without sending a reply and continue boot.
+             */
+            if (!rtk->windows_mode &&
+                (msg->ep == RTKIT_EP_CRASHLOG || msg->ep == RTKIT_EP_SYSLOG ||
+                 msg->ep == RTKIT_EP_IOREPORT || msg->ep == RTKIT_EP_TRACEKIT)) {
+                bfr->dva = dva;
+                bfr->bfr = NULL;
+                bfr->sz = sz;
+                bfr->owned = false;
+                rtkit_printf("firmware-owned buffer (ep 0x%x, dva %#lx, size %#zx)\n", msg->ep, dva,
+                             sz);
+                return true;
+            }
+            rtk->boot_fail_sub = RTKIT_BFR_FAIL_ADDR_UNMAPPED;
+#endif
             rtkit_printf("pre-allocated buffer (ep 0x%x) isn't mapped contiguously\n", msg->ep);
             return false;
         }
@@ -613,6 +783,9 @@ static bool rtkit_handle_buffer_request(rtkit_dev_t *rtk, struct rtkit_message *
     reply.msg0 |= FIELD_PREP(MSG_BUFFER_REQUEST_IOVA, bfr->dva | rtk->dva_base);
 
     if (!asc_send(rtk->asc, &reply)) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_ASC_SEND;
+#endif
         rtkit_printf("unable to send buffer reply\n");
         rtkit_free_buffer(rtk, bfr);
         return false;
@@ -626,8 +799,14 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
     size_t sz = FIELD_GET(OSLOG_SIZE, msg->msg);
     u64 addr = FIELD_GET(OSLOG_IOVA, msg->msg) << 12;
     struct rtkit_buffer *bfr = &rtk->oslog_bfr;
+#ifdef AURA_WINDOWS
+    rtk->boot_fail_sub = RTKIT_BFR_FAIL_NONE;
+#endif
 
     if (bfr->bfr) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_DUPLICATE;
+#endif
         rtkit_printf("duplicate oslog buffer request %lx\n", msg->msg);
         return false;
     }
@@ -654,6 +833,18 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
             rtkit_printf("pre-allocated oslog buffer (phys %#lx, size %#zx)\n", addr, sz);
             return true;
         }
+#ifdef AURA_WINDOWS
+        if (rtk->oslog_phys_size && sz && addr >= rtk->oslog_phys_base &&
+            addr - rtk->oslog_phys_base < rtk->oslog_phys_size &&
+            sz <= rtk->oslog_phys_size - (addr - rtk->oslog_phys_base)) {
+            bfr->dva = addr;
+            bfr->bfr = (void *)addr;
+            bfr->sz = sz;
+            bfr->owned = false;
+            rtkit_printf("pre-allocated oslog carveout (phys %#lx, size %#zx)\n", addr, sz);
+            return true;
+        }
+#endif
         if (rtk->dart && sz && addr <= UINT64_MAX - sz) {
 #ifdef AURA_WINDOWS
             if (rtk->windows_mode)
@@ -663,6 +854,9 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
             /* The RTKit buffer API requires one contiguous host mapping. */
             void *phys = dart_translate_range(rtk->dart, dva & rtkit_iova_mask(rtk), sz);
             if (!phys) {
+#ifdef AURA_WINDOWS
+                rtk->boot_fail_sub = RTKIT_BFR_FAIL_ADDR_UNMAPPED;
+#endif
                 rtkit_printf("oslog DART buffer is not mapped contiguously\n");
                 return false;
             }
@@ -673,11 +867,17 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
                          bfr->bfr, sz);
             return true;
         }
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_OSLOG_OUTSIDE;
+#endif
         rtkit_printf("oslog buffer request outside mapped DART (%#lx, %#zx)\n", addr, sz);
         return false;
     }
 
     if (!sz) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_BAD_SIZE;
+#endif
         rtkit_printf("empty oslog buffer request %lx\n", msg->msg);
         return false;
     }
@@ -693,6 +893,9 @@ static bool rtkit_handle_oslog_request(rtkit_dev_t *rtk, struct rtkit_message *m
     reply.msg0 |= FIELD_PREP(OSLOG_SIZE, sz);
     reply.msg0 |= FIELD_PREP(OSLOG_IOVA, bfr->dva >> 12);
     if (!asc_send(rtk->asc, &reply)) {
+#ifdef AURA_WINDOWS
+        rtk->boot_fail_sub = RTKIT_BFR_FAIL_ASC_SEND;
+#endif
         rtkit_printf("unable to send oslog buffer reply\n");
 #ifdef AURA_WINDOWS
         if (!rtk->windows_mode)
@@ -1110,14 +1313,14 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                         break;
                     case MSG_SYSLOG_LOG:
 #ifdef RTKIT_SYSLOG
-                    {
-                        u64 index = FIELD_GET(MSG_SYSLOG_LOG_INDEX, msg->msg);
-                        u64 stride = rtk->syslog_size + sizeof(struct syslog_log);
-                        struct syslog_log *log = rtk->syslog_bfr.bfr + stride * index;
-                        rtkit_printf("syslog: [%s]%s", log->context, log->msg);
-                        if (log->msg[strlen(log->msg) - 1] != '\n')
-                            printf("\n");
-                    }
+                        if (rtk->syslog_bfr.bfr) {
+                            u64 index = FIELD_GET(MSG_SYSLOG_LOG_INDEX, msg->msg);
+                            u64 stride = rtk->syslog_size + sizeof(struct syslog_log);
+                            struct syslog_log *log = rtk->syslog_bfr.bfr + stride * index;
+                            rtkit_printf("syslog: [%s]%s", log->context, log->msg);
+                            if (log->msg[strlen(log->msg) - 1] != '\n')
+                                printf("\n");
+                        }
 #endif
                         if (!asc_send(rtk->asc, &asc_msg))
                             rtkit_printf("failed to ack syslog\n");
@@ -1129,7 +1332,11 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
             case RTKIT_EP_CRASHLOG:
                 switch (msgtype) {
                     case MSG_BUFFER_REQUEST:
+#ifdef AURA_WINDOWS
+                        if (!rtk->crashlog_bfr.bfr && !rtk->crashlog_bfr.sz && !rtk->inherited) {
+#else
                         if (!rtk->crashlog_bfr.bfr && !rtk->inherited) {
+#endif
                             ok = ok && rtkit_handle_buffer_request(rtk, msg, &rtk->crashlog_bfr);
                         } else {
                             if (rtk->inherited)
@@ -1184,11 +1391,24 @@ int rtkit_recv(rtkit_dev_t *rtk, struct rtkit_message *msg)
                 }
                 rtkit_printf("unknown oslog message %lx\n", msg->msg);
                 break;
+#ifdef AURA_WINDOWS
+            case RTKIT_EP_DEBUG:
+                break;
+            case RTKIT_EP_TRACEKIT:
+                if (msgtype == MSG_BUFFER_REQUEST)
+                    ok = ok && rtkit_handle_buffer_request(rtk, msg, &rtk->tracekit_bfr);
+                break;
+#endif
             default:
                 rtkit_printf("message to unknown system endpoint 0x%02x: %lx\n", msg->ep, msg->msg);
         }
 
         if (!ok) {
+#ifdef AURA_WINDOWS
+            rtk->boot_stage = 16;
+            rtk->boot_fail_ep = msg->ep;
+            rtk->boot_fail_type = (u8)msgtype;
+#endif
             rtkit_printf("failed to handle system message 0x%02x: %lx\n", msg->ep, msg->msg);
             return -1;
         }
@@ -1278,6 +1498,11 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
 {
 #ifdef AURA_WINDOWS
     rtk->boot_started = true; /* Later setters must never replace live DMA policy. */
+    rtk->boot_stage = 1;
+    rtk->boot_fail_ep = 0;
+    rtk->boot_fail_type = 0;
+    rtk->boot_fail_sub = 0;
+    bool init_sent = false;
 #endif
     struct asc_message msg;
 
@@ -1290,6 +1515,36 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         asc_i2a_enable(rtk->asc, true);
     /* boot the IOP if it isn't already */
     asc_cpu_start(rtk->asc);
+#ifdef AURA_WINDOWS
+    /*
+     * self_ack_usec (T6031/T6030 27.2 PMP, matching Linux apple_rtkit_boot_or_wake()):
+     * wait briefly for an unprompted HELLO before sending SET_IOP_PWR_STATE(INIT).
+     */
+    bool got_hello_msg = false;
+    if (!warm && rtk->self_ack_usec) {
+        rtk->boot_stage = 2;
+        got_hello_msg = asc_recv_timeout(rtk->asc, &msg, rtk->self_ack_usec);
+    }
+    if (!got_hello_msg) {
+        /* can be sent unconditionally to wake up a possibly sleeping IOP */
+        msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
+                   FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_INIT);
+        msg.msg1 = RTKIT_EP_MGMT;
+        if (!warm) {
+            if (!asc_send(rtk->asc, &msg)) {
+                rtkit_printf("unable to send wakeup message\n");
+                return false;
+            }
+            init_sent = true;
+        }
+        rtk->boot_stage = 2;
+        if (!asc_recv_timeout(rtk->asc, &msg, USEC_PER_SEC)) {
+            rtkit_printf("did not receive HELLO\n");
+            rtk->no_hello = true;
+            return false;
+        }
+    }
+#else
     /* can be sent unconditionally to wake up a possibly sleeping IOP */
     msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
                FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_INIT);
@@ -1304,8 +1559,14 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         rtk->no_hello = true;
         return false;
     }
+#endif
 
     if (msg.msg1 != RTKIT_EP_MGMT) {
+#ifdef AURA_WINDOWS
+        rtk->boot_stage = 3;
+        rtk->boot_fail_ep = (u8)(msg.msg1 & 0xffU);
+        rtk->boot_fail_type = (u8)(FIELD_GET(MGMT_TYPE, msg.msg0) & 0xffU);
+#endif
         rtkit_printf("expected HELLO but got message for EP 0x%x", msg.msg1);
         return false;
     }
@@ -1313,6 +1574,11 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     u32 msgtype;
     msgtype = FIELD_GET(MGMT_TYPE, msg.msg0);
     if (msgtype != MGMT_MSG_HELLO) {
+#ifdef AURA_WINDOWS
+        rtk->boot_stage = 4;
+        rtk->boot_fail_ep = (u8)(msg.msg1 & 0xffU);
+        rtk->boot_fail_type = (u8)(msgtype & 0xffU);
+#endif
         rtkit_printf("expected HELLO but got message with type 0x%02x", msgtype);
 
         return false;
@@ -1324,6 +1590,11 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     want_ver = min(RTKIT_MAX_VERSION, max_ver);
 
     if (min_ver > max_ver || min_ver > RTKIT_MAX_VERSION || max_ver < RTKIT_MIN_VERSION) {
+#ifdef AURA_WINDOWS
+        rtk->boot_stage = 5;
+        rtk->boot_fail_ep = (u8)(min_ver & 0xffU);
+        rtk->boot_fail_type = (u8)(max_ver & 0xffU);
+#endif
         rtkit_printf("supported versions [%d,%d] must overlap versions [%d,%d]\n",
                      RTKIT_MIN_VERSION, RTKIT_MAX_VERSION, min_ver, max_ver);
         return false;
@@ -1334,6 +1605,9 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     memset(rtk->epmap, 0, sizeof(rtk->epmap));
     rtk->have_epmap = false;
 
+#ifdef AURA_WINDOWS
+    rtk->boot_stage = 6;
+#endif
     msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_HELLO_ACK);
     msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MINVER, want_ver);
     msg.msg0 |= FIELD_PREP(MGMT_MSG_HELLO_MAXVER, want_ver);
@@ -1348,9 +1622,16 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     bool has_ioreport = false;
     bool has_syslog = false;
     bool has_oslog = false;
+#ifdef AURA_WINDOWS
+    bool has_tracekit = false;
+    unsigned int pwr_interleaved = 0;
+#endif
     bool got_epmap = false;
     unsigned int epmap_msgs = 0;
     while (!got_epmap) {
+#ifdef AURA_WINDOWS
+        rtk->boot_stage = 7;
+#endif
         if (++epmap_msgs > ARRAY_SIZE(rtk->epmap)) {
             rtkit_printf("too many endpoint map messages without DONE\n");
             return false;
@@ -1361,6 +1642,11 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         }
 
         if (msg.msg1 != RTKIT_EP_MGMT) {
+#ifdef AURA_WINDOWS
+            rtk->boot_stage = 8;
+            rtk->boot_fail_ep = (u8)(msg.msg1 & 0xffU);
+            rtk->boot_fail_type = (u8)(FIELD_GET(MGMT_TYPE, msg.msg0) & 0xffU);
+#endif
             rtkit_printf("expected management message while waiting for endpoint map but got "
                          "message for endpoint 0x%x\n",
                          msg.msg1);
@@ -1368,7 +1654,27 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         }
 
         msgtype = FIELD_GET(MGMT_TYPE, msg.msg0);
+#ifdef AURA_WINDOWS
+        if (msgtype == MGMT_MSG_IOP_PWR_STATE_ACK && pwr_interleaved < 8U) {
+            rtk->iop_power = FIELD_GET(MGMT_PWR_STATE, msg.msg0);
+            rtk->iop_power_reported = true;
+            pwr_interleaved++;
+            epmap_msgs--;
+            continue;
+        }
+        if (msgtype == MGMT_MSG_AP_PWR_STATE_ACK && pwr_interleaved < 8U) {
+            rtk->ap_power = FIELD_GET(MGMT_PWR_STATE, msg.msg0);
+            pwr_interleaved++;
+            epmap_msgs--;
+            continue;
+        }
+#endif
         if (msgtype != MGMT_MSG_EPMAP) {
+#ifdef AURA_WINDOWS
+            rtk->boot_stage = 9;
+            rtk->boot_fail_ep = (u8)(msg.msg1 & 0xffU);
+            rtk->boot_fail_type = (u8)(msgtype & 0xffU);
+#endif
             rtkit_printf("expected endpoint map message but got 0x%x instead\n", msgtype);
             return false;
         }
@@ -1397,6 +1703,12 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
                         break;
                     case RTKIT_EP_OSLOG:
                         has_oslog = true;
+                        break;
+#ifdef AURA_WINDOWS
+                    case RTKIT_EP_TRACEKIT:
+                        has_tracekit = true;
+                        break;
+#endif
                     case RTKIT_EP_MGMT:
                         break;
                     default:
@@ -1421,6 +1733,9 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
 
         msg.msg1 = RTKIT_EP_MGMT;
 
+#ifdef AURA_WINDOWS
+        rtk->boot_stage = 10;
+#endif
         if (!asc_send(rtk->asc, &msg)) {
             rtkit_printf("couldn't reply to endpoint map\n");
             return false;
@@ -1428,21 +1743,54 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
     }
 
     /* start all required system endpoints, unless they still run from before */
+#ifdef AURA_WINDOWS
+    rtk->boot_stage = 11;
+    if (!warm && ((has_debug && !rtkit_start_ep(rtk, RTKIT_EP_DEBUG)) ||
+                  (has_crashlog && !rtkit_start_ep(rtk, RTKIT_EP_CRASHLOG)) ||
+                  (has_syslog && !rtkit_start_ep(rtk, RTKIT_EP_SYSLOG)) ||
+                  (has_ioreport && !rtkit_start_ep(rtk, RTKIT_EP_IOREPORT)) ||
+                  (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG)) ||
+                  (has_tracekit && !rtkit_start_ep(rtk, RTKIT_EP_TRACEKIT))))
+        return false;
+#else
     if (!warm && ((has_debug && !rtkit_start_ep(rtk, RTKIT_EP_DEBUG)) ||
                   (has_crashlog && !rtkit_start_ep(rtk, RTKIT_EP_CRASHLOG)) ||
                   (has_syslog && !rtkit_start_ep(rtk, RTKIT_EP_SYSLOG)) ||
                   (has_ioreport && !rtkit_start_ep(rtk, RTKIT_EP_IOREPORT)) ||
                   (has_oslog && !rtkit_start_ep(rtk, RTKIT_EP_OSLOG))))
         return false;
+#endif
 
+#ifdef AURA_WINDOWS
+    rtk->boot_stage = 12;
+#endif
     u32 rx_before = rtk->rx_count;
     bool timed_out;
+#ifdef AURA_WINDOWS
+    if (!warm && rtk->self_ack_usec && !init_sent && rtk->iop_power != RTKIT_POWER_ON) {
+        if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, rtk->self_ack_usec,
+                                  "IOP-self", &timed_out)) {
+            if (!timed_out)
+                return false;
+            msg.msg0 = FIELD_PREP(MGMT_TYPE, MGMT_MSG_IOP_PWR_STATE) |
+                       FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_INIT);
+            msg.msg1 = RTKIT_EP_MGMT;
+            if (!asc_send(rtk->asc, &msg)) {
+                rtkit_printf("unable to send wakeup message\n");
+                return false;
+            }
+        }
+    }
+#endif
     if (!rtkit_wait_for_power(rtk, &rtk->iop_power, RTKIT_POWER_ON, timeout_usec, "IOP",
                               &timed_out)) {
         rtk->iop_wait_silent = rtkit_iop_wait_was_silent(rtk, timed_out, rx_before);
         return false;
     }
 
+#ifdef AURA_WINDOWS
+    rtk->boot_stage = 13;
+#endif
     /* this enables syslog */
     msg.msg0 =
         FIELD_PREP(MGMT_TYPE, MGMT_MSG_AP_PWR_STATE) | FIELD_PREP(MGMT_PWR_STATE, RTKIT_POWER_ON);
@@ -1452,10 +1800,16 @@ static bool rtkit_boot_internal(rtkit_dev_t *rtk, u32 timeout_usec, bool warm, u
         return false;
     }
 
+#ifdef AURA_WINDOWS
+    rtk->boot_stage = 14;
+#endif
     if (wait_ap &&
         !rtkit_wait_for_power(rtk, &rtk->ap_power, RTKIT_POWER_ON, timeout_usec, "AP", NULL))
         return false;
 
+#ifdef AURA_WINDOWS
+    rtk->boot_stage = 15;
+#endif
     return true;
 }
 
@@ -1548,6 +1902,18 @@ bool rtkit_boot(rtkit_dev_t *rtk)
 #endif
     return rtkit_boot_internal(rtk, 0, false, 0, false);
 }
+
+#ifdef AURA_WINDOWS
+bool rtkit_boot_or_wake_timed(rtkit_dev_t *rtk, u32 self_ack_usec, u32 timeout_usec)
+{
+    if (!rtk || rtk->windows_mode || !timeout_usec)
+        return false;
+    rtk->self_ack_usec = self_ack_usec;
+    bool ok = rtkit_boot_internal(rtk, timeout_usec, false, 0, true);
+    rtk->self_ack_usec = 0;
+    return ok;
+}
+#endif
 
 /*
  * rtkit_boot() with the IOP power report bounded: a firmware that says HELLO and then nothing

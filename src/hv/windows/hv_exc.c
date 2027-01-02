@@ -2,6 +2,7 @@
 
 #include "fb.h"
 #include "hv_audio_j813.h"
+#include "hv_csm_display.h"
 #include "hv_dart_gen3_tlbi.h"
 #include "hv_exc_internal.h"
 #include "hv_platform.h"
@@ -2976,7 +2977,9 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
                  ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL ||
                  ctx->regs[0] == AURA_WIN_RTC_HVC_CALL ||
-                 ctx->regs[0] == AURA_WIN_AFE_RESET_HVC_CALL))
+                 ctx->regs[0] == AURA_WIN_AFE_RESET_HVC_CALL ||
+                 (ctx->regs[0] == HV_CSM_CTL_MAGIC &&
+                  ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_INIT)))
                 break;
             /*
              * One of aura's own traps that cannot be served stands for a guest instruction nobody
@@ -2985,6 +2988,14 @@ void hv_exc_sync(struct exc_info *ctx)
             if (hv_absent_pmuv3() && hv_windows_guest_compat_enabled() &&
                 hv_undef_trap_is_ours(FIELD_GET(ESR_ISS, ctx->esr) & 0xffff)) {
                 handled = hv_handle_t8142_undef_trampoline(ctx);
+                break;
+            }
+            if (ctx->regs[0] == HV_CSM_CTL_MAGIC &&
+                (ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_INIT ||
+                 ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_PRESENT) &&
+                FIELD_GET(ESR_ISS, ctx->esr) == 0) {
+                /* Route CSM ProMotion INIT/PRESENT through hv_exc_entry() under bhl. */
+                handled = false;
                 break;
             }
             handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
@@ -3104,7 +3115,7 @@ void hv_exc_sync(struct exc_info *ctx)
                        hv_windows_n1_tlbi_hvc(ctx->regs) || hv_dart_gen3_tlbi_hvc(ctx->regs) ||
                        hv_windows_media_caps_hvc(ctx->regs) || hv_sep_j804_xart_hvc(ctx->regs) ||
                        hv_windows_secboot_hvc(ctx->regs) || hv_windows_rtc_hvc(ctx->regs) ||
-                       hv_windows_afe_reset_hvc(ctx->regs));
+                       hv_windows_afe_reset_hvc(ctx->regs) || hv_csm_display_hvc(ctx->regs));
             break;
         case ESR_EC_DABORT_LOWER:
             hv_wdt_breadcrumb('D');

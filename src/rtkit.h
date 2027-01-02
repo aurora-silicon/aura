@@ -125,6 +125,11 @@ struct rtkit_notification_counts {
 
 /* Explicit pre-boot mode. Caller owns/stops the IOP before releasing storage. */
 bool rtkit_set_phys_window(rtkit_dev_t *rtk, u64 base, size_t size);
+/* Pre-mapped physical __OS_LOG carveout (e.g. live DCP 14.7/27.2) without windows_mode. */
+bool rtkit_set_oslog_phys(rtkit_dev_t *rtk, u64 base, size_t size);
+bool rtkit_is_crashed(const rtkit_dev_t *rtk);
+bool rtkit_boot_or_wake_timed(rtkit_dev_t *rtk, u32 self_ack_usec, u32 timeout_usec);
+void rtkit_get_boot_diag(const rtkit_dev_t *rtk, u16 *sub_out, u32 *detail_out);
 bool rtkit_set_buffer_pool(rtkit_dev_t *rtk, u64 base, size_t size);
 bool rtkit_set_early_ap_power(rtkit_dev_t *rtk, bool enable);
 /* Single ASC owner; returns handled count, or a latched failure. Never waits. */

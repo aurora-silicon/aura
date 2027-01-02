@@ -393,6 +393,7 @@ HV_OBJECTS := $(patsubst %,hv/windows/%, \
 	hv_aic_alias.o hv_gic_cpuif.o hv_shadow_s2.o hv_sw_vel2.o hv_nv2.o windows_compat.o serial_capture.o mtp_handoff.o \
 	hv_audio_j813.o hv_sep_j804.o hv_secboot.o hv_pcie_t6030.o hv_sdxc_t6050.o \
 	hv_logstrip.o windows_gpu_fw.o \
+	hv_csm_display.o hv_csm_pmp.o hv_csm_dcp_v14.o hv_csm_dcp_v27.o \
 	mtp_scm.o mtp_dart_t8152.o mtp_bringup.o hv_mtp_t8152.o) \
 	hv/hv_vm.o hv/hv_virtio.o hv/hv_vuart.o hv/hv_wdt.o hv/hv_sprr.o
 ifeq ($(CSM_SMC),1)
