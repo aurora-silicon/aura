@@ -21,11 +21,16 @@ def test_optional_initramfs(tmp_path, flags):
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t u8;
+typedef uint64_t u64;
 #define CHAINLOADING 1
+#define SZ_1M (1 << 20)
+#define DIRECT_DTB_MAX (2 * SZ_1M)
+#define DIRECT_FILE_MAX (256 * SZ_1M)
+#define DIRECT_HEAP_SLACK (4 * SZ_1M)
 #define T8140 0x8140
 #define UNUSED(x) (void)(x)
 #include "boot_spec.c"
-struct kernel_header { int unused; };
+struct kernel_header { u64 text_offset, image_size; };
 static struct kernel_header image;
 static char tree, trial_tree, archive[] = "070701", fw[] = "070701fw";
 static int loaded, shutdowns, trial_wdt_arms;
@@ -73,12 +78,28 @@ static size_t iodev_console_snapshot(char *dst, size_t max_len)
 /* secboot.c: ESP files are only measured, or refused by an enforcing stage */
 enum secboot_verdict { SECBOOT_UNSIGNED = 5 };
 static bool enforcing;
+static bool secboot_refuses_unverified(void) { return enforcing; }
 static bool secboot_allow_unverified(const char *what) { (void)what; return !enforcing; }
+static int rust_direct_prepare(const char *uuid, const char *skip_path, const char *once_path,
+                               char *once_buf, size_t once_capacity)
+{
+    (void)uuid; (void)skip_path; (void)once_path; (void)once_buf; (void)once_capacity;
+    return -1;
+}
 static void secboot_measure(const char *c, const void *d, size_t s, enum secboot_verdict v)
 {
     (void)d; (void)s; (void)v;
     note(c);
 }
+static int fdt_path_offset(const void *fdt, const char *path)
+{ (void)fdt; (void)path; return 0; }
+static bool ctxr_exec_max_kernel_span(u64 *span) { *span = UINT64_MAX; return true; }
+static bool payload_chosen_fits(size_t extra) { (void)extra; return true; }
+static u64 heapblock_high_water(void) { return 0; }
+static int boot_ram_end(u64 *end) { *end = 1 << 30; return 0; }
+/* direct_boot= only */
+static int rust_load_file(const char *spec, size_t max_size, void **data, size_t *size)
+{ (void)spec; (void)max_size; (void)data; (void)size; return -1; }
 #ifdef ESP_STAGE2
 static bool happened(const char *want)
 {
@@ -103,8 +124,8 @@ static void sep_csr_stage2_wait(void)
 #endif
 static int boot_check_dtb(const void *data, size_t size)
 { return (data == &tree || data == &trial_tree) && size == 1 ? 0 : -1; }
-static struct kernel_header *boot_prepare_image(const void *data, size_t size)
-{ return data == &image && size == sizeof(image) ? &image : NULL; }
+static struct kernel_header *boot_prepare_image(const void *data, size_t size, u64 max_span)
+{ assert(max_span == UINT64_MAX); return data == &image && size == sizeof(image) ? &image : NULL; }
 static void kboot_set_initrd(void *data, size_t size)
 { initrd = data; initrd_size = size; }
 static bool aura_trial_enabled(void) { return trial_enabled; }

@@ -138,7 +138,7 @@ static int adt_get_reg(const void *a, int *path, const char *prop, int idx, u64 
     return -1;
 }
 
-static int pmgr_power_is_on(int die, const char *name)
+static int pmgr_power_is_requested(int die, const char *name)
 {
     pmgr_queries++;
     pmgr_last_die = die;

@@ -110,6 +110,7 @@ def fx_loadobjs_nm_error():
     }
 
 @pytest.fixture
-def fx_toolchain():
+def fx_toolchain(monkeypatch):
     """Return toolchain"""
+    monkeypatch.setenv("LC_ALL", "C")  # nm sorts by the locale
     return Toolchain()

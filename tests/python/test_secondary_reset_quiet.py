@@ -15,6 +15,12 @@ def test_reset_path_quiet_on_every_chip():
     assert "!is_boot_cpu()" in quiet
     assert "RVBAR entry on secondary CPU" not in source
 
+    chickens = (ROOT / "src/chickens.c").read_text()
+    cbody = chickens[chickens.index("void init_cpu("):]
+    cquiet = re.search(r"bool quiet = ([^;]*);", cbody).group(1)
+    assert "chip_id" not in cquiet
+    assert "!is_boot_cpu()" in cquiet
+
 
 def test_secondary_entry_does_not_print_by_chip():
     source = (ROOT / "src/smp.c").read_text()

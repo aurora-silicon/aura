@@ -1465,6 +1465,19 @@ int pcie_ans_power_on(void)
     return 0;
 }
 
+int pcie_ans_power_auto(void)
+{
+    const struct pcie_ans_ps *ps = pcie_ans_ps();
+    int ret = 0;
+
+    for (size_t i = 0; ps && i < ps->count; i++) {
+        const char *name = ps->gates[ps->on[i]];
+        if (pmgr_power_is_on(0, name) == 1 && !pmgr_power_is_auto(0, name))
+            ret |= pcie_ans_ps_step(name, true);
+    }
+    return ret;
+}
+
 int pcie_shutdown(void)
 {
     if (chip_id == T8140) {

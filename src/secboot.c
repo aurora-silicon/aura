@@ -528,6 +528,13 @@ bool secboot_allow_unverified(const char *what)
     return true;
 }
 
+#ifndef STAGE1
+bool secboot_refuses_unverified(void)
+{
+    return refuses_unverified();
+}
+#endif
+
 /*
  * A signed image ends with its aura_sig record and a 16-byte footer: the record's offset (u64 LE)
  * and "AURSIGT1". The record covers every byte before it.

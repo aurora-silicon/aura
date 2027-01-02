@@ -123,7 +123,7 @@ int display_route_hdmi(struct display_route *route)
     int disp0 = adt_path_offset(adt, "/arm-io/disp0");
     int node, phy = -1, phys = 0;
 
-    if (arm_io < 0 || disp0 < 0 || !adt_getprop(adt, disp0, "external", NULL))
+    if (arm_io < 0 || (disp0 >= 0 && !adt_getprop(adt, disp0, "external", NULL)))
         return DISPLAY_ROUTE_NONE;
 
     node = arm_io;
@@ -157,6 +157,18 @@ int display_route_hdmi(struct display_route *route)
     }
     adt_getprop_copy(adt, phy, "dp-switch-dfp-domain", &phy_die, sizeof(phy_die));
     adt_getprop_copy(adt, phy, "source-select-offset", &offset, sizeof(offset));
+
+    /*
+     * The T6050 Ultra has its HDMI port on the second die, behind dcpext4. The crossbar names its
+     * inputs per die, so the lookups below would find the first die's display DART for it, and the
+     * J775d device tree has no alias to describe the engine by. Once started, its firmware cannot
+     * be stopped again, and kboot refuses to boot with a running session it cannot describe.
+     * Leave the port to the OS.
+     */
+    if (phy_die) {
+        ROUTE_LOG("%s is on die %u: left to the OS\n", adt_get_name(adt, phy), phy_die);
+        return DISPLAY_ROUTE_NONE;
+    }
 
     u32 inputs_len;
     const char *inputs = adt_getprop(adt, xbar, "ufp-endpoints", &inputs_len);

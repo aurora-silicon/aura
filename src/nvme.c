@@ -258,6 +258,17 @@ static void nvme_log_entry_state(bool running)
            nvme_read64_lo_hi(nvmmu_base + NVMMU_IOSQ_BASE));
 }
 
+/* Empty, as a controller that was just enabled expects it. Never while ANS may write to it. */
+static void reset_queue(struct nvme_queue *q)
+{
+    memset(q->tcbs, 0, NVME_QUEUE_SIZE * sizeof(*q->tcbs));
+    memset(q->cmds, 0, NVME_QUEUE_SIZE * sizeof(*q->cmds));
+    memset(q->cqes, 0, NVME_QUEUE_SIZE * sizeof(*q->cqes));
+    q->cq_head = 0;
+    q->cq_phase = 1;
+    q->failed = false;
+}
+
 static bool alloc_queue(struct nvme_queue *q)
 {
     memset(q, 0, sizeof(*q));
@@ -274,11 +285,7 @@ static bool alloc_queue(struct nvme_queue *q)
     if (!q->cqes)
         goto free_cmds;
 
-    memset(q->tcbs, 0, NVME_QUEUE_SIZE * sizeof(*q->tcbs));
-    memset(q->cmds, 0, NVME_QUEUE_SIZE * sizeof(*q->cmds));
-    memset(q->cqes, 0, NVME_QUEUE_SIZE * sizeof(*q->cqes));
-    q->cq_head = 0;
-    q->cq_phase = 1;
+    reset_queue(q);
     return true;
 
 free_cmds:
@@ -502,9 +509,18 @@ static bool nvme_own_rtkit(void)
 }
 
 /*
- * T6040/T6041 (M4 Pro/Max): a cold start of ANS after the generic power-off gets no RTKit HELLO
- * (ASC CPU running, pmgr domains on), and an RTKit quiesce times out. Keep ANS live between
- * stages and adopt it in the next stage, as T6050 does.
+ * Post-M4 SoCs whose live ANS session a stage adopts in nvme_init() when an earlier aura stage left
+ * it running. All but T8142 (nvme_will_hand_on_live()) also hand theirs on that way, instead of
+ * powering ANS off and passing nvme.sart=:
+ *
+ * - Storage-gated ANS (nvme_ans_storage_gated(): T6050, T8142): ANS drives its own AUS5 storage
+ *   PHYs independently of the APCIe GP ports, so Stage 2's PCIe init never resets the storage
+ *   block under a live ANS (pcie_t6050_init() requires storage to be running and unchanged;
+ *   apcie,t8142 skips generic pcie_init()). Handing the session on live avoids a Stage 1
+ *   power-off and Stage 2 warm-start cycle; if the setup of an adopted controller ever fails,
+ *   nvme_init() still falls back once to power-cycling it through its storage gates.
+ * - T6040/T6041 (M4 Pro/Max): a cold start of ANS after the generic power-off gets no RTKit HELLO
+ *   (ASC CPU running, pmgr domains on), and an RTKit quiesce times out.
  *
  * Not every post-M4 ANS (nvme_post_m4()) is listed. T8132 (M4) powers ANS off and passes its SART
  * entries: a next aura stage's PCIe init faults on a live ANS (synchronous external abort in
@@ -514,25 +530,25 @@ static bool nvme_own_rtkit(void)
  * stopped one. T8140 keeps the power-off path, which works there; live adoption by the next stage
  * is untested.
  */
-static bool nvme_post_m4_keeps_live(void)
-{
-    return chip_id == T6040 || chip_id == T6041;
-}
-
 static bool nvme_post_m4_hands_on_live(void)
 {
-    return nvme_ans_storage_gated() || nvme_post_m4_keeps_live();
+    return nvme_ans_storage_gated() || chip_id == T6040 || chip_id == T6041;
 }
 
 /*
  * nvme_shutdown() will hand this stage's session on running to the next aura stage. Asked before
  * the handoff too: chainload_load() builds nvme.sart= after nvme_init() and before nvme_shutdown(),
  * and a session that goes on live must not be reported off there either.
+ *
+ * T8142 powers ANS off. On a J813 the next stage's enable of an adopted controller timed out after
+ * 60 s on both starts where Stage 1 had only read, and took 2 to 3 ms on the four where it had
+ * written and flushed. T6050 took 2 to 4 ms on the starts where Stage 1 had only read (J775d).
  */
 static bool nvme_will_hand_on_live(void)
 {
-    return nvme_type == NVME_T8132 && nvme_post_m4_keeps_live() && !nvme_quiesce_for_next &&
-           !nvme_session_from_off && !nvme_keep_running_for_linux;
+    return nvme_type == NVME_T8132 && !nvme_secure_regs && nvme_post_m4_hands_on_live() &&
+           chip_id != T8142 && !nvme_quiesce_for_next && !nvme_session_from_off &&
+           !nvme_keep_running_for_linux;
 }
 
 /*
@@ -770,9 +786,9 @@ static bool nvme_ans_silent(void)
  * power cycle of ANS and its PCIe block as well. Only a start that got no HELLO, or HELLO and no
  * power report at all, is made again.
  */
-static bool nvme_ans_power_on(void)
+static bool nvme_ans_start_from_off(bool power_on)
 {
-    bool ok = !pcie_ans_power_on();
+    bool ok = !power_on || !pcie_ans_power_on();
 
     if (!ok)
         printf("nvme: couldn't power ANS on\n");
@@ -816,6 +832,11 @@ static bool nvme_ans_power_on(void)
     nvme_boot_ticks = get_ticks();
     printf("nvme: ANS started from off\n");
     return true;
+}
+
+static bool nvme_ans_power_on(void)
+{
+    return nvme_ans_start_from_off(true);
 }
 
 /* A write or flush, timed: the Stage 1 log then shows how close a marker spend came. */
@@ -978,7 +999,8 @@ bool nvme_init(void)
     nvme_session_from_off = false;
     nvme_handed_on_live = false;
 
-    bool from_off = false, earlier = false, adopted = false, restarted = false;
+    bool from_off = false, earlier = false, adopted = false, powered_on = false;
+    bool can_restart = false;
     int adt_path[8];
     int node = adt_path_offset_trace(adt, "/arm-io/ans", adt_path);
     if (node < 0) {
@@ -1085,6 +1107,7 @@ bool nvme_init(void)
             printf("nvme: couldn't power ANS back on\n");
             goto out_asc;
         }
+        powered_on = nvme_sart_saved_cnt != 0;
         bool running = asc_cpu_running(nvme_asc);
         nvme_log_entry_state(running);
         /*
@@ -1102,6 +1125,8 @@ bool nvme_init(void)
                   read32(nvme_base + NVME_BOOT_STATUS) == NVME_BOOT_STATUS_OK &&
                   !(read32(nvme_base + NVME_CSTS) & NVME_CSTS_CFS);
         from_off = !running || (earlier && !adopted);
+        /* A failed controller setup gets one start from off, where ANS starts again from off. */
+        can_restart = earlier && nvme_ans_storage_gated();
         if (from_off && !earlier && !nvme_sart_saved_cnt) {
             printf("nvme: ANS is off and no earlier stage passed its SART entries\n");
             goto out_asc;
@@ -1123,8 +1148,12 @@ bool nvme_init(void)
 
     if (from_off) {
         /* An older stage's running session is shut down first, as that stage should have. */
-        if ((earlier && !nvme_ans_power_off()) || !nvme_ans_power_on())
+        if (earlier) {
+            if (!nvme_ans_power_off() || !nvme_ans_power_on())
+                goto out_preserve;
+        } else if (!nvme_ans_start_from_off(!powered_on)) {
             goto out_preserve;
+        }
     } else if (nvme_type == NVME_T8132 && !nvme_secure_regs) {
         bool reset_taken;
         if (!nvme_ans_boot_running(&reset_taken)) {
@@ -1157,6 +1186,8 @@ setup_controller:
     /* setup admin queue */
     if (!nvme_ctrl_disable()) {
         printf("nvme: timeout while waiting for CSTS.RDY to clear\n");
+        if (can_restart)
+            goto restart_from_off;
         goto out_shutdown;
     }
     /*
@@ -1183,21 +1214,15 @@ setup_controller:
     write32(nvme_qreg(NVME_AQA), ((NVME_QUEUE_SIZE - 1) << 16) | (NVME_QUEUE_SIZE - 1));
     bool ready = nvme_ctrl_enable();
 #ifdef NVME_TEST_ADOPT_RESTART
-    ready = ready && !(earlier && !restarted);
+    ready = ready && !earlier;
 #endif
     if (!ready) {
         printf("nvme: timeout while waiting for CSTS.RDY to be set: CC=0x%x CSTS=0x%x "
                "BOOT_STATUS=0x%x\n",
                read32(nvme_base + NVME_CC), read32(nvme_base + NVME_CSTS),
                read32(nvme_base + NVME_BOOT_STATUS));
-        if (earlier && !restarted && nvme_ans_storage_gated()) {
-            restarted = true;
-            if (!nvme_ans_power_off() || !nvme_ans_power_on())
-                goto out_preserve;
-            earlier = adopted = false;
-            from_off = true;
-            goto setup_controller;
-        }
+        if (can_restart)
+            goto restart_from_off;
         goto out_disable_ctrl;
     }
 
@@ -1212,6 +1237,8 @@ setup_controller:
     cmd.cdw11 = NVME_QUEUE_CONTIGUOUS;
     if (!nvme_exec_command(&adminq, &cmd, NULL)) {
         printf("nvme: create cq command failed\n");
+        if (can_restart)
+            goto restart_from_off;
         goto out_disable_ctrl;
     }
 
@@ -1224,6 +1251,8 @@ setup_controller:
     cmd.cdw11 |= 1 << 16; // cq id for this sq
     if (!nvme_exec_command(&adminq, &cmd, NULL)) {
         printf("nvme: create sq command failed\n");
+        if (can_restart)
+            goto restart_from_off;
         goto out_delete_cq;
     }
 
@@ -1235,10 +1264,35 @@ setup_controller:
         write64_lo_hi(nvme_qreg(NVME_IOQ_CMDS), (u64)ioq.cmds);
     }
 
+    /*
+     * iBoot leaves ANS's own gate forced on (T6050), and a session never powered off keeps it so.
+     * Linux's deep sleep on the M5 Ultra waits for storage to idle under automatic power
+     * management, which only a start from off used to set.
+     */
+    if (!from_off && nvme_ans_storage_gated() && pcie_ans_power_auto())
+        printf("nvme: ANS's gates aren't all under automatic power management\n");
+
     nvme_session_from_off = from_off;
     nvme_initialized = true;
     printf("nvme: initialized at 0x%lx\n", nvme_base);
     return true;
+
+restart_from_off:
+    /*
+     * With its gates off ANS reaches no memory, so the queues of a command it never answered can
+     * be used again. They are cleared first: a completion the old session left would pass for the
+     * first one of the new. If ANS doesn't go off, nothing is reused.
+     */
+    printf("nvme: setting up the running ANS session failed; starting ANS from off\n");
+    if (!nvme_ans_power_off())
+        goto out_preserve;
+    reset_queue(&adminq);
+    reset_queue(&ioq);
+    if (!nvme_ans_power_on())
+        goto out_preserve;
+    can_restart = earlier = adopted = false;
+    from_off = true;
+    goto setup_controller;
 
 out_delete_cq:
     memset(&cmd, 0, sizeof(cmd));
@@ -1438,11 +1492,10 @@ bool nvme_shutdown(void)
     }
 
     /*
-     * T6040/T6041: the firmware acknowledges neither an RTKit power transition (quiesce times out)
-     * nor a start after power-off (no HELLO), but a session left fully running is adopted by the
-     * next nvme_init() and reads correctly (J614c, 3/3 cycles). T8132 is handed on the same way
-     * (J713). Hand it on with the controller enabled and RTKit untouched; only the I/O queue
-     * registers are cleared. A next stage that asks for a quiesced ANS still gets one.
+     * T6050 and T6040/T6041 (nvme_will_hand_on_live()): hand a running session on with the
+     * controller enabled and RTKit untouched; only the I/O queue registers are cleared. The
+     * next aura stage adopts it in nvme_init() (or leaves it running for U-Boot without calling
+     * nvme_init()). A next stage that asks for a quiesced ANS still gets one.
      *
      * Only a session that came to this stage running, iBoot's or one an earlier stage handed on
      * live, goes on live. One this stage started from off goes on as it came, powered off with
@@ -1555,7 +1608,8 @@ static int nvme_ans_die(void)
 
 /*
  * Check whether ANS's PMGR power domain is active before touching /arm-io/sart-ans:
- * reading SART registers while ANS is power-gated faults the bus.
+ * reading SART registers while ANS is power-gated faults the bus. An idle ANS that the hardware
+ * gates by itself counts as active: the access wakes it.
  */
 static bool nvme_ans_is_powered(void)
 {
@@ -1563,9 +1617,9 @@ static bool nvme_ans_is_powered(void)
     if (die < 0)
         return false;
 
-    int on = pmgr_power_is_on(die, "ANS");
+    int on = pmgr_power_is_requested(die, "ANS");
     if (on < 0)
-        on = pmgr_power_is_on(die, "ANS2");
+        on = pmgr_power_is_requested(die, "ANS2");
     return on > 0;
 }
 

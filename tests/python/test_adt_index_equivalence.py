@@ -2,6 +2,7 @@
 """Differential equivalence and proxy-invalidation tests for the lazy ADT end-offset index."""
 
 from pathlib import Path
+import platform
 import subprocess
 import pytest
 
@@ -705,7 +706,9 @@ int chip(void) { return request_cpu(P_GET_CHIPID, 0); }
 int rvbar(void) { return request_cpu(P_READ64, 0); }
 '''
     obj = tmp_path / "requests.o"
-    subprocess.run(["cc", "-std=gnu11", "-I", str(repo / "src"), "-x", "c", "-", "-c", "-o", str(obj)],
+    # GCC's outline atomics call helpers in libgcc, which rustc does not link.
+    no_outline = ["-mno-outline-atomics"] if platform.machine() in ("aarch64", "arm64") else []
+    subprocess.run(["cc", "-std=gnu11", "-I", str(repo / "src"), "-x", "c", "-", "-c", *no_outline, "-o", str(obj)],
                    input=harness, text=True, check=True)
     rust = tmp_path / "parallel.rs"
     rust.write_text(f'''#![allow(non_camel_case_types)]

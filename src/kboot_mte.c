@@ -52,33 +52,35 @@ static u64 mte_read_tag_offset(void)
 /* Each CPU has its own TagOffset_EL2: all of them, on every die, must have the same value. */
 static const char *mte_check_cpus(u64 expected)
 {
+    u64 vals[MAX_CPUS];
+    int errs[MAX_CPUS];
     const char *why = NULL;
     int cpus = 1;
 
-    for (int cpu = 0; cpu < MAX_CPUS && !why; cpu++) {
+    /* The CPUs may run with their MMU off: publish the guard once for all of them. */
+    exc_guard = GUARD_MARK | GUARD_SILENT;
+    dc_cvac_range((void *)&exc_guard, sizeof(exc_guard));
+    sysop("dsb sy");
+
+    smp_call_all_sync0_timed(mte_read_tag_offset, false, TAG_OFFSET_TIMEOUT_MS, vals, errs);
+
+    exc_guard = GUARD_OFF;
+    dc_cvac_range((void *)&exc_guard, sizeof(exc_guard));
+    sysop("dsb sy");
+
+    for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
         if (cpu == boot_cpu_idx || !smp_is_alive(cpu))
             continue;
+        if (!why) {
+            if (errs[cpu])
+                why = "a CPU did not report its TagOffset_EL2";
+            else if (vals[cpu] != expected) /* a read that faulted gives the guard's marker */
+                why = "the CPUs do not share one tag storage";
 
-        u64 val = 0;
-
-        /* The CPU may run with its MMU off: it has to find the guard in memory. */
-        exc_guard = GUARD_MARK | GUARD_SILENT;
-        dc_cvac_range((void *)&exc_guard, sizeof(exc_guard));
-        sysop("dsb sy");
-        int err = smp_call0(cpu, mte_read_tag_offset);
-        if (!err)
-            err = smp_wait_timed(cpu, &val, TAG_OFFSET_TIMEOUT_MS);
-        exc_guard = GUARD_OFF;
-        dc_cvac_range((void *)&exc_guard, sizeof(exc_guard));
-        sysop("dsb sy");
-
-        if (err)
-            why = "a CPU did not report its TagOffset_EL2";
-        else if (val != expected) /* a read that faulted gives the guard's marker */
-            why = "the CPUs do not share one tag storage";
-
-        if (why)
-            printf("kboot: MTE: CPU %d: TagOffset_EL2 = 0x%lx, error %d\n", cpu, val, err);
+            if (why)
+                printf("kboot: MTE: CPU %d: TagOffset_EL2 = 0x%lx, error %d\n", cpu, vals[cpu],
+                       errs[cpu]);
+        }
         cpus++;
     }
     if (!why)

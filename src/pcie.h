@@ -21,6 +21,9 @@ int pcie_adt_link_speed(int bridge, u32 *speed);
 int pcie_ans_power_off(void);
 /* Back on after pcie_ans_power_off(), CPU stopped */
 int pcie_ans_power_on(void);
+/* Storage gates found forced on go under automatic power management, as pcie_ans_power_on() leaves
+ * them, with ANS running */
+int pcie_ans_power_auto(void);
 
 /* Disable optional radio PCIe admission after rail/controller/DART failure. */
 int pcie_disable_j713_fdt(void *dt);
