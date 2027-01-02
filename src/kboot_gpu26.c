@@ -160,7 +160,11 @@ static const struct gpu26_target t6034_target = {
     .calibrate = dt_gpu_t6031_27_check,
 };
 
-/* The M3 Ultra has no handoff here: this only names its GPU to keep its memory out of Linux */
+/*
+ * Dual-die G15D (T6032, M3 Ultra): 27.2 handoff verified from the original ADT.
+ * Only DT/ADT SGX and ASC window equality is checked here; Linux powers the dual-die
+ * domain and verifies the hardware ID, 80-bit core mask, and firmware TEXT digest.
+ */
 static const struct gpu26_target t6032_target = {
     .tag = "T6032",
     .sgx_compat = "gpu,t6032",
@@ -169,6 +173,7 @@ static const struct gpu26_target t6032_target = {
     .fw_va = T8122_GPU_FW_VA,
     .mbox_compat = "apple,t6031-agx-asc-mailbox",
     .handoff_version = "apple,g16-handoff-version",
+    .calibrate = dt_gpu_t6032_27_check,
 };
 
 struct t8122_gpu_fw {
@@ -1007,12 +1012,15 @@ AURA_XTEXT int dt_keep_gpu_off_g15c_27(void *dt)
 }
 
 /*
- * The M3 Max (T6031, T6034) on a known 27.2 image: the T6030 publication. Nothing is enabled or
- * powered unless all of it succeeds, and no failure stops the boot (dt_keep_gpu_off_g15c_27()).
+ * The M3 Max (T6031, T6034) and the M3 Ultra (T6032) on a known 27.2 image: the T6030
+ * publication. Nothing is enabled or powered unless all of it succeeds, and no failure stops the
+ * boot (dt_keep_gpu_off_g15c_27()).
  */
 AURA_XTEXT int dt_set_gpu_t6031_27(void *dt, const struct fw_version_info *image)
 {
-    const struct gpu26_target *t = chip_id == T6034 ? &t6034_target : &t6031_target;
+    const struct gpu26_target *t = chip_id == T6034   ? &t6034_target
+                                   : chip_id == T6032 ? &t6032_target
+                                                      : &t6031_target;
     struct t6030_handoff h = {.image = image};
 
     if (image && image->version == V27_2 && !gpu26_read_adt(t, &h.fw) && h.fw.segments == 3 &&

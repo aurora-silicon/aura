@@ -2611,6 +2611,130 @@ static void t6031_27_handoff_a000(void)
     assert(log_has("identified image g15c 27.2 a000"));
 }
 
+static const char t6032_27_b000[] = "FAA12FBE-4253-31AB-811F-A8B6F280D9A2";
+static const char t6032_27_a000[] = "3222C3EF-23C3-3C04-9070-94ED8D59100B";
+
+static void prepare_t6032_27(const char *uuid)
+{
+    prepare_t6031_27(uuid);
+    chip_id = T6032;
+    static const char board[] = "apple,j575d\0apple,t6032\0apple,arm-platform";
+    CHK(fdt_setprop(dtbuf, 0, "compatible", board, sizeof(board)));
+    CHK(fdt_delprop(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6031-gpu"));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "gpu"), "compatible", "apple,agx-t6032"));
+    hset("/arm-io/sgx", "compatible", "gpu,t6032", sizeof("gpu,t6032"));
+    t31_seg[0] = (struct adt_segment_ranges){T31_TEXT, FW_VA, T31_TEXT, 0x64000, 1};
+    t31_seg[1] =
+        (struct adt_segment_ranges){0x10001918000, FW_VA + 0x64000, 0x10001918000, 0x128000, 0x10};
+    t31_seg[2] =
+        (struct adt_segment_ranges){0x10001a40000, FW_VA + 0x18c000, 0x10001a40000, 0x8000, 0};
+    t31_set_segments(3);
+    hset_u64("/arm-io/sgx", "gfx-data-shared-ro-base", t31_seg[2].phys);
+    hset_u64("/arm-io/sgx", "gfx-data-shared-ro-size", t31_seg[2].size);
+    fw_hdr[13] = 0x64000;
+}
+
+static void check_t6032_27_handoff(void)
+{
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(!strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(pmgr_enables == 0);
+    assert(gpu_u32("apple,g16-handoff-version") == 2);
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,m3-handoff-version") < 0);
+    int len;
+    const fdt32_t *compat = gpu_prop("apple,firmware-compat", &len);
+    assert(compat && len == 12 && fdt32_ld(compat) == 27 && fdt32_ld(compat + 1) == 2 &&
+           fdt32_ld(compat + 2) == 0);
+    const fdt64_t *vas = (const fdt64_t *)gpu_prop("apple,firmware-segment-vas", &len);
+    assert(vas && len == 24 && fdt64_ld(vas) == FW_VA && fdt64_ld(vas + 1) == FW_VA + 0x64000 &&
+           fdt64_ld(vas + 2) == FW_VA + 0x18c000);
+    const fdt32_t *flags = gpu_prop("apple,firmware-segment-flags", &len);
+    assert(flags && len == 12 && fdt32_ld(flags) == 1 && fdt32_ld(flags + 1) == 0x10 &&
+           fdt32_ld(flags + 2) == 0);
+    assert(log_has("T6032 firmware 27.2 handoff published, GPU enabled"));
+}
+
+static void check_t6032_disabled(void)
+{
+    t31_run();
+    assert(pmgr_enables == 0);
+    assert(strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(strcmp(status_of(dtbuf, "/soc/mbox@292408000"), "okay"));
+    assert(prop_len(dtbuf, "/soc/gpu@292400000", "apple,g16-handoff-version") < 0);
+}
+
+/* The owner's switch, since the M3 Ultra has no native display to hand over yet */
+static void t6032_27_wanted(void)
+{
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6032-gpu", "1"));
+}
+
+/* Without the switch, a known image isn't enough: the display has to be handed over too */
+static void t6032_27_no_display(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    check_t6032_disabled();
+    assert(!log_has("could not reserve all of the GPU firmware memory"));
+}
+
+static void t6032_27_handoff(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    t6032_27_wanted();
+    t31_run();
+    check_t6032_27_handoff();
+}
+
+static void t6032_27_handoff_a000(void)
+{
+    prepare_t6032_27(t6032_27_a000);
+    t6032_27_wanted();
+    t31_run();
+    check_t6032_27_handoff();
+}
+
+static void t6032_27_optout(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t6032-gpu", "0"));
+    check_t6032_disabled();
+}
+
+static void t6032_27_lost(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    t6032_27_wanted();
+    mock_config_lost = true;
+    check_t6032_disabled();
+}
+
+static void t6032_27_wrong_sgx(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    t6032_27_wanted();
+    hset("/arm-io/sgx", "compatible", "gpu,t6031", sizeof("gpu,t6031"));
+    check_t6032_disabled();
+    assert(log_has("T6032 27.2 handoff not published"));
+}
+
+static void t6032_27_bad_reg(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    t6032_27_wanted();
+    const u64 bad_sgx[] = {T31_SGX + 0x10000, 0x3fdc000, T31_SGX + 0xd00000, 0x16c000};
+    hset("/arm-io/sgx", "reg", bad_sgx, sizeof(bad_sgx));
+    check_t6032_disabled();
+    assert(log_has("T6032: DT sgx/asc"));
+}
+
+static void t6032_27_unknown(void)
+{
+    prepare_t6032_27(t6031_27_b000);
+    t6032_27_wanted();
+    check_t6032_disabled();
+    assert(log_has("T6032: handoff refused"));
+}
+
 /* An image this chip does not list, its own header and the ADT agreeing on it */
 static void t6031_27_unknown_image(void)
 {
@@ -2787,6 +2911,16 @@ static void t6031_27_not_armed(void)
 static const char m3max_dcp[] = "/soc/dcp@386c00000";
 static char *m3max_display;
 
+/* As kboot_display_handoff.c leaves it: marked, still disabled for the kernel's gate */
+static void m3max_hand_over_display(void)
+{
+    int dcp = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "dcp@386c00000");
+    CHK(dcp);
+    CHK(fdt_setprop_string(dtbuf, dcp, "status", "disabled"));
+    CHK(fdt_setprop_u32(dtbuf, dcp, "apple,t6031-handoff", 1));
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp", m3max_dcp));
+}
+
 static void prepare_m3max_default(u32 chip, const char *board)
 {
     char compat[64];
@@ -2804,12 +2938,7 @@ static void prepare_m3max_default(u32 chip, const char *board)
         mmio_set(T31_SGX + 0xe01500, 0x5ed7f5fd, 0); /* 30 of 40 cores */
         mmio_set(T31_SGX + 0xe01504, 0x7b, 0);
     }
-    /* As kboot_display_handoff.c leaves it: marked, still disabled for the kernel's gate */
-    int dcp = fdt_add_subnode(dtbuf, fdt_path_offset(dtbuf, "/soc"), "dcp@386c00000");
-    CHK(dcp);
-    CHK(fdt_setprop_string(dtbuf, dcp, "status", "disabled"));
-    CHK(fdt_setprop_u32(dtbuf, dcp, "apple,t6031-handoff", 1));
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/aliases"), "dcp", m3max_dcp));
+    m3max_hand_over_display();
 }
 
 static void m3max_run(void)
@@ -2871,6 +3000,23 @@ static void m3max_27_default(void)
                            ? "T6034 firmware 27.2 handoff published, GPU enabled"
                            : "T6031 firmware 27.2 handoff published, GPU enabled"));
     }
+}
+
+/* The M3 Ultra gets the same default once its display is handed over, and the same way out */
+static void t6032_27_default(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    m3max_hand_over_display();
+    t31_run();
+    check_t6032_27_handoff();
+}
+
+static void t6032_27_m3_defaults_optout(void)
+{
+    prepare_t6032_27(t6032_27_b000);
+    m3max_hand_over_display();
+    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,m3-defaults", "0"));
+    check_t6032_disabled();
 }
 
 /* The native display was not handed over, by any of the ways its marker can be missing */
@@ -2963,7 +3109,7 @@ static void m3max_27_adt_mismatch(void)
 /*
  * However the GPU of an M3 Max or M3 Ultra stays off on 27.2, its firmware's memory is kept from
  * Linux and nothing is powered: no switch, the owner's =0, and an owner's =1 for an image that is
- * not known (the T6032 has no 27.2 setup at all).
+ * not known.
  */
 static void m3max_27_off_reserves(void)
 {
@@ -4877,6 +5023,16 @@ static const struct {
     {"t8122-27-diag-release-failure", t8122_27_diag_release_failure},
     {"t8122-27-reserve-failure", t8122_27_reserve_failure},
     {"t6030-27-reserve-failure", t6030_27_reserve_failure},
+    {"t6032-27-handoff", t6032_27_handoff},
+    {"t6032-27-handoff-a000", t6032_27_handoff_a000},
+    {"t6032-27-default", t6032_27_default},
+    {"t6032-27-no-display", t6032_27_no_display},
+    {"t6032-27-optout", t6032_27_optout},
+    {"t6032-27-m3-defaults-optout", t6032_27_m3_defaults_optout},
+    {"t6032-27-lost", t6032_27_lost},
+    {"t6032-27-wrong-sgx", t6032_27_wrong_sgx},
+    {"t6032-27-bad-reg", t6032_27_bad_reg},
+    {"t6032-27-unknown", t6032_27_unknown},
     {"t6031-27-handoff", t6031_27_handoff},
     {"t6031-27-handoff-a000", t6031_27_handoff_a000},
     {"t6031-27-unknown-image", t6031_27_unknown_image},
