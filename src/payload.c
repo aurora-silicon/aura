@@ -399,11 +399,38 @@ static bool config_line(const char *s, size_t max_len)
     return false;
 }
 
-/* check_var() cannot read this line: lost if it is one of m1n1's */
-static bool config_unreadable(u8 *p, size_t size)
+#define MAX_LOST_LINE 65536UL
+
+/* Where the payloads end: zeros, the SEPFW after aura or the plist of a Mach-O boot object */
+static bool payloads_end(const u8 *p, size_t size)
 {
-    if (config_line((char *)p, size))
-        config_lost = true;
+    return (size >= sizeof empty && !memcmp(p, empty, sizeof empty)) ||
+           (size >= 0x05 + sizeof img4_magic && !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) ||
+           (size >= sizeof prelink_info_magic &&
+            !memcmp(p, prelink_info_magic, sizeof prelink_info_magic));
+}
+
+/*
+ * check_var() cannot read this line: lost if it is one of m1n1's. Step over it then instead of
+ * ending the scan: Stage 1's lines come after the owner's, and without its ESP Linux finds no
+ * firmware for Wi-Fi.
+ */
+static bool config_unreadable(u8 **p, size_t size)
+{
+    if (!config_line((char *)*p, size))
+        return false;
+    config_lost = true;
+
+    size_t lim = MAX_LOST_LINE;
+    if (size && size < lim)
+        lim = size;
+    for (u8 *c = *p; lim > sizeof empty && !payloads_end(c, lim); c++, lim--) {
+        if (*c == '\n') {
+            printf("Payload: skipping an unreadable config line at %p\n", *p);
+            *p = c + 1;
+            return true;
+        }
+    }
     return false;
 }
 
@@ -414,7 +441,7 @@ static bool check_var(u8 **p, size_t size)
         name_lim = size;
     char *val = memchr(*p, '=', strnlen((char *)*p, name_lim));
     if (!val)
-        return config_unreadable(*p, size);
+        return config_unreadable(p, size);
     /* A line without '=' took the lines after it into this name */
     for (char *nl = memchr(*p, '\n', val - (char *)*p); nl; nl = memchr(nl + 1, '\n', val - nl - 1))
         if (config_line(nl + 1, size ? size - (size_t)((nl + 1) - (char *)*p) : 0))
@@ -430,7 +457,7 @@ static bool check_var(u8 **p, size_t size)
     }
     char *end = memchr(val, '\n', strnlen(val, val_lim));
     if (!end)
-        return config_unreadable(*p, size);
+        return config_unreadable(p, size);
 #endif
 
     *end = 0;
@@ -649,11 +676,7 @@ static void *load_sized_payload(u8 *p, size_t size)
         printf("Found a custom logo payload at %p, skipping 0x%lx bytes\n", p,
                hdr + CUSTOM_LOGO_SIZE);
         return p + hdr + CUSTOM_LOGO_SIZE;
-    } else if ((size >= sizeof empty && !memcmp(p, empty, sizeof empty)) ||
-               (size >= 0x05 + sizeof img4_magic &&
-                !memcmp(p + 0x05, img4_magic, sizeof img4_magic)) || // SEPFW after aura
-               (size >= sizeof prelink_info_magic &&
-                !memcmp(p, prelink_info_magic, sizeof prelink_info_magic))) {
+    } else if (payloads_end(p, size)) {
         /* Before check_var(): an end whose bytes also read as a line is still the end */
         printf("No more payloads at %p\n", p);
         return NULL;
