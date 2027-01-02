@@ -4,6 +4,9 @@
 
 #include "types.h"
 
+#define MTP_T8132_STAGE_PA  0x10110000000ULL
+#define MTP_T8132_STAGE_END (MTP_T8132_STAGE_PA + 0x200000ULL)
+
 void hv_windows_mtp_init(void);
 /* MTP staging carveout for this Mac, or false when /arm-io/mtp is absent. */
 bool hv_windows_mtp_reservation(u64 *base, u64 *size, bool *below_guest);

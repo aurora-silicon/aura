@@ -229,7 +229,8 @@ def test_t6050_el2_fault_and_quarantine_guards():
     n1_block = hv_c[n1_pos:n1_pos + 500]
     assert "n1_rc == -2" in n1_block
     assert "goto fail;" in n1_block
-    fail_block = hv_c[hv_c.index("\nfail:\n", n1_pos):hv_c.index("\nfail:\n", n1_pos) + 500]
+    fail_pos = hv_c.index("\nfail:\n", n1_pos)
+    fail_block = hv_c[fail_pos:hv_c.index("\n}\n", fail_pos) + 3]
     assert "hv_windows_quarantine();" in fail_block
     assert "return -1;" in fail_block
     # /arm-io/sgx mapping must guard against u64 overflow.

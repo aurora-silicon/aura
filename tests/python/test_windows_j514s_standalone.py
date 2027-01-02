@@ -227,6 +227,7 @@ _Static_assert(sizeof(u64) == 8, "u64 must be 64-bit");
 #define BIT(x) (1ULL << (x))
 #define MTP_PATH "/arm-io/mtp"
 #define DART_PATH "/arm-io/dart-mtp"
+#define MTP_T8132_STAGE_PA 0x10110000000ULL
 #define MTP_RESERVE_SIZE 0x200000ULL
 #define MTP_V8_RESERVE_SIZE 0x1000000ULL
 #define DART_PROTECT 0x200

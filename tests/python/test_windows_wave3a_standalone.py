@@ -552,6 +552,7 @@ _Static_assert(sizeof(u64) == 8, "u64 must be 64-bit");
 #define BIT(x) (1ULL << (x))
 #define MTP_PATH "/arm-io/mtp"
 #define DART_PATH "/arm-io/dart-mtp"
+#define MTP_T8132_STAGE_PA  0x10110000000ULL
 #define MTP_RESERVE_SIZE    0x200000ULL
 #define MTP_V8_RESERVE_SIZE 0x800000ULL
 #define DART_PROTECT 0x200
@@ -759,12 +760,15 @@ int main(void)
     assert(base == 0x10020000000ULL && size == 0x800000ULL && below == true);
     mtp_compat = "iop,ascwrap-v6";
 
-    const u32 high_chips[] = {{ T6030, T6031, T6034, T6040, T6041, T6050, T6051, T8122, T8132, T8140 }};
+    const u32 high_chips[] = {{ T6030, T6031, T6034, T6040, T6041, T6050, T6051, T8122, T8140 }};
     for (size_t i = 0; i < sizeof(high_chips) / sizeof(high_chips[0]); i++) {{
         chip_id = high_chips[i];
         assert(hv_windows_mtp_reservation(&base, &size, &below));
         assert(base == 0x10100000000ULL && size == 0x200000ULL && below == false);
     }}
+    chip_id = T8132;
+    assert(hv_windows_mtp_reservation(&base, &size, &below));
+    assert(base == 0x10110000000ULL && size == 0x200000ULL && below == false);
     chip_id = T8112;
     assert(hv_windows_mtp_reservation(&base, &size, &below));
     assert(base == 0x900000000ULL && size == 0x200000ULL && below == false);
@@ -1032,6 +1036,7 @@ _Static_assert(sizeof(u64) == 8, "u64 must be 64-bit");
 #define ESP_STAGE2 1
 #define WINDOWS_AUDIO 1
 #define T8103 0x8103
+#define T8132 0x8132
 #define T8142 0x8142
 #define T6030 0x6030
 #define T6050 0x6050
@@ -1082,6 +1087,7 @@ struct boot_args {{
 
 struct hv_soc_caps {{
     const char *name;
+    bool supports_mtp_handoff;
     bool supports_nv2;
     bool soft_gic_cpuif;
     bool soft_gic_trapall;
@@ -1326,6 +1332,14 @@ static bool hv_windows_mtp_stop(void) {{ mtp_stop_calls++; return true; }}
 static void hv_windows_quarantine(void) {{ quarantine_calls++; }}
 static void hv_t6050_standalone_map_sgx_regions(const void *g, u64 b, u64 t)
 {{ (void)g; (void)b; (void)t; }}
+static void hv_t8132_power_wireless_rail(void) {{}}
+static bool hv_t8132_trim_standalone_layout(u64 orig_mem_top, u64 *g, u64 *t)
+{{ (void)orig_mem_top; (void)g; (void)t; return true; }}
+static bool hv_t8132_publish_chosen_props(void *a, size_t *sz, size_t cap)
+{{ (void)a; (void)sz; (void)cap; return true; }}
+static void hv_t8132_finish_standalone_setup(void *a, size_t sz, u64 t)
+{{ (void)a; (void)sz; (void)t; }}
+static void hv_t8132_standalone_cleanup(void) {{}}
 static int hv_pcie_t6030_power_rails(void) {{ return -1; }}
 static int hv_pcie_t6030_handoff(u64 gt, u64 pt) {{ (void)gt; (void)pt; return -1; }}
 static void hv_pcie_t6030_teardown(void) {{}}
