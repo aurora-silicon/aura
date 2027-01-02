@@ -79,7 +79,11 @@ def test_bos_claims_gen1_without_ssp(tmp_path):
     assert length.value == 22
     assert raw[:5] == bytes([5, 0x0F, 22, 0, 2])
     assert [d[2] for d in parsed[1:]] == [2, 3]
-    assert parsed[2][4:6] == b"\x0f\x00"
+    ss = parsed[2]
+    speeds = int.from_bytes(ss[4:6], "little")
+    # CDC data uses bulk endpoints, which low speed cannot carry.
+    assert speeds == (1 << 1) | (1 << 2) | (1 << 3)  # full, high, 5 Gbit/s
+    assert speeds & (1 << ss[6])  # bFunctionalitySupport names an advertised speed
 
 
 def test_invalid_or_truncated_config_fails_closed(tmp_path):
