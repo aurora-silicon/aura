@@ -13718,6 +13718,89 @@ static int dt_disable_missing_touch_id(void)
     return 0;
 }
 
+static bool dt_port_available(int node)
+{
+    int len;
+    const char *status = fdt_getprop(dt, node, "status", &len);
+    if (!status)
+        return len == -FDT_ERR_NOTFOUND;
+    return (len == sizeof("okay") && !memcmp(status, "okay", len)) ||
+           (len == sizeof("ok") && !memcmp(status, "ok", len));
+}
+
+/*
+ * Collect the DARTs and PHYs of a missing port, or remove those used by a surviving consumer.
+ * The argument count belongs to the supplier. In particular, a PHY can take zero arguments and a
+ * PCI host can refer to a DART through iommu-map instead of iommus.
+ */
+static int dt_port_suppliers(int node, u32 *pending, int *count, int capacity, bool keep)
+{
+    static const struct {
+        const char *prop, *cells;
+        bool map;
+    } refs[] = {
+        {"iommus", "#iommu-cells", false},
+        {"phys", "#phy-cells", false},
+        {"iommu-map", "#iommu-cells", true},
+    };
+    for (size_t p = 0; p < ARRAY_SIZE(refs); p++) {
+        int len;
+        const fdt32_t *list = fdt_getprop(dt, node, refs[p].prop, &len);
+        if (!list && len == -FDT_ERR_NOTFOUND)
+            continue;
+        if (!list || len < 0 || len % sizeof(*list))
+            return -1;
+        int words = len / (int)sizeof(*list);
+        if (keep) {
+            /* Avoid resolving every phandle in the tree for lists with no possible match. */
+            bool possible = false;
+            for (int i = 0; i < words && !possible; i++) {
+                u32 cell = fdt32_ld(list + i);
+                for (int j = 0; j < *count; j++)
+                    possible |= cell == pending[j];
+            }
+            if (!possible)
+                continue;
+        }
+        for (int i = 0; i < words;) {
+            /* A map wraps each specifier in a requester ID and a length. */
+            if (refs[p].map) {
+                if (words - i < 3)
+                    return -1;
+                i++;
+            }
+            u32 phandle = fdt32_ld(list + i++);
+            if (!phandle && !refs[p].map)
+                continue;
+            int provider = fdt_node_offset_by_phandle(dt, phandle);
+            int bytes;
+            const fdt32_t *cells =
+                provider < 0 ? NULL : fdt_getprop(dt, provider, refs[p].cells, &bytes);
+            if (!cells || bytes != sizeof(*cells))
+                return -1;
+            u32 args = fdt32_ld(cells);
+            if (args > (u32)(words - i - refs[p].map))
+                return -1;
+            i += args;
+            if (refs[p].map)
+                i++;
+
+            int j = 0;
+            while (j < *count && pending[j] != phandle)
+                j++;
+            if (keep) {
+                if (j < *count)
+                    pending[j] = pending[--*count];
+            } else if (j == *count) {
+                if (*count >= capacity)
+                    return -1;
+                pending[(*count)++] = phandle;
+            }
+        }
+    }
+    return 0;
+}
+
 static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix, int max_devs,
                                    int regnum)
 {
@@ -13804,11 +13887,7 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (strncmp(name, dt_prefix, dt_prefix_len))
                 continue;
 
-            /* Unavailable descriptions may share live PHYs/DARTs with a DRD. */
-            int len;
-            const char *status = fdt_getprop(dt, node, "status", &len);
-            if (status && !(len == sizeof("okay") && !memcmp(status, "okay", len)) &&
-                !(len == sizeof("ok") && !memcmp(status, "ok", len)))
+            if (!dt_port_available(node))
                 continue;
 
             u64 addr;
@@ -13823,33 +13902,8 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
             if (i < acnt)
                 continue;
 
-            /*
-             * Its DARTs and PHYs, once each: devices share them, and the payload's tree decides
-             * how many missing devices there are, so the list must not outgrow its allocation.
-             */
-            static const char *const supplier_props[] = {"iommus", "phys"};
-            for (size_t p = 0; p < ARRAY_SIZE(supplier_props); p++) {
-                int refs_size;
-                const fdt32_t *refs = fdt_getprop(dt, node, supplier_props[p], &refs_size);
-                if (!refs)
-                    continue;
-                if (refs_size & 7 || refs_size > 4 * 8) {
-                    printf("FDT: bad %s property for %s/%s\n", supplier_props[p], path, name);
-                    continue;
-                }
-                for (int i = 0; i < refs_size / 8; i++) {
-                    u32 supplier = fdt32_ld(&refs[i * 2]);
-                    int j = 0;
-                    while (j < phcnt && phandles[j] != supplier)
-                        j++;
-                    if (j < phcnt)
-                        continue;
-                    if (phcnt >= max_phandles)
-                        bail_cleanup("FDT: too many suppliers of missing %s/%s* devices\n", path,
-                                     dt_prefix);
-                    phandles[phcnt++] = supplier;
-                }
-            }
+            if (dt_port_suppliers(node, phandles, &phcnt, max_phandles, false))
+                bail_cleanup("FDT: invalid or excessive suppliers of %s/%s\n", path, name);
 
             printf("FDT: Disabling missing device %s/%s\n", path, name);
             if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
@@ -13866,71 +13920,41 @@ static int dt_disable_missing_devs(const char *adt_prefix, const char *dt_prefix
                 }
             }
         }
-
-        /* Disable secondary devices */
-        fdt_for_each_subnode(node, dt, soc)
-        {
-            const char *name = fdt_get_name(dt, node, NULL);
-            u32 phandle = fdt_get_phandle(dt, node);
-            if (!phandle)
-                continue;
-
-            for (int i = 0; i < phcnt; i++) {
-                if (phandles[i] != phandle)
-                    continue;
-
-                phandles[i] = 0;
-
-                const char *status = fdt_getprop(dt, node, "status", NULL);
-                if (status && !strcmp(status, "disabled"))
-                    continue;
-
-                printf("FDT: Disabling secondary device %s/%s (%d)\n", path, name, phandle);
-
-                if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
-                    bail_cleanup("FDT: failed to set status property of %s/%s\n", path, name);
-            }
-        }
     }
 
-    for (int i = 0; i < phcnt; i++) {
-        if (!phandles[i])
+    /*
+     * All missing primaries on every die are now unavailable. Keep suppliers still needed by
+     * any available consumer, including a display using a port's PHY, and skip disabled subtrees.
+     */
+    int depth = -1, skip = -1;
+    node = -1;
+    while (phcnt && (node = fdt_next_node(dt, node, &depth)) >= 0 && depth >= 0) {
+        if (skip >= 0 && depth > skip)
             continue;
-
-        int node = fdt_node_offset_by_phandle(dt, phandles[i]);
-        if (node < 0)
-            bail_cleanup("FDT: failed to find secondary phandle %d\n", phandles[i]);
-
-        const char *name = fdt_get_name(dt, node, NULL);
-
-        // Should be usb-pd/connector/ports/port/endpoint
-        if (!strcmp(name, "endpoint")) {
-            for (int i = 0; i < 4; i++)
-                if (node >= 0)
-                    node = fdt_parent_offset(dt, node);
-            if (node < 0) {
-                printf("FDT: failed to walk up from endpoint phandle %d\n", phandles[i]);
-                continue;
-            }
-            name = fdt_get_name(dt, node, NULL);
-            if (strncmp(name, "usb-pd", 6)) {
-                printf("FDT: unexpected secondary device %s walking up from endpoint\n", name);
-                continue;
-            }
-        } else {
-            printf("FDT: unexpected secondary device %s (%d)\n", name, phandles[i]);
+        skip = -1;
+        if (!dt_port_available(node)) {
+            skip = depth;
             continue;
         }
+        if (dt_port_suppliers(node, phandles, &phcnt, max_phandles, true)) {
+            printf("FDT: cannot determine shared suppliers, keeping them\n");
+            phcnt = 0;
+        }
+    }
+    if (phcnt && (node < 0 || depth >= 0))
+        bail_cleanup("FDT: failed to walk live consumers\n");
 
-        const char *status = fdt_getprop(dt, node, "status", NULL);
-        if (status && !strcmp(status, "disabled"))
+    /* A status edit can move the next provider, so resolve each phandle afresh. */
+    for (int i = 0; i < phcnt; i++) {
+        node = fdt_node_offset_by_phandle(dt, phandles[i]);
+        if (node < 0)
+            bail_cleanup("FDT: failed to find secondary phandle %d\n", phandles[i]);
+        if (!dt_port_available(node))
             continue;
-
-        printf("FDT: Disabling secondary device %s\n", name);
-
+        printf("FDT: Disabling secondary device %s (%d)\n", fdt_get_name(dt, node, NULL),
+               phandles[i]);
         if (fdt_setprop_string(dt, node, "status", "disabled") < 0)
-            bail_cleanup("FDT: failed to set status property of %s\n", name);
-        break;
+            bail_cleanup("FDT: failed to disable secondary phandle %d\n", phandles[i]);
     }
 
     ret = 0;

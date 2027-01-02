@@ -131,7 +131,7 @@ def main():
     smbios = between(src, "/*\n * SMBIOS values for U-Boot", "\nstatic int dt_set_smbios_firmware(",
                      "the SMBIOS block")
     fw = between(src, "\nstatic int dt_set_smbios_firmware(", "\n}\n", "dt_set_smbios_firmware()")
-    missing = between(src, "static int dt_disable_missing_devs(", "\n__attribute__",
+    missing = between(src, "static bool dt_port_available(", "\n__attribute__",
                       "dt_disable_missing_devs()")
     Path(sys.argv[1]).write_text(PRELUDE + load_fdt + smbios + fw + "\n}\n\n" + missing + EPILOGUE)
 
