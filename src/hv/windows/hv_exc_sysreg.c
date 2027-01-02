@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+#include "hv_csm_display.h"
 #include "hv_exc_internal.h"
 #include "hv_psci_suspend.h"
 #include "hv_s2r_soc.h"
@@ -1094,6 +1095,21 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             return true;
         }
 #endif
+        if (ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_INIT ||
+            ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_PRESENT) {
+            bool is_hvc_imm0 = FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_HVC &&
+                               FIELD_GET(ESR_ISS, ctx->esr) == 0;
+            return hv_csm_display_unlocked_call(is_hvc_imm0, ctx->regs);
+        }
+        if (ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_STATS) {
+            u64 x1 = 0, x2 = 0, x3 = 0;
+            hv_csm_display_stats(&x1, &x2, &x3);
+            ctx->regs[0] = HV_CSM_CTL_ACK;
+            ctx->regs[1] = x1;
+            ctx->regs[2] = x2;
+            ctx->regs[3] = x3;
+            return true;
+        }
         if (ctx->regs[1] == HV_CSM_CTL_OP_ENUM_CPUS) {
             u64 mpidr = 0, meta = 0;
             bool ok = hv_psci_get_cpu_info((unsigned int)ctx->regs[2], &mpidr, &meta);

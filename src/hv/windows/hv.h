@@ -423,9 +423,13 @@ bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out);
 #define HV_CSM_CTL_OP_SET_TSO      1ULL
 #define HV_CSM_CTL_OP_PREPARE      2ULL
 #define HV_CSM_CTL_OP_ENUM_CPUS    3ULL
-#define HV_CSM_CTL_OP_POWER        4ULL
-#define HV_CSM_CTL_OP_POWER_CLOSE  5ULL
-#define HV_CSM_CTL_CAP_POWER       BIT(4)
+#define HV_CSM_CTL_OP_POWER           4ULL
+#define HV_CSM_CTL_OP_POWER_CLOSE     5ULL
+#define HV_CSM_CTL_OP_DISPLAY_INIT    11ULL
+#define HV_CSM_CTL_OP_DISPLAY_PRESENT 12ULL
+#define HV_CSM_CTL_OP_DISPLAY_STATS   13ULL
+#define HV_CSM_CTL_CAP_POWER          BIT(4)
+#define HV_CSM_CTL_CAP_PROMOTION_120  BIT(7)
 #define HV_CSM_CTL_CAP_TSO_SUP     BIT(0)
 #define HV_CSM_CTL_CAP_TSO_ACTIVE  BIT(1)
 #define HV_CSM_CTL_CAP_NV2_ARMED   BIT(2)
@@ -463,6 +467,8 @@ void hv_rtc_guest_entered(void);
 u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out);
 bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);
+bool hv_csm_prepared(void);
+bool hv_csm_display_prepared(void);
 #ifdef AURA_CSM_SMC
 bool hv_csm_power_probed(void);
 bool hv_csm_power_available(void);

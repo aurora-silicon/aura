@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv.h"
+#include "hv_csm_display.h"
 #include "adt.h"
 #include "aic.h"
 #include "assert.h"
@@ -752,6 +753,8 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
     if (hv_csm_power_available())
         caps |= HV_CSM_CTL_CAP_POWER;
 #endif
+    if (hv_standalone_mu_active() && hv_csm_display_available())
+        caps |= HV_CSM_CTL_CAP_PROMOTION_120;
 
     if (cpu_count_out)
         *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
@@ -762,6 +765,20 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
 
 static u64 hv_csm_saved_cnthctl;
 static bool hv_csm_cnthctl_saved;
+
+bool hv_csm_prepared(void)
+{
+    return hv_csm_cnthctl_saved;
+}
+
+bool hv_csm_display_prepared(void)
+{
+    if (!hv_standalone_mu_active() || !hv_csm_cnthctl_saved)
+        return false;
+    if (boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return false;
+    return true;
+}
 
 #ifdef AURA_CSM_SMC
 bool hv_csm_power_prepared(void)

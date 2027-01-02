@@ -3,6 +3,8 @@
 #ifndef DART_H
 #define DART_H
 
+#include "../build/build_cfg.h"
+
 #include "types.h"
 
 #define DART_PTR_ERR     BIT(63)
@@ -65,5 +67,12 @@ int dart_collect_native_t8110(uintptr_t base, u8 sid, u64 dram_base, u64 dram_si
                               size_t capacity, size_t *count, char *detail, size_t detail_size);
 int dart_collect_inherited_t8110(uintptr_t base, u64 dram_base, u64 dram_size, u64 *pages,
                                  size_t capacity, size_t *count, char *detail, size_t detail_size);
+
+#ifdef AURA_WINDOWS
+bool dart_t8110_enable_four_level(dart_dev_t *dart);
+bool dart_is_three_tables(const dart_dev_t *dart);
+u32 dart_t8110_va_width(const dart_dev_t *dart);
+u32 dart_get_t8110_diag(const dart_dev_t *dart);
+#endif
 
 #endif

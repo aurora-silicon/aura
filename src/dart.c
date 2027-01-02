@@ -84,8 +84,11 @@
 #define DART_T8110_PARAMS2_BYPASS    BIT(0)
 #define DART_T8110_PARAMS2_CTC_FLUSH BIT(4)
 
-#define DART_T8110_PARAMS3           0x8
-#define DART_T8110_PARAMS3_VER_MASK  0xfffU
+#define DART_T8110_PARAMS3          0x8
+#define DART_T8110_PARAMS3_VER_MASK 0xfffU
+#ifdef AURA_WINDOWS
+#define DART_T8110_PARAMS3_VA_WIDTH GENMASK(21, 16)
+#endif
 
 #define DART_T8110_PARAMS4          0xc
 #define DART_T8110_PARAMS4_NUM_SIDS GENMASK(8, 0)
@@ -93,7 +96,7 @@
 #define DART_T8110_PROTECT          0x200
 #define DART_T8110_PROTECT_TTBR_TCR BIT(0)
 
-#define DART_T8110_CTC_FLUSH        0x600
+#define DART_T8110_CTC_FLUSH 0x600
 
 #define DART_T8110_ENABLE_STREAMS  0xc00
 #define DART_T8110_DISABLE_STREAMS 0xc20
@@ -211,6 +214,30 @@ static u64 *dart_l1_at(dart_dev_t *dart, u32 top, bool create)
         return (u64 *)(FIELD_GET(dart->params->offset_mask, *entry) << DART_PTE_OFFSET_SHIFT);
     if (!create)
         return NULL;
+#ifdef AURA_WINDOWS
+    bool track = dart->legacy_mutable || dart->locked || dart->keep;
+    if (track && legacy_l2_count >= LEGACY_L2_MAX_PAGES) {
+        printf("dart[%lx %u]: table pool full (%zu/%d) root[%u]\n", dart->regs, dart->device,
+               legacy_l2_count, LEGACY_L2_MAX_PAGES, top);
+        return NULL;
+    }
+    u64 *tbl = memalign(SZ_16K, SZ_16K);
+    if (!tbl)
+        return NULL;
+    u64 offset = FIELD_PREP(dart->params->offset_mask, ((u64)tbl) >> DART_PTE_OFFSET_SHIFT);
+    if ((FIELD_GET(dart->params->offset_mask, offset) << DART_PTE_OFFSET_SHIFT) != (u64)tbl) {
+        free(tbl);
+        return NULL;
+    }
+    memset(tbl, 0, SZ_16K);
+    dc_cvac_range(tbl, SZ_16K);
+    if (track)
+        legacy_l2_pages[legacy_l2_count++] = (u64)tbl;
+    dma_wmb();
+    *entry = offset | DART_PTE_VALID;
+    dc_cvac_range(entry, sizeof(*entry));
+    return tbl;
+#else
     if (legacy_l2_count >= LEGACY_L2_MAX_PAGES) {
         printf("dart[%lx %u]: table pool full (%zu/%d) root[%u]\n", dart->regs, dart->device,
                legacy_l2_count, LEGACY_L2_MAX_PAGES, top);
@@ -229,6 +256,7 @@ static u64 *dart_l1_at(dart_dev_t *dart, u32 top, bool create)
     dma_wmb();
     *entry = offset | DART_PTE_VALID;
     return tbl;
+#endif
 }
 
 /* The top-level entry for @iova: its TTBR on a two-table stream (bits 37:36), its root index on a
@@ -288,6 +316,23 @@ static void dart_t8110_tlb_invalidate(dart_dev_t *dart)
         return;
     /* ensure that the DART can see the updated pagetables before invalidating */
     dma_wmb();
+#ifdef AURA_WINDOWS
+    u32 ver = read32(dart->regs + DART_T8110_PARAMS3) & DART_T8110_PARAMS3_VER_MASK;
+    u32 cmd = FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID) |
+              FIELD_PREP(DART_T8110_TLB_CMD_STREAM, dart->device);
+    if (ver >= 0x202U)
+        cmd |= DART_T8110_TLB_CMD_V2_FLUSH;
+    write32(dart->regs + DART_T8110_TLB_CMD, cmd);
+
+    if (poll32(dart->regs + DART_T8110_TLB_CMD, DART_T8110_TLB_CMD_BUSY, 0, 100000)) {
+        printf("dart: DART_T8110_TLB_CMD_BUSY did not clear.\n");
+        dart->failed = true;
+        return;
+    }
+    /* Match Linux apple-dart.c: flush context cache AFTER V2 FLUSH_SID with 0 (no poll). */
+    if (ver >= 0x202U && (read32(dart->regs + DART_T8110_PARAMS2) & DART_T8110_PARAMS2_CTC_FLUSH))
+        write32(dart->regs + DART_T8110_CTC_FLUSH, 0U);
+#else
     if (read32(dart->regs + DART_T8110_PARAMS2) & DART_T8110_PARAMS2_CTC_FLUSH) {
         write32(dart->regs + DART_T8110_CTC_FLUSH, 1U);
         dma_wmb();
@@ -308,6 +353,7 @@ static void dart_t8110_tlb_invalidate(dart_dev_t *dart)
         printf("dart: DART_T8110_TLB_CMD_BUSY did not clear.\n");
         dart->failed = true;
     }
+#endif
 }
 
 /* A 128-bit aperture write, followed by VALE1OS, broadcasts a SID or a range
@@ -876,6 +922,62 @@ dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_
 
     return dart;
 }
+
+#ifdef AURA_WINDOWS
+/*
+ * Upgrade an unlocked, freshly initialized T8110 stream to 4-level (three-table, 42-bit)
+ * translation when the hardware supports VA_WIDTH > 36 (e.g., T6030 dart-pmp at 1 TiB).
+ */
+bool dart_t8110_enable_four_level(dart_dev_t *dart)
+{
+    if (!dart || dart->failed || dart->type != DART_T8110 || dart->locked || dart->keep ||
+        !dart->l1[0])
+        return false;
+    if (dart->three_tables)
+        return true;
+
+    u32 params3 = read32(dart->regs + DART_T8110_PARAMS3);
+    if (FIELD_GET(DART_T8110_PARAMS3_VA_WIDTH, params3) <= 36U)
+        return false;
+
+    for (int i = 1; i < dart->params->ttbr_count; i++) {
+        write32(DART_TTBR(dart, i), 0);
+        if (dart->l1[i]) {
+            free(dart->l1[i]);
+            dart->l1[i] = NULL;
+        }
+    }
+
+    dart->three_tables = true;
+    dart->vm_base &= DART_THREE_TABLE_IOVA_MASK;
+    write32(DART_TCR(dart), dart->params->tcr_enabled | DART_T8110_TCR_FOUR_LEVEL);
+    dart->params->tlb_invalidate(dart);
+    return !dart->failed;
+}
+
+bool dart_is_three_tables(const dart_dev_t *dart)
+{
+    return dart && dart->three_tables;
+}
+
+u32 dart_t8110_va_width(const dart_dev_t *dart)
+{
+    if (!dart || dart->type != DART_T8110)
+        return 0;
+    return FIELD_GET(DART_T8110_PARAMS3_VA_WIDTH, read32(dart->regs + DART_T8110_PARAMS3));
+}
+
+u32 dart_get_t8110_diag(const dart_dev_t *dart)
+{
+    if (!dart)
+        return 0;
+    u32 flags = (dart->three_tables ? BIT(23) : 0U) | (dart->locked ? BIT(22) : 0U) |
+                (dart->failed ? BIT(21) : 0U);
+    if (dart->type != DART_T8110)
+        return flags;
+    return flags | (read32(dart->regs + DART_T8110_PARAMS3) & 0x1fffffU);
+}
+#endif
 
 int dart_set_bypass_fdt(void *dt, u32 phandle, u8 device)
 {
@@ -1450,7 +1552,11 @@ static u64 *dart_get_l2(dart_dev_t *dart, u32 idx)
         return (u64 *)off;
     }
 
+#ifdef AURA_WINDOWS
+    bool track_l2 = dart->legacy_mutable || dart->locked || dart->keep;
+#else
     bool track_l2 = dart->legacy_mutable || dart->locked;
+#endif
 
     if (track_l2 && legacy_l2_count >= LEGACY_L2_MAX_PAGES) {
         printf("dart[%lx %u]: legacy L2 reservation pool full (%zu/%d); refusing L1[%d][%u]\n",
@@ -1469,10 +1575,17 @@ static u64 *dart_get_l2(dart_dev_t *dart, u32 idx)
         return NULL;
     }
     memset(tbl, 0, SZ_16K);
+#ifdef AURA_WINDOWS
+    dc_cvac_range(tbl, SZ_16K);
+    dma_wmb();
+#endif
 
     if (track_l2)
         legacy_l2_pages[legacy_l2_count++] = (u64)tbl;
     l1[idx] = offset | DART_PTE_VALID;
+#ifdef AURA_WINDOWS
+    dc_cvac_range(&l1[idx], sizeof(l1[idx]));
+#endif
 
     return tbl;
 }
@@ -1498,6 +1611,9 @@ static int dart_map_page(dart_dev_t *dart, uintptr_t iova, uintptr_t paddr, u32 
     u64 offset = FIELD_PREP(dart->params->offset_mask, paddr >> DART_PTE_OFFSET_SHIFT);
 
     l2[l2_index] = offset | dart->params->pte_flags | flags;
+#ifdef AURA_WINDOWS
+    dc_cvac_range(&l2[l2_index], sizeof(l2[l2_index]));
+#endif
 
     return 0;
 }
@@ -1556,6 +1672,9 @@ static void dart_unmap_page(dart_dev_t *dart, uintptr_t iova)
     u64 off = FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT;
     u64 *l2 = (u64 *)off;
     l2[l2_index] = 0;
+#ifdef AURA_WINDOWS
+    dc_cvac_range(&l2[l2_index], sizeof(l2[l2_index]));
+#endif
 }
 
 /* True only when the range is unmapped and the TLB invalidation completed, so the
@@ -2015,21 +2134,51 @@ bool dart_shutdown_checked(dart_dev_t *dart)
     if (dart->failed)
         return false;
 
-    for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
-        if (!dart->l1[ttbr])
-            continue;
-        for (int i = 0; i < SZ_16K / 8; ++i) {
-            u64 entry = dart->l1[ttbr][i];
-            if (!(entry & DART_PTE_VALID))
-                continue;
-            void *l2 =
-                (void *)(FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT);
-            if (is_heap(l2)) {
-                free(l2);
-                dart->l1[ttbr][i] = 0;
+#ifdef AURA_WINDOWS
+    if (dart->three_tables) {
+        if (dart->l1[0]) {
+            for (u32 top = 0; top < DART_THREE_TABLE_ROOT_ENTRIES; ++top) {
+                u64 root_entry = dart->l1[0][top];
+                if (!(root_entry & DART_PTE_VALID))
+                    continue;
+                u64 *l1 = (u64 *)(FIELD_GET(dart->params->offset_mask, root_entry)
+                                  << DART_PTE_OFFSET_SHIFT);
+                for (int i = 0; i < SZ_16K / 8; ++i) {
+                    u64 entry = l1[i];
+                    if (!(entry & DART_PTE_VALID))
+                        continue;
+                    void *l2 = (void *)(FIELD_GET(dart->params->offset_mask, entry)
+                                        << DART_PTE_OFFSET_SHIFT);
+                    if (is_heap(l2)) {
+                        dart_untrack_legacy_l2(l2);
+                        free(l2);
+                        l1[i] = 0;
+                    }
+                }
+                if (is_heap(l1)) {
+                    dart_untrack_legacy_l2(l1);
+                    free(l1);
+                    dart->l1[0][top] = 0;
+                }
             }
         }
-    }
+    } else
+#endif
+        for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
+            if (!dart->l1[ttbr])
+                continue;
+            for (int i = 0; i < SZ_16K / 8; ++i) {
+                u64 entry = dart->l1[ttbr][i];
+                if (!(entry & DART_PTE_VALID))
+                    continue;
+                void *l2 =
+                    (void *)(FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT);
+                if (is_heap(l2)) {
+                    free(l2);
+                    dart->l1[ttbr][i] = 0;
+                }
+            }
+        }
 
     for (int i = 0; i < dart->params->ttbr_count; ++i)
         if (is_heap(dart->l1[i]))
@@ -2054,25 +2203,58 @@ int dart_collect_tables(dart_dev_t *dart, u64 *pages, size_t capacity, size_t *c
         return -1;
     if (dart->locked || dart->keep)
         return 0;
-    for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
-        if (!is_heap(dart->l1[ttbr]))
-            continue;
-        if (used == capacity)
-            return -1;
-        pages[used++] = (u64)dart->l1[ttbr];
-        for (int i = 0; i < SZ_16K / 8; ++i) {
-            u64 entry = dart->l1[ttbr][i];
-            if (!(entry & DART_PTE_VALID))
-                continue;
-            void *l2 =
-                (void *)(FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT);
-            if (!is_heap(l2))
+#ifdef AURA_WINDOWS
+    if (dart->three_tables) {
+        if (is_heap(dart->l1[0])) {
+            if (used == capacity)
+                return -1;
+            pages[used++] = (u64)dart->l1[0];
+            for (u32 top = 0; top < DART_THREE_TABLE_ROOT_ENTRIES; ++top) {
+                u64 root_entry = dart->l1[0][top];
+                if (!(root_entry & DART_PTE_VALID))
+                    continue;
+                u64 *l1 = (u64 *)(FIELD_GET(dart->params->offset_mask, root_entry)
+                                  << DART_PTE_OFFSET_SHIFT);
+                if (is_heap(l1)) {
+                    if (used == capacity)
+                        return -1;
+                    pages[used++] = (u64)l1;
+                }
+                for (int i = 0; i < SZ_16K / 8; ++i) {
+                    u64 entry = l1[i];
+                    if (!(entry & DART_PTE_VALID))
+                        continue;
+                    void *l2 = (void *)(FIELD_GET(dart->params->offset_mask, entry)
+                                        << DART_PTE_OFFSET_SHIFT);
+                    if (!is_heap(l2))
+                        continue;
+                    if (used == capacity)
+                        return -1;
+                    pages[used++] = (u64)l2;
+                }
+            }
+        }
+    } else
+#endif
+        for (int ttbr = 0; ttbr < dart->params->ttbr_count; ++ttbr) {
+            if (!is_heap(dart->l1[ttbr]))
                 continue;
             if (used == capacity)
                 return -1;
-            pages[used++] = (u64)l2;
+            pages[used++] = (u64)dart->l1[ttbr];
+            for (int i = 0; i < SZ_16K / 8; ++i) {
+                u64 entry = dart->l1[ttbr][i];
+                if (!(entry & DART_PTE_VALID))
+                    continue;
+                void *l2 =
+                    (void *)(FIELD_GET(dart->params->offset_mask, entry) << DART_PTE_OFFSET_SHIFT);
+                if (!is_heap(l2))
+                    continue;
+                if (used == capacity)
+                    return -1;
+                pages[used++] = (u64)l2;
+            }
         }
-    }
     *count = used;
     return 0;
 }
