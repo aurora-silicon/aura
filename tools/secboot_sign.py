@@ -24,6 +24,7 @@ the standard library. Keep production keys off build machines; see the design no
 """
 import argparse
 import hashlib
+import lzma
 import os
 import struct
 import sys
@@ -196,6 +197,15 @@ def read_seed(path):
 LOAD_HEADER = 0x808  # start.S: "AURALOAD", version, flags, _image_footprint
 
 
+def aura_image_footprint(data):
+    """Return the bare aura image footprint when data starts with an AURALOAD/STACKBOT image, else None."""
+    if data[LOAD_HEADER:LOAD_HEADER + 8] == b"AURALOAD" and len(data) >= LOAD_HEADER + 24:
+        (footprint,) = struct.unpack_from("<Q", data, LOAD_HEADER + 16)
+        if LOAD_HEADER + 24 <= footprint <= len(data) and data[footprint - 8:footprint] == b"STACKBOT":
+            return footprint
+    return None
+
+
 def payload_region(data):
     """The bytes after the aura image, where payloads and config lines are appended.
 
@@ -204,10 +214,9 @@ def payload_region(data):
     holds the "chosen.aurora,measure-%d=" format string, so only what follows it is searched. Data
     that is not an aura image is searched whole.
     """
-    if data[LOAD_HEADER:LOAD_HEADER + 8] == b"AURALOAD" and len(data) >= LOAD_HEADER + 24:
-        (footprint,) = struct.unpack_from("<Q", data, LOAD_HEADER + 16)
-        if LOAD_HEADER + 24 <= footprint <= len(data) and data[footprint - 8:footprint] == b"STACKBOT":
-            return data[footprint:]
+    footprint = aura_image_footprint(data)
+    if footprint is not None:
+        return data[footprint:]
     return data
 
 
@@ -217,6 +226,274 @@ def forbid_measure_lines(data):
     # newline), so the whole appended region is searched, not just line starts.
     if b"chosen.aurora,measure-" in payload_region(data):
         sys.exit("refusing to sign: the image carries chosen.aurora,measure- lines")
+
+
+# --- Stage 2 appended payloads and config lines -------------------------------------------------
+# Must stay in sync with src/payload.c.
+MAX_VAR_NAME = 64
+MAX_VAR_SIZE = 1024
+MAX_CHOSEN_VARS = 16
+# CHAINLOADING=1 Stage 2 pre-populates chosen[0] with BUILD_TAG.
+STAGE2_BUILTIN_CHOSEN = 1
+# Stage 1 forwards up to 5 non-measure chosen.* lines after Stage 2's own config:
+# aura-stage1-version, efi-system-partition, stage1-flavour, stage1-log, and trial.
+# (chosen.aurora,measure-N lines go into Stage 2's reserved measure_chosen[] array.)
+STAGE1_MAX_CHOSEN = 5
+RAW_STAGE2_MAX_CHOSEN = MAX_CHOSEN_VARS - STAGE2_BUILTIN_CHOSEN
+STAGE2_MAX_OWNER_CHOSEN = RAW_STAGE2_MAX_CHOSEN - STAGE1_MAX_CHOSEN
+
+CUSTOM_LOGO_SIZE = 4 * ((256 * 256) + (128 * 128))
+
+_GZ_MAGIC = b"\x1f\x8b"
+_XZ_MAGIC = b"\xfd7zXZ\x00"
+_FDT_MAGIC = b"\xd0\x0d\xfe\xed"
+_CPIO_MAGIC = b"07070"
+_KERNEL_MAGIC = b"ARM\x64"
+_IMG4_MAGIC = b"\x16\x04IMG4"
+_PRELINK_MAGIC = b"<?xml "
+_EMPTY_MAGIC = b"\x00\x00\x00\x00"
+_SIG_TAGS = (b"aura_sig", b"m1n1_sig")
+_INITRAMFS_TAGS = (b"aura_initramfs", b"m1n1_initramfs")
+_LOGO_TAGS = (b"aura_logo_256128", b"m1n1_logo_256128")
+_MEASURE_PREFIX = b"chosen.aurora,measure-"
+_TRAILER_FOOTER = b"AURSIGT1"
+
+
+def _fdt_header_size(version):
+    if version <= 1:
+        return 28
+    if version <= 2:
+        return 32
+    if version <= 3:
+        return 36
+    if version <= 16:
+        return 36
+    return 40
+
+
+def _check_fdt_header(buf, off):
+    """Mirror libfdt's fdt_check_header() and verify totalsize fits in buf[off:]."""
+    rem = len(buf) - off
+    if rem < 28:
+        raise ValueError(f"truncated FDT header at payload offset 0x{off:x}")
+    magic, totalsize, off_struct, off_strings, off_rsv, version, last_comp = struct.unpack_from(
+        ">7I", buf, off
+    )
+    if magic != 0xD00DFEED:
+        raise ValueError(f"invalid FDT magic at payload offset 0x{off:x}")
+    if version < 2 or last_comp > 17 or version < last_comp:
+        raise ValueError(f"unsupported FDT version {version}/{last_comp} at offset 0x{off:x}")
+    hdrsize = _fdt_header_size(version)
+    if rem < hdrsize or totalsize < hdrsize or totalsize > 0x7FFFFFFF or totalsize > rem:
+        raise ValueError(f"invalid FDT totalsize 0x{totalsize:x} at offset 0x{off:x}")
+    if not (hdrsize <= off_rsv <= totalsize):
+        raise ValueError(f"invalid FDT mem_rsvmap offset at offset 0x{off:x}")
+    if version >= 17:
+        _, size_strings, size_struct = struct.unpack_from(">3I", buf, off + 28)
+        if not (hdrsize <= off_struct <= totalsize and off_struct + size_struct <= totalsize):
+            raise ValueError(f"invalid FDT struct block bounds at offset 0x{off:x}")
+    else:
+        if not (hdrsize <= off_struct <= totalsize):
+            raise ValueError(f"invalid FDT struct offset at offset 0x{off:x}")
+        size_strings = struct.unpack_from(">I", buf, off + 32)[0] if hdrsize >= 36 else 0
+    if hdrsize >= 36:
+        if not (hdrsize <= off_strings <= totalsize and off_strings + size_strings <= totalsize):
+            raise ValueError(f"invalid FDT strings block bounds at offset 0x{off:x}")
+    return totalsize
+
+
+def _record_collision_reason(rem):
+    """Non-None reason if rem starts with a payload magic or end sentinel checked before check_var()."""
+    if rem.startswith(_GZ_MAGIC):
+        return "gzip magic"
+    if rem.startswith(_XZ_MAGIC):
+        return "XZ magic"
+    if rem.startswith(_FDT_MAGIC):
+        return "FDT magic"
+    if rem.startswith(_CPIO_MAGIC):
+        return "uncompressed cpio magic"
+    if len(rem) >= 0x3C and rem[0x38:0x3C] == _KERNEL_MAGIC:
+        return "inline arm64 kernel magic at offset 0x38"
+    if rem.startswith(_SIG_TAGS):
+        return "signature record prefix"
+    if rem.startswith(_INITRAMFS_TAGS):
+        return "initramfs record prefix"
+    if rem.startswith(_LOGO_TAGS):
+        return "custom logo record prefix"
+    if rem.startswith(_EMPTY_MAGIC):
+        return "zero end sentinel"
+    if rem.startswith(_PRELINK_MAGIC):
+        return "<?xml end sentinel"
+    if len(rem) >= 5 + len(_IMG4_MAGIC) and rem[5:5 + len(_IMG4_MAGIC)] == _IMG4_MAGIC:
+        return "IMG4 end sentinel"
+    return None
+
+
+def _parse_one_var_line(buf, off):
+    """Parse one config line at buf[off:] matching src/payload.c check_var() + ASCII hygiene."""
+    rem = buf[off:]
+    reason = _record_collision_reason(rem)
+    if reason is not None:
+        raise ValueError(f"config line at offset 0x{off:x} collides with {reason}")
+
+    nl = buf.find(b"\n", off)
+    if nl < 0:
+        raise ValueError(f"config line at offset 0x{off:x} is missing a trailing newline")
+    line = buf[off:nl]
+    if not line:
+        raise ValueError(f"empty config line at offset 0x{off:x}")
+    for idx, b in enumerate(line):
+        if b == 0:
+            raise ValueError(f"NUL byte in config line at offset 0x{off + idx:x}")
+        if b < 0x20 or b >= 0x7F:
+            raise ValueError(f"non-printable or non-ASCII byte 0x{b:02x} at offset 0x{off + idx:x}")
+
+    eq = line.find(b"=")
+    if eq < 0:
+        raise ValueError(f"config line at offset 0x{off:x} has no '='")
+    name = line[:eq]
+    value = line[eq + 1:]
+    if not name:
+        raise ValueError(f"config line at offset 0x{off:x} has an empty name")
+    if len(name) > MAX_VAR_NAME:
+        raise ValueError(
+            f"config variable name length {len(name)} exceeds Stage 2 limit {MAX_VAR_NAME}"
+        )
+    if len(value) > MAX_VAR_SIZE:
+        raise ValueError(
+            f"config variable {name.decode('ascii')} value length {len(value)} exceeds Stage 2 limit {MAX_VAR_SIZE}"
+        )
+    if _MEASURE_PREFIX in line:
+        raise ValueError("config lines must not carry chosen.aurora,measure- entries")
+    return name, value, (nl + 1) - off
+
+
+def validate_stage2_variables(data, *, max_chosen=STAGE2_MAX_OWNER_CHOSEN):
+    """Validate a raw Stage 2 config variables blob (key=value lines only)."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("variables must be bytes")
+    buf = bytes(data)
+    if b"\x00" in buf:
+        raise ValueError("config variables must not contain NUL bytes")
+    if _MEASURE_PREFIX in buf:
+        raise ValueError("config variables must not carry chosen.aurora,measure- entries")
+    if not buf:
+        return []
+    if not buf.endswith(b"\n"):
+        raise ValueError("config variables must end with a newline")
+
+    parsed = []
+    chosen_count = 0
+    off = 0
+    while off < len(buf):
+        name, value, step = _parse_one_var_line(buf, off)
+        if name.startswith(b"chosen."):
+            chosen_count += 1
+            if chosen_count > max_chosen:
+                raise ValueError(
+                    f"too many chosen.* lines ({chosen_count} > {max_chosen} slots available in Stage 2)"
+                )
+        parsed.append((name, value))
+        off += step
+    return parsed
+
+
+def validate_stage2_payloads(payload_bytes, *, max_chosen=STAGE2_MAX_OWNER_CHOSEN):
+    """Walk appended Stage 2 payloads in src/payload.c load_one_payload() order and validate all records and config lines."""
+    if not isinstance(payload_bytes, (bytes, bytearray, memoryview)):
+        raise TypeError("payload_bytes must be bytes")
+    buf = bytes(payload_bytes)
+    if _MEASURE_PREFIX in buf:
+        raise ValueError("Stage 2 payloads must not carry chosen.aurora,measure- lines")
+
+    parsed = []
+    chosen_count = 0
+    off = 0
+    n = len(buf)
+    while off < n:
+        rem = buf[off:]
+        if rem.startswith(_GZ_MAGIC):
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                dec.decompress(rem)
+                dec.flush()
+            except zlib.error as exc:
+                raise ValueError(f"corrupt gzip payload at offset 0x{off:x}: {exc}") from exc
+            if not dec.eof:
+                raise ValueError(f"truncated gzip payload at offset 0x{off:x}")
+            consumed = len(rem) - len(dec.unused_data)
+            if consumed <= 0:
+                raise ValueError(f"empty gzip payload at offset 0x{off:x}")
+            off += consumed
+        elif rem.startswith(_XZ_MAGIC):
+            dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+            try:
+                dec.decompress(rem)
+            except lzma.LZMAError as exc:
+                raise ValueError(f"corrupt XZ payload at offset 0x{off:x}: {exc}") from exc
+            if not dec.eof:
+                raise ValueError(f"truncated XZ payload at offset 0x{off:x}")
+            consumed = len(rem) - len(dec.unused_data)
+            if consumed <= 0:
+                raise ValueError(f"empty XZ payload at offset 0x{off:x}")
+            off += consumed
+        elif rem.startswith(_FDT_MAGIC):
+            off += _check_fdt_header(buf, off)
+        elif rem.startswith(_CPIO_MAGIC):
+            raise ValueError(f"uncompressed cpio payload at offset 0x{off:x} is not supported by Stage 2")
+        elif len(rem) >= 0x3C and rem[0x38:0x3C] == _KERNEL_MAGIC:
+            raise ValueError(
+                f"uncompressed inline arm64 kernel at offset 0x{off:x} stops Stage 2 payload scanning before appended lines"
+            )
+        elif rem.startswith(_SIG_TAGS):
+            if len(rem) < 12:
+                raise ValueError(f"truncated signature record header at offset 0x{off:x}")
+            (sig_size,) = struct.unpack_from("<I", rem, 8)
+            if sig_size < 12 or sig_size > len(rem):
+                raise ValueError(f"invalid signature record size 0x{sig_size:x} at offset 0x{off:x}")
+            if len(rem) - sig_size >= 16 and rem[sig_size + 8:sig_size + 16] == _TRAILER_FOOTER:
+                raise ValueError(f"embedded image trailer at offset 0x{off:x} inside payload stream")
+            off += sig_size
+        elif rem.startswith(_INITRAMFS_TAGS):
+            if len(rem) < 18:
+                raise ValueError(f"truncated initramfs record header at offset 0x{off:x}")
+            (initrd_size,) = struct.unpack_from("<I", rem, 14)
+            if initrd_size == 0:
+                raise ValueError(f"empty initramfs payload at offset 0x{off:x} stops Stage 2 scanning")
+            if 18 + initrd_size > len(rem):
+                raise ValueError(f"truncated initramfs payload at offset 0x{off:x}")
+            off += 18 + initrd_size
+        elif rem.startswith(_LOGO_TAGS):
+            if 16 + CUSTOM_LOGO_SIZE > len(rem):
+                raise ValueError(f"truncated custom logo payload at offset 0x{off:x}")
+            off += 16 + CUSTOM_LOGO_SIZE
+        elif (
+            rem.startswith(_EMPTY_MAGIC)
+            or rem.startswith(_PRELINK_MAGIC)
+            or (len(rem) >= 5 + len(_IMG4_MAGIC) and rem[5:5 + len(_IMG4_MAGIC)] == _IMG4_MAGIC)
+        ):
+            raise ValueError(
+                f"embedded end sentinel at offset 0x{off:x} stops Stage 2 payload scanning before appended lines"
+            )
+        else:
+            name, value, step = _parse_one_var_line(buf, off)
+            if name.startswith(b"chosen."):
+                chosen_count += 1
+                if chosen_count > max_chosen:
+                    raise ValueError(
+                        f"too many chosen.* lines ({chosen_count} > {max_chosen} slots available in Stage 2)"
+                    )
+            parsed.append((name, value))
+            off += step
+    return parsed
+
+
+def validate_stage2_image(data, *, max_chosen=STAGE2_MAX_OWNER_CHOSEN):
+    """Validate an aura Stage 2 image's appended payloads and config lines against src/payload.c."""
+    footprint = aura_image_footprint(data)
+    if footprint is None:
+        raise ValueError("not a raw aura image (missing AURALOAD/STACKBOT header)")
+    return validate_stage2_payloads(data[footprint:], max_chosen=max_chosen)
 
 
 def main():
@@ -275,6 +552,11 @@ def main():
             (size,) = struct.unpack("<I", tail[8:12])
             tail = tail[size:]
         forbid_measure_lines(tail)
+        if aura_image_footprint(head) == len(head) or head.endswith(b"STACKBOT"):
+            try:
+                validate_stage2_payloads(tail)
+            except ValueError as exc:
+                sys.exit(f"refusing to sign: {exc}")
         rec, digest = make_record(read_seed(a.key), tail, a.secver, FORM_PAYLOADS)
         open(a.out, "wb").write(head + rec + tail)
         print(f"payloads 0x{len(tail):x} bytes sha256 {digest.hex()} key {key_id(pubkey(read_seed(a.key))).hex()} secver {a.secver}")
@@ -283,6 +565,11 @@ def main():
         if data[-8:] == FOOTER:
             sys.exit("already signed")
         forbid_measure_lines(data)
+        if aura_image_footprint(data) is not None:
+            try:
+                validate_stage2_image(data)
+            except ValueError as exc:
+                sys.exit(f"refusing to sign: {exc}")
         rec, digest = make_record(read_seed(a.key), data, a.secver, FORM_IMAGE)
         open(a.out, "wb").write(data + rec + struct.pack("<Q", len(data)) + FOOTER)
         print(f"image 0x{len(data):x} bytes sha256 {digest.hex()} key {key_id(pubkey(read_seed(a.key))).hex()} secver {a.secver}")

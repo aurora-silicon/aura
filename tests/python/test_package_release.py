@@ -17,6 +17,7 @@ def build(tmp_path, monkeypatch):
     for name in (
         "LICENSE", "docs/releases/0.1.0.md", "docs/boot-options.md",
         "docs/j700-install.md", "docs/stage2-dtbs.md", "tools/compose_stage2.py",
+        "tools/secboot_sign.py",
         "data/execute-window.json", "tools/execute_window.py", "docs/macho-boot-object.md",
         "LICENSES/MIT.txt", "3rdparty_licenses/LICENSE.MIT.fatfs",
         "build/aura.bin", "build/aura.macho", "build/aura-boot.macho",
@@ -60,6 +61,7 @@ def test_both_variants_and_checksums(build):
         with zipfile.ZipFile(output / f"{name}.zip") as archive:
             assert archive.testzip() is None
             assert ("aura-boot.macho" in archive.namelist()) == (variant == "stage1")
+            assert "tools/secboot_sign.py" in archive.namelist()
             assert "3rdparty_licenses/LICENSE.MIT.fatfs" in archive.namelist()
         with zipfile.ZipFile(output / f"{name}-debug.zip") as archive:
             assert archive.testzip() is None

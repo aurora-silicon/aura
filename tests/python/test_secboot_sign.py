@@ -100,8 +100,14 @@ def aura_stage2(footprint=0x20000):
 
 
 def composed(image, lines=b"chosen.aurora,stage1-flavour=secure\nmitigations=auto\n"):
-    # update-m1n1's order: aura, DTBs, gzip'd U-Boot, then the config lines with no separator.
-    return image + b"\xd0\x0d\xfe\xed" + bytes(60) + b"\x1f\x8b\x08" + bytes(29) + lines
+    import gzip
+    import struct
+    # update-m1n1's order: aura, valid FDT v17 DTB, gzip'd U-Boot, then config lines.
+    tree = struct.pack(">I", 1) + bytes(4) + struct.pack(">II", 2, 9)
+    dtb = (struct.pack(">10I", 0xd00dfeed, 56 + len(tree), 56, 56 + len(tree),
+                       40, 17, 16, 0, 0, len(tree)) + bytes(16) + tree)
+    uboot = gzip.compress(bytes(56) + b"ARM\x64" + bytes(32), mtime=0)
+    return image + dtb + uboot + lines
 
 
 def test_an_aura_stage2_signs_although_its_code_names_measure_lines(tmp_path):
