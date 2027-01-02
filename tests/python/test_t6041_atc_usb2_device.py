@@ -2,9 +2,11 @@
 """Host integration tests for T6041 (J616C/J614C) and J614s ATC USB2 device tunables.
 
 Failure model recorded before changing src/kboot_atc.c:
-- J616C and J614C (T6041) enter j614s_export_atc() via t6041_max_atc() for USB-C ports 0..2
-  and leave port 3 (HDMI fixed DP PHY) untouched; J614s (T6040, board_id 4) also exports the
-  9 DP-only tunables on port 3 and sets kboot_j614s_hdmi_ready().
+- A T6041 device tree with a USB PHY that carries no tunables (J616C and J614C; older trees of
+  theirs carry some on two ports) enters j614s_export_atc() via t6041_atc_from_adt() for all of
+  USB-C ports 0..2 and leaves port 3 (HDMI fixed DP PHY) untouched; one with tunables on each
+  USB PHY (J575C) keeps them. J614s (T6040, board_id 4) also exports the 9 DP-only tunables on
+  port 3; if that fails, and only then, kboot_hdmi_tuning_failed() says so, until the next tree.
 - When both tunable_USB2PHY_DFLT and tunable_USB2PHY_DEV are present and valid in /arm-io/atc-phyN,
   both apple,tunable-usb2-default and apple,tunable-usb2-device are exported alongside all 16
   required PHY and usb-drdN controller tunables, and both PHY and controller are set status="okay".
@@ -362,7 +364,101 @@ static void run_case(const char *name)
         assert(keep && len == 4 && fdt32_ld(keep) == 0xdeadbeef);
         expect_status(dt, p3, "disabled");
         expect_usb2_pair(dt, 3, false);
-        assert(!kboot_j614s_hdmi_ready());
+        assert(!kboot_hdmi_tuning_failed());
+        return;
+    }
+
+    if (!strcmp(name, "t6041-tuned-tree-kept")) {
+        /* The Mac Studio's tree carries its tunables: only the USB2 device pair is added. */
+        chip_id = T6041;
+        board_id = 0;
+        adt_root_compat = "J575cAP";
+        build_dt(dt, sizeof(dt), "apple,j575c", false);
+        for (int p = 0; p < 3; p++)
+            assert(!fdt_setprop_u32(dt, phy_off(dt, p), "apple,tunable-axi2af", 0xdeadbeef));
+        assert(!kboot_setup_atc(dt));
+        for (int p = 0; p < 3; p++) {
+            int len = 0;
+            const fdt32_t *keep = fdt_getprop(dt, phy_off(dt, p), "apple,tunable-axi2af", &len);
+            assert(keep && len == 4 && fdt32_ld(keep) == 0xdeadbeef);
+            assert(!fdt_getprop(dt, phy_off(dt, p), "apple,tunable-usb2-host", NULL));
+            assert(!fdt_getprop(dt, usb_off(dt, p), "apple,tunable-gbl-default", NULL));
+            expect_status(dt, phy_off(dt, p), "disabled");
+            expect_status(dt, usb_off(dt, p), "disabled");
+        }
+        assert(!kboot_hdmi_tuning_failed());
+        return;
+    }
+
+    if (!strcmp(name, "t6041-partly-tuned-tree-exported")) {
+        /* The M4 Max laptops' trees up to linux#1476: lists on ports 1 and 2 only. */
+        chip_id = T6041;
+        board_id = 6;
+        adt_root_compat = "J616cAP";
+        for (int untuned = 0; untuned < 3; untuned++) {
+            build_dt(dt, sizeof(dt), "apple,j616c", false);
+            for (int p = 0; p < 3; p++)
+                if (p != untuned)
+                    assert(!fdt_setprop_u32(dt, phy_off(dt, p), "apple,tunable-axi2af", 0xdeadbeef));
+            assert(!kboot_setup_atc(dt));
+            for (int p = 0; p < 3; p++) {
+                expect_port_enabled_with_required(dt, p);
+                expect_usb2_pair(dt, p, true);
+            }
+            assert(!kboot_hdmi_tuning_failed());
+        }
+        return;
+    }
+
+    if (!strcmp(name, "j614s-usb-failure-keeps-hdmi")) {
+        chip_id = T6040;
+        board_id = 4;
+        adt_root_compat = "J614sAP";
+        omit_prop = "tunable_USB2PHY_HOST";
+        for (fault_port = 0; fault_port < 3; fault_port++) {
+            build_dt(dt, sizeof(dt), "apple,j614s", false);
+            assert(!kboot_setup_atc(dt));
+            expect_status(dt, phy_off(dt, fault_port), "disabled");
+            expect_status(dt, usb_off(dt, fault_port), "disabled");
+            expect_triple(dt, phy_off(dt, 3), "apple,tunable-axi2af", 0x4, 0xff, 0x11);
+            assert(!kboot_hdmi_tuning_failed());
+        }
+        return;
+    }
+
+    if (!strcmp(name, "hdmi-failure-is-per-tree")) {
+        /* A second tree in the same session: one that is exported, then one that is not. */
+        for (int next = 0; next < 2; next++) {
+            chip_id = T6040;
+            board_id = 4;
+            adt_root_compat = "J614sAP";
+            build_dt(dt, sizeof(dt), "apple,j614s", false);
+            fault_port = 3;
+            omit_prop = "tunable_ATC0AXI2AF";
+            assert(!kboot_setup_atc(dt));
+            assert(kboot_hdmi_tuning_failed());
+            reset_faults();
+            if (next) {
+                board_id = 6;
+                adt_root_compat = "J616sAP";
+            }
+            build_dt(dt, sizeof(dt), next ? "apple,j616s" : "apple,j614s", false);
+            assert(!kboot_setup_atc(dt));
+            assert(!kboot_hdmi_tuning_failed());
+        }
+        return;
+    }
+
+    if (!strcmp(name, "j614s-port3-failure-reported")) {
+        chip_id = T6040;
+        board_id = 4;
+        adt_root_compat = "J614sAP";
+        build_dt(dt, sizeof(dt), "apple,j614s", false);
+        fault_port = 3;
+        omit_prop = "tunable_ATC0AXI2AF";
+        assert(!kboot_setup_atc(dt));
+        expect_status(dt, phy_off(dt, 3), "disabled");
+        assert(kboot_hdmi_tuning_failed());
         return;
     }
 
@@ -381,7 +477,7 @@ static void run_case(const char *name)
         expect_status(dt, p3, "disabled");
         assert(!fdt_getprop(dt, p3, "apple,tunable-usb2-host", NULL));
         expect_usb2_pair(dt, 3, false);
-        assert(kboot_j614s_hdmi_ready());
+        assert(!kboot_hdmi_tuning_failed());
         return;
     }
 
@@ -484,6 +580,11 @@ CASES = [
     "j616c-all-ports",
     "j614c-all-ports",
     "j614s-port3-dp-only",
+    "j614s-port3-failure-reported",
+    "j614s-usb-failure-keeps-hdmi",
+    "hdmi-failure-is-per-tree",
+    "t6041-tuned-tree-kept",
+    "t6041-partly-tuned-tree-exported",
     "missing-dflt-no-half-pair",
     "missing-dev-no-half-pair",
     "empty-dflt-no-half-pair",
