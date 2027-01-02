@@ -109,6 +109,8 @@ static void write32(u64 addr, u32 value)
         writes++;
         return;
     }
+    if (addr == primary + 0x2c)
+        value &= ~2u; /* WD2 IRQ_STATUS is write-1-to-clear */
     regs[(addr - primary) / 4] = value;
     writes++;
 }
@@ -155,7 +157,8 @@ def test_boot_watchdog_arms_on_any_v2_chip_and_a_host_disarms_it(tmp_path):
 ''')
 
 
-def test_boot_watchdog_arms_wd2_on_v3_simple_reconfig_and_host_disarms_it(tmp_path):
+@pytest.mark.parametrize('stage2', [False, True], ids=['stage1', 'stage2'])
+def test_boot_watchdog_arms_wd2_on_v3_simple_reconfig_and_host_disarms_it(tmp_path, stage2):
     run(tmp_path, r'''
     adt_version = 3;
     has_simple_reconfig = true;
@@ -165,7 +168,12 @@ def test_boot_watchdog_arms_wd2_on_v3_simple_reconfig_and_host_disarms_it(tmp_pa
     disables = 0;
     wdt_host_attached();
     assert(disables == 1 && regs[WDT_WD2_CTL/4] == 0);
-''')
+#ifdef ESP_STAGE2
+    assert((reconfig_value & 0x30u) == 0 && regs[WDT_WD2_BARK/4] == 0xffffffffu);
+#else
+    assert((reconfig_value & 0x30u) == 0x10u && regs[WDT_WD2_BARK/4] == 4272000000U);
+#endif
+''', flags=['-DESP_STAGE2'] if stage2 else [])
 
 
 def test_trial_watchdog_is_not_disarmed_by_a_host(tmp_path):
