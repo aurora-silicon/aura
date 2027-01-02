@@ -2243,6 +2243,25 @@ static void test_dart_reservation_keeps_os_uuid(void)
           "no preboot UUID leaves the OS UUID unavailable");
 }
 
+/* The inherited policy is sticky, so this test runs after the other tests. */
+static void test_trusted_required_policy(void)
+{
+    u8 dt[16384] ALIGNED(8);
+    build_fixture(dt, sizeof(dt), false);
+    int chosen = fdt_path_offset(dt, "/chosen");
+    sep_csr_reset();
+    assert(!sep_csr_record(AURORA_MBL_EVENT_INITRAMFS, 6, "initramfs", "test", 4));
+    check(!secboot_refuses_unverified(), "ordinary host fixture is measured-only");
+    check(!sep_csr_stage2_finish(dt), "optional measurement stays compatible");
+    assert(!fdt_setprop_empty(dt, chosen, "aurora,sep-csr-required"));
+    check(sep_csr_stage2_finish(dt), "explicit required refuses unavailable handoff");
+    assert(!fdt_delprop(dt, chosen, "aurora,sep-csr-required"));
+    secboot_note_chosen("chosen.aurora,measure-0=stage1;enforce;fixture");
+    check(secboot_refuses_unverified(), "inherited enforcing policy is sticky");
+    check(sep_csr_stage2_finish(dt), "inherited enforcing refuses unavailable handoff");
+    sep_csr_reset();
+}
+
 int main(int argc, char **argv)
 {
     const char *dump_path = NULL;
@@ -2264,6 +2283,7 @@ int main(int argc, char **argv)
     test_cold_sep_boot();
     test_xarm_apfs_and_service();
     test_xarm_nvme_handoff_policy();
+    test_trusted_required_policy();
 
     if (failures) {
         fprintf(stderr, "sep_csr host tests: %d failure(s)\n", failures);
