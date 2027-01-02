@@ -329,6 +329,15 @@ int isp_init(void)
                 case V13_6_1:
 #ifdef ESP_STAGE2
                 case V27_2:
+                    selected_top = 0xf00000;
+                    break;
+                case V27_3:
+                    /* J314c 26C62: admit only the measured contiguous H13 image. */
+                    if (chip_id != T6001 || !adt_is_compatible(adt, 0, "J314cAP") ||
+                        !adt_is_compatible(adt, isp_node, "isp,h13-generic")) {
+                        reason = "unqualified 27.3 ISP";
+                        goto out;
+                    }
 #endif
                     selected_top = 0xf00000;
                     break;
@@ -397,6 +406,15 @@ heap:;
     if (!seg || !segments_len || segments_len % sizeof(*seg))
         goto out;
     unsigned int count = segments_len / sizeof(*seg);
+
+#ifdef ESP_STAGE2
+    if (ver_rev == ISP_VER_T6000 && os_firmware.version == V27_3 &&
+        (count != 2 || seg[0].iova != 0 || seg[0].size != 0x93c000 ||
+         seg[1].iova != 0x93c000 || seg[1].size != 0x328000)) {
+        reason = "unexpected J314c 26C62 ISP segments";
+        goto out;
+    }
+#endif
 
     reason = "segment end overflow";
     u64 end = 0;
