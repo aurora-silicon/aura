@@ -83,15 +83,16 @@ enum dcp_v27_ctx {
 };
 
 /* Bounded timeouts and timing constants. */
-#define DCP_V27_INIT_TIMEOUT_US    3000000ULL  /* 3 s */
-#define DCP_V27_CALL_TIMEOUT_US    5000000ULL  /* 5 s */
-#define DCP_V27_MODESET_TIMEOUT_US 8500000ULL  /* 8.5 s (Linux iomfb_modeset) */
-#define DCP_V27_POWER_TIMEOUT_US   10000000ULL /* 10 s (Linux iomfb_poweron) */
-#define DCP_V27_SWAP_WATCHDOG_US   500000ULL   /* 500 ms */
-#define DCP_V27_WATCHDOG_GRACE_US  20000ULL    /* 20 ms post-progress completion grace */
-#define DCP_V27_SYS_SETTLE_US      5000ULL     /* 5 ms brief EP 0x20 announce settle */
-#define DCP_V27_PRESENT_HARVEST_US 250ULL      /* ~250 us brief harvest poll */
-#define DCP_V27_TIMEBASE_HZ        24000000ULL
+#define DCP_V27_INIT_TIMEOUT_US       3000000ULL  /* 3 s */
+#define DCP_V27_CALL_TIMEOUT_US       5000000ULL  /* 5 s */
+#define DCP_V27_MODESET_TIMEOUT_US    8500000ULL  /* 8.5 s (Linux iomfb_modeset) */
+#define DCP_V27_POWER_TIMEOUT_US      10000000ULL /* 10 s (Linux iomfb_poweron) */
+#define DCP_V27_SWAP_WATCHDOG_US      500000ULL   /* 500 ms */
+#define DCP_V27_WATCHDOG_GRACE_US     20000ULL    /* 20 ms post-progress completion grace */
+#define DCP_V27_SYS_SETTLE_US         5000ULL     /* 5 ms brief EP 0x20 announce settle */
+#define DCP_V27_SYNC_POLL_US          2U          /* Tight 2 us SYNC_WAIT poll */
+#define DCP_V27_TIMEBASE_HZ           24000000ULL
+#define DCP_V27_PROMOTION_CLAMP_24MHZ 192000ULL /* 8.0 ms @ 24 MHz (prevents 80 Hz downshift) */
 
 /* V27.2 power-on, modeset & color RPC wire sizes (verified against Linux iomfb_template.h /
  * iomfb.h). */
@@ -200,6 +201,8 @@ struct hv_csm_dcp_v27_io {
     int (*dcp_dma_alloc)(void *ctx, size_t size, void **cpu_out, u64 *phys_out, u64 *iova_out);
     /* Map an existing physical buffer at the EXACT same IOVA in dart-disp0 SID 4 and verify it. */
     int (*piodma_map_verify)(void *ctx, u64 iova, u64 phys, size_t size);
+    /* Map a guest RAM arena permanently into unused dart-disp0 SID 0 L1/L2 slots + 1x TLBI. */
+    int (*disp_map_arena)(void *ctx, u32 arena_id, u64 phys_pa, size_t size, u64 *iova_out);
     void (*dma_clean)(void *ctx, void *cpu, size_t size);
     void (*dma_inval)(void *ctx, void *cpu, size_t size);
     /* Read an ADT property from /arm-io/disp0 (falling back to /arm-io/dcp) for D400 VORP. */
@@ -218,8 +221,16 @@ struct hv_csm_dcp_v27_io {
 /* Pure wire encoders (exported for E2E wire-byte verification). */
 const struct hv_csm_dcp_v27_soc *hv_csm_dcp_v27_soc_lookup(u32 chip_id);
 u64 hv_csm_dcp_v27_clamp_prev_time(u64 now_24mhz, u64 prev_24mhz);
+bool hv_csm_dcp_v27_encode_surface_ex(u8 out[DCP_V27_SURFACE_SIZE], u32 stride, u32 width,
+                                      u32 height, u32 fourcc, u8 colorspace, bool is_premultiplied);
 bool hv_csm_dcp_v27_encode_surface(u8 out[DCP_V27_SURFACE_SIZE], u32 stride, u32 width, u32 height,
                                    u32 depth);
+void hv_csm_dcp_v27_encode_swap_ex(u8 out[DCP_V27_SWAP_SIZE], u32 swap_id, u8 primary_slot,
+                                   u8 cursor_slot, const struct hv_csm_display_plane_cfg *pri,
+                                   const u8 pri_surface[DCP_V27_SURFACE_SIZE],
+                                   const struct hv_csm_display_plane_cfg *cur,
+                                   const u8 cur_surface[DCP_V27_SURFACE_SIZE], bool include_cursor,
+                                   u64 now_24mhz, u64 prev_24mhz, bool first_swap);
 void hv_csm_dcp_v27_encode_swap(u8 out[DCP_V27_SWAP_SIZE], u32 swap_id,
                                 const u8 surface[DCP_V27_SURFACE_SIZE], u64 fb_iova, u32 width,
                                 u32 height, u64 now_24mhz, u64 prev_24mhz, bool first_swap);

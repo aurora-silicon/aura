@@ -168,7 +168,11 @@ struct dart_dev {
 /* A retained display root can outlive its software handle. Record every table
  * the display view publishes into an inherited root before publication, and
  * reserve it at handoff. */
+#ifdef AURA_WINDOWS
+#define LEGACY_L2_MAX_PAGES 64
+#else
 #define LEGACY_L2_MAX_PAGES 32
+#endif
 static u64 legacy_l2_pages[LEGACY_L2_MAX_PAGES];
 static size_t legacy_l2_count;
 

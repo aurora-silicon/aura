@@ -2977,9 +2977,7 @@ void hv_exc_sync(struct exc_info *ctx)
                  ctx->regs[0] == HV_WINDOWS_J804_SEP_XART_CALL ||
                  ctx->regs[0] == AURA_WIN_SECBOOT_HVC_CALL ||
                  ctx->regs[0] == AURA_WIN_RTC_HVC_CALL ||
-                 ctx->regs[0] == AURA_WIN_AFE_RESET_HVC_CALL ||
-                 (ctx->regs[0] == HV_CSM_CTL_MAGIC &&
-                  ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_INIT)))
+                 ctx->regs[0] == AURA_WIN_AFE_RESET_HVC_CALL))
                 break;
             /*
              * One of aura's own traps that cannot be served stands for a guest instruction nobody
@@ -2990,12 +2988,17 @@ void hv_exc_sync(struct exc_info *ctx)
                 handled = hv_handle_t8142_undef_trampoline(ctx);
                 break;
             }
-            if (ctx->regs[0] == HV_CSM_CTL_MAGIC &&
-                (ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_INIT ||
-                 ctx->regs[1] == HV_CSM_CTL_OP_DISPLAY_PRESENT) &&
-                FIELD_GET(ESR_ISS, ctx->esr) == 0) {
-                /* Route CSM ProMotion INIT/PRESENT through hv_exc_entry() under bhl. */
-                handled = false;
+            if (ctx->regs[0] == HV_CSM_CTL_MAGIC && ctx->regs[1] >= HV_CSM_CTL_OP_DISPLAY_INIT &&
+                ctx->regs[1] <= HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO) {
+                /*
+                 * Fast-path async COMMIT/PRESENT, STATS, GET_CAPS, and VSYNC_INFO execute
+                 * off bhl via hv_csm_display_unlocked_call(); INIT, MAP_ARENA, and SYNC_WAIT
+                 * return false and fall through to hv_exc_entry() under bhl.
+                 */
+                bool is_hvc_imm0 = FIELD_GET(ESR_ISS, ctx->esr) == 0;
+                handled = hv_csm_display_unlocked_call(is_hvc_imm0, ctx->regs);
+                if (handled && smp_id() == boot_cpu_idx && hv_csm_display_poll_hz() > 0U)
+                    hv_arm_display_poll();
                 break;
             }
             handled = hv_sw_vel2_handle_hvc(ctx) || hv_handle_t8142_undef_trampoline(ctx) ||
@@ -3530,15 +3533,22 @@ void hv_exc_fiq(struct exc_info *ctx)
         }
     }
 
-    if ((smp_id() != interruptible_cpu || (pure_fast_ipi && !tick)) && !(mrs(ISR_EL1) & 0x40) &&
-        hv_want_cpu == -1 && !hv_rendezvous_requested()) {
-        // Non-interruptible CPU (or pure Fast-IPI on tick owner) and no other FIQ pending,
-        // so just update FIQs without acquiring bhl.
+    bool disp_fast_tick = false;
+    if (tick && smp_id() == boot_cpu_idx && hv_csm_display_is_active()) {
+        /* Progress async DCP swap state machine (A456->A458->INFLIGHT->D594) off bhl. */
+        hv_csm_display_poll();
+        disp_fast_tick = (smp_id() == interruptible_cpu) && hv_display_tick_fast_only();
+    }
+
+    if ((smp_id() != interruptible_cpu || (pure_fast_ipi && !tick) || disp_fast_tick) &&
+        !(mrs(ISR_EL1) & 0x40) && hv_want_cpu == -1 && !hv_rendezvous_requested()) {
+        // Non-interruptible CPU (or pure Fast-IPI / fast display poll on tick owner) and no other
+        // FIQ pending, so just update FIQs without acquiring bhl.
         hv_get_context(ctx);
         hv_windows_trial_note_trap(ctx->esr, ctx->elr, ctx->far, ctx->spsr);
         hv_update_fiq(ctx);
         if (tick) {
-            hv_arm_tick(true);
+            hv_arm_tick(smp_id() != interruptible_cpu);
             hv_nv2_child_sync_tick();
         }
         hv_sync_cntvoff();
@@ -3732,6 +3742,7 @@ void hv_exc_serr(struct exc_info *ctx)
                 return;
             }
         }
+        hv_csm_display_restore_gop();
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
         fb_set_active(true);
         printf("\nHV: FATAL standalone T8132 SError storm (#%u, same=%u, esr_ok=%d) on cpu%d\n",
@@ -3760,6 +3771,7 @@ void hv_exc_serr(struct exc_info *ctx)
             return;
         }
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        hv_csm_display_restore_gop();
         fb_set_active(true);
         printf("\nHV: FATAL standalone T8103 SError #%u on cpu%d\n",
                standalone_serr_count, smp_id());

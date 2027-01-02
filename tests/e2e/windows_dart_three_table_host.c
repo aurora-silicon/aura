@@ -44,6 +44,7 @@ typedef long s64;
 #define ALIGN_UP(x, a)        (((x) + ((a) - 1)) & ~((a) - 1))
 #define ALIGN_DOWN(x, a)      ((x) & ~((a) - 1))
 #define SZ_16K                0x4000
+#define SZ_1M                 0x100000
 #define SZ_32M                0x2000000
 #define ARRAY_SIZE(a)         (sizeof(a) / sizeof((a)[0]))
 #define min(a, b)             ((a) < (b) ? (a) : (b))
@@ -88,7 +89,15 @@ static u64 ticks_to_usecs(u64 t)
 {
     return t;
 }
-#define ADT_GETPROP(a, n, p, d) ((void)(a), (void)(n), (void)(p), (void)(d), -1)
+static inline int adt_getprop_stub(const void *a, int n, const char *p, void *d)
+{
+    (void)a;
+    (void)n;
+    (void)p;
+    (void)d;
+    return -1;
+}
+#define ADT_GETPROP(a, n, p, d) adt_getprop_stub((a), (n), (p), (d))
 
 /* ---- Host MMIO, slab allocator, and FDT reservation model ---- */
 #define MMIO_WORDS 2048U
@@ -262,7 +271,7 @@ static const char *fdt_get_name(const void *f, int n, int *l)
     (void)f;
     (void)n;
     (void)l;
-    return NULL;
+    return "";
 }
 static const void *fdt_getprop(const void *f, int n, const char *p, int *l)
 {
@@ -464,7 +473,53 @@ int main(void)
             assert(!sim_slab_used[i]);
     }
 
-    printf("[PASS] DART 3-table host E2E: dart->keep L1/L2 tracking + 3-table L0->L1->L2 "
-           "collect/shutdown verified\n");
+    /* D3T-4: AURA_WINDOWS bumps LEGACY_L2_MAX_PAGES from 32 to 64 so static display arenas
+     * (128 MiB LFB + 128 MiB G72D + 128 KiB cursor = 9 L2 tables) fit comfortably alongside
+     * dart-dcp / dart-piodma, while entry 65 still fails closed. */
+    assert(LEGACY_L2_MAX_PAGES == 64);
+    sim_reset();
+    {
+        u32 sid = 0U;
+        u64 root_pa = (u64)(uintptr_t)sim_inherited_root;
+        sim_mmio[DART_T8110_PARAMS3 / 4U] = 0x202U;
+        sim_mmio[DART_T8110_PROTECT / 4U] = DART_T8110_PROTECT_TTBR_TCR;
+        sim_mmio[(DART_T8110_TCR_OFF + 4U * sid) / 4U] = DART_T8110_TCR_TRANSLATE_ENABLE;
+        sim_mmio[(DART_T8110_TTBR_OFF + 4U * sid) / 4U] =
+            DART_T8110_TTBR_VALID |
+            (u32)FIELD_PREP(DART_T8110_TTBR_ADDR, root_pa >> DART_T8110_TTBR_SHIFT);
+
+        dart_dev_t *d = dart_init(0, (u8)sid, true, DART_T8110);
+        assert(d != NULL && d->keep && d->locked && !d->three_tables);
+        d->legacy_mutable = true;
+
+        /* Map 40 distinct 32 MiB L1 slots (exceeding old 32-page limit) + verify 64 cap. */
+        u64 pa = 0x880000000ULL;
+        for (u64 slot = 8ULL; slot < 8ULL + 40ULL; slot++) {
+            u64 iova = slot * (u64)SZ_32M;
+            assert(dart_map(d, iova, (void *)(uintptr_t)(pa + (slot - 8ULL) * SZ_16K), SZ_16K) ==
+                   0);
+        }
+        assert(legacy_l2_count == 40U);
+
+        /* Reserve all 40 legacy L2 tables cleanly into FDT. */
+        int dummy_dt = 0;
+        u64 dram_lo = (u64)(uintptr_t)sim_slab;
+        assert(dart_reserve_legacy_tables(&dummy_dt, dram_lo, sizeof(sim_slab)) == 0);
+        assert(sim_rsv_count == 40U);
+
+        /* Fill remaining 24 slots up to 64, then verify slot 65 refuses cleanly. */
+        for (u64 slot = 48ULL; slot < 48ULL + 24ULL; slot++) {
+            u64 iova = slot * (u64)SZ_32M;
+            assert(dart_map(d, iova, (void *)(uintptr_t)(pa + slot * SZ_16K), SZ_16K) == 0);
+        }
+        assert(legacy_l2_count == 64U);
+        assert(dart_map(d, 72ULL * (u64)SZ_32M, (void *)(uintptr_t)(pa + 72ULL * SZ_16K), SZ_16K) ==
+               -1);
+        assert(legacy_l2_count == 64U);
+        assert(dart_shutdown_checked(d));
+    }
+
+    printf("[PASS] DART 3-table host E2E: dart->keep L1/L2 tracking, 64-entry LEGACY_L2_MAX_PAGES "
+           "& 3-table L0->L1->L2 collect/shutdown verified\n");
     return 0;
 }
