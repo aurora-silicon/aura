@@ -1200,7 +1200,7 @@ static int usb_hpm_restore_irqs_one(char *hpm_path, tps6598x_dev_t *tps, void *u
     if (tps6598x_restore_irqs(tps, &tps6598x_irq_state[idx]))
         printf("usb: unable to restore IRQ masks for %s\n", hpm_path);
 
-    if (usb_j514s_windows_ports() && idx == 0)
+    if (usb_j514s_windows_ports() && idx == 0 && iodev_get_usage(IODEV_USB0))
         tps6598x_keep_awake(tps);
 
     return 0;
@@ -1331,6 +1331,14 @@ bool usb_iodev_shutdown_except(iodev_id_t keep)
 void usb_release_non_proxy_for_guest(iodev_id_t keep)
 {
     usb_iodev_shutdown_except(keep);
+#ifdef AURA_WINDOWS
+    if (keep != IODEV_USB0) {
+        usb0_proxy_eusb2 = false;
+        usb0_proxy_phy_base = 0;
+        usb0_proxy_evt_base = 0;
+        __atomic_store_n(&usb_proxy_pending_ctl, 0, __ATOMIC_RELEASE);
+    }
+#endif
 
     for (u32 idx = FIRST_USB_IODEV; idx < USB_IODEV_COUNT; idx++) {
         if ((iodev_id_t)(IODEV_USB0 + idx) == keep)

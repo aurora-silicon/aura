@@ -329,6 +329,16 @@ int tps6598x_restore_irqs(tps6598x_dev_t *dev, tps6598x_irq_state_t *state)
     return 0;
 }
 
+int tps6598x_clear_irqs(tps6598x_dev_t *dev)
+{
+    static const u8 ones[CD3218B12_IRQ_WIDTH] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                                 0xFF, 0xFF, 0xFF, 0xFF};
+
+    if (tps6598x_write_reg(dev, TPS_REG_INT_CLEAR1, ones, sizeof(ones)) != (int)sizeof(ones))
+        return -1;
+    return 0;
+}
+
 int tps6598x_read_status(tps6598x_dev_t *dev, u32 *status, u32 *data_status)
 {
     u8 buf[5];
@@ -420,6 +430,42 @@ int tps6598x_ensure_ufp(tps6598x_dev_t *dev)
     return ret;
 }
 
+int tps6598x_ensure_dfp(tps6598x_dev_t *dev)
+{
+    u32 status = 0, data_status = 0;
+
+    if (tps6598x_read_status(dev, &status, &data_status) < 0)
+        return -1;
+    if (!(status & TPS6598X_STATUS_PLUG_PRESENT))
+        return 0;
+    if (status & TPS6598X_STATUS_DATA_ROLE_DFP)
+        return 0;
+    if (!(data_status & TPS6598X_DATA_USB2_CONNECTION))
+        return 0;
+    if (data_status & (TPS6598X_DATA_USB4_CONNECTION | TPS6598X_DATA_TBT_CONNECTION))
+        return 0;
+
+    u8 out = 0;
+    int ret = tps6598x_command(dev, "SWDF", NULL, 0, &out, 1);
+    return (ret == 0 && (out & 0x0f) == 0) ? 0 : -1;
+}
+
+int tps6598x_exit_dbma(tps6598x_dev_t *dev)
+{
+    u8 mode[4];
+
+    if (tps6598x_read_mode(dev, mode) < 0)
+        return -1;
+    if (memcmp(mode, "DBMa", sizeof(mode)))
+        return 0;
+
+    u8 en = 0;
+    const u8 key_null[4] = {0, 0, 0, 0};
+    int ret = tps6598x_command(dev, "DBMa", &en, 1, NULL, 0);
+    (void)tps6598x_command(dev, "LOCK", key_null, 4, NULL, 0);
+    return ret;
+}
+
 /*
  * Unlock the port controller with the board key, enter DBMa, run one DVEn
  * route action and leave DBMa again. The route action selects what the
@@ -463,18 +509,23 @@ static int tps6598x_dbma_route(tps6598x_dev_t *dev, const u8 vdm[4], const char 
     ret = tps6598x_command(dev, "DBMa", &en, 1, &out, 1);
     if (ret || (out & 0xf)) {
         printf("%s: DBMa cmd failed: ret=%d result=0x%hhx\n", who, ret, out & 0xf);
+        (void)tps6598x_command(dev, "LOCK", key_null, 4, NULL, 0);
         return -1;
     }
 
     ret = tps6598x_read_reg(dev, TPS_REG_MODE, (u8 *)&mode, 4);
     if (ret != 4 || mode != TPS_MODE_DBMA) {
         printf("%s: Failed to enter DBMa mode, mode=0x%08x\n", who, mode);
+        (void)tps6598x_command(dev, "LOCK", key_null, 4, NULL, 0);
         return -1;
     }
 
     ret = tps6598x_command(dev, "DVEn", vdm, 4, &out, 1);
     if (ret || (out & 0xf)) {
         printf("%s: DVEn cmd failed: ret=%d result=0x%hhx\n", who, ret, out & 0xf);
+        en = 0;
+        (void)tps6598x_command(dev, "DBMa", &en, 1, NULL, 0);
+        (void)tps6598x_command(dev, "LOCK", key_null, 4, NULL, 0);
         return -1;
     }
 
