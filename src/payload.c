@@ -314,7 +314,13 @@ static void *load_kernel(void *p, size_t size)
 #define CONFIG_LOST_VAR "m1n1.config-lost=1"
 
 /* The two extra slots carry CONFIG_LOST_VAR and nvme.sart without reducing the chosen limit. */
-#ifdef CHAINLOADING
+/*
+ * Only Stage 1 seeds aurora,aura-stage1-version with its own BUILD_TAG.
+ * ESP Stage 2 also defines CHAINLOADING (for boot=/chainload=), so seeding
+ * here would misreport Stage 2's version as Stage 1 when booted from a
+ * legacy Stage 1 (e.g. Asahi m1n1 v1.4.14) that passes no stage1-version.
+ */
+#if defined(CHAINLOADING) && !defined(ESP_STAGE2)
 static size_t chosen_cnt = 1;
 static char *chosen[MAX_CHOSEN_VARS + 2] = {
     "chosen.aurora,aura-stage1-version=" BUILD_TAG,
