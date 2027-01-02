@@ -36,6 +36,7 @@ static u64 ls_start_counter;
 static bool ls_started;
 static bool ls_forced;
 static bool ls_clean_exit;
+static enum hv_logstrip_mode ls_mode = HV_LOGSTRIP_DEFAULT;
 
 static void ls_commit(struct ls_ring *r)
 {
@@ -85,6 +86,33 @@ void hv_logstrip_guest_putc(u8 c)
     spin_unlock(&ls_lock);
 }
 
+void hv_logstrip_set_mode(enum hv_logstrip_mode mode)
+{
+    if (mode != HV_LOGSTRIP_OFF && mode != HV_LOGSTRIP_ON)
+        mode = HV_LOGSTRIP_DEFAULT;
+    __atomic_store_n(&ls_mode, mode, __ATOMIC_RELEASE);
+}
+
+bool hv_logstrip_normal_hidden(bool soc_hide)
+{
+    enum hv_logstrip_mode mode = __atomic_load_n(&ls_mode, __ATOMIC_ACQUIRE);
+    if (mode == HV_LOGSTRIP_OFF)
+        return true;
+    if (mode == HV_LOGSTRIP_ON)
+        return false;
+    return soc_hide || HV_LOGSTRIP_SECONDS == 0;
+}
+
+static u32 ls_window_seconds(void)
+{
+    enum hv_logstrip_mode mode = __atomic_load_n(&ls_mode, __ATOMIC_ACQUIRE);
+    if (mode == HV_LOGSTRIP_OFF)
+        return 0;
+    if (HV_LOGSTRIP_SECONDS > 0)
+        return HV_LOGSTRIP_SECONDS;
+    return mode == HV_LOGSTRIP_ON ? HV_LOGSTRIP_DEFAULT_SECONDS : 0;
+}
+
 void hv_logstrip_start(void)
 {
     ls_start_counter = hv_host_counter();
@@ -93,6 +121,8 @@ void hv_logstrip_start(void)
 
 static u64 ls_seconds(void)
 {
+    if (!__atomic_load_n(&ls_started, __ATOMIC_ACQUIRE))
+        return 0;
     u64 freq = mrs(CNTFRQ_EL0);
     return freq ? (hv_host_counter() - ls_start_counter) / freq : 0;
 }
@@ -116,11 +146,15 @@ bool hv_logstrip_visible(void)
 {
     if (__atomic_load_n(&ls_forced, __ATOMIC_ACQUIRE))
         return true;
+    u32 window = ls_window_seconds();
+    if (!window || !__atomic_load_n(&ls_started, __ATOMIC_ACQUIRE))
+        return false;
     /* Keep normal boots clean and fast; show the strip automatically only if
-     * shadow FB stays active past 60 s (e.g. a silent firmware/boot hang). */
+     * shadow FB stays active past HV_LOGSTRIP_DELAY_SECONDS (e.g. a silent
+     * firmware/boot hang), unless the configured window itself is shorter. */
+    u32 delay = window > HV_LOGSTRIP_DELAY_SECONDS ? HV_LOGSTRIP_DELAY_SECONDS : 0;
     u64 secs = ls_seconds();
-    return __atomic_load_n(&ls_started, __ATOMIC_ACQUIRE) && secs >= 60 &&
-           secs < HV_LOGSTRIP_SECONDS;
+    return secs >= delay && secs < window;
 }
 
 static u32 ls_copy_ring(const struct ls_ring *r, char rows[][HV_LOGSTRIP_COLS + 1], u32 n,
@@ -168,9 +202,15 @@ u32 hv_logstrip_snapshot(char rows[][HV_LOGSTRIP_COLS + 1], u32 max_rows)
         ls_guest.cur_len = 0;
         guest_bytes = hv_standalone_uart_tail(ls_guest_emit, &ls_guest);
     }
-    snprintf(rows[n++], HV_LOGSTRIP_COLS + 1,
-             "AURA HV LOG  t+%lus (hidden after %us)  guest uart %lu bytes", ls_seconds(),
-             HV_LOGSTRIP_SECONDS, guest_bytes);
+    u32 window = ls_window_seconds();
+    if (window)
+        snprintf(rows[n++], HV_LOGSTRIP_COLS + 1,
+                 "AURA HV LOG  t+%lus (hidden after %us)  guest uart %lu bytes", ls_seconds(),
+                 window, guest_bytes);
+    else
+        snprintf(rows[n++], HV_LOGSTRIP_COLS + 1,
+                 "AURA HV LOG  t+%lus (fatal only)  guest uart %lu bytes", ls_seconds(),
+                 guest_bytes);
     n = ls_copy_ring(&ls_host, rows, n, max_rows, 'H');
     n = ls_copy_ring(&ls_guest, rows, n, max_rows, 'G');
     spin_unlock(&ls_lock);

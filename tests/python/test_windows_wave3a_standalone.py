@@ -990,7 +990,8 @@ def test_wave3a_caps_and_standalone_lifecycle_contracts():
 
     # Quiet logstrip gated on hv_standalone_mu_active() so tethered proxy boots are untouched.
     exit_fn = _extract_fn(hv_c, "void hv_windows_system_exit(bool reset)")
-    assert "hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip" in exit_fn
+    assert "hv_standalone_mu_active() &&" in exit_fn
+    assert "hv_logstrip_normal_hidden(hv_soc_caps_get()->standalone_hide_logstrip)" in exit_fn
     fb_c = _no_comments((WIN / "hv_fb_shadow.c").read_text())
     fatal_fn = _extract_fn(fb_c, "void hv_fb_logstrip_fatal(u32 seconds)")
     i_clean = fatal_fn.index("hv_logstrip_exit_was_clean() && hv_standalone_mu_active()")
@@ -1308,6 +1309,7 @@ static void usb_hpm_restore_irqs(bool force) {{ (void)force; hpm_restore_calls++
 static void wdt_disarm_boot(void) {{}}
 static bool hv_windows_trial_start(void) {{ return false; }}
 static void wdt_disable(void) {{}}
+static bool hv_logstrip_normal_hidden(bool soc_hide) {{ return soc_hide; }}
 static void hv_logstrip_start(void) {{ logstrip_start_calls++; }}
 static int smp_id(void) {{ return 0; }}
 static void hv_windows_exit_record(const struct hv_exit_record *r) {{ (void)r; }}

@@ -91,6 +91,18 @@ ifeq ($(WINDOWS),1)
 BASE_CFLAGS += -Oz -flto
 endif
 
+# Optional build-time override for the Windows on-screen log strip window (seconds; default 300 in
+# hv_logstrip.h). LOGSTRIP_WINDOW=0 hides the normal boot window and clean-exit strip on all SoCs
+# while keeping ring buffers and fatal crash display active (overridable at runtime with
+# winlogstrip=1/on).
+ifdef LOGSTRIP_WINDOW
+ifeq ($(shell printf '%s' "$(LOGSTRIP_WINDOW)" | grep -Eq '^[0-9]{1,9}$$' && echo ok),ok)
+BASE_CFLAGS += -DHV_LOGSTRIP_SECONDS=$(LOGSTRIP_WINDOW)U
+else
+$(error LOGSTRIP_WINDOW must be a non-negative integer (0..999999999))
+endif
+endif
+
 CFLAGS := $(BASE_CFLAGS) -mgeneral-regs-only
 
 CFG :=
@@ -672,6 +684,7 @@ build-cfg src/../build/build_cfg.h &:
 	( mv -f build/execute_window.tmp build/execute_window.h && echo "  XWIN  build/execute_window.h" )
 	$(QUIET)for i in $(CFG); do echo "#define $$i"; done > build/build_cfg.tmp
 	$(QUIET)echo "#define BUILTIN_LOGO $(BUILTIN_LOGO)" >> build/build_cfg.tmp
+	$(QUIET)if [ -n "$(LOGSTRIP_WINDOW)" ]; then echo "/* LOGSTRIP_WINDOW=$(LOGSTRIP_WINDOW) */" >> build/build_cfg.tmp; fi
 	$(QUIET)cmp -s build/build_cfg.h build/build_cfg.tmp 2>/dev/null || \
 	( mv -f build/build_cfg.tmp build/build_cfg.h && echo "  CFG   build/build_cfg.h" )
 

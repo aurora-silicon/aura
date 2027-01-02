@@ -965,7 +965,7 @@ void hv_fb_logstrip_fatal(u32 seconds)
     if (!hv_fb_scanout)
         return;
     if (hv_logstrip_exit_was_clean() && hv_standalone_mu_active() &&
-        hv_soc_caps_get()->standalone_hide_logstrip)
+        hv_logstrip_normal_hidden(hv_soc_caps_get()->standalone_hide_logstrip))
         return;
     hv_logstrip_force();
     hv_fb_stamp_logstrip_scanout();

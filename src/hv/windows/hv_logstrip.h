@@ -13,7 +13,44 @@
  * the bottom of the scanout for HV_LOGSTRIP_SECONDS after the guest starts, so
  * a hang in firmware or the boot loader leaves its last lines on the panel.
  */
-#define HV_LOGSTRIP_SECONDS 300
+#define HV_LOGSTRIP_DEFAULT_SECONDS 300
+#define HV_LOGSTRIP_DELAY_SECONDS   60
+
+#ifndef HV_LOGSTRIP_SECONDS
+#define HV_LOGSTRIP_SECONDS HV_LOGSTRIP_DEFAULT_SECONDS
+#endif
+
+/*
+ * Runtime override from Stage 2 config (winlogstrip= in payload.c).
+ *   DEFAULT: follow the SoC default (caps->standalone_hide_logstrip) and HV_LOGSTRIP_SECONDS.
+ *   OFF:     hide the normal boot window and clean-exit strip; fatal paths still force it.
+ *   ON:      show the normal boot window and clean-exit strip even when hidden by default.
+ */
+enum hv_logstrip_mode {
+    HV_LOGSTRIP_DEFAULT = 0,
+    HV_LOGSTRIP_OFF = 1,
+    HV_LOGSTRIP_ON = 2,
+};
+
+/* Parse winlogstrip= (ended by NUL or newline): 0/off -> OFF, 1/on -> ON, else DEFAULT. */
+static inline enum hv_logstrip_mode hv_logstrip_parse_mode(const char *val)
+{
+    if (!val)
+        return HV_LOGSTRIP_DEFAULT;
+    if ((val[0] == '0' && (val[1] == '\0' || val[1] == '\n')) ||
+        (val[0] == 'o' && val[1] == 'f' && val[2] == 'f' &&
+         (val[3] == '\0' || val[3] == '\n')))
+        return HV_LOGSTRIP_OFF;
+    if ((val[0] == '1' && (val[1] == '\0' || val[1] == '\n')) ||
+        (val[0] == 'o' && val[1] == 'n' && (val[2] == '\0' || val[2] == '\n')))
+        return HV_LOGSTRIP_ON;
+    return HV_LOGSTRIP_DEFAULT;
+}
+
+/* Set runtime policy from Stage 2 config (winlogstrip=). */
+void hv_logstrip_set_mode(enum hv_logstrip_mode mode);
+/* True when the normal boot window and clean-exit strip should stay hidden. */
+bool hv_logstrip_normal_hidden(bool soc_hide);
 
 /* Feed a single guest UART byte (used when another hook already owns uart0). */
 void hv_logstrip_guest_putc(u8 c);

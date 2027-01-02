@@ -4214,7 +4214,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
            "size=0x%lx)\n",
            mu_base, guest_phys_base, mem_top, guest_ba, mu_size);
 #ifdef ESP_STAGE2
-    if (!caps->standalone_hide_logstrip)
+    if (!hv_logstrip_normal_hidden(caps->standalone_hide_logstrip))
         hv_logstrip_start();
 #endif
     hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_START, .cpu = smp_id()});
@@ -4917,13 +4917,15 @@ void hv_windows_system_exit(bool reset)
     __atomic_and_fetch(&hv_cpus_in_guest, ~BIT(smp_id()), __ATOMIC_ACQUIRE);
 #ifdef ESP_STAGE2
     /* Keep the strip on the panel from here to the reset: a stall names its step. */
-    if (!(hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip))
+    if (!(hv_standalone_mu_active() &&
+          hv_logstrip_normal_hidden(hv_soc_caps_get()->standalone_hide_logstrip)))
         hv_logstrip_force();
 #endif
     printf("HV: Windows requested SYSTEM_%s on CPU %d; draining guest CPUs\n",
            reset ? "RESET" : "OFF", smp_id());
 #ifdef ESP_STAGE2
-    if (!(hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip))
+    if (!(hv_standalone_mu_active() &&
+          hv_logstrip_normal_hidden(hv_soc_caps_get()->standalone_hide_logstrip)))
         hv_fb_logstrip_refresh();
 #endif
     hv_exit_guest();
