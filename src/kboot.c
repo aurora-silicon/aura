@@ -5645,6 +5645,19 @@ static const char *dt_ave_adt_path(int node, char *buf, size_t size)
     return NULL;
 }
 
+/*
+ * Encoder 1 of the T8140 stays off. An A18 Pro has one of its two encoders; the ones with
+ * encoder 1 (ADT "ave1", 0x289100000) take a fatal SError on the first writes to that encoder's
+ * DART with 27.2 system firmware, unless its cluster is power-cycled before the encoder's SYS
+ * state rises. Linux does that for encoder 0 only, so with encoder 1 enabled the kernel dies in
+ * the DART's probe. Remove this once it powers up encoder 1 in that order too.
+ */
+static bool dt_ave_held_off(int node)
+{
+    return !fdt_node_check_compatible(dt, node, "apple,t8140-ave") &&
+           dt_get_address(dt, node) == 0x289100000ULL;
+}
+
 static bool dt_ave_node_disabled(int node)
 {
     int len;
@@ -5886,6 +5899,10 @@ static int dt_set_ave_node(int node, const char *compat, u32 phandle)
     int anode = adt_path ? adt_path_offset(adt, adt_path) : -1;
     if (anode < 0) {
         reason = "ADT node absent";
+        goto disable;
+    }
+    if (dt_ave_held_off(node)) {
+        reason = "encoder 1 has no safe power-up on 27.2 firmware yet";
         goto disable;
     }
 

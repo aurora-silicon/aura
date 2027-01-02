@@ -37,7 +37,11 @@ libfdt. Covered:
      off if that fails), and dart-ave keeps its inherited filter;
   13. both M4 Max (T6041, J616c) encoders with the live J616c ADT layout and differing per-instance
      CRCs are handed over with per-node CRCs, /chosen keeps ave0's CRCs, and dart-ave1's DAPF
-     handles already-programmed, skipped, and failed dapf.c states.
+     handles already-programmed, skipped, and failed dapf.c states;
+  14. J700 (T8140) end-to-end ADT fixtures for both unit types: an ave1-only unit (0x289100000,
+     VENC1) leaves encoder 1, both of its DARTs and all six VENC1 power states disabled with no
+     firmware reservations or CRCs, while an ave-only unit (0x285100000, VENC0) enables encoder 0,
+     both of its DARTs and its VENC0 power chain, and another SoC at 0x289100000 is not held off.
 
 The harness also runs one DTB against an ADT modelled from it (`dtb <in> <out> <mode>`), which
 compares two versions of the handoff on a kernel's device trees.
@@ -1190,6 +1194,148 @@ static int scenarios(void)
     CHECK(!strcmp(status(0, T6041_AVE0), "okay") && !strcmp(status(0, T6041_AVE1), "disabled"));
     puts("PASS: J616c (T6041) dart-ave1 DAPF handles programmed, skipped and failed dapf.c states");
 #endif
+
+    /* 14: J700 (T8140) ADT fixtures: encoder 1 (ave1) held off, encoder 0 (ave) enabled. */
+#define T8140_AVE0 0x285100000ULL
+#define T8140_AVE1 0x289100000ULL
+    {
+        static const char *const v0_pds[] = {"venc0_sys", "venc0_dma", "venc0_pipe4",
+                                             "venc0_pipe5", "venc0_me0", "venc0_me1"};
+        static const char *const v1_pds[] = {"venc1_sys", "venc1_dma", "venc1_pipe4",
+                                             "venc1_pipe5", "venc1_me0", "venc1_me1"};
+        for (int unit = 0; unit < 2; unit++) {
+            /* unit 0 = ave1-only J700 (encoder 1); unit 1 = ave-only J700 (encoder 0). */
+            tree(1);
+            chip_id = T8140;
+            u32 ph_v0[6], ph_v1[6];
+            for (int i = 5; i >= 0; i--) {
+                int n = fdt_add_subnode(dt, bus(0), v0_pds[i]);
+                assert(n >= 0);
+                assert(!fdt_setprop_u32(dt, n, "#power-domain-cells", 0));
+                assert(!fdt_setprop_string(dt, n, "status", "disabled"));
+                assert(!fdt_generate_phandle(dt, &ph_v0[i]) &&
+                       !fdt_setprop_u32(dt, n, "phandle", ph_v0[i]));
+                if (i == 1)
+                    assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v0[0]));
+                else if (i >= 2 && i <= 4)
+                    assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v0[1]));
+                else if (i == 5)
+                    assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v0[4]));
+            }
+            for (int i = 5; i >= 0; i--) {
+                int n = fdt_add_subnode(dt, bus(0), v1_pds[i]);
+                assert(n >= 0);
+                assert(!fdt_setprop_u32(dt, n, "#power-domain-cells", 0));
+                assert(!fdt_setprop_string(dt, n, "status", "disabled"));
+                assert(!fdt_generate_phandle(dt, &ph_v1[i]) &&
+                       !fdt_setprop_u32(dt, n, "phandle", ph_v1[i]));
+                if (i == 1)
+                    assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v1[0]));
+                else if (i >= 2 && i <= 4)
+                    assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v1[1]));
+                else if (i == 5)
+                    assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v1[4]));
+            }
+            encoder(0, "apple,t8140-ave", T8140_AVE1, "disabled");
+            encoder(0, "apple,t8140-ave", T8140_AVE0, "disabled");
+            fdt32_t v0_list[5] = {cpu_to_fdt32(ph_v0[1]), cpu_to_fdt32(ph_v0[2]),
+                                  cpu_to_fdt32(ph_v0[3]), cpu_to_fdt32(ph_v0[4]),
+                                  cpu_to_fdt32(ph_v0[5])};
+            fdt32_t v1_list[5] = {cpu_to_fdt32(ph_v1[1]), cpu_to_fdt32(ph_v1[2]),
+                                  cpu_to_fdt32(ph_v1[3]), cpu_to_fdt32(ph_v1[4]),
+                                  cpu_to_fdt32(ph_v1[5])};
+            assert(!fdt_setprop(dt, enc(0, T8140_AVE0), "power-domains", v0_list, sizeof(v0_list)));
+            assert(!fdt_setprop(dt, enc(0, T8140_AVE1), "power-domains", v1_list, sizeof(v1_list)));
+            u32 d0_ph[2], d1_ph[2];
+            for (int i = 1; i >= 0; i--) {
+                char name[48];
+                snprintf(name, sizeof(name), "iommu@%llx",
+                         (unsigned long long)(T8140_AVE0 - 0x80000 + i * 0x20000));
+                int n = fdt_add_subnode(dt, bus(0), name);
+                assert(n >= 0);
+                assert(!fdt_setprop_string(dt, n, "compatible", "apple,t8140-dart"));
+                assert(!fdt_setprop_u32(dt, n, "#iommu-cells", 1));
+                assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v0[0]));
+                assert(!fdt_setprop_string(dt, n, "status", "disabled"));
+                assert(!fdt_generate_phandle(dt, &d0_ph[i]) &&
+                       !fdt_setprop_u32(dt, n, "phandle", d0_ph[i]));
+            }
+            for (int i = 1; i >= 0; i--) {
+                char name[48];
+                snprintf(name, sizeof(name), "iommu@%llx",
+                         (unsigned long long)(T8140_AVE1 - 0x80000 + i * 0x20000));
+                int n = fdt_add_subnode(dt, bus(0), name);
+                assert(n >= 0);
+                assert(!fdt_setprop_string(dt, n, "compatible", "apple,t8140-dart"));
+                assert(!fdt_setprop_u32(dt, n, "#iommu-cells", 1));
+                assert(!fdt_setprop_u32(dt, n, "power-domains", ph_v1[0]));
+                assert(!fdt_setprop_string(dt, n, "status", "disabled"));
+                assert(!fdt_generate_phandle(dt, &d1_ph[i]) &&
+                       !fdt_setprop_u32(dt, n, "phandle", d1_ph[i]));
+            }
+            fdt32_t iom0[4] = {cpu_to_fdt32(d0_ph[0]), 0, cpu_to_fdt32(d0_ph[1]), 0};
+            fdt32_t iom1[4] = {cpu_to_fdt32(d1_ph[0]), 0, cpu_to_fdt32(d1_ph[1]), 0};
+            assert(!fdt_setprop(dt, enc(0, T8140_AVE0), "iommus", iom0, sizeof(iom0)));
+            assert(!fdt_setprop(dt, enc(0, T8140_AVE1), "iommus", iom1, sizeof(iom1)));
+
+            if (unit == 0) {
+                add_encoder("ave1", T8140_AVE1);
+                add_dart("dart-ave1", 0x10000000000ULL);
+            } else {
+                add_encoder("ave", T8140_AVE0);
+                add_dart("dart-ave", 0x10000000000ULL);
+            }
+            CHECK(!dt_set_ave());
+            const char *d0_0 = fdt_getprop(dt, fdt_path_offset(dt, "/soc@200000000/iommu@285080000"),
+                                           "status", NULL);
+            const char *d0_1 = fdt_getprop(dt, fdt_path_offset(dt, "/soc@200000000/iommu@2850a0000"),
+                                           "status", NULL);
+            const char *d1_0 = fdt_getprop(dt, fdt_path_offset(dt, "/soc@200000000/iommu@289080000"),
+                                           "status", NULL);
+            const char *d1_1 = fdt_getprop(dt, fdt_path_offset(dt, "/soc@200000000/iommu@2890a0000"),
+                                           "status", NULL);
+            if (unit == 0) {
+                CHECK(!strcmp(status(0, T8140_AVE0), "disabled"));
+                CHECK(!strcmp(status(0, T8140_AVE1), "disabled"));
+                CHECK(!strcmp(d0_0, "disabled") && !strcmp(d0_1, "disabled"));
+                CHECK(!strcmp(d1_0, "disabled") && !strcmp(d1_1, "disabled"));
+                CHECK(!firmware(0, T8140_AVE1, 0) && !chosen("aurora,ave-text-crc32")[0]);
+                CHECK(strstr(logbuf, "encoder 1 has no safe power-up on 27.2 firmware yet"));
+                for (int i = 0; i < 6; i++) {
+                    char path[64];
+                    snprintf(path, sizeof(path), "/soc@200000000/%s", v1_pds[i]);
+                    const char *s = fdt_getprop(dt, fdt_path_offset(dt, path), "status", NULL);
+                    CHECK(s && !strcmp(s, "disabled"));
+                }
+                puts("PASS: J700 ave1 unit leaves encoder 1, its DARTs and VENC1 power states off");
+            } else {
+                CHECK(!strcmp(status(0, T8140_AVE0), "okay"));
+                CHECK(!strcmp(status(0, T8140_AVE1), "disabled"));
+                CHECK(!strcmp(d0_0, "okay") && !strcmp(d0_1, "okay"));
+                CHECK(!strcmp(d1_0, "disabled") && !strcmp(d1_1, "disabled"));
+                CHECK(firmware(0, T8140_AVE0, 0) && !strcmp(chosen("aurora,ave-text-crc32"), "460c7a7c"));
+                for (int i = 0; i < 6; i++) {
+                    char path[64];
+                    snprintf(path, sizeof(path), "/soc@200000000/%s", v0_pds[i]);
+                    const char *s = fdt_getprop(dt, fdt_path_offset(dt, path), "status", NULL);
+                    CHECK(s && !strcmp(s, "okay"));
+                    snprintf(path, sizeof(path), "/soc@200000000/%s", v1_pds[i]);
+                    s = fdt_getprop(dt, fdt_path_offset(dt, path), "status", NULL);
+                    CHECK(s && !strcmp(s, "disabled"));
+                }
+                puts("PASS: J700 ave unit enables encoder 0, its DARTs and VENC0 power states");
+            }
+        }
+
+        /* Another SoC with an encoder at 0x289100000 is not held off. */
+        tree(1);
+        encoder(0, "apple,t8132-ave", T8140_AVE1, "okay");
+        add_encoder("ave1", T8140_AVE1);
+        add_dart("dart-ave1", 0x10000000000ULL);
+        CHECK(!dt_set_ave());
+        CHECK(!strcmp(status(0, T8140_AVE1), "okay") && firmware(0, T8140_AVE1, 0));
+        puts("PASS: non-T8140 encoder at 0x289100000 is not held off");
+    }
     return 0;
 }
 
@@ -1337,4 +1483,4 @@ def test_ave_handoff(tmp_path):
     binary = build(tmp_path, (repo / "src/kboot.c").read_text())
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.count("PASS:") == 44, run.stdout
+    assert run.stdout.count("PASS:") == 47, run.stdout

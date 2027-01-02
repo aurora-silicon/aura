@@ -13,7 +13,8 @@ stopped. Failure modes covered:
   4. a cycle recurses forever or is enabled anyway;
   5. a chain past the sanity bound is enabled, or refused without a log line;
   6. a dangling provider phandle is enabled through, or refused without a log line;
-  7. the other encoder (ave1, Dj's unit type) or the wrong encoder is enabled.
+  7. the other encoder (ave1, Dj's unit type) or the wrong encoder is enabled;
+  8. encoder 1 of the T8140 is handed over although Linux can't power it up on 27.2 firmware.
 """
 
 from pathlib import Path
@@ -270,6 +271,16 @@ int main(void)
     adt_encoder_addr = 0x285100000ULL;
     puts("PASS: encoder 1 (ave1) chain enabled, encoder 0 untouched");
 
+    /* 8: encoder 1 is held off, encoder 0 and other SoCs' encoders at that address are not. */
+    j700();
+    assert(!fdt_setprop_string(dt, node("ave0"), "compatible", "apple,t8140-ave"));
+    assert(!fdt_setprop_string(dt, node("ave1"), "compatible", "apple,t8140-ave"));
+    assert(!dt_ave_held_off(node("ave0")));
+    assert(dt_ave_held_off(node("ave1")));
+    assert(!fdt_setprop_string(dt, node("ave1"), "compatible", "apple,t8132-ave"));
+    assert(!dt_ave_held_off(node("ave1")));
+    puts("PASS: only encoder 1 of the T8140 is held off");
+
     /* 3: two providers on one node, one of them with a power-domain cell. */
     reset();
     u32 top = add("top", 0);
@@ -381,4 +392,4 @@ def test_t8140_ave_enable_walk(tmp_path):
     ], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.count("PASS:") == 7, run.stdout
+    assert run.stdout.count("PASS:") == 8, run.stdout
