@@ -53,6 +53,11 @@ bool hv_standalone_mu_active(void)
     return sim_standalone_mu;
 }
 
+bool hv_csm_prepared(void)
+{
+    return sim_csm_prepared;
+}
+
 bool hv_csm_display_prepared(void)
 {
     return sim_standalone_mu && sim_csm_prepared && boot_cpu_idx >= 0 &&
@@ -212,6 +217,25 @@ struct sim_hw {
     bool inject_a406_bad_status;
     bool inject_a406_zero_id;
     bool inject_a407_bad_status;
+    bool inject_cursor_a407_err;
+    bool custom_commit_mode;
+    bool delay_a406_ack;
+    bool delay_a407_ack;
+    bool held_a406_ack_valid;
+    u64 held_a406_ack_msg;
+    bool held_a407_ack_valid;
+    u64 held_a407_ack_msg;
+
+    /* Telemetry & DMA/arena tracking for FM-19..FM-25. */
+    u32 udelay_calls;
+    u32 last_udelay_us;
+    u32 clean_calls;
+    u64 clean_addrs[16];
+    size_t clean_sizes[16];
+    u64 disp_next_raw_iova;
+    u32 disp_tlbi_count;
+    u8 last_swap_wire[DCP_V14_SWAP_SIZE];
+    u32 last_swap_wire_id;
 
     /* Swap tracking & async D589 delay control. */
     u32 next_swap_id;
@@ -480,26 +504,37 @@ static u64 sim_now_us(void *ctx)
     return G.now_us;
 }
 
+static void sim_dcp_maybe_emit_d589(bool allow_fast_advance)
+{
+    if (!G.pending_d589 || G.drop_d589)
+        return;
+    if (allow_fast_advance && !G.delay_d589 && G.now_us < G.pending_d589_at_us)
+        G.now_us = G.pending_d589_at_us;
+    if (G.now_us < G.pending_d589_at_us)
+        return;
+    /* Emit delayed D589 swap completion callback on DCPLink stream 0 (remote=false). */
+    u32 remote_off = DCP_V14_LINK_SIDE_SIZE + DCP_V14_LINK_HALF_SIZE;
+    u32 off = 0x100U;
+    u8 *pkt = G.rpc + remote_off + off;
+    u32 total = 12U + DCP_V14_D589_IN_SIZE;
+    wr32(pkt + 0U, DCP_V14_TAG('D', 589));
+    wr32(pkt + 4U, DCP_V14_D589_IN_SIZE);
+    wr32(pkt + 8U, 0U);
+    memset(pkt + 12U, 0, DCP_V14_D589_IN_SIZE);
+    wr32(pkt + 12U, G.pending_d589_id);
+    u64 msg = DCP_V14_LINK_MSG_RPC | FIELD_PREP(DCP_V14_MSG_OFFSET, off) |
+              FIELD_PREP(DCP_V14_MSG_SIZE, total);
+    G.pending_d589 = false;
+    sim_dcp_push_rx(DCP_V14_LINK_EP, msg);
+}
+
 static void sim_udelay(void *ctx, u32 us)
 {
     (void)ctx;
+    G.udelay_calls++;
+    G.last_udelay_us = us;
     G.now_us += (u64)us;
-    if (G.pending_d589 && !G.drop_d589 && G.now_us >= G.pending_d589_at_us) {
-        /* Emit delayed D589 swap completion callback on DCPLink stream 0 (remote=false). */
-        u32 remote_off = DCP_V14_LINK_SIDE_SIZE + DCP_V14_LINK_HALF_SIZE;
-        u32 off = 0x100U;
-        u8 *pkt = G.rpc + remote_off + off;
-        u32 total = 12U + DCP_V14_D589_IN_SIZE;
-        wr32(pkt + 0U, DCP_V14_TAG('D', 589));
-        wr32(pkt + 4U, DCP_V14_D589_IN_SIZE);
-        wr32(pkt + 8U, 0U);
-        memset(pkt + 12U, 0, DCP_V14_D589_IN_SIZE);
-        wr32(pkt + 12U, G.pending_d589_id);
-        u64 msg = DCP_V14_LINK_MSG_RPC | FIELD_PREP(DCP_V14_MSG_OFFSET, off) |
-                  FIELD_PREP(DCP_V14_MSG_SIZE, total);
-        G.pending_d589 = false;
-        sim_dcp_push_rx(DCP_V14_LINK_EP, msg);
-    }
+    sim_dcp_maybe_emit_d589(false);
 }
 
 static void sim_pet_wdt(void *ctx)
@@ -1060,6 +1095,8 @@ static int sim_dcp_rtkit_recv(void *ctx, u8 *ep_out, u64 *msg_out)
 {
     (void)ctx;
     if (!G.dcp_rx_count)
+        sim_dcp_maybe_emit_d589(true);
+    if (!G.dcp_rx_count)
         return 0;
     struct sim_mbox_msg m = G.dcp_rx[G.dcp_rx_head];
     G.dcp_rx_head = (G.dcp_rx_head + 1U) % ARRAY_SIZE(G.dcp_rx);
@@ -1255,7 +1292,12 @@ static int sim_dcp_rtkit_send(void *ctx, u8 ep, u64 msg)
         u32 id = G.inject_a406_zero_id ? 0U : G.next_swap_id++;
         wr32(pkt + 12U + in_sz + 0U, id);
         wr32(pkt + 12U + in_sz + 4U, G.inject_a406_bad_status ? 5U : 0U);
-        sim_dcp_push_rx(DCP_V14_LINK_EP, reply_msg);
+        if (G.delay_a406_ack) {
+            G.held_a406_ack_valid = true;
+            G.held_a406_ack_msg = reply_msg;
+        } else {
+            sim_dcp_push_rx(DCP_V14_LINK_EP, reply_msg);
+        }
         return 0;
     }
 
@@ -1264,14 +1306,24 @@ static int sim_dcp_rtkit_send(void *ctx, u8 ep, u64 msg)
         G.a407_calls++;
         CHECK(in_sz == DCP_V14_SWAP_SIZE && out_sz == 12U);
         u32 swap_id = G.next_swap_id - 1U;
-        sim_dcp_verify_a407_wire(pkt + 12U, swap_id);
+        memcpy(G.last_swap_wire, pkt + 12U, DCP_V14_SWAP_SIZE);
+        G.last_swap_wire_id = swap_id;
+        if (!G.custom_commit_mode)
+            sim_dcp_verify_a407_wire(pkt + 12U, swap_id);
 
+        bool cursor_vis = (pkt[12U + DCP_V14_SWAP_SURF_NULL(1U)] == 0U);
+        bool err = G.inject_a407_bad_status || (G.inject_cursor_a407_err && cursor_vis);
         memset(pkt + 12U + in_sz, 0, 12U);
-        if (G.inject_a407_bad_status)
+        if (err)
             wr32(pkt + 12U + in_sz + 5U, 0xdeadU);
-        sim_dcp_push_rx(DCP_V14_LINK_EP, reply_msg);
+        if (G.delay_a407_ack) {
+            G.held_a407_ack_valid = true;
+            G.held_a407_ack_msg = reply_msg;
+        } else {
+            sim_dcp_push_rx(DCP_V14_LINK_EP, reply_msg);
+        }
 
-        if (!G.inject_a407_bad_status) {
+        if (!err) {
             G.pending_d589 = true;
             G.pending_d589_id = swap_id;
             G.pending_d589_at_us = G.now_us + (G.delay_d589 ? 5000ULL : 100ULL);
@@ -1325,6 +1377,44 @@ static int sim_dcp_piodma_map_verify(void *ctx, u64 iova, u64 phys, size_t size)
     return -EINVAL;
 }
 
+static int sim_dcp_disp_map_arena(void *ctx, u32 arena_id, u64 phys_pa, size_t size, u64 *iova_out)
+{
+    (void)ctx;
+    (void)arena_id;
+    (void)phys_pa;
+    u64 vm_base = G.probe.fb_iova & ~0xfffffffffULL;
+    u64 fb_raw = G.probe.fb_iova & 0xfffffffffULL;
+    u64 fb_size =
+        ((u64)G.probe.fb_stride * (u64)G.probe.fb_height + (SZ_16K - 1ULL)) & ~(u64)(SZ_16K - 1ULL);
+    u64 fb_end = fb_raw + fb_size;
+    u64 aligned = ((u64)size + (0x2000000ULL - 1ULL)) & ~(0x2000000ULL - 1ULL);
+    u64 base = G.disp_next_raw_iova ? G.disp_next_raw_iova : 0x10000000ULL;
+    if (!vm_base && !G.disp_next_raw_iova) {
+        u64 fb_slot_end = (fb_end + (0x2000000ULL - 1ULL)) & ~(0x2000000ULL - 1ULL);
+        if (fb_slot_end > 0ULL && fb_slot_end < base)
+            base = fb_slot_end;
+    }
+    while (base < fb_end && fb_raw < base + aligned)
+        base += 0x2000000ULL;
+    G.disp_next_raw_iova = base + aligned;
+    G.disp_tlbi_count++;
+    G.sid0_mutations++;
+    *iova_out = vm_base | base;
+    return 0;
+}
+
+static void sim_dcp_dma_clean(void *ctx, void *cpu, size_t size)
+{
+    (void)ctx;
+    if (size == 0U)
+        return;
+    if (G.clean_calls < ARRAY_SIZE(G.clean_addrs)) {
+        G.clean_addrs[G.clean_calls] = (u64)(uintptr_t)cpu;
+        G.clean_sizes[G.clean_calls] = size;
+    }
+    G.clean_calls++;
+}
+
 static const struct hv_csm_dcp_v14_io sim_dcp_io = {
     .ctx = &G,
     .probe_hw = sim_dcp_probe_hw,
@@ -1335,6 +1425,8 @@ static const struct hv_csm_dcp_v14_io sim_dcp_io = {
     .rtkit_recv = sim_dcp_rtkit_recv,
     .dcp_dma_alloc = sim_dcp_dma_alloc,
     .piodma_map_verify = sim_dcp_piodma_map_verify,
+    .disp_map_arena = sim_dcp_disp_map_arena,
+    .dma_clean = sim_dcp_dma_clean,
     .now_us = sim_now_us,
     .udelay = sim_udelay,
     .pet_wdt = sim_pet_wdt,
@@ -2002,10 +2094,26 @@ struct sim_v27 {
     u64 last_expected_prev_24mhz;
     bool have_prev_24mhz;
 
-    /* Pending async D594 completion. */
+    /* Pending async D594 completion & async ACK holding for FM-19..FM-25. */
     bool pending_d594;
     u32 pending_d594_id;
     u64 pending_d594_at_us;
+    bool delay_a456_ack;
+    bool delay_a458_ack;
+    bool held_a456_ack_valid;
+    u64 held_a456_ack_msg;
+    bool held_a458_ack_valid;
+    u64 held_a458_ack_msg;
+    bool custom_commit_mode;
+    u32 udelay_calls;
+    u32 last_udelay_us;
+    u32 clean_calls;
+    u64 clean_addrs[16];
+    size_t clean_sizes[16];
+    u64 disp_next_raw_iova;
+    u32 disp_tlbi_count;
+    u8 last_swap_wire[DCP_V27_SWAP_SIZE];
+    u32 last_swap_wire_id;
 
     /* A451 callback storm & A463 nested D586 state machine. */
     bool a451_in_progress;
@@ -2058,69 +2166,78 @@ static u64 v27_sim_now_24mhz(void *ctx)
 
 static void v27_sim_emit_cb(u8 ctx, u32 tag, const void *in, u32 in_sz, u32 out_sz);
 
+static void v27_sim_maybe_emit_d594(bool allow_fast_advance)
+{
+    if (!V.pending_d594 || V.drop_d594)
+        return;
+    if (allow_fast_advance && !V.delay_d594 && !V.pending_d589_for_swap &&
+        !V.inject_idle_d589_then_d594 && !V.inject_idle_d589_stall &&
+        V.now_us < V.pending_d594_at_us)
+        V.now_us = V.pending_d594_at_us;
+    if (V.now_us < V.pending_d594_at_us)
+        return;
+
+    V.pending_d594 = false;
+    if (V.pending_d589_for_swap) {
+        V.pending_d589_for_swap = false;
+        u8 d589_in[0xe4];
+        memset(d589_in, 0, sizeof(d589_in));
+        wr32(d589_in, V.pending_d589_swap_id);
+        v27_sim_emit_cb(DCP_V27_CTX_CB, DCP_V27_TAG('D', 589), d589_in, sizeof(d589_in), 0xe0U);
+        return;
+    }
+    u32 base = DCP_V27_CH_ASYNC_BASE;
+    /* Emit D590 (20B post-swap release notification) + D594 (0x730B swap_complete). */
+    u32 d590_off = 0U;
+    u8 *p590 = V.shmem + base + d590_off;
+    wr32(p590 + 0U, DCP_V27_TAG('D', 590));
+    wr32(p590 + 4U, 0x14U);
+    wr32(p590 + 8U, 0U);
+    memset(p590 + 12U, 0, 0x14U);
+    u32 burst = V.inject_cb_burst ? 80U : 1U;
+    for (u32 b = 0; b < burst; b++) {
+        v27_sim_push_rx(DCP_V27_EP_IOMFB,
+                        DCP_V27_MSG_TYPE_MSG | ((u64)DCP_V27_CTX_ASYNC << DCP_V27_MSG_CTX_SHIFT) |
+                            ((u64)d590_off << DCP_V27_MSG_OFF_SHIFT) | ((u64)(12U + 0x14U) << 32));
+    }
+
+    if (V.inject_d597_abort) {
+        u32 d597_off = 0x40U;
+        u8 *p597 = V.shmem + base + d597_off;
+        wr32(p597 + 0U, DCP_V27_TAG('D', 597));
+        wr32(p597 + 4U, 4U);
+        wr32(p597 + 8U, 0U);
+        wr32(p597 + 12U, V.pending_d594_id);
+        v27_sim_push_rx(DCP_V27_EP_IOMFB,
+                        DCP_V27_MSG_TYPE_MSG | ((u64)DCP_V27_CTX_ASYNC << DCP_V27_MSG_CTX_SHIFT) |
+                            ((u64)d597_off << DCP_V27_MSG_OFF_SHIFT) | ((u64)16U << 32));
+        return;
+    }
+
+    u32 d594_off = 0x40U;
+    u32 d594_in = V.inject_d594_bad_len ? 0x100U : DCP_V27_D594_IN_SIZE;
+    u8 *p594 = V.shmem + base + d594_off;
+    wr32(p594 + 0U, DCP_V27_TAG('D', 594));
+    wr32(p594 + 4U, d594_in);
+    wr32(p594 + 8U, 0U);
+    memset(p594 + 12U, 0, d594_in);
+    wr32(p594 + 12U, V.pending_d594_id);
+    if (d594_in == DCP_V27_D594_IN_SIZE) {
+        wr32(p594 + 12U + 0x727U, V.inject_d594_high_info_cnt ? 9U : 1U);
+        p594[12U + 0x72cU] = 0U;
+    }
+    v27_sim_push_rx(DCP_V27_EP_IOMFB,
+                    DCP_V27_MSG_TYPE_MSG | ((u64)DCP_V27_CTX_ASYNC << DCP_V27_MSG_CTX_SHIFT) |
+                        ((u64)d594_off << DCP_V27_MSG_OFF_SHIFT) | ((u64)(12U + d594_in) << 32));
+}
+
 static void v27_sim_udelay(void *ctx, u32 us)
 {
     (void)ctx;
+    V.udelay_calls++;
+    V.last_udelay_us = us;
     V.now_us += (u64)us;
-    if (V.pending_d594 && !V.drop_d594 && V.now_us >= V.pending_d594_at_us) {
-        V.pending_d594 = false;
-        if (V.pending_d589_for_swap) {
-            V.pending_d589_for_swap = false;
-            u8 d589_in[0xe4];
-            memset(d589_in, 0, sizeof(d589_in));
-            wr32(d589_in, V.pending_d589_swap_id);
-            v27_sim_emit_cb(DCP_V27_CTX_CB, DCP_V27_TAG('D', 589), d589_in, sizeof(d589_in), 0xe0U);
-            return;
-        }
-        u32 base = DCP_V27_CH_ASYNC_BASE;
-        /* Emit D590 (20B post-swap release notification) + D594 (0x730B swap_complete). */
-        u32 d590_off = 0U;
-        u8 *p590 = V.shmem + base + d590_off;
-        wr32(p590 + 0U, DCP_V27_TAG('D', 590));
-        wr32(p590 + 4U, 0x14U);
-        wr32(p590 + 8U, 0U);
-        memset(p590 + 12U, 0, 0x14U);
-        u32 burst = V.inject_cb_burst ? 80U : 1U;
-        for (u32 b = 0; b < burst; b++) {
-            v27_sim_push_rx(
-                DCP_V27_EP_IOMFB,
-                DCP_V27_MSG_TYPE_MSG | ((u64)DCP_V27_CTX_ASYNC << DCP_V27_MSG_CTX_SHIFT) |
-                    ((u64)d590_off << DCP_V27_MSG_OFF_SHIFT) | ((u64)(12U + 0x14U) << 32));
-        }
-
-        if (V.inject_d597_abort) {
-            u32 d597_off = 0x40U;
-            u8 *p597 = V.shmem + base + d597_off;
-            wr32(p597 + 0U, DCP_V27_TAG('D', 597));
-            wr32(p597 + 4U, 4U);
-            wr32(p597 + 8U, 0U);
-            wr32(p597 + 12U, V.pending_d594_id);
-            v27_sim_push_rx(DCP_V27_EP_IOMFB,
-                            DCP_V27_MSG_TYPE_MSG |
-                                ((u64)DCP_V27_CTX_ASYNC << DCP_V27_MSG_CTX_SHIFT) |
-                                ((u64)d597_off << DCP_V27_MSG_OFF_SHIFT) | ((u64)16U << 32));
-            return;
-        }
-
-        u32 d594_off = 0x40U;
-        u32 d594_in = V.inject_d594_bad_len ? 0x100U : DCP_V27_D594_IN_SIZE;
-        u8 *p594 = V.shmem + base + d594_off;
-        wr32(p594 + 0U, DCP_V27_TAG('D', 594));
-        wr32(p594 + 4U, d594_in);
-        wr32(p594 + 8U, 0U);
-        memset(p594 + 12U, 0, d594_in);
-        wr32(p594 + 12U, V.pending_d594_id);
-        if (d594_in == DCP_V27_D594_IN_SIZE) {
-            /* Set valid swap_data_null=0 and swap_info_count=1 (or uninitialized >8 if injected).
-             */
-            wr32(p594 + 12U + 0x727U, V.inject_d594_high_info_cnt ? 9U : 1U);
-            p594[12U + 0x72cU] = 0U;
-        }
-        v27_sim_push_rx(DCP_V27_EP_IOMFB, DCP_V27_MSG_TYPE_MSG |
-                                              ((u64)DCP_V27_CTX_ASYNC << DCP_V27_MSG_CTX_SHIFT) |
-                                              ((u64)d594_off << DCP_V27_MSG_OFF_SHIFT) |
-                                              ((u64)(12U + d594_in) << 32));
-    }
+    v27_sim_maybe_emit_d594(false);
 }
 
 /* ---- OSSerialize TimingElements encoder matching Linux parser-test.c ---- */
@@ -2931,6 +3048,8 @@ static int v27_sim_rtkit_recv(void *ctx, u8 *ep_out, u64 *msg_out)
 {
     (void)ctx;
     if (V.rx_count == 0U)
+        v27_sim_maybe_emit_d594(true);
+    if (V.rx_count == 0U)
         return 0;
     struct sim_mbox_msg m = V.rx[V.rx_head];
     V.rx_head = (V.rx_head + 1U) % ARRAY_SIZE(V.rx);
@@ -3435,7 +3554,12 @@ static int v27_sim_rtkit_send(void *ctx, u8 ep, u64 msg)
         u32 id = V.inject_a456_zero_id ? 0U : V.next_swap_id++;
         wr32(out_p + 0U, id);
         wr32(out_p + 4U, V.inject_a456_bad_status ? 7U : 0U);
-        v27_sim_push_rx(DCP_V27_EP_IOMFB, ack_word);
+        if (V.delay_a456_ack) {
+            V.held_a456_ack_valid = true;
+            V.held_a456_ack_msg = ack_word;
+        } else {
+            v27_sim_push_rx(DCP_V27_EP_IOMFB, ack_word);
+        }
         return 0;
     }
 
@@ -3444,7 +3568,10 @@ static int v27_sim_rtkit_send(void *ctx, u8 ep, u64 msg)
         V.a458_calls++;
         CHECK(in_sz == DCP_V27_SWAP_SIZE && out_sz == 12U);
         u32 swap_id = V.next_swap_id - 1U;
-        v27_sim_verify_a458_wire(in_p, swap_id);
+        memcpy(V.last_swap_wire, in_p, DCP_V27_SWAP_SIZE);
+        V.last_swap_wire_id = swap_id;
+        if (!V.custom_commit_mode)
+            v27_sim_verify_a458_wire(in_p, swap_id);
 
         memset(out_p, 0, 12U);
         if (V.inject_a458_out0_one)
@@ -3453,7 +3580,12 @@ static int v27_sim_rtkit_send(void *ctx, u8 ep, u64 msg)
             out_p[0] = 2U;
         if (V.inject_a458_bad_status)
             wr32(out_p + 5U, 0xbadU);
-        v27_sim_push_rx(DCP_V27_EP_IOMFB, ack_word);
+        if (V.delay_a458_ack) {
+            V.held_a458_ack_valid = true;
+            V.held_a458_ack_msg = ack_word;
+        } else {
+            v27_sim_push_rx(DCP_V27_EP_IOMFB, ack_word);
+        }
 
         if (!V.inject_a458_bad_status && !V.inject_a458_bad_bool) {
             if (V.inject_idle_d589_then_d594 || V.inject_idle_d589_stall) {
@@ -3539,6 +3671,43 @@ static u32 v27_sim_read_dart_err(void *ctx, bool disp0)
     return disp0 ? V.inject_dart_disp0_err : V.inject_dart_dcp_err;
 }
 
+static int v27_sim_disp_map_arena(void *ctx, u32 arena_id, u64 phys_pa, size_t size, u64 *iova_out)
+{
+    (void)ctx;
+    (void)arena_id;
+    (void)phys_pa;
+    u64 vm_base = V.probe.fb_iova & ~0xfffffffffULL;
+    u64 fb_raw = V.probe.fb_iova & 0xfffffffffULL;
+    u64 fb_size =
+        ((u64)V.probe.fb_stride * (u64)V.probe.fb_height + (SZ_16K - 1ULL)) & ~(u64)(SZ_16K - 1ULL);
+    u64 fb_end = fb_raw + fb_size;
+    u64 aligned = ((u64)size + (0x2000000ULL - 1ULL)) & ~(0x2000000ULL - 1ULL);
+    u64 base = V.disp_next_raw_iova ? V.disp_next_raw_iova : 0x10000000ULL;
+    if (!vm_base && !V.disp_next_raw_iova) {
+        u64 fb_slot_end = (fb_end + (0x2000000ULL - 1ULL)) & ~(0x2000000ULL - 1ULL);
+        if (fb_slot_end > 0ULL && fb_slot_end < base)
+            base = fb_slot_end;
+    }
+    while (base < fb_end && fb_raw < base + aligned)
+        base += 0x2000000ULL;
+    V.disp_next_raw_iova = base + aligned;
+    V.disp_tlbi_count++;
+    *iova_out = vm_base | base;
+    return 0;
+}
+
+static void v27_sim_dma_clean(void *ctx, void *cpu, size_t size)
+{
+    (void)ctx;
+    if (size == 0U)
+        return;
+    if (V.clean_calls < ARRAY_SIZE(V.clean_addrs)) {
+        V.clean_addrs[V.clean_calls] = (u64)(uintptr_t)cpu;
+        V.clean_sizes[V.clean_calls] = size;
+    }
+    V.clean_calls++;
+}
+
 static const struct hv_csm_dcp_v27_io sim_v27_io = {
     .ctx = &V,
     .probe_hw = v27_sim_probe_hw,
@@ -3550,6 +3719,8 @@ static const struct hv_csm_dcp_v27_io sim_v27_io = {
     .rtkit_recv = v27_sim_rtkit_recv,
     .dcp_dma_alloc = v27_sim_dma_alloc,
     .piodma_map_verify = v27_sim_piodma_map_verify,
+    .disp_map_arena = v27_sim_disp_map_arena,
+    .dma_clean = v27_sim_dma_clean,
     .adt_get_disp_prop = v27_sim_adt_disp_prop,
     .now_us = v27_sim_now_us,
     .now_24mhz = v27_sim_now_24mhz,
@@ -4418,6 +4589,1112 @@ static void test_fm18_v27_a463_status_and_refresh_validation(void)
            "verified\n");
 }
 
+/* =========================================================================
+ * FM-19..FM-25: Direct Zero-Copy Scanout, Hardware Scaling, Layer-1/3
+ * Hardware Cursor, Off-bhl Fast Path & 4-State Async State Machine Tests
+ * ========================================================================= */
+
+static u64 sim_ram_allow_lo;
+static u64 sim_ram_allow_hi;
+static u64 sim_ram_deny_lo;
+static u64 sim_ram_deny_hi;
+static u64 sim_ram_desc_pa;
+static u64 sim_ram_desc_sz;
+
+static bool sim_test_ram_validator(u64 pa, u64 size)
+{
+    if (!pa || !size || pa > UINT64_MAX - size)
+        return false;
+    u64 end = pa + size;
+    if (sim_ram_desc_pa && pa >= sim_ram_desc_pa && end <= sim_ram_desc_pa + sim_ram_desc_sz)
+        return true;
+    if (pa < sim_ram_allow_lo || end > sim_ram_allow_hi)
+        return false;
+    if (sim_ram_deny_hi > sim_ram_deny_lo && pa < sim_ram_deny_hi && sim_ram_deny_lo < end)
+        return false;
+    return true;
+}
+
+static void v27_sim_release_a456_ack(void)
+{
+    CHECK(V.held_a456_ack_valid);
+    V.held_a456_ack_valid = false;
+    v27_sim_push_rx(DCP_V27_EP_IOMFB, V.held_a456_ack_msg);
+}
+
+static void v27_sim_release_a458_ack(void)
+{
+    CHECK(V.held_a458_ack_valid);
+    V.held_a458_ack_valid = false;
+    v27_sim_push_rx(DCP_V27_EP_IOMFB, V.held_a458_ack_msg);
+}
+
+static void v14_sim_release_a406_ack(void)
+{
+    CHECK(G.held_a406_ack_valid);
+    G.held_a406_ack_valid = false;
+    sim_dcp_push_rx(DCP_V14_LINK_EP, G.held_a406_ack_msg);
+}
+
+static void v14_sim_release_a407_ack(void)
+{
+    CHECK(G.held_a407_ack_valid);
+    G.held_a407_ack_valid = false;
+    sim_dcp_push_rx(DCP_V14_LINK_EP, G.held_a407_ack_msg);
+}
+
+static struct hv_csm_display_commit_desc make_pri_desc(u32 arena_id, u32 fmt, u64 offset, u32 sw,
+                                                       u32 sh, u32 pitch, u16 cs,
+                                                       struct hv_csm_disp_rect src,
+                                                       struct hv_csm_disp_rect dst, u32 extra_flags)
+{
+    struct hv_csm_display_commit_desc d;
+    memset(&d, 0, sizeof(d));
+    d.version = HV_CSM_DISP_COMMIT_VERSION;
+    d.flags = HV_CSM_DISP_COMMIT_PRIMARY_UPDATE | extra_flags;
+    d.pri_arena_id = arena_id;
+    d.pri_format = fmt;
+    d.pri_offset = offset;
+    d.pri_surf_w = sw;
+    d.pri_surf_h = sh;
+    d.pri_pitch = pitch;
+    d.pri_colorspace = cs;
+    d.pri_src = src;
+    d.pri_dst = dst;
+    return d;
+}
+
+static void test_fm19_async_4state_coalesce_vsync_and_off_bhl(void)
+{
+    _Alignas(64) struct hv_csm_display_commit_desc d1, d2, d3, dsync;
+
+    /* ---- Part A: V27.2 4-state async, coalesced auto-kick, lockless VSYNC_INFO, off-bhl ---- */
+    v27_sim_reset(T6031, 30U, true);
+
+    /* Unprobed VSYNC_INFO -> OFF (0) */
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[0] == HV_CSM_CTL_ACK && r[1] == 0ULL && r[2] == 0ULL);
+        CHECK((r[3] & 0xfULL) == HV_CSM_DISP_VSYNC_STATE_OFF);
+    }
+
+    /* Probed / ready VSYNC_INFO -> INIT (1) */
+    CHECK(hv_csm_display_available());
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[1] == 0ULL && r[2] == 0ULL && r[3] == HV_CSM_DISP_VSYNC_STATE_INIT);
+    }
+
+    /* INIT & MAP_ARENA must defer to bhl (unlocked_call returns false on HVC#0). */
+    {
+        u64 r_init[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(!hv_csm_display_unlocked_call(true, r_init));
+        CHECK(hv_csm_display_hvc(r_init));
+        CHECK((s64)r_init[1] == 0);
+    }
+
+    /* Active idle VSYNC_INFO -> ACTIVE (2), no inflight/pending */
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[1] == 0ULL && r[2] == 0ULL && r[3] == HV_CSM_DISP_VSYNC_STATE_ACTIVE);
+    }
+
+    /* Map arena 0 (32 MiB) via bhl path (unlocked_call defers). */
+    u64 arena0_iova = 0;
+    {
+        u64 r_map[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, 0x900000000ULL,
+                        32ULL * 1024ULL * 1024ULL};
+        CHECK(!hv_csm_display_unlocked_call(true, r_map));
+        CHECK(hv_csm_display_hvc(r_map));
+        CHECK((s64)r_map[1] == 0 && r_map[2] != 0ULL && r_map[3] == 0ULL);
+        arena0_iova = r_map[2];
+    }
+
+    /* Step-by-step 4-state async progression with ZERO udelay calls! */
+    V.custom_commit_mode = true;
+    V.delay_a456_ack = true;
+    V.delay_a458_ack = true;
+    V.delay_d594 = true;
+    V.udelay_calls = 0U;
+
+    struct hv_csm_disp_rect src = {0, 0, 1920, 1080};
+    struct hv_csm_disp_rect dst = {0, 0, 3456, 2234};
+    d1 = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U, 0U, src, dst,
+                       0U);
+    d2 = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0x800000ULL, 1920U, 1080U, 1920U * 4U, 0U, src,
+                       dst, 0U);
+    d3 = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0x1000000ULL, 1920U, 1080U, 1920U * 4U, 0U,
+                       src, dst, 0U);
+
+    /* Frame 1: IDLE -> A456_SENT, runs OFF bhl, returns 0 with 0 udelay. */
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d1, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[0] == HV_CSM_CTL_ACK && (s64)r[1] == 0 && r[2] == 0ULL);
+        CHECK(V.a456_calls == 1U && V.a458_calls == 0U && V.udelay_calls == 0U);
+        CHECK(hv_csm_display_poll_hz() == 4000U);
+    }
+
+    /* AP vCPU lockless VSYNC_INFO observes ACTIVE | SWAP_INFLIGHT (!PENDING). */
+    sim_cur_cpu = 3;
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(false, r));
+        CHECK(r[1] == 0ULL && r[2] == 0ULL);
+        CHECK(r[3] == (HV_CSM_DISP_VSYNC_STATE_ACTIVE | HV_CSM_DISP_VSYNC_SWAP_INFLIGHT));
+    }
+    sim_cur_cpu = 0;
+
+    /* A456 ACK -> hv_csm_display_poll() advances A456_SENT -> A458_SENT (Frame 1's IOVA). */
+    v27_sim_release_a456_ack();
+    hv_csm_display_poll();
+    CHECK(V.a458_calls == 1U && V.udelay_calls == 0U && hv_csm_display_poll_hz() == 4000U);
+    CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == arena0_iova);
+
+    /* A458 ACK -> hv_csm_display_poll() advances A458_SENT -> SWAP_INFLIGHT (poll drops to 1 kHz).
+     */
+    v27_sim_release_a458_ack();
+    hv_csm_display_poll();
+    CHECK(V.a456_calls == 1U && V.udelay_calls == 0U && hv_csm_display_poll_hz() == 1000U);
+
+    /* Frame 2 arrives while SWAP_INFLIGHT: coalesces into 1-deep pending_commit, returns 1, 0
+     * udelay. */
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d2, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK((s64)r[1] == 1 && V.a456_calls == 1U && V.udelay_calls == 0U);
+    }
+
+    /* AP vCPU observes ACTIVE | SWAP_INFLIGHT | PENDING! */
+    sim_cur_cpu = 2;
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[3] == (HV_CSM_DISP_VSYNC_STATE_ACTIVE | HV_CSM_DISP_VSYNC_SWAP_INFLIGHT |
+                       HV_CSM_DISP_VSYNC_PENDING));
+    }
+    sim_cur_cpu = 0;
+
+    /* Frame 3 overwrites Frame 2 in 1-deep pending_commit (latest-wins!). */
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d3, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK((s64)r[1] == 1 && V.a456_calls == 1U && V.udelay_calls == 0U);
+    }
+
+    /* Advance past D594 time -> hv_csm_display_poll() harvests D594 (vblank_seq=1) AND
+     * IMMEDIATELY auto-kicks A456 for coalesced Frame 3! */
+    V.now_us += 6000ULL;
+    u64 expected_ts1 = V.now_us * 24ULL;
+    hv_csm_display_poll();
+    CHECK(V.a456_calls == 2U && V.udelay_calls == 0U && hv_csm_display_poll_hz() == 4000U);
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[1] == 1ULL && r[2] == expected_ts1);
+        CHECK(r[3] == (HV_CSM_DISP_VSYNC_STATE_ACTIVE | HV_CSM_DISP_VSYNC_SWAP_INFLIGHT));
+    }
+
+    /* Complete auto-kicked Frame 3 and verify Frame 3 (0x1000000), NOT Frame 2, hit wire! */
+    v27_sim_release_a456_ack();
+    hv_csm_display_poll();
+    CHECK(V.a458_calls == 2U && V.udelay_calls == 0U);
+    CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == arena0_iova + 0x1000000ULL);
+    v27_sim_release_a458_ack();
+    hv_csm_display_poll();
+    V.now_us += 6000ULL;
+    u64 expected_ts2 = V.now_us * 24ULL;
+    hv_csm_display_poll();
+    CHECK(V.udelay_calls == 0U && hv_csm_display_poll_hz() == 0U);
+
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[1] == 2ULL && r[2] == expected_ts2 && r[3] == HV_CSM_DISP_VSYNC_STATE_ACTIVE);
+    }
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_STATS, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r));
+        CHECK(r[1] == 2ULL && (r[2] & 0x00ffffffffffffffULL) == 2ULL &&
+              (r[2] >> 56) == HV_CSM_DISP_STATE_ACTIVE);
+    }
+
+    /* Security / off-bhl gating:
+     * - SYNC_WAIT PRESENT & COMMIT defer to bhl (unlocked_call returns false).
+     * - Non-HVC#0 mutating calls return -EPERM with 0 RPCs; read-only ops succeed.
+     * - AP vCPU mutating calls return -EPERM without poisoning BSP. */
+    dsync = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U, 0U, src,
+                          dst, HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    {
+        u64 rp[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_PRESENT, HV_CSM_DISP_PRESENT_SYNC_WAIT,
+                     0};
+        CHECK(!hv_csm_display_unlocked_call(true, rp));
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&dsync, 0};
+        CHECK(!hv_csm_display_unlocked_call(true, rc));
+
+        /* Non-HVC#0 (SMC / non-zero imm) rejected on mutating ops with 0 sends. */
+        u32 sends_before = V.total_sends;
+        u64 r_smc_c[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d1, 0};
+        CHECK(hv_csm_display_unlocked_call(false, r_smc_c) && (s64)r_smc_c[1] == -EPERM);
+        u64 r_smc_m[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL, 0x910000000ULL,
+                          SZ_16K};
+        CHECK(hv_csm_display_unlocked_call(false, r_smc_m) && (s64)r_smc_m[1] == -EPERM);
+        CHECK(V.total_sends == sends_before);
+
+        /* AP vCPU rejected on MAP_ARENA and COMMIT without latching FAILED. */
+        sim_cur_cpu = 1;
+        u64 r_ap_c[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d1, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_ap_c) && (s64)r_ap_c[1] == -EPERM);
+        u64 r_ap_m[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL, 0x910000000ULL,
+                         SZ_16K};
+        CHECK(hv_csm_display_hvc(r_ap_m) && (s64)r_ap_m[1] == -EPERM);
+        sim_cur_cpu = 0;
+        CHECK(V.total_sends == sends_before && hv_csm_display_is_active());
+    }
+
+    /* SYNC_WAIT COMMIT uses tight 2 us polling (DCP_V27_SYNC_POLL_US == 2). */
+    V.delay_a456_ack = false;
+    V.delay_a458_ack = false;
+    V.delay_d594 = true;
+    V.udelay_calls = 0U;
+    V.last_udelay_us = 0U;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&dsync, 0};
+        CHECK(hv_csm_display_hvc(rc));
+        CHECK((s64)rc[1] == 0 && rc[2] == 3ULL && V.udelay_calls > 0U && V.last_udelay_us == 2U);
+    }
+
+    /* ---- Part B: V14.7 4-state async (A406 -> A407 -> INFLIGHT -> D589 -> auto-kick) ---- */
+    sim_reset(T6031, 30U);
+    hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    u64 v14_arena_iova = 0;
+    {
+        u64 r_map[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, 0x900000000ULL,
+                        32ULL * 1024ULL * 1024ULL};
+        CHECK(hv_csm_display_hvc(r_map) && (s64)r_map[1] == 0);
+        v14_arena_iova = r_map[2];
+    }
+
+    G.custom_commit_mode = true;
+    G.delay_a406_ack = true;
+    G.delay_a407_ack = true;
+    G.delay_d589 = true;
+    G.udelay_calls = 0U;
+
+    {
+        u64 r1[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d1, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r1) && (s64)r1[1] == 0);
+        CHECK(G.a406_calls == 1U && G.a407_calls == 0U && G.udelay_calls == 0U);
+        CHECK(hv_csm_display_poll_hz() == 4000U);
+    }
+    v14_sim_release_a406_ack();
+    hv_csm_display_poll();
+    CHECK(G.a407_calls == 1U && G.udelay_calls == 0U &&
+          rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == v14_arena_iova);
+    v14_sim_release_a407_ack();
+    hv_csm_display_poll();
+    CHECK(hv_csm_display_poll_hz() == 1000U && G.udelay_calls == 0U);
+
+    {
+        u64 r2[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d3, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r2) && (s64)r2[1] == 1 && G.udelay_calls == 0U);
+    }
+
+    G.now_us += 6000ULL;
+    hv_csm_display_poll();
+    /* D589 completed Frame 1 AND auto-kicked Frame 3! */
+    CHECK(G.a406_calls == 2U && G.udelay_calls == 0U && hv_csm_display_poll_hz() == 4000U);
+    v14_sim_release_a406_ack();
+    hv_csm_display_poll();
+    CHECK(G.a407_calls == 2U &&
+          rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == v14_arena_iova + 0x1000000ULL);
+    v14_sim_release_a407_ack();
+    hv_csm_display_poll();
+    G.now_us += 6000ULL;
+    hv_csm_display_poll();
+    CHECK(G.udelay_calls == 0U && hv_csm_display_poll_hz() == 0U);
+
+    /* V14 SYNC_WAIT uses 2 us poll, and watchdog failure sets VSYNC_INFO state == FAILED (3). */
+    G.delay_a406_ack = false;
+    G.delay_a407_ack = false;
+    G.udelay_calls = 0U;
+    G.last_udelay_us = 0U;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&dsync, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0 && rc[2] == 3ULL && G.last_udelay_us == 2U);
+    }
+    G.drop_d589 = true;
+    {
+        u64 rf[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d1, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rf) && (s64)rf[1] == 0);
+        G.now_us += 600000ULL;
+        hv_csm_display_poll();
+        u64 rv[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rv));
+        CHECK(rv[3] == HV_CSM_DISP_VSYNC_STATE_FAILED);
+    }
+
+    printf("[PASS] FM-19: 4-state async (V27+V14, 0 udelay), 1-deep coalesce auto-kick, lockless "
+           "VSYNC_INFO & off-bhl fast path verified\n");
+}
+
+static void test_fm20_v27_192k_clamp_and_20ms_grace_regression(void)
+{
+    /* 1. Direct unit checks for hv_csm_dcp_v27_clamp_prev_time (192000 ticks = 8.0 ms @ 24 MHz). */
+    u64 now = 100000000ULL;
+    CHECK(hv_csm_dcp_v27_clamp_prev_time(now, 0ULL) == now);
+    CHECK(hv_csm_dcp_v27_clamp_prev_time(now, now + 500ULL) == now);
+    CHECK(hv_csm_dcp_v27_clamp_prev_time(now, now - 192000ULL) == now - 192000ULL);
+    CHECK(hv_csm_dcp_v27_clamp_prev_time(now, now - 192001ULL) == now - 192000ULL);
+    CHECK(hv_csm_dcp_v27_clamp_prev_time(now, now - 400000ULL) == now - 192000ULL);
+    CHECK(hv_csm_dcp_v27_clamp_prev_time(now, now - 48000000ULL) == now - 192000ULL);
+
+    /* 2. Live V27.2 wire check: 25 ms gap clamps timestamp[0] - timestamp[1] to exact 192000! */
+    v27_sim_reset(T6031, 30U, true);
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
+    V.now_us += 25000ULL; /* 25 ms = 600000 ticks > 192000 */
+    CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
+    {
+        u64 ts0 = rd64(V.last_swap_wire + DCP_V27_SWAP_TIMESTAMP(0U));
+        u64 ts1 = rd64(V.last_swap_wire + DCP_V27_SWAP_TIMESTAMP(1U));
+        u64 ts6 = rd64(V.last_swap_wire + DCP_V27_SWAP_TIMESTAMP(6U));
+        CHECK(ts0 == ts6 && ts0 - ts1 == 192000ULL);
+    }
+
+    /* 3. Live V14.7 wire check: timestamps stay constant 120 regardless of elapsed time. */
+    sim_reset(T6031, 30U);
+    hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
+    G.now_us += 25000ULL;
+    CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
+    CHECK(rd64(G.last_swap_wire + 0x00U) == 120ULL && rd64(G.last_swap_wire + 0x08U) == 120ULL &&
+          rd64(G.last_swap_wire + 0x30U) == 120ULL);
+
+    /* 4. BUG FIX #1 (20 ms freeze bug regression): normal < 500 ms flip with intermediate D589
+     * + EP 0x20 callbacks MUST execute 0 udelay calls (0 us spin), NEVER the 20 ms grace loop! */
+    v27_sim_reset(T6031, 30U, true);
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    V.delay_d594 = true;
+    CHECK(hv_csm_display_present(0ULL) == 0); /* Frame 1 inflight, D594 due at +5000 us */
+    V.now_us += 2000ULL;                      /* 2 ms << 500 ms watchdog */
+
+    /* Inject BOTH an intermediate D589 callback and an EP 0x20 powerlog report while inflight! */
+    u8 d589_in[0xe4] = {0};
+    wr32(d589_in, V.pending_d594_id);
+    v27_sim_emit_cb(DCP_V27_CTX_CB, DCP_V27_TAG('D', 589), d589_in, sizeof(d589_in), 0xe0U);
+    u8 plog[16] = {0xd3, 0, 0, 0};
+    v27_sim_sys_push_frame(3U, 0ULL, 0xc0U, DCP_V27_AFKV2_REPORT, 0U, plog, sizeof(plog), false);
+
+    V.udelay_calls = 0U;
+    u64 t_before = V.now_us;
+    CHECK(hv_csm_display_present(0ULL) == 1); /* Drains callbacks, coalesces, ZERO spin! */
+    CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_POLL_ONLY) == 1);
+    CHECK(V.udelay_calls == 0U && V.now_us == t_before);
+
+    printf("[PASS] FM-20: V27 192k (8 ms) timestamp clamp, V14 constant 120 & 0-spin <500 ms grace "
+           "regression verified\n");
+}
+
+static void run_fm21_backend(bool is_v27)
+{
+    _Alignas(64) struct hv_csm_display_commit_desc d;
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+    }
+
+    sim_ram_allow_lo = 0x880000000ULL;
+    sim_ram_allow_hi = 0xa00000000ULL;
+    sim_ram_deny_lo = 0x890000000ULL;
+    sim_ram_deny_hi = 0x892000000ULL;
+    sim_ram_desc_pa = (u64)(uintptr_t)&d;
+    sim_ram_desc_sz = sizeof(d);
+    hv_csm_display_set_ram_validator_for_test(sim_test_ram_validator);
+
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+
+    u64 arena0_phys = 0x900000000ULL;
+    u64 arena0_size = 64ULL * 1024ULL * 1024ULL;
+    u64 r_map[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, arena0_phys,
+                    arena0_size};
+    CHECK(hv_csm_display_hvc(r_map) && (s64)r_map[1] == 0);
+    u64 arena0_iova = r_map[2];
+
+    u32 rpcs_before = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+
+    /* Invalid desc_pa: null, misaligned, out-of-RAM -> -EINVAL, 0 RPCs, still ACTIVE. */
+    {
+        u64 r0[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, 0ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r0) && (s64)r0[1] == -EINVAL);
+        u64 r_un[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d + 4ULL,
+                       0};
+        CHECK(hv_csm_display_unlocked_call(true, r_un) && (s64)r_un[1] == -EINVAL);
+        u64 r_oob[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, 0x500000000ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_oob) && (s64)r_oob[1] == -EINVAL);
+    }
+
+    struct hv_csm_disp_rect ok_src = {0, 0, 1728, 1117};
+    struct hv_csm_disp_rect ok_dst = {0, 0, 3456, 2234};
+    struct hv_csm_display_commit_desc base = make_pri_desc(
+        0U, HV_CSM_DISP_FMT_BGRA8888, 0x1000ULL, 1728U, 1117U, 1728U * 4U, 0U, ok_src, ok_dst, 0U);
+
+    /* Exhaustive hardware crash guard matrix: every single case must return -EINVAL. */
+    for (u32 tc = 0U; tc < 23U; tc++) {
+        d = base;
+        switch (tc) {
+            case 0:
+                d.version = 0U;
+                break;
+            case 1:
+                d.version = 2U;
+                break;
+            case 2:
+                d.flags |= BIT(15);
+                break;
+            case 3:
+                d.flags = HV_CSM_DISP_COMMIT_POLL_ONLY | HV_CSM_DISP_COMMIT_PRIMARY_UPDATE;
+                break;
+            case 4:
+                d.flags = HV_CSM_DISP_COMMIT_RESTORE_GOP | HV_CSM_DISP_COMMIT_PRIMARY_UPDATE;
+                break;
+            case 5:
+                d.pri_rsvd = 1U;
+                break;
+            case 6:
+                d.reserved = 1U;
+                break;
+            case 7:
+                d.pri_arena_id = 4U;
+                break;
+            case 8:
+                d.pri_arena_id = 1U; /* unmapped */
+                break;
+            case 9:
+                d.pri_format = 2U;
+                break;
+            case 10:
+                d.pri_colorspace = 7U;
+                break;
+            case 11:
+                d.pri_surf_w = 16U;
+                break;
+            case 12:
+                d.pri_pitch = 1728U * 4U + 4U; /* not 64B aligned */
+                break;
+            case 13:
+                d.pri_pitch = (1728U * 4U) - 64U; /* < w * 4 */
+                break;
+            case 14:
+                d.pri_offset = 60ULL; /* not 64B aligned */
+                break;
+            case 15:
+                d.pri_offset = arena0_size - 4096ULL; /* overflows arena */
+                break;
+            case 16:
+                d.pri_dst = (struct hv_csm_disp_rect){0, 0, 31, 64}; /* < 32x32 */
+                break;
+            case 17:
+                d.pri_dst = (struct hv_csm_disp_rect){10, 0, 3456, 2234}; /* OOB panel */
+                break;
+            case 18:
+                d.pri_src = (struct hv_csm_disp_rect){1, 0, 1728, 1117}; /* OOB surface */
+                break;
+            case 19: /* < 0.5x downscale on X */
+                d.pri_surf_w = 2048U;
+                d.pri_pitch = 2048U * 4U;
+                d.pri_src = (struct hv_csm_disp_rect){0, 0, 2001, 1000};
+                d.pri_dst = (struct hv_csm_disp_rect){0, 0, 1000, 1000};
+                break;
+            case 20: /* > 4.0x upscale on Y */
+                d.pri_src = (struct hv_csm_disp_rect){0, 0, 500, 200};
+                d.pri_dst = (struct hv_csm_disp_rect){0, 0, 500, 801};
+                break;
+            case 21: /* dirty_y0 > dirty_y1 */
+                d.flags |= HV_CSM_DISP_COMMIT_CPU_DIRTY_CLEAN;
+                d.pri_dirty_y0 = 300U;
+                d.pri_dirty_y1 = 200U;
+                break;
+            case 22: /* dirty_y1 > pri_surf_h */
+                d.flags |= HV_CSM_DISP_COMMIT_CPU_DIRTY_CLEAN;
+                d.pri_dirty_y0 = 0U;
+                d.pri_dirty_y1 = 1118U;
+                break;
+        }
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rc));
+        CHECK((s64)rc[1] == -EINVAL);
+    }
+
+    CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_before);
+    CHECK(hv_csm_display_is_active());
+
+    /* Valid Commit A: BGRA 1728x1117 -> 3456x2234 (2x), cs=0 -> P3_D65 (12), CPU_DIRTY_CLEAN! */
+    d = base;
+    d.flags |= HV_CSM_DISP_COMMIT_CPU_DIRTY_CLEAN | HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    d.pri_dirty_y0 = 100U;
+    d.pri_dirty_y1 = 300U;
+    if (is_v27)
+        V.clean_calls = 0U;
+    else
+        G.clean_calls = 0U;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0 && rc[2] == 1ULL);
+    }
+
+    /* Verify exact dirty range clean call [arena.phys + offset + y0*pitch, (y1-y0)*pitch). */
+    u64 want_clean_addr = arena0_phys + 0x1000ULL + 100ULL * (1728ULL * 4ULL);
+    size_t want_clean_sz = (size_t)(200ULL * (1728ULL * 4ULL));
+    bool clean_found = false;
+    u32 n_cleans = is_v27 ? V.clean_calls : G.clean_calls;
+    for (u32 i = 0; i < n_cleans && i < 16U; i++) {
+        u64 a = is_v27 ? V.clean_addrs[i] : G.clean_addrs[i];
+        size_t sz = is_v27 ? V.clean_sizes[i] : G.clean_sizes[i];
+        if (a == want_clean_addr && sz == want_clean_sz)
+            clean_found = true;
+    }
+    CHECK(clean_found);
+
+    /* Verify wire bytes for BGRA + P3_D65 + 2.0x scale + zero-copy arena IOVA. */
+    if (is_v27) {
+        const u8 *s0 = V.last_swap_wire + DCP_V27_SWAP_SURFACE(0U);
+        CHECK(rd32(V.last_swap_wire + DCP_V27_SWAP_SURF_ID(0U)) == 0U);
+        CHECK(rd32(s0 + 0x00bU) == DCP_V27_FORMAT_BGRA);
+        CHECK(s0[0x013U] == 13U && s0[0x014U] == 12U);
+        CHECK(rd16(s0 + 0x019U) == 4U && rd64(s0 + 0x1edU) == 0ULL);
+        CHECK(rd32(V.last_swap_wire + DCP_V27_SWAP_SRC(0U) + 8U) == 1728U);
+        CHECK(rd32(V.last_swap_wire + DCP_V27_SWAP_DST(0U) + 8U) == 3456U);
+        CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == arena0_iova + 0x1000ULL);
+    } else {
+        const u8 *s0 = G.last_swap_wire + DCP_V14_SWAP_SURFACE(0U);
+        CHECK(rd64(G.last_swap_wire + 0x00U) == 120ULL);
+        CHECK(rd32(G.last_swap_wire + DCP_V14_SWAP_SURF_ID(0U)) == 1U);
+        CHECK(rd32(s0 + 0x00bU) == DCP_V14_FORMAT_BGRA);
+        CHECK(s0[0x013U] == 13U && s0[0x014U] == 12U && rd16(s0 + 0x019U) == 1U);
+        CHECK(rd32(G.last_swap_wire + DCP_V14_SWAP_SRC(0U) + 8U) == 1728U);
+        CHECK(rd32(G.last_swap_wire + DCP_V14_SWAP_DST(0U) + 8U) == 3456U);
+        CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == arena0_iova + 0x1000ULL);
+    }
+
+    /* Valid Commit B: l10r exact 0.5x downscale + explicit BT.709 (2). */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_L10R, 0x2000000ULL, 2000U, 1000U, 2048U * 4U,
+                      HV_CSM_DISP_CS_BT709, (struct hv_csm_disp_rect){0, 0, 2000, 1000},
+                      (struct hv_csm_disp_rect){100, 100, 1000, 500}, HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0 && rc[2] == 2ULL);
+        const u8 *s0 = is_v27 ? (V.last_swap_wire + DCP_V27_SWAP_SURFACE(0U))
+                              : (G.last_swap_wire + DCP_V14_SWAP_SURFACE(0U));
+        CHECK(rd32(s0 + 0x00bU) == DCP_FORMAT_L10R && s0[0x014U] == 2U);
+    }
+
+    /* Valid Commit C: exact 4.0x upscale boundary (500x300 -> 2000x1200). */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 512U, 300U, 512U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 500, 300},
+                      (struct hv_csm_disp_rect){200, 100, 2000, 1200},
+                      HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0 && rc[2] == 3ULL);
+    }
+}
+
+static void test_fm21_direct_bgra_scaling_clean_and_primary_crash_guards(void)
+{
+    run_fm21_backend(true);
+    run_fm21_backend(false);
+    printf("[PASS] FM-21: Direct BGRA/l10r scanout, 0.5x..4.0x scaling, dirty clean & primary "
+           "crash guards (V27+V14) verified\n");
+}
+
+static void run_fm22_backend(bool is_v27)
+{
+    _Alignas(64) struct hv_csm_display_commit_desc d;
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+    }
+
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+
+    u64 pri_phys = 0x900000000ULL, cur_phys = 0x920000000ULL;
+    u64 r_m0[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, pri_phys,
+                   32ULL * 1024ULL * 1024ULL};
+    u64 r_m1[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL, cur_phys,
+                   128ULL * 1024ULL};
+    CHECK(hv_csm_display_hvc(r_m0) && (s64)r_m0[1] == 0);
+    CHECK(hv_csm_display_hvc(r_m1) && (s64)r_m1[1] == 0);
+    u64 cur_iova = r_m1[2];
+
+    /* Establish primary dst = (100, 100, 2000, 1200). */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1024U, 600U, 1024U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 1000, 600},
+                      (struct hv_csm_disp_rect){100, 100, 2000, 1200},
+                      HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+    }
+
+    /* Cursor crash guard matrix (all -> -EINVAL, 0 RPCs, still ACTIVE). */
+    u32 rpcs_before = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+    struct hv_csm_display_commit_desc cbase;
+    memset(&cbase, 0, sizeof(cbase));
+    cbase.version = HV_CSM_DISP_COMMIT_VERSION;
+    cbase.flags = HV_CSM_DISP_COMMIT_CURSOR_UPDATE;
+    cbase.cur_arena_id = 1U;
+    cbase.cur_offset = 0x400U;
+    cbase.cur_surf_w = 64U;
+    cbase.cur_surf_h = 64U;
+    cbase.cur_pitch = 64U * 4U;
+    cbase.cur_visible = 1U;
+    cbase.cur_alpha_mode = HV_CSM_DISP_ALPHA_STRAIGHT;
+    cbase.cur_src = (struct hv_csm_disp_rect){0, 0, 64, 64};
+    cbase.cur_dst = (struct hv_csm_disp_rect){200, 200, 64, 64};
+
+    for (u32 tc = 0U; tc < 12U; tc++) {
+        d = cbase;
+        switch (tc) {
+            case 0:
+                d.cur_visible = 2U;
+                break;
+            case 1:
+                d.cur_alpha_mode = 2U;
+                break;
+            case 2:
+                d.cur_arena_id = 2U; /* unmapped */
+                break;
+            case 3:
+                d.cur_surf_w = 16U;
+                break;
+            case 4:
+                d.cur_dst = (struct hv_csm_disp_rect){200, 200, 31, 64}; /* < 32x32 */
+                break;
+            case 5:
+                d.cur_dst = (struct hv_csm_disp_rect){200, 200, 64, 31}; /* < 32x32 */
+                break;
+            case 6:
+                d.cur_dst = (struct hv_csm_disp_rect){99, 200, 64, 64}; /* left of pri_dst */
+                break;
+            case 7:
+                d.cur_dst = (struct hv_csm_disp_rect){200, 99, 64, 64}; /* above pri_dst */
+                break;
+            case 8:
+                d.cur_dst = (struct hv_csm_disp_rect){2037, 200, 64, 64}; /* right > 2100 */
+                break;
+            case 9:
+                d.cur_dst = (struct hv_csm_disp_rect){200, 1237, 64, 64}; /* bottom > 1300 */
+                break;
+            case 10:
+                d.cur_pitch = 64U * 4U + 4U;
+                break;
+            case 11:
+                d.cur_dst = (struct hv_csm_disp_rect){200, 200, 320, 64}; /* > 4x scale */
+                break;
+        }
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rc) && (s64)rc[1] == -EINVAL);
+    }
+    CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_before);
+
+    /* Show STRAIGHT cursor + CURSOR_CLEAN. */
+    d = cbase;
+    d.flags |= HV_CSM_DISP_COMMIT_CURSOR_CLEAN | HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    if (is_v27)
+        V.clean_calls = 0U;
+    else
+        G.clean_calls = 0U;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+    }
+    bool cur_cleaned = false;
+    u32 n_cleans = is_v27 ? V.clean_calls : G.clean_calls;
+    for (u32 i = 0; i < n_cleans && i < 16U; i++) {
+        u64 a = is_v27 ? V.clean_addrs[i] : G.clean_addrs[i];
+        size_t sz = is_v27 ? V.clean_sizes[i] : G.clean_sizes[i];
+        if (a == cur_phys + 0x400ULL && sz == 64U * 256U)
+            cur_cleaned = true;
+    }
+    CHECK(cur_cleaned);
+
+    if (is_v27) {
+        CHECK((rd32(V.last_swap_wire + DCP_V27_SWAP_ENABLED_OFF) & (BIT(0) | BIT(1))) ==
+              (BIT(0) | BIT(1)));
+        CHECK(V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(0U)] == 0U &&
+              V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(1U)] == 0U);
+        CHECK(V.last_swap_wire[DCP_V27_SWAP_SURFACE(1U) + 0x002U] == 0U); /* STRAIGHT */
+        CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(1U)) == cur_iova + 0x400ULL);
+    } else {
+        CHECK(G.last_swap_wire[DCP_V14_SWAP_SURF_NULL(0U)] == 0U &&
+              G.last_swap_wire[DCP_V14_SWAP_SURF_NULL(1U)] == 0U);
+        CHECK(G.last_swap_wire[DCP_V14_SWAP_SURFACE(1U) + 0x002U] == 0U); /* STRAIGHT */
+        CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(1U)) == cur_iova + 0x400ULL);
+    }
+
+    /* Update to PREMULT + 2.0x scale (64x64 -> 128x128). */
+    d = cbase;
+    d.flags |= HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    d.cur_alpha_mode = HV_CSM_DISP_ALPHA_PREMULT;
+    d.cur_dst = (struct hv_csm_disp_rect){200, 200, 128, 128};
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+        const u8 *sc = is_v27 ? (V.last_swap_wire + DCP_V27_SWAP_SURFACE(1U))
+                              : (G.last_swap_wire + DCP_V14_SWAP_SURFACE(1U));
+        CHECK(sc[0x002U] == 1U); /* PREMULT */
+    }
+
+    /* Primary shrink leaving active cursor outside primary_dst -> -EINVAL! */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1024U, 600U, 1024U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 150, 150},
+                      (struct hv_csm_disp_rect){100, 100, 150, 150}, 0U);
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rc) && (s64)rc[1] == -EINVAL);
+    }
+
+    /* Visible -> Hidden transition: BIT(cursor_slot) SET and surf_null[cursor_slot] == 1! */
+    memset(&d, 0, sizeof(d));
+    d.version = HV_CSM_DISP_COMMIT_VERSION;
+    d.flags = HV_CSM_DISP_COMMIT_CURSOR_UPDATE | HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    d.cur_visible = 0U;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+        if (is_v27) {
+            CHECK((rd32(V.last_swap_wire + DCP_V27_SWAP_ENABLED_OFF) & (BIT(0) | BIT(1))) ==
+                  (BIT(0) | BIT(1)));
+            CHECK(V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(1U)] == 1U);
+        } else {
+            CHECK(G.last_swap_wire[DCP_V14_SWAP_SURF_NULL(1U)] == 1U);
+        }
+    }
+
+    /* Next primary-only swap after cursor hidden clears BIT(cursor_slot) on V27 steady state. */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1024U, 600U, 1024U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 1000, 600},
+                      (struct hv_csm_disp_rect){100, 100, 2000, 1200},
+                      HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+        if (is_v27) {
+            CHECK(rd32(V.last_swap_wire + DCP_V27_SWAP_ENABLED_OFF) == BIT(0));
+            CHECK(V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(1U)] == 1U);
+        }
+    }
+
+    /* Show cursor again, then COMMIT_FLAG_RESTORE_GOP atomically restores /vram & hides cursor! */
+    d = cbase;
+    d.flags |= HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    CHECK(hv_csm_display_hvc(
+        (u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0}));
+
+    memset(&d, 0, sizeof(d));
+    d.version = HV_CSM_DISP_COMMIT_VERSION;
+    d.flags = HV_CSM_DISP_COMMIT_RESTORE_GOP | HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+        if (is_v27) {
+            CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == V.probe.fb_iova);
+            CHECK(rd32(V.last_swap_wire + DCP_V27_SWAP_DST(0U) + 8U) == 3456U &&
+                  rd32(V.last_swap_wire + DCP_V27_SWAP_DST(0U) + 12U) == 2234U);
+            CHECK((rd32(V.last_swap_wire + DCP_V27_SWAP_ENABLED_OFF) & (BIT(0) | BIT(1))) ==
+                  (BIT(0) | BIT(1)));
+            CHECK(V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(1U)] == 1U);
+        } else {
+            CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == G.probe.fb_iova);
+            CHECK(rd32(G.last_swap_wire + DCP_V14_SWAP_DST(0U) + 8U) == 3456U &&
+                  rd32(G.last_swap_wire + DCP_V14_SWAP_DST(0U) + 12U) == 2234U);
+            CHECK(G.last_swap_wire[DCP_V14_SWAP_SURF_NULL(1U)] == 1U);
+        }
+    }
+}
+
+static void test_fm22_cursor_guards_alpha_transitions_and_restore_gop(void)
+{
+    run_fm22_backend(true);
+    run_fm22_backend(false);
+    printf("[PASS] FM-22: Layer-1/3 cursor crash guards, STRAIGHT/PREMULT alpha, hide transition "
+           "& RESTORE_GOP (V27+V14) verified\n");
+}
+
+static void test_fm23_multi_m_slots_xrgb_notch_and_get_caps(void)
+{
+    /* 1. Multi-M-series slot table (M1-M3 -> 0/1, M4-M6 -> 2/3, XRGB_IS_ALPHA on T6041/T8142). */
+    static const struct {
+        u32 soc;
+        u8 pri;
+        u8 cur;
+        bool xrgb;
+    } cases[] = {
+        {T8103, 0U, 1U, false}, {T6000, 0U, 1U, false}, {T6001, 0U, 1U, false},
+        {T6002, 0U, 1U, false}, {T8112, 0U, 1U, false}, {T6020, 0U, 1U, false},
+        {T6022, 0U, 1U, false}, {T8122, 0U, 1U, false}, {T6030, 0U, 1U, false},
+        {T6031, 0U, 1U, false}, {T6034, 0U, 1U, false}, {T8132, 2U, 3U, false},
+        {T6040, 2U, 3U, false}, {T6041, 2U, 3U, true},  {T8140, 2U, 3U, false},
+        {T8142, 2U, 3U, true},  {T6050, 2U, 3U, false}, {T8152, 2U, 3U, false},
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+        u8 p = 99U, c = 99U;
+        bool x = true;
+        hv_csm_display_soc_slots(cases[i].soc, &p, &c, &x);
+        CHECK(p == cases[i].pri && c == cases[i].cur && x == cases[i].xrgb);
+    }
+
+    /* 2. Universal notch calculation. */
+    CHECK(hv_csm_display_calc_notch_rows(3456U, 2234U) == 74U);
+    CHECK(hv_csm_display_calc_notch_rows(3024U, 1964U) == 74U);
+    CHECK(hv_csm_display_calc_notch_rows(2560U, 1664U) == 64U);
+    CHECK(hv_csm_display_calc_notch_rows(2880U, 1864U) == 64U);
+    CHECK(hv_csm_display_calc_notch_rows(2560U, 1600U) == 0U);
+    CHECK(hv_csm_display_calc_notch_rows(5120U, 2880U) == 0U);
+    CHECK(hv_csm_display_calc_notch_rows(1920U, 1080U) == 0U);
+    CHECK(hv_csm_display_calc_notch_rows(2560U, 1665U) == 0U); /* odd delta rejected */
+
+    /* 3. OP_DISPLAY_GET_CAPS + OP_QUERY caps on V27.2 & V14.7. */
+    for (int m = 0; m < 2; m++) {
+        bool is_v27 = (m == 0);
+        if (is_v27) {
+            v27_sim_reset(T6031, 30U, true);
+        } else {
+            sim_reset(T6031, 30U);
+            hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        }
+
+        CHECK(hv_csm_display_query_caps() ==
+              (HV_CSM_CTL_CAP_DISPLAY_ZEROCOPY | HV_CSM_CTL_CAP_DISPLAY_CURSOR |
+               HV_CSM_CTL_CAP_DISPLAY_ASYNC));
+
+        /* Non-zero x2 rejected with -EINVAL. */
+        u64 r_bad[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_GET_CAPS, 1ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_bad) && (s64)r_bad[1] == -EINVAL);
+
+        u64 r_ok[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_GET_CAPS, 0ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_ok) && (s64)r_ok[1] == 0);
+        CHECK((r_ok[2] >> 48) == 3456ULL);
+        CHECK(((r_ok[2] >> 32) & 0xffffULL) == 2234ULL);
+        CHECK(((r_ok[2] >> 16) & 0xffffULL) == 74ULL);
+        CHECK((r_ok[2] & 0xffffULL) == 120ULL);
+        CHECK((r_ok[3] & 0xfULL) == 0ULL);
+        CHECK(((r_ok[3] >> 4) & 0xfULL) == 1ULL);
+        CHECK(((r_ok[3] >> 8) & 0xffULL) == 0x80ULL);
+        CHECK(((r_ok[3] >> 16) & 0xffffULL) == 0x0400ULL);
+        u32 want_dcaps = HV_CSM_DISP_CAP_BGRA8 | HV_CSM_DISP_CAP_CURSOR |
+                         HV_CSM_DISP_CAP_ASYNC_IRQ_DRIVEN |
+                         (is_v27 ? HV_CSM_DISP_CAP_V27 : HV_CSM_DISP_CAP_V14);
+        CHECK((u32)(r_ok[3] >> 32) == want_dcaps);
+    }
+
+    /* 4. M4-M6 slot 2/3 swap wire encoding via hv_csm_dcp_v27_encode_swap_ex! */
+    u8 s_pri[DCP_V27_SURFACE_SIZE], s_cur[DCP_V27_SURFACE_SIZE], wire[DCP_V27_SWAP_SIZE];
+    CHECK(hv_csm_dcp_v27_encode_surface_ex(s_pri, 3456U * 4U, 3456U, 2234U, DCP_V27_FORMAT_BGRA,
+                                           12U, true));
+    CHECK(hv_csm_dcp_v27_encode_surface_ex(s_cur, 64U * 4U, 64U, 64U, DCP_V27_FORMAT_BGRA, 12U,
+                                           false));
+    struct hv_csm_display_plane_cfg pri = {.visible = true,
+                                           .iova = SIM_VM_BASE | 0x10000000ULL,
+                                           .src = {0, 0, 3456, 2234},
+                                           .dst = {0, 0, 3456, 2234}};
+    struct hv_csm_display_plane_cfg cur = {.visible = true,
+                                           .iova = SIM_VM_BASE | 0x20000000ULL,
+                                           .src = {0, 0, 64, 64},
+                                           .dst = {500, 500, 64, 64}};
+    hv_csm_dcp_v27_encode_swap_ex(wire, 77U, 2U, 3U, &pri, s_pri, &cur, s_cur, true, 1000000ULL,
+                                  900000ULL, false);
+    CHECK(rd32(wire + DCP_V27_SWAP_ENABLED_OFF) == (BIT(2) | BIT(3)));
+    CHECK(wire[DCP_V27_SWAP_SURF_NULL(0U)] == 1U && wire[DCP_V27_SWAP_SURF_NULL(1U)] == 1U &&
+          wire[DCP_V27_SWAP_SURF_NULL(2U)] == 0U && wire[DCP_V27_SWAP_SURF_NULL(3U)] == 0U);
+    CHECK(rd64(wire + DCP_V27_SWAP_IOVA(2U)) == pri.iova &&
+          rd64(wire + DCP_V27_SWAP_IOVA(3U)) == cur.iova);
+    CHECK(memcmp(wire + DCP_V27_SWAP_SURFACE(2U), s_pri, sizeof(s_pri)) == 0);
+    CHECK(memcmp(wire + DCP_V27_SWAP_SURFACE(3U), s_cur, sizeof(s_cur)) == 0);
+
+    printf("[PASS] FM-23: Multi-M-series slots (0/1 vs 2/3, XRGB_IS_ALPHA), notch calc & "
+           "GET_CAPS/QUERY ABI verified\n");
+}
+
+static void run_fm24_backend(bool is_v27, bool t8020_mode)
+{
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.probe.fb_iova = (t8020_mode ? 0ULL : SIM_VM_BASE) | 0x00400000ULL;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.probe.fb_iova = (t8020_mode ? 0ULL : SIM_VM_BASE) | 0x00400000ULL;
+    }
+
+    sim_ram_allow_lo = 0x880000000ULL;
+    sim_ram_allow_hi = 0xa00000000ULL;
+    sim_ram_deny_lo = 0x890000000ULL;
+    sim_ram_deny_hi = 0x892000000ULL;
+    sim_ram_desc_pa = 0ULL;
+    sim_ram_desc_sz = 0ULL;
+    hv_csm_display_set_ram_validator_for_test(sim_test_ram_validator);
+
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+
+    /* Invalid MAP_ARENA arguments -> -EINVAL, 0 TLBIs, state stays ACTIVE. */
+    static const struct {
+        u64 x2, x3, x4;
+    } bad_maps[] = {
+        {4ULL, 0x900000000ULL, SZ_16K},                              /* arena_id >= 4 */
+        {(1ULL << 32) | 0ULL, 0x900000000ULL, SZ_16K},               /* non-zero flags */
+        {0ULL, 0x900000000ULL, 0ULL},                                /* size == 0 */
+        {0ULL, 0x900000000ULL, HV_CSM_DISP_MAX_ARENA_SIZE + SZ_16K}, /* > 128 MiB */
+        {0ULL, 0x900001000ULL, SZ_16K},                              /* unaligned phys */
+        {0ULL, 0x900000000ULL, SZ_16K + 4096ULL},                    /* unaligned size */
+        {0ULL, 0ULL, SZ_16K},                                        /* null phys */
+        {0ULL, UINT64_MAX - 0x2000ULL, SZ_16K},                      /* address overflow */
+        {0ULL, 0x500000000ULL, SZ_16K},                              /* out-of-RAM */
+        {0ULL, 0x890000000ULL, SZ_16K},                              /* Aura/carveout overlap */
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(bad_maps); i++) {
+        u64 r[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, bad_maps[i].x2,
+                    bad_maps[i].x3, bad_maps[i].x4};
+        CHECK(hv_csm_display_hvc(r) && (s64)r[1] == -EINVAL && r[2] == 0ULL);
+    }
+    CHECK((is_v27 ? V.disp_tlbi_count : G.disp_tlbi_count) == 0U && hv_csm_display_is_active());
+
+    /* Map 3 static arenas: 128 MiB LFB + 128 MiB G72D pool + 128 KiB cursor slab! */
+    u64 r0[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, 0x900000000ULL,
+                 128ULL * 1024ULL * 1024ULL};
+    u64 r1[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL, 0x980000000ULL,
+                 128ULL * 1024ULL * 1024ULL};
+    u64 r2[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 2ULL, 0x9f0000000ULL,
+                 128ULL * 1024ULL};
+    CHECK(hv_csm_display_hvc(r0) && (s64)r0[1] == 0 && r0[3] == 0ULL);
+    CHECK(hv_csm_display_hvc(r1) && (s64)r1[1] == 0 && r1[3] == 0ULL);
+    CHECK(hv_csm_display_hvc(r2) && (s64)r2[1] == 0 && r2[3] == 0ULL);
+    CHECK((is_v27 ? V.disp_tlbi_count : G.disp_tlbi_count) == 3U);
+
+    if (!t8020_mode) {
+        /* T8110: starts at L1 slot 8 = vm_base + 0x10000000! */
+        CHECK(r0[2] == (SIM_VM_BASE | 0x10000000ULL));
+        CHECK(r1[2] == (SIM_VM_BASE | 0x18000000ULL));
+        CHECK(r2[2] == (SIM_VM_BASE | 0x20000000ULL));
+    } else {
+        /* T8020 (vm_base == 0): free slot strictly above iBoot /vram! */
+        CHECK(r0[2] == 0x04000000ULL);
+        CHECK(r1[2] == 0x0c000000ULL);
+        CHECK(r2[2] == 0x14000000ULL);
+    }
+
+    /* Idempotent repeat returns exact same IOVA with 0 extra TLBI. */
+    u64 r0_dup[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, 0x900000000ULL,
+                     128ULL * 1024ULL * 1024ULL};
+    CHECK(hv_csm_display_hvc(r0_dup) && (s64)r0_dup[1] == 0 && r0_dup[2] == r0[2]);
+    CHECK((is_v27 ? V.disp_tlbi_count : G.disp_tlbi_count) == 3U);
+
+    /* Conflicting remap returns -EBUSY with 0 extra TLBI and keeps display ACTIVE. */
+    u64 r0_busy[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, 0x910000000ULL,
+                      128ULL * 1024ULL * 1024ULL};
+    CHECK(hv_csm_display_hvc(r0_busy) && (s64)r0_busy[1] == -EBUSY);
+    CHECK((is_v27 ? V.disp_tlbi_count : G.disp_tlbi_count) == 3U && hv_csm_display_is_active());
+}
+
+static void test_fm24_map_arena_align_bounds_slot8_and_idempotency(void)
+{
+    run_fm24_backend(true, false);
+    run_fm24_backend(false, false);
+    run_fm24_backend(false, true);
+    printf("[PASS] FM-24: MAP_ARENA alignment/RAM bounds, L1 slot 8 (T8110) & T8020 placement, "
+           "idempotency & -EBUSY verified\n");
+}
+
+static void test_fm25_v14_cursor_fail_closed_probe(void)
+{
+    _Alignas(64) struct hv_csm_display_commit_desc d;
+
+    sim_reset(T6031, 30U);
+    hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+    G.custom_commit_mode = true;
+    G.inject_cursor_a407_err = true;
+
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK((hv_csm_display_query_caps() & HV_CSM_CTL_CAP_DISPLAY_CURSOR) != 0ULL);
+
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL,
+                                     0x900000000ULL, 32ULL * 1024ULL * 1024ULL}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL,
+                                     0x920000000ULL, 128ULL * 1024ULL}));
+
+    /* First visible Layer-1 cursor commit fails A407 -> must return -EOPNOTSUPP WITHOUT latching
+     * fatal failure, clearing CURSOR cap in GET_CAPS & OP_QUERY! */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 1920, 1080},
+                      (struct hv_csm_disp_rect){0, 0, 3456, 2234},
+                      HV_CSM_DISP_COMMIT_CURSOR_UPDATE);
+    d.cur_arena_id = 1U;
+    d.cur_surf_w = 64U;
+    d.cur_surf_h = 64U;
+    d.cur_pitch = 64U * 4U;
+    d.cur_visible = 1U;
+    d.cur_alpha_mode = HV_CSM_DISP_ALPHA_PREMULT;
+    d.cur_src = (struct hv_csm_disp_rect){0, 0, 64, 64};
+    d.cur_dst = (struct hv_csm_disp_rect){100, 100, 64, 64};
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rc) && (s64)rc[1] == -EOPNOTSUPP);
+    }
+
+    /* State stays ACTIVE (NOT FAILED!), CURSOR cap cleared everywhere! */
+    CHECK(hv_csm_display_is_active());
+    CHECK((hv_csm_display_query_caps() & HV_CSM_CTL_CAP_DISPLAY_CURSOR) == 0ULL);
+    {
+        u64 r_caps[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_GET_CAPS, 0ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_caps) && (s64)r_caps[1] == 0);
+        CHECK(((u32)(r_caps[3] >> 32) & HV_CSM_DISP_CAP_CURSOR) == 0U);
+
+        u64 r_vs[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_vs) &&
+              r_vs[3] == HV_CSM_DISP_VSYNC_STATE_ACTIVE);
+    }
+
+    /* Subsequent visible cursor commit immediately returns -EOPNOTSUPP with ZERO new RPCs! */
+    u32 rpcs_before = G.total_rpcs_after_fail_check;
+    {
+        u64 rc2[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rc2) && (s64)rc2[1] == -EOPNOTSUPP);
+        CHECK(G.total_rpcs_after_fail_check == rpcs_before);
+    }
+
+    /* Subsequent primary-only BGRA COMMIT and legacy PRESENT succeed cleanly at 120 Hz! */
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 1920, 1080},
+                      (struct hv_csm_disp_rect){0, 0, 3456, 2234}, HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    {
+        u64 rp[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rp) && (s64)rp[1] == 0 && rp[2] == 1ULL);
+    }
+    CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
+    {
+        u64 r_vs[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO, 0ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_vs) && r_vs[1] == 2ULL &&
+              r_vs[3] == HV_CSM_DISP_VSYNC_STATE_ACTIVE);
+    }
+
+    printf("[PASS] FM-25: V14.7 Layer-1 cursor fail-closed probe (-EOPNOTSUPP without fatal latch) "
+           "verified\n");
+}
+
 int main(void)
 {
     test_happy_path_j516c_120_swaps();
@@ -4447,12 +5724,21 @@ int main(void)
     test_fm17_v27_ep20_system_and_idle_grace();
     test_fm18_v27_a463_status_and_refresh_validation();
 
+    /* Direct zero-copy scanout, scaling, cursor & async state machine suites (FM-19..FM-25). */
+    test_fm19_async_4state_coalesce_vsync_and_off_bhl();
+    test_fm20_v27_192k_clamp_and_20ms_grace_regression();
+    test_fm21_direct_bgra_scaling_clean_and_primary_crash_guards();
+    test_fm22_cursor_guards_alpha_transitions_and_restore_gop();
+    test_fm23_multi_m_slots_xrgb_notch_and_get_caps();
+    test_fm24_map_arena_align_bounds_slot8_and_idempotency();
+    test_fm25_v14_cursor_fail_closed_probe();
+
     /* Clean up simulator memory before exit so ASan LeakSanitizer sees 0 leaks. */
     v27_sim_free_buffers();
     sim_free_buffers();
     hv_csm_dcp_v14_reset_for_test();
     hv_csm_dcp_v27_reset_for_test();
     printf("ALL WINDOWS CSM DISPLAY HOST E2E TESTS PASSED (V14.7 + V27.2 Happy Paths, 2x120 "
-           "Swaps + FM-01..FM-18 + Audit Regressions)\n");
+           "Swaps + FM-01..FM-25 + Audit Regressions)\n");
     return 0;
 }

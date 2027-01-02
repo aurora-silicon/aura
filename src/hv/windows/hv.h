@@ -437,6 +437,14 @@ bool hv_adt_el2_info(u64 *pa_out, u64 *size_out, u64 *window_out);
 #define HV_CSM_CTL_PREP_WANT_TSO   BIT(0)
 #define HV_CSM_CTL_PREP_DISARM_NV2 BIT(1)
 
+#define HV_CSM_CTL_OP_DISPLAY_MAP_ARENA  14ULL
+#define HV_CSM_CTL_OP_DISPLAY_COMMIT     15ULL
+#define HV_CSM_CTL_OP_DISPLAY_GET_CAPS   16ULL
+#define HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO 17ULL
+#define HV_CSM_CTL_CAP_DISPLAY_ZEROCOPY  BIT(8)
+#define HV_CSM_CTL_CAP_DISPLAY_CURSOR    BIT(9)
+#define HV_CSM_CTL_CAP_DISPLAY_ASYNC     BIT(10)
+
 /*
  * Vendor HVC for runtime UEFI RealTimeClockLib PMU RTC persistence:
  *   x0 = AURA_WIN_RTC_HVC_CALL, x1 = op (0 = GET, 1 = SET), x2 = UTC epoch seconds (for SET)
@@ -469,6 +477,10 @@ bool hv_csm_set_tso(bool enable, u64 *caps_out);
 bool hv_csm_prepare(u64 flags, u64 *caps_out);
 bool hv_csm_prepared(void);
 bool hv_csm_display_prepared(void);
+bool hv_standalone_guest_ram_valid(u64 pa, u64 size);
+bool hv_standalone_guest_ram_fast_valid(u64 pa, u64 size);
+void hv_arm_display_poll(void);
+bool hv_display_tick_fast_only(void);
 #ifdef AURA_CSM_SMC
 bool hv_csm_power_probed(void);
 bool hv_csm_power_available(void);

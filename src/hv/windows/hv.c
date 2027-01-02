@@ -754,7 +754,7 @@ u64 hv_csm_query_caps(u64 *cpu_count_out, u64 *xfer_base_out)
         caps |= HV_CSM_CTL_CAP_POWER;
 #endif
     if (hv_standalone_mu_active() && hv_csm_display_available())
-        caps |= HV_CSM_CTL_CAP_PROMOTION_120;
+        caps |= HV_CSM_CTL_CAP_PROMOTION_120 | hv_csm_display_query_caps();
 
     if (cpu_count_out)
         *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
@@ -769,6 +769,38 @@ static bool hv_csm_cnthctl_saved;
 bool hv_csm_prepared(void)
 {
     return hv_csm_cnthctl_saved;
+}
+
+static u64 standalone_guest_ram_base;
+static u64 standalone_guest_ram_top;
+static bool hv_windows_carveout_overlaps(u64 phys_base, u64 mem_size, u64 lo, u64 hi);
+
+bool hv_standalone_guest_ram_fast_valid(u64 pa, u64 size)
+{
+    if (!size || pa > UINT64_MAX - size)
+        return false;
+    u64 end = pa + size;
+    u64 lo = __atomic_load_n(&standalone_guest_ram_base, __ATOMIC_ACQUIRE);
+    u64 hi = __atomic_load_n(&standalone_guest_ram_top, __ATOMIC_ACQUIRE);
+    if (!lo || hi <= lo || pa < lo || end > hi)
+        return false;
+    u64 img_lo = (u64)_base;
+    u64 img_hi = (u64)_end;
+    if (pa < img_hi && img_lo < end)
+        return false;
+    return true;
+}
+
+bool hv_standalone_guest_ram_valid(u64 pa, u64 size)
+{
+    if (!hv_standalone_guest_ram_fast_valid(pa, size))
+        return false;
+    u64 end = pa + size;
+    if (hv_windows_carveout_overlaps(cur_boot_args.phys_base, cur_boot_args.mem_size, pa, end))
+        return false;
+    if (!hv_windows_check_range_ctxr(pa, size))
+        return false;
+    return true;
 }
 
 bool hv_csm_display_prepared(void)
@@ -4149,6 +4181,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         printf("HV: failed to map guest RAM [0x%lx, +0x%lx)\n", guest_phys_base, guest_ba->mem_size);
         goto fail;
     }
+    __atomic_store_n(&standalone_guest_ram_base, guest_phys_base, __ATOMIC_RELEASE);
+    __atomic_store_n(&standalone_guest_ram_top, mem_top, __ATOMIC_RELEASE);
     if (j313_gpu_handoff) {
         /* Map any validated iBoot GPU FW/UAT carveouts sitting outside [0x4000, phys_base)
          * (specifically the four top-of-RAM UAT regions above mem_top) into Stage-2. */
@@ -5301,6 +5335,14 @@ void hv_arm_wfi_wake(void)
         if (slow > wake)
             wake = slow;
     }
+    if (smp_id() == boot_cpu_idx) {
+        u32 disp_hz = hv_csm_display_poll_hz();
+        if (disp_hz) {
+            u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
+            if (disp_interval && disp_interval < wake)
+                wake = disp_interval;
+        }
+    }
 
     if (hv_host_timer_uses_cnthp()) {
         u64 interval = smp_id() == primary ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
@@ -5443,10 +5485,62 @@ u64 hv_standby_ctl(u64 op)
     return 0;
 }
 
+static u64 hv_disp_next_full_tick;
+
+void hv_arm_display_poll(void)
+{
+    if (smp_id() != boot_cpu_idx)
+        return;
+    u32 disp_hz = hv_csm_display_poll_hz();
+    if (!disp_hz)
+        return;
+    u64 want = mrs(CNTFRQ_EL0) / disp_hz;
+    if (!want)
+        want = 1;
+
+    if (hv_host_timer_uses_cnthp()) {
+        int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
+        u64 interval = (smp_id() == primary) ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
+                                             : hv_secondary_tick_interval;
+        u64 now = hv_host_counter();
+        struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
+        hv_tick_deadline_init(state, now, interval);
+        u64 ctl = hv_host_timer_read_ctl();
+        s64 rem = (s64)(s32)mrs(SYS_CNTHP_TVAL_EL2);
+        u64 delay = hv_tick_deadline_delay(state, now, want);
+        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)delay) {
+            hv_host_timer_write_tval(delay);
+            hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+        }
+    } else {
+        u64 now = hv_host_counter();
+        u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
+        if (!hv_disp_next_full_tick || now >= hv_disp_next_full_tick)
+            hv_disp_next_full_tick = now + primary_interval;
+        u64 ctl = mrs(CNTP_CTL_EL0);
+        s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
+        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)want) {
+            hv_host_timer_write_tval(want);
+            hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+        }
+    }
+}
+
+bool hv_display_tick_fast_only(void)
+{
+    if (hv_host_timer_uses_cnthp()) {
+        struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
+        return state->valid && !hv_tick_deadline_due(state, hv_host_counter());
+    }
+    u64 next_full = hv_disp_next_full_tick;
+    return next_full != 0 && hv_host_counter() < next_full;
+}
+
 void hv_arm_tick(bool secondary)
 {
     u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
     u64 interval = secondary ? hv_secondary_tick_interval : primary_interval;
+    u32 disp_hz = (smp_id() == boot_cpu_idx) ? hv_csm_display_poll_hz() : 0U;
 
     if (hv_host_timer_uses_cnthp()) {
         int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
@@ -5463,9 +5557,29 @@ void hv_arm_tick(bool secondary)
             if (fb_interval && fb_interval < delay_cap)
                 delay_cap = fb_interval;
         }
+        if (disp_hz) {
+            u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
+            if (disp_interval && disp_interval < delay_cap)
+                delay_cap = disp_interval;
+        }
         hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, delay_cap));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
+        if (smp_id() == boot_cpu_idx) {
+            if (disp_hz) {
+                u64 now = hv_host_counter();
+                if (!hv_disp_next_full_tick || now >= hv_disp_next_full_tick)
+                    hv_disp_next_full_tick = now + interval;
+                u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
+                u64 rem = hv_disp_next_full_tick - now;
+                if (disp_interval && disp_interval < interval)
+                    interval = disp_interval;
+                if (rem < interval)
+                    interval = rem;
+            } else {
+                hv_disp_next_full_tick = 0;
+            }
+        }
         hv_host_timer_write_tval(interval);
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     }

@@ -206,10 +206,29 @@ static struct {
 
     /* Pre-encoded static surface & swap buffers (zero malloc on PRESENT). */
     u8 surface_record[DCP_V14_SURFACE_SIZE];
+    u8 cur_surface_record[DCP_V14_SURFACE_SIZE];
     u8 swap_record[DCP_V14_SWAP_SIZE];
 
-    /* Async 1-in-flight swap pipeline & telemetry. */
+    /* Multi-M-series slot assignment, cursor probe & arena/plane state. */
+    u8 primary_slot;
+    u8 cursor_slot;
+    bool xrgb_is_alpha;
+    bool cursor_supported;
+    bool cursor_probed_ok;
+    struct hv_csm_display_arena arenas[HV_CSM_DISP_MAX_ARENAS];
+    struct hv_csm_display_plane_cfg gop_primary;
+    struct hv_csm_display_plane_cfg cur_primary;
+    struct hv_csm_display_plane_cfg cur_cursor;
+    bool hw_cursor_visible;
+    bool submitted_cursor_visible;
+
+    /* 4-state non-blocking async swap pipeline & telemetry. */
+    enum hv_csm_dcp_swap_state swap_state;
     bool swap_inflight;
+    bool pending_commit;
+    u64 swap_rpc_sent_us;
+    u32 pending_swap_id;
+    u32 early_d589_id;
     u32 inflight_swap_id;
     u64 swap_submit_us;
     u64 swaps_completed;
@@ -217,6 +236,12 @@ static struct {
     u32 last_swap_us;
     u32 max_swap_us;
     u32 backlight_factor;
+
+    /* Lockless atomic VSYNC_INFO & BSP poll-rate telemetry. */
+    u64 vblank_seq;
+    u64 last_d589_24mhz;
+    u64 vsync_state_flags;
+    u32 desired_poll_hz;
 } dcp_st;
 
 static inline u32 dcp_get_le32(const u8 *p)
@@ -272,18 +297,53 @@ const struct hv_csm_dcp_v14_soc *hv_csm_dcp_v14_soc_lookup(u32 id)
     return NULL;
 }
 
-bool hv_csm_dcp_v14_encode_surface(u8 s[DCP_V14_SURFACE_SIZE], u32 stride, u32 width, u32 height,
-                                   u32 depth)
+static u64 dcp_now_24mhz(void)
+{
+    u64 v = 0ULL;
+    if (dcp_st.io && dcp_st.io->now_24mhz)
+        v = dcp_st.io->now_24mhz(dcp_st.io->ctx);
+    else if (dcp_st.io && dcp_st.io->now_us)
+        v = dcp_st.io->now_us(dcp_st.io->ctx) * 24ULL;
+    return v ? v : 1ULL;
+}
+
+static void dcp_publish_vsync_state(void)
+{
+    u64 flags = HV_CSM_DISP_VSYNC_STATE_OFF;
+    u32 hz = 0U;
+
+    if (dcp_st.failed) {
+        flags = HV_CSM_DISP_VSYNC_STATE_FAILED;
+    } else if (dcp_st.active) {
+        flags = HV_CSM_DISP_VSYNC_STATE_ACTIVE;
+        if (dcp_st.swap_state != HV_CSM_DCP_SWAP_IDLE) {
+            flags |= HV_CSM_DISP_VSYNC_SWAP_INFLIGHT;
+            hz = (dcp_st.swap_state == HV_CSM_DCP_SWAP_INFLIGHT) ? 1000U : 4000U;
+        }
+        if (dcp_st.pending_commit) {
+            flags |= HV_CSM_DISP_VSYNC_PENDING;
+            if (!hz)
+                hz = 4000U;
+        }
+    } else if (dcp_st.probed) {
+        flags = HV_CSM_DISP_VSYNC_STATE_INIT;
+    }
+
+    __atomic_store_n(&dcp_st.vsync_state_flags, flags, __ATOMIC_RELEASE);
+    __atomic_store_n(&dcp_st.desired_poll_hz, hz, __ATOMIC_RELEASE);
+}
+
+static inline u32 dcp_fmt_to_fourcc(u32 fmt)
+{
+    return (fmt == HV_CSM_DISP_FMT_L10R) ? DCP_FORMAT_L10R : DCP_V14_FORMAT_BGRA;
+}
+
+bool hv_csm_dcp_v14_encode_surface_ex(u8 s[DCP_V14_SURFACE_SIZE], u32 stride, u32 width, u32 height,
+                                      u32 fourcc, u8 colorspace, bool is_premultiplied)
 {
     if (!s || !width || !height || stride < width * 4U || (stride & 3U))
         return false;
-
-    u32 fourcc;
-    if (depth == 30U)
-        fourcc = DCP_FORMAT_L10R;
-    else if (depth == 32U)
-        fourcc = DCP_V14_FORMAT_BGRA;
-    else
+    if (fourcc != DCP_FORMAT_L10R && fourcc != DCP_V14_FORMAT_BGRA)
         return false;
 
     u64 bytes64 = (u64)stride * (u64)height;
@@ -292,14 +352,14 @@ bool hv_csm_dcp_v14_encode_surface(u8 s[DCP_V14_SURFACE_SIZE], u32 stride, u32 w
     u32 bytes = (u32)bytes64;
 
     memset(s, 0, DCP_V14_SURFACE_SIZE);
-    s[0x02] = 1U; /* opaque */
+    s[0x02] = is_premultiplied ? 1U : 0U;
     dcp_put_le32(s + 0x03, 1U);
     dcp_put_le32(s + 0x07, 1U);
     dcp_put_le32(s + 0x0b, fourcc);
     s[0x13] = 13U;
-    s[0x14] = 12U;
+    s[0x14] = colorspace ? colorspace : (u8)HV_CSM_DISP_CS_P3_D65;
     dcp_put_le32(s + 0x15, stride);
-    dcp_put_le16(s + 0x19, 1U);
+    dcp_put_le16(s + 0x19, 1U); /* pix_size = 1 on v14.7 */
     s[0x1b] = 1U;
     s[0x1c] = 1U;
     dcp_put_le32(s + 0x21, width);
@@ -318,6 +378,21 @@ bool hv_csm_dcp_v14_encode_surface(u8 s[DCP_V14_SURFACE_SIZE], u32 stride, u32 w
     return true;
 }
 
+bool hv_csm_dcp_v14_encode_surface(u8 s[DCP_V14_SURFACE_SIZE], u32 stride, u32 width, u32 height,
+                                   u32 depth)
+{
+    u32 fourcc;
+    if (depth == 30U)
+        fourcc = DCP_FORMAT_L10R;
+    else if (depth == 32U)
+        fourcc = DCP_V14_FORMAT_BGRA;
+    else
+        return false;
+
+    return hv_csm_dcp_v14_encode_surface_ex(s, stride, width, height, fourcc, HV_CSM_DISP_CS_P3_D65,
+                                            true);
+}
+
 static void dcp_put_rect(u8 *r, u32 x, u32 y, u32 w, u32 h)
 {
     dcp_put_le32(r + 0U, x);
@@ -326,10 +401,21 @@ static void dcp_put_rect(u8 *r, u32 x, u32 y, u32 w, u32 h)
     dcp_put_le32(r + 12U, h);
 }
 
-void hv_csm_dcp_v14_encode_swap(u8 swap[DCP_V14_SWAP_SIZE], u32 swap_id,
-                                const u8 surface[DCP_V14_SURFACE_SIZE], u64 fb_iova, u32 width,
-                                u32 height)
+void hv_csm_dcp_v14_encode_swap_ex(u8 swap[DCP_V14_SWAP_SIZE], u32 swap_id, u8 primary_slot,
+                                   u8 cursor_slot, const struct hv_csm_display_plane_cfg *pri,
+                                   const u8 pri_surface[DCP_V14_SURFACE_SIZE],
+                                   const struct hv_csm_display_plane_cfg *cur,
+                                   const u8 cur_surface[DCP_V14_SURFACE_SIZE], bool include_cursor)
 {
+    if (primary_slot >= 4U)
+        primary_slot = 0U;
+    if (cursor_slot >= 4U || cursor_slot == primary_slot)
+        cursor_slot = (primary_slot == 0U) ? 1U : 3U;
+
+    u32 enabled = DCP_V14_SWAP_ENABLED_VAL | (1U << primary_slot);
+    if (include_cursor)
+        enabled |= (1U << cursor_slot);
+
     memset(swap, 0, DCP_V14_SWAP_SIZE);
 
     /* Constant 120 in timestamp slots 0, 1, 6 (NEVER CNTPCT_EL0!). */
@@ -338,22 +424,51 @@ void hv_csm_dcp_v14_encode_swap(u8 swap[DCP_V14_SWAP_SIZE], u32 swap_id,
     dcp_put_le64(swap + DCP_V14_SWAP_TIMESTAMP(6U), DCP_V14_SWAP_TIMESTAMP_VALUE);
 
     dcp_put_le32(swap + DCP_V14_SWAP_ID_OFF, swap_id);
-    dcp_put_le32(swap + DCP_V14_SWAP_ENABLED_OFF, DCP_V14_SWAP_ENABLED_VAL);
-    dcp_put_le32(swap + DCP_V14_SWAP_COMPLETED_OFF, DCP_V14_SWAP_COMPLETED_VAL);
+    dcp_put_le32(swap + DCP_V14_SWAP_ENABLED_OFF, enabled);
+    dcp_put_le32(swap + DCP_V14_SWAP_COMPLETED_OFF, enabled);
     dcp_put_le32(swap + DCP_V14_SWAP_BACKGROUND_OFF, DCP_V14_SWAP_BACKGROUND_VAL);
 
     memset(swap + DCP_V14_SWAP_SURF_NULL(0U), 1, DCP_V14_SWAP_SURF_NULL_COUNT);
     swap[0x1b56] = 1U;
     swap[0x1b57] = 1U;
 
-    if (surface) {
-        memcpy(swap + DCP_V14_SWAP_SURFACE(0U), surface, DCP_V14_SURFACE_SIZE);
-        dcp_put_le64(swap + DCP_V14_SWAP_IOVA(0U), fb_iova);
-        dcp_put_le32(swap + DCP_V14_SWAP_SURF_ID(0U), 1U);
-        dcp_put_rect(swap + DCP_V14_SWAP_SRC(0U), 0U, 0U, width, height);
-        dcp_put_rect(swap + DCP_V14_SWAP_DST(0U), 0U, 0U, width, height);
-        swap[DCP_V14_SWAP_SURF_NULL(0U)] = 0U;
+    if (pri && pri_surface) {
+        memcpy(swap + DCP_V14_SWAP_SURFACE(primary_slot), pri_surface, DCP_V14_SURFACE_SIZE);
+        dcp_put_le64(swap + DCP_V14_SWAP_IOVA(primary_slot), pri->iova);
+        dcp_put_le32(swap + DCP_V14_SWAP_SURF_ID(primary_slot), (u32)primary_slot + 1U);
+        dcp_put_rect(swap + DCP_V14_SWAP_SRC(primary_slot), pri->src.x, pri->src.y, pri->src.w,
+                     pri->src.h);
+        dcp_put_rect(swap + DCP_V14_SWAP_DST(primary_slot), pri->dst.x, pri->dst.y, pri->dst.w,
+                     pri->dst.h);
+        swap[DCP_V14_SWAP_SURF_NULL(primary_slot)] = 0U;
     }
+
+    if (include_cursor && cur && cur->visible && cur_surface) {
+        memcpy(swap + DCP_V14_SWAP_SURFACE(cursor_slot), cur_surface, DCP_V14_SURFACE_SIZE);
+        dcp_put_le64(swap + DCP_V14_SWAP_IOVA(cursor_slot), cur->iova);
+        dcp_put_le32(swap + DCP_V14_SWAP_SURF_ID(cursor_slot), (u32)cursor_slot + 1U);
+        dcp_put_rect(swap + DCP_V14_SWAP_SRC(cursor_slot), cur->src.x, cur->src.y, cur->src.w,
+                     cur->src.h);
+        dcp_put_rect(swap + DCP_V14_SWAP_DST(cursor_slot), cur->dst.x, cur->dst.y, cur->dst.w,
+                     cur->dst.h);
+        swap[DCP_V14_SWAP_SURF_NULL(cursor_slot)] = 0U;
+    }
+}
+
+void hv_csm_dcp_v14_encode_swap(u8 swap[DCP_V14_SWAP_SIZE], u32 swap_id,
+                                const u8 surface[DCP_V14_SURFACE_SIZE], u64 fb_iova, u32 width,
+                                u32 height)
+{
+    struct hv_csm_display_plane_cfg pri = {
+        .visible = true,
+        .is_premultiplied = true,
+        .iova = fb_iova,
+        .surf_w = width,
+        .surf_h = height,
+        .src = {0U, 0U, width, height},
+        .dst = {0U, 0U, width, height},
+    };
+    hv_csm_dcp_v14_encode_swap_ex(swap, swap_id, 0U, 1U, &pri, surface, NULL, NULL, false);
 }
 
 static void dcp_fail(int err)
@@ -367,6 +482,9 @@ static void dcp_fail(int err)
     dcp_st.ev_head = 0U;
     dcp_st.ev_count = 0U;
     dcp_st.swap_inflight = false;
+    dcp_st.swap_state = HV_CSM_DCP_SWAP_IDLE;
+    dcp_st.pending_commit = false;
+    dcp_publish_vsync_state();
 }
 
 static int dcp_stream_layout(u8 stream, bool remote, u32 *local_off, u32 *remote_off)
@@ -718,9 +836,9 @@ static int dcp_cb_d201_map_piodma(const u8 *in, u8 *out)
     return 0;
 }
 
-static void dcp_record_swap_complete(u32 completed_id)
+static void dcp_complete_inflight_swap(u32 completed_id)
 {
-    if (!dcp_st.swap_inflight || completed_id != dcp_st.inflight_swap_id)
+    if (completed_id != dcp_st.inflight_swap_id)
         return;
 
     u64 now = dcp_st.io->now_us(dcp_st.io->ctx);
@@ -728,10 +846,28 @@ static void dcp_record_swap_complete(u32 completed_id)
     u32 elapsed32 = (elapsed > 0xffffffffULL) ? 0xffffffffU : (u32)elapsed;
 
     dcp_st.swap_inflight = false;
+    dcp_st.swap_state = HV_CSM_DCP_SWAP_IDLE;
+    dcp_st.early_d589_id = 0U;
     dcp_st.swaps_completed++;
     dcp_st.last_swap_us = elapsed32;
     if (elapsed32 > dcp_st.max_swap_us)
         dcp_st.max_swap_us = elapsed32;
+
+    __atomic_store_n(&dcp_st.vblank_seq, dcp_st.swaps_completed, __ATOMIC_RELEASE);
+    __atomic_store_n(&dcp_st.last_d589_24mhz, dcp_now_24mhz(), __ATOMIC_RELEASE);
+    dcp_publish_vsync_state();
+}
+
+static void dcp_record_swap_complete(u32 completed_id)
+{
+    if (dcp_st.swap_state == HV_CSM_DCP_SWAP_A458_SENT && completed_id == dcp_st.inflight_swap_id) {
+        dcp_st.early_d589_id = completed_id;
+        return;
+    }
+    if (dcp_st.swap_state != HV_CSM_DCP_SWAP_INFLIGHT || completed_id != dcp_st.inflight_swap_id)
+        return;
+
+    dcp_complete_inflight_swap(completed_id);
 }
 
 static int dcp_dispatch_callback(u32 tag, const u8 *in, u32 in_size, u8 *out, u32 out_size)
@@ -1265,7 +1401,12 @@ static bool dcp_v14_probe(void)
     dcp_st.io = io;
     dcp_st.soc = soc;
     dcp_st.probe_info = info;
+    hv_csm_display_soc_slots(info.chip_id, &dcp_st.primary_slot, &dcp_st.cursor_slot,
+                             &dcp_st.xrgb_is_alpha);
+    dcp_st.cursor_supported = true;
+    dcp_st.cursor_probed_ok = false;
     dcp_st.probed = true;
+    dcp_publish_vsync_state();
     return true;
 }
 
@@ -1365,6 +1506,28 @@ static int dcp_v14_init(struct hv_csm_display_mode *mode_out)
     }
 
     dcp_st.active = true;
+    dcp_st.swap_state = HV_CSM_DCP_SWAP_IDLE;
+    dcp_st.swap_inflight = false;
+    dcp_st.pending_commit = false;
+    dcp_st.hw_cursor_visible = false;
+    dcp_st.submitted_cursor_visible = false;
+    dcp_st.gop_primary = (struct hv_csm_display_plane_cfg){
+        .visible = true,
+        .is_premultiplied = true,
+        .format =
+            (dcp_st.probe_info.fb_depth == 30U) ? HV_CSM_DISP_FMT_L10R : HV_CSM_DISP_FMT_BGRA8888,
+        .colorspace = HV_CSM_DISP_CS_P3_D65,
+        .phys = dcp_st.probe_info.fb_phys,
+        .iova = dcp_st.probe_info.fb_iova,
+        .surf_w = dcp_st.probe_info.fb_width,
+        .surf_h = dcp_st.probe_info.fb_height,
+        .pitch = dcp_st.probe_info.fb_stride,
+        .src = {0U, 0U, dcp_st.probe_info.fb_width, dcp_st.probe_info.fb_height},
+        .dst = {0U, 0U, dcp_st.probe_info.fb_width, dcp_st.probe_info.fb_height},
+    };
+    dcp_st.cur_primary = dcp_st.gop_primary;
+    memset(&dcp_st.cur_cursor, 0, sizeof(dcp_st.cur_cursor));
+    dcp_publish_vsync_state();
     if (mode_out) {
         mode_out->width = dcp_st.probe_info.fb_width;
         mode_out->height = dcp_st.probe_info.fb_height;
@@ -1375,34 +1538,261 @@ static int dcp_v14_init(struct hv_csm_display_mode *mode_out)
 
 static int dcp_check_watchdog(void)
 {
-    if (!dcp_st.swap_inflight)
+    if (dcp_st.swap_state == HV_CSM_DCP_SWAP_IDLE)
         return 0;
     u64 now = dcp_st.io->now_us(dcp_st.io->ctx);
-    if (now >= dcp_st.swap_submit_us && (now - dcp_st.swap_submit_us) >= DCP_V14_SWAP_WATCHDOG_US) {
+    u64 ref_us = (dcp_st.swap_state == HV_CSM_DCP_SWAP_INFLIGHT) ? dcp_st.swap_submit_us
+                                                                 : dcp_st.swap_rpc_sent_us;
+    if (now >= ref_us && (now - ref_us) >= DCP_V14_SWAP_WATCHDOG_US) {
         dcp_fail(-ETIMEDOUT);
         return -ETIMEDOUT;
     }
     return 0;
 }
 
-static int dcp_wait_inflight_bounded(u64 max_wait_us)
+/* ---- 4-state non-blocking async swap state machine (0 udelay on fast path) ---- */
+
+static int dcp_v14_async_send_a406(void)
 {
-    u64 start = dcp_st.io->now_us(dcp_st.io->ctx);
-    while (dcp_st.swap_inflight) {
-        int ret = dcp_drain_callbacks();
+    if (dcp_st.calls[0].active) {
+        dcp_fail(-EBUSY);
+        return dcp_st.latched_err;
+    }
+
+    u32 local_off = 0U, remote_off = 0U;
+    if (dcp_stream_layout(0U, false, &local_off, &remote_off) < 0) {
+        dcp_fail(-EINVAL);
+        return dcp_st.latched_err;
+    }
+
+    const u32 in_size = 16U;
+    const u32 out_size = 8U;
+    const u32 total = 12U + in_size + out_size;
+    u8 *pkt = dcp_st.rpc + local_off;
+
+    dcp_put_le32(pkt + 0U, DCP_V14_TAG('A', 406));
+    dcp_put_le32(pkt + 4U, in_size);
+    dcp_put_le32(pkt + 8U, out_size);
+    memset(pkt + 12U, 0, in_size + out_size);
+    if (dcp_st.io->dma_clean)
+        dcp_st.io->dma_clean(dcp_st.io->ctx, pkt, total);
+
+    dcp_st.calls[0] = (struct dcp_v14_call_slot){
+        .active = true,
+        .remote = false,
+        .offset = 0U,
+        .size = total,
+        .hdr = {.call = DCP_V14_TAG('A', 406), .input_size = in_size, .output_size = out_size},
+    };
+
+    u64 tx_msg = DCP_V14_LINK_MSG_RPC | FIELD_PREP(DCP_V14_MSG_OFFSET, 0U) |
+                 FIELD_PREP(DCP_V14_MSG_SIZE, total);
+    int ret = dcp_st.io->rtkit_send(dcp_st.io->ctx, DCP_V14_LINK_EP, tx_msg);
+    if (ret < 0) {
+        dcp_st.calls[0].active = false;
+        dcp_fail(ret);
+        return dcp_st.latched_err;
+    }
+
+    dcp_st.swap_state = HV_CSM_DCP_SWAP_A456_SENT;
+    dcp_st.swap_rpc_sent_us = dcp_st.io->now_us(dcp_st.io->ctx);
+    dcp_publish_vsync_state();
+    return 0;
+}
+
+static __attribute__((noinline)) int dcp_v14_async_send_a407(u32 swap_id)
+{
+    if (dcp_st.calls[0].active) {
+        dcp_fail(-EBUSY);
+        return dcp_st.latched_err;
+    }
+
+    const struct hv_csm_display_plane_cfg *pri = &dcp_st.cur_primary;
+    const struct hv_csm_display_plane_cfg *cur = &dcp_st.cur_cursor;
+
+    if (!hv_csm_dcp_v14_encode_surface_ex(dcp_st.surface_record, pri->pitch, pri->surf_w,
+                                          pri->surf_h, dcp_fmt_to_fourcc(pri->format),
+                                          pri->colorspace, pri->is_premultiplied)) {
+        dcp_fail(-EINVAL);
+        return dcp_st.latched_err;
+    }
+
+    bool include_cursor = cur->visible || dcp_st.hw_cursor_visible;
+    if (cur->visible) {
+        if (!hv_csm_dcp_v14_encode_surface_ex(dcp_st.cur_surface_record, cur->pitch, cur->surf_w,
+                                              cur->surf_h, DCP_V14_FORMAT_BGRA, cur->colorspace,
+                                              cur->is_premultiplied)) {
+            dcp_fail(-EINVAL);
+            return dcp_st.latched_err;
+        }
+    }
+
+    hv_csm_dcp_v14_encode_swap_ex(dcp_st.swap_record, swap_id, dcp_st.primary_slot,
+                                  dcp_st.cursor_slot, pri, dcp_st.surface_record, cur,
+                                  cur->visible ? dcp_st.cur_surface_record : NULL, include_cursor);
+
+    u32 local_off = 0U, remote_off = 0U;
+    if (dcp_stream_layout(0U, false, &local_off, &remote_off) < 0) {
+        dcp_fail(-EINVAL);
+        return dcp_st.latched_err;
+    }
+
+    const u32 in_size = DCP_V14_SWAP_SIZE;
+    const u32 out_size = 12U;
+    const u32 total = 12U + in_size + out_size;
+    u8 *pkt = dcp_st.rpc + local_off;
+
+    dcp_put_le32(pkt + 0U, DCP_V14_TAG('A', 407));
+    dcp_put_le32(pkt + 4U, in_size);
+    dcp_put_le32(pkt + 8U, out_size);
+    memcpy(pkt + 12U, dcp_st.swap_record, in_size);
+    memset(pkt + 12U + in_size, 0, out_size);
+    if (dcp_st.io->dma_clean)
+        dcp_st.io->dma_clean(dcp_st.io->ctx, pkt, total);
+
+    dcp_st.calls[0] = (struct dcp_v14_call_slot){
+        .active = true,
+        .remote = false,
+        .offset = 0U,
+        .size = total,
+        .hdr = {.call = DCP_V14_TAG('A', 407), .input_size = in_size, .output_size = out_size},
+    };
+    dcp_st.pending_swap_id = swap_id;
+    dcp_st.inflight_swap_id = swap_id;
+    dcp_st.early_d589_id = 0U;
+    dcp_st.submitted_cursor_visible = cur->visible;
+
+    u64 tx_msg = DCP_V14_LINK_MSG_RPC | FIELD_PREP(DCP_V14_MSG_OFFSET, 0U) |
+                 FIELD_PREP(DCP_V14_MSG_SIZE, total);
+    int ret = dcp_st.io->rtkit_send(dcp_st.io->ctx, DCP_V14_LINK_EP, tx_msg);
+    if (ret < 0) {
+        dcp_st.calls[0].active = false;
+        dcp_fail(ret);
+        return dcp_st.latched_err;
+    }
+
+    dcp_st.swap_state = HV_CSM_DCP_SWAP_A458_SENT;
+    dcp_st.swap_rpc_sent_us = dcp_st.io->now_us(dcp_st.io->ctx);
+    dcp_st.swap_submit_us = dcp_st.swap_rpc_sent_us;
+    dcp_publish_vsync_state();
+    return 0;
+}
+
+static int dcp_v14_step_async(void)
+{
+    if (dcp_st.failed)
+        return dcp_st.latched_err;
+    if (!dcp_st.active)
+        return 0;
+
+    for (u32 iter = 0U; iter < 64U; iter++) {
+        int ret = dcp_rx_drain_wire();
         if (ret < 0)
             return ret;
-        if (!dcp_st.swap_inflight)
+        struct dcp_v14_event ev;
+        if (!dcp_evq_pop(&ev))
+            return 0;
+
+        if (ev.is_reply) {
+            if (ev.message != DCP_V14_LINK_MSG_RPC_REPLY ||
+                (dcp_st.swap_state != HV_CSM_DCP_SWAP_A456_SENT &&
+                 dcp_st.swap_state != HV_CSM_DCP_SWAP_A458_SENT)) {
+                dcp_fail(-EPROTO);
+                return -EPROTO;
+            }
+
+            if (dcp_st.swap_state == HV_CSM_DCP_SWAP_A456_SENT) {
+                if (ev.size != 12U + 16U + 8U) {
+                    dcp_fail(-EPROTO);
+                    return -EPROTO;
+                }
+                const u8 *out = dcp_st.rpc + ev.offset + 12U + 16U;
+                u32 swap_id = dcp_get_le32(out + 0U);
+                u32 start_status = dcp_get_le32(out + 4U);
+                if (start_status != 0U || swap_id == 0U) {
+                    dcp_fail(start_status ? -EIO : -EPROTO);
+                    return dcp_st.latched_err;
+                }
+                ret = dcp_v14_async_send_a407(swap_id);
+                if (ret < 0)
+                    return ret;
+                continue;
+            }
+
+            /* HV_CSM_DCP_SWAP_A458_SENT (A407 reply) */
+            if (ev.size != 12U + DCP_V14_SWAP_SIZE + 12U) {
+                dcp_fail(-EPROTO);
+                return -EPROTO;
+            }
+            const u8 *out = dcp_st.rpc + ev.offset + 12U + DCP_V14_SWAP_SIZE;
+            if (dcp_get_le32(out + 5U) != 0U) {
+                /* FM-25: Fail-closed Layer-1 cursor probe without latching fatal primary failure!
+                 */
+                if (!dcp_st.cursor_probed_ok && dcp_st.submitted_cursor_visible) {
+                    dcp_st.cursor_supported = false;
+                    memset(&dcp_st.cur_cursor, 0, sizeof(dcp_st.cur_cursor));
+                    dcp_st.cur_cursor.visible = false;
+                    dcp_st.hw_cursor_visible = false;
+                    dcp_st.submitted_cursor_visible = false;
+                    dcp_st.swap_state = HV_CSM_DCP_SWAP_IDLE;
+                    dcp_st.swap_inflight = false;
+                    dcp_st.pending_commit = false;
+                    dcp_publish_vsync_state();
+                    return -EOPNOTSUPP;
+                }
+                dcp_fail(-EIO);
+                return -EIO;
+            }
+
+            if (dcp_st.submitted_cursor_visible)
+                dcp_st.cursor_probed_ok = true;
+            dcp_st.hw_cursor_visible = dcp_st.submitted_cursor_visible;
+
+            if (dcp_st.early_d589_id == dcp_st.pending_swap_id) {
+                dcp_complete_inflight_swap(dcp_st.pending_swap_id);
+                if (dcp_st.swap_state == HV_CSM_DCP_SWAP_IDLE && dcp_st.pending_commit) {
+                    dcp_st.pending_commit = false;
+                    ret = dcp_v14_async_send_a406();
+                    if (ret < 0)
+                        return ret;
+                }
+            } else {
+                dcp_st.swap_state = HV_CSM_DCP_SWAP_INFLIGHT;
+                dcp_st.swap_inflight = true;
+                dcp_publish_vsync_state();
+            }
+            continue;
+        }
+
+        ret = dcp_handle_cb_event(&ev);
+        if (ret < 0)
+            return ret;
+
+        /* Auto-kick 1-deep pending_commit immediately after D589 completes a swap. */
+        if (dcp_st.swap_state == HV_CSM_DCP_SWAP_IDLE && dcp_st.pending_commit) {
+            dcp_st.pending_commit = false;
+            ret = dcp_v14_async_send_a406();
+            if (ret < 0)
+                return ret;
+        }
+    }
+    return 0;
+}
+
+static int dcp_wait_sync_idle(void)
+{
+    while (dcp_st.swap_state != HV_CSM_DCP_SWAP_IDLE || dcp_st.pending_commit) {
+        int ret = dcp_v14_step_async();
+        if (ret < 0)
+            return ret;
+        if (dcp_st.swap_state == HV_CSM_DCP_SWAP_IDLE && !dcp_st.pending_commit)
             return 0;
         ret = dcp_check_watchdog();
         if (ret < 0)
             return ret;
-        u64 now = dcp_st.io->now_us(dcp_st.io->ctx);
-        if (now - start >= max_wait_us)
-            return 0;
         if (dcp_st.io->pet_wdt)
             dcp_st.io->pet_wdt(dcp_st.io->ctx);
-        dcp_st.io->udelay(dcp_st.io->ctx, 25U);
+        dcp_st.io->udelay(dcp_st.io->ctx, DCP_V14_SYNC_POLL_US);
     }
     return 0;
 }
@@ -1414,9 +1804,8 @@ static int dcp_v14_present(u64 flags)
     if (!dcp_st.active)
         return -ENODEV;
 
-    /* Always drain callbacks (D589, etc.) and enforce 500 ms swap watchdog first. */
-    int ret = dcp_drain_callbacks();
-    if (ret < 0)
+    int ret = dcp_v14_step_async();
+    if (ret < 0 && ret != -EOPNOTSUPP)
         return ret;
     ret = dcp_check_watchdog();
     if (ret < 0)
@@ -1425,17 +1814,13 @@ static int dcp_v14_present(u64 flags)
     bool poll_only = (flags & HV_CSM_DISP_PRESENT_POLL_ONLY) != 0ULL;
     bool sync_wait = (flags & HV_CSM_DISP_PRESENT_SYNC_WAIT) != 0ULL;
 
-    if (dcp_st.swap_inflight) {
+    if (dcp_st.swap_state != HV_CSM_DCP_SWAP_IDLE) {
         if (poll_only)
             return 1;
         if (sync_wait) {
-            ret = dcp_wait_inflight_bounded(DCP_V14_SWAP_WATCHDOG_US);
+            ret = dcp_wait_sync_idle();
             if (ret < 0)
                 return ret;
-            if (dcp_st.swap_inflight) {
-                dcp_fail(-ETIMEDOUT);
-                return -ETIMEDOUT;
-            }
         } else {
             dcp_st.coalesced_count++;
             return 1;
@@ -1443,65 +1828,232 @@ static int dcp_v14_present(u64 flags)
     }
 
     if (poll_only)
-        return 0;
+        return dcp_st.pending_commit ? 1 : 0;
 
-    /* A406: swap_start (16 zero bytes in, 8 bytes out: [swap_id, status]). */
-    u8 a406_in[16] = {0};
-    u8 a406_out[8] = {0};
-    ret =
-        dcp_link_call(DCP_V14_TAG('A', 406), a406_in, sizeof(a406_in), a406_out, sizeof(a406_out));
+    ret = dcp_v14_async_send_a406();
     if (ret < 0)
         return ret;
 
-    u32 swap_id = dcp_get_le32(a406_out + 0U);
-    u32 start_status = dcp_get_le32(a406_out + 4U);
-    if (start_status != 0U || swap_id == 0U) {
-        dcp_fail(start_status ? -EIO : -EPROTO);
-        return dcp_st.latched_err;
-    }
-
-    /* A407: swap_submit (0x1b58 bytes in, 12 bytes out, status u32 at byte +5). */
-    hv_csm_dcp_v14_encode_swap(dcp_st.swap_record, swap_id, dcp_st.surface_record,
-                               dcp_st.probe_info.fb_iova, dcp_st.probe_info.fb_width,
-                               dcp_st.probe_info.fb_height);
-
-    dcp_st.swap_inflight = true;
-    dcp_st.inflight_swap_id = swap_id;
-    dcp_st.swap_submit_us = dcp_st.io->now_us(dcp_st.io->ctx);
-
-    u8 a407_out[12] = {0};
-    ret = dcp_link_call(DCP_V14_TAG('A', 407), dcp_st.swap_record, DCP_V14_SWAP_SIZE, a407_out,
-                        sizeof(a407_out));
+    /* Single non-blocking step (0 udelay!) so fast ACKs progress without spinning. */
+    ret = dcp_v14_step_async();
     if (ret < 0)
         return ret;
 
-    if (dcp_get_le32(a407_out + 5U) != 0U) {
-        dcp_fail(-EIO);
-        return -EIO;
-    }
-
-    /* Brief ~250 us harvest poll (or full bounded wait if SYNC_WAIT). */
-    if (dcp_st.swap_inflight) {
-        ret = dcp_wait_inflight_bounded(sync_wait ? DCP_V14_SWAP_WATCHDOG_US
-                                                  : DCP_V14_PRESENT_HARVEST_US);
+    if (sync_wait) {
+        ret = dcp_wait_sync_idle();
         if (ret < 0)
             return ret;
-        if (sync_wait && dcp_st.swap_inflight) {
-            dcp_fail(-ETIMEDOUT);
-            return -ETIMEDOUT;
-        }
     }
 
     return 0;
+}
+
+static int dcp_v14_map_arena(u32 arena_id, u32 flags, u64 phys_pa, u64 size_bytes, u64 *iova_out,
+                             u64 *diag_out)
+{
+    if (dcp_st.failed) {
+        if (diag_out)
+            *diag_out = dcp_st.latched_diag;
+        return dcp_st.latched_err;
+    }
+    if (!dcp_st.active)
+        return -ENODEV;
+    if (arena_id >= HV_CSM_DISP_MAX_ARENAS || flags != 0U)
+        return -EINVAL;
+
+    struct hv_csm_display_arena *slot = &dcp_st.arenas[arena_id];
+    if (slot->mapped) {
+        if (slot->phys == phys_pa && slot->size == size_bytes) {
+            if (iova_out)
+                *iova_out = slot->iova;
+            return 0;
+        }
+        return -EBUSY;
+    }
+
+    if (!dcp_st.io || !dcp_st.io->disp_map_arena)
+        return -EOPNOTSUPP;
+
+    u64 mapped_iova = 0ULL;
+    int ret = dcp_st.io->disp_map_arena(dcp_st.io->ctx, arena_id, phys_pa, (size_t)size_bytes,
+                                        &mapped_iova);
+    if (ret < 0 || !mapped_iova || (mapped_iova & 63ULL) != 0ULL) {
+        int err = (ret < 0) ? ret : -EIO;
+        if (diag_out)
+            *diag_out = hv_csm_display_pack_diag(HV_CSM_DISP_DIAG_BACKEND_V14, 15U, (u16)arena_id,
+                                                 (u32)(-err) & 0xffffffU);
+        return err;
+    }
+
+    slot->mapped = true;
+    slot->phys = phys_pa;
+    slot->iova = mapped_iova;
+    slot->size = size_bytes;
+    if (iova_out)
+        *iova_out = mapped_iova;
+    return 0;
+}
+
+static int dcp_v14_commit(const struct hv_csm_display_commit_desc *desc, u64 *vblank_seq_out,
+                          u64 *last_ts_out, u64 *diag_out)
+{
+    if (dcp_st.failed) {
+        if (vblank_seq_out)
+            *vblank_seq_out = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+        if (last_ts_out)
+            *last_ts_out = __atomic_load_n(&dcp_st.last_d589_24mhz, __ATOMIC_ACQUIRE);
+        if (diag_out)
+            *diag_out = dcp_st.latched_diag;
+        return dcp_st.latched_err;
+    }
+    if (!dcp_st.active)
+        return -ENODEV;
+
+    int ret = dcp_v14_step_async();
+    if (ret < 0) {
+        if (vblank_seq_out)
+            *vblank_seq_out = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+        if (last_ts_out)
+            *last_ts_out = __atomic_load_n(&dcp_st.last_d589_24mhz, __ATOMIC_ACQUIRE);
+        if (diag_out && dcp_st.failed)
+            *diag_out = dcp_st.latched_diag;
+        return ret;
+    }
+    ret = dcp_check_watchdog();
+    if (ret < 0) {
+        if (vblank_seq_out)
+            *vblank_seq_out = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+        if (diag_out)
+            *diag_out = dcp_st.latched_diag;
+        return ret;
+    }
+
+    struct hv_csm_display_plane_cfg next_pri;
+    struct hv_csm_display_plane_cfg next_cur;
+    struct hv_csm_display_clean_ops clean;
+    int vret = hv_csm_display_validate_commit(
+        desc, dcp_st.probe_info.fb_width, dcp_st.probe_info.fb_height, dcp_st.arenas,
+        &dcp_st.gop_primary, &dcp_st.cur_primary, &dcp_st.cur_cursor, dcp_st.cursor_supported,
+        &next_pri, &next_cur, &clean);
+    if (vret < 0) {
+        if (vblank_seq_out)
+            *vblank_seq_out = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+        if (last_ts_out)
+            *last_ts_out = __atomic_load_n(&dcp_st.last_d589_24mhz, __ATOMIC_ACQUIRE);
+        return vret;
+    }
+
+    if (desc->flags & HV_CSM_DISP_COMMIT_POLL_ONLY) {
+        if (vblank_seq_out)
+            *vblank_seq_out = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+        if (last_ts_out)
+            *last_ts_out = __atomic_load_n(&dcp_st.last_d589_24mhz, __ATOMIC_ACQUIRE);
+        return (dcp_st.swap_state != HV_CSM_DCP_SWAP_IDLE || dcp_st.pending_commit) ? 1 : 0;
+    }
+
+    if (clean.clean_pri && dcp_st.io->dma_clean)
+        dcp_st.io->dma_clean(dcp_st.io->ctx, (void *)(uintptr_t)clean.pri_phys, clean.pri_size);
+    if (clean.clean_cur && dcp_st.io->dma_clean)
+        dcp_st.io->dma_clean(dcp_st.io->ctx, (void *)(uintptr_t)clean.cur_phys, clean.cur_size);
+
+    dcp_st.cur_primary = next_pri;
+    dcp_st.cur_cursor = next_cur;
+
+    bool sync_wait = (desc->flags & HV_CSM_DISP_COMMIT_SYNC_WAIT) != 0U;
+    int result = 0;
+
+    if (dcp_st.swap_state != HV_CSM_DCP_SWAP_IDLE) {
+        dcp_st.pending_commit = true;
+        if (!sync_wait) {
+            dcp_st.coalesced_count++;
+            dcp_publish_vsync_state();
+            result = 1;
+        } else {
+            dcp_publish_vsync_state();
+            ret = dcp_wait_sync_idle();
+            if (ret < 0) {
+                if (diag_out && dcp_st.failed)
+                    *diag_out = dcp_st.latched_diag;
+                result = ret;
+            }
+        }
+    } else {
+        dcp_st.pending_commit = false;
+        ret = dcp_v14_async_send_a406();
+        if (ret < 0) {
+            if (diag_out && dcp_st.failed)
+                *diag_out = dcp_st.latched_diag;
+            result = ret;
+        } else {
+            ret = dcp_v14_step_async();
+            if (ret < 0) {
+                if (diag_out && dcp_st.failed)
+                    *diag_out = dcp_st.latched_diag;
+                result = ret;
+            } else if (sync_wait) {
+                ret = dcp_wait_sync_idle();
+                if (ret < 0) {
+                    if (diag_out && dcp_st.failed)
+                        *diag_out = dcp_st.latched_diag;
+                    result = ret;
+                }
+            }
+        }
+    }
+
+    if (vblank_seq_out)
+        *vblank_seq_out = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+    if (last_ts_out)
+        *last_ts_out = __atomic_load_n(&dcp_st.last_d589_24mhz, __ATOMIC_ACQUIRE);
+    return result;
+}
+
+static int dcp_v14_get_caps(struct hv_csm_display_caps *out)
+{
+    if (!out || !dcp_st.probed || dcp_st.failed)
+        return -ENODEV;
+
+    u32 w = dcp_st.probe_info.fb_width;
+    u32 h = dcp_st.probe_info.fb_height;
+    u32 caps = HV_CSM_DISP_CAP_BGRA8 | HV_CSM_DISP_CAP_ASYNC_IRQ_DRIVEN | HV_CSM_DISP_CAP_V14;
+    if (dcp_st.cursor_supported)
+        caps |= HV_CSM_DISP_CAP_CURSOR;
+    if (dcp_st.xrgb_is_alpha)
+        caps |= HV_CSM_DISP_CAP_XRGB_IS_ALPHA;
+
+    out->panel_w = (u16)w;
+    out->panel_h = (u16)h;
+    out->notch_rows = (u16)hv_csm_display_calc_notch_rows(w, h);
+    out->refresh_hz = 120U;
+    out->primary_slot = dcp_st.primary_slot;
+    out->cursor_slot = dcp_st.cursor_slot;
+    out->min_scale_q8 = HV_CSM_DISP_MIN_SCALE_Q8;
+    out->max_scale_q8 = HV_CSM_DISP_MAX_SCALE_Q8;
+    out->disp_caps = caps;
+    return 0;
+}
+
+static void dcp_v14_vsync_info(struct hv_csm_display_vsync_info *out)
+{
+    if (!out)
+        return;
+    out->vblank_seq = __atomic_load_n(&dcp_st.vblank_seq, __ATOMIC_ACQUIRE);
+    out->last_d594_24mhz = __atomic_load_n(&dcp_st.last_d589_24mhz, __ATOMIC_ACQUIRE);
+    out->state_flags = __atomic_load_n(&dcp_st.vsync_state_flags, __ATOMIC_ACQUIRE);
 }
 
 static void dcp_v14_poll(void)
 {
     if (!dcp_st.active || dcp_st.failed)
         return;
-    if (dcp_drain_callbacks() < 0)
+    if (dcp_v14_step_async() < 0)
         return;
     (void)dcp_check_watchdog();
+}
+
+static u32 dcp_v14_poll_hz(void)
+{
+    return __atomic_load_n(&dcp_st.desired_poll_hz, __ATOMIC_ACQUIRE);
 }
 
 static void dcp_v14_stats(struct hv_csm_display_stats *out)
@@ -1535,12 +2087,18 @@ const struct hv_csm_display_ops hv_csm_dcp_v14_ops = {
     .poll = dcp_v14_poll,
     .stats = dcp_v14_stats,
     .last_diag = dcp_v14_last_diag,
+    .map_arena = dcp_v14_map_arena,
+    .commit = dcp_v14_commit,
+    .get_caps = dcp_v14_get_caps,
+    .vsync_info = dcp_v14_vsync_info,
+    .poll_hz = dcp_v14_poll_hz,
 };
 
 #ifndef HV_CSM_DISPLAY_HOST_TEST
 
 struct dcp_hw_ctx {
     const struct hv_csm_dcp_v14_soc *soc;
+    dart_dev_t *dart_disp0;
     dart_dev_t *dart_dcp;
     dart_dev_t *dart_piodma;
     iova_domain_t *iovad;
@@ -2001,6 +2559,77 @@ static void dcp_hw_pet_wdt(void *ctx)
     hv_wdt_pet();
 }
 
+static int dcp_hw_disp_map_arena(void *ctx, u32 arena_id, u64 phys_pa, size_t size, u64 *iova_out)
+{
+    (void)arena_id;
+    struct dcp_hw_ctx *hw = ctx;
+    if (!size || (size & (SZ_16K - 1U)) != 0U || (phys_pa & (SZ_16K - 1U)) != 0ULL)
+        return -EINVAL;
+
+    if (!hw->dart_disp0) {
+        hw->dart_disp0 = dart_init_adt_display("/arm-io/dart-disp0", 0, DCP_V14_SID_DISP);
+        if (!hw->dart_disp0 || dart_has_failed(hw->dart_disp0))
+            return -EIO;
+    }
+
+    u64 vm_base = dcp_adt_dart_vm_base("/arm-io/dart-disp0", hw->soc->default_vm_base);
+    u64 aligned_size = ALIGN_UP((u64)size, (u64)SZ_32M);
+    u64 fb_iova = dcp_st.probe_info.fb_iova;
+    u64 fb_size =
+        ALIGN_UP((u64)dcp_st.probe_info.fb_stride * (u64)dcp_st.probe_info.fb_height, (u64)SZ_16K);
+    u64 fb_end = fb_iova + fb_size;
+
+    u64 start_raw = 0x10000000ULL;
+    u64 fb_raw = fb_iova & GENMASK(35, 0);
+    u64 fb_raw_end = ALIGN_UP(fb_raw + fb_size, (u64)SZ_32M);
+    if (!vm_base && fb_raw_end > 0ULL && fb_raw_end < start_raw)
+        start_raw = fb_raw_end;
+
+    u64 max_raw = vm_base ? 0x400000000ULL : 0x100000000ULL;
+    u64 chosen_iova = 0ULL;
+    for (u64 base = start_raw; base + aligned_size <= max_raw; base += (u64)SZ_32M) {
+        u64 cand_lo = vm_base | base;
+        u64 cand_hi = cand_lo + aligned_size;
+        if (cand_lo < fb_end && fb_iova < cand_hi)
+            continue;
+        bool free_slot = true;
+        for (u64 off = 0ULL; off < aligned_size; off += (u64)SZ_16K) {
+            if (dart_translate_silent(hw->dart_disp0, cand_lo + off) != NULL) {
+                free_slot = false;
+                break;
+            }
+        }
+        if (free_slot) {
+            chosen_iova = cand_lo;
+            break;
+        }
+    }
+    if (!chosen_iova)
+        return -ENOSPC;
+
+    if (dart_map(hw->dart_disp0, chosen_iova, (void *)(uintptr_t)phys_pa, size) < 0)
+        return -EIO;
+    if (dart_translate_range(hw->dart_disp0, chosen_iova, size) != (void *)(uintptr_t)phys_pa)
+        return -EIO;
+
+    *iova_out = chosen_iova;
+    return 0;
+}
+
+static u64 dcp_hw_now_24mhz(void *ctx)
+{
+    (void)ctx;
+    u64 freq = mrs(CNTFRQ_EL0);
+    if (!freq)
+        return 1ULL;
+    u64 ticks = mrs(CNTPCT_EL0);
+    if (freq == DCP_V14_TIMEBASE_HZ)
+        return ticks ? ticks : 1ULL;
+    u64 scaled =
+        (ticks / freq) * DCP_V14_TIMEBASE_HZ + ((ticks % freq) * DCP_V14_TIMEBASE_HZ) / freq;
+    return scaled ? scaled : 1ULL;
+}
+
 static const struct hv_csm_dcp_v14_io dcp_hw_io = {
     .ctx = &dcp_hw,
     .probe_hw = dcp_hw_probe,
@@ -2011,9 +2640,11 @@ static const struct hv_csm_dcp_v14_io dcp_hw_io = {
     .rtkit_recv = dcp_hw_rtkit_recv,
     .dcp_dma_alloc = dcp_hw_dma_alloc,
     .piodma_map_verify = dcp_hw_piodma_map_verify,
+    .disp_map_arena = dcp_hw_disp_map_arena,
     .dma_clean = dcp_hw_dma_clean,
     .dma_inval = dcp_hw_dma_inval,
     .now_us = dcp_hw_now_us,
+    .now_24mhz = dcp_hw_now_24mhz,
     .udelay = dcp_hw_udelay,
     .pet_wdt = dcp_hw_pet_wdt,
 };

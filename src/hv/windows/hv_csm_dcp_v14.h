@@ -23,7 +23,8 @@
 #define DCP_V14_LINK_READY_TIMEOUT_US 3000000ULL /* 3 s */
 #define DCP_V14_LINK_CALL_TIMEOUT_US  5000000ULL /* 5 s */
 #define DCP_V14_SWAP_WATCHDOG_US      500000ULL  /* 500 ms */
-#define DCP_V14_PRESENT_HARVEST_US    250ULL     /* ~250 us brief harvest poll */
+#define DCP_V14_SYNC_POLL_US          2U         /* Tight 2 us SYNC_WAIT poll */
+#define DCP_V14_TIMEBASE_HZ           24000000ULL
 
 /* Tag encoding: DCP_V14_TAG('A', 407) -> 0x41343037 ("A407"). */
 #define DCP_V14_TAG(prefix, num)                                                                   \
@@ -97,17 +98,28 @@ struct hv_csm_dcp_v14_io {
     int (*dcp_dma_alloc)(void *ctx, size_t size, void **cpu_out, u64 *phys_out, u64 *iova_out);
     /* Map an existing physical buffer at the EXACT same IOVA in dart-disp0 SID 4 and verify it. */
     int (*piodma_map_verify)(void *ctx, u64 iova, u64 phys, size_t size);
+    /* Map a guest RAM arena permanently into unused dart-disp0 SID 0 L1/L2 slots + 1x TLBI. */
+    int (*disp_map_arena)(void *ctx, u32 arena_id, u64 phys_pa, size_t size, u64 *iova_out);
     void (*dma_clean)(void *ctx, void *cpu, size_t size);
     void (*dma_inval)(void *ctx, void *cpu, size_t size);
     u64 (*now_us)(void *ctx);
+    /* Optional 24 MHz continuous timebase source; falls back to now_us * 24 when NULL. */
+    u64 (*now_24mhz)(void *ctx);
     void (*udelay)(void *ctx, u32 us);
     void (*pet_wdt)(void *ctx);
 };
 
 /* Pure wire encoders (exported for E2E wire-byte verification). */
 const struct hv_csm_dcp_v14_soc *hv_csm_dcp_v14_soc_lookup(u32 chip_id);
+bool hv_csm_dcp_v14_encode_surface_ex(u8 out[DCP_V14_SURFACE_SIZE], u32 stride, u32 width,
+                                      u32 height, u32 fourcc, u8 colorspace, bool is_premultiplied);
 bool hv_csm_dcp_v14_encode_surface(u8 out[DCP_V14_SURFACE_SIZE], u32 stride, u32 width, u32 height,
                                    u32 depth);
+void hv_csm_dcp_v14_encode_swap_ex(u8 out[DCP_V14_SWAP_SIZE], u32 swap_id, u8 primary_slot,
+                                   u8 cursor_slot, const struct hv_csm_display_plane_cfg *pri,
+                                   const u8 pri_surface[DCP_V14_SURFACE_SIZE],
+                                   const struct hv_csm_display_plane_cfg *cur,
+                                   const u8 cur_surface[DCP_V14_SURFACE_SIZE], bool include_cursor);
 void hv_csm_dcp_v14_encode_swap(u8 out[DCP_V14_SWAP_SIZE], u32 swap_id,
                                 const u8 surface[DCP_V14_SURFACE_SIZE], u64 fb_iova, u32 width,
                                 u32 height);

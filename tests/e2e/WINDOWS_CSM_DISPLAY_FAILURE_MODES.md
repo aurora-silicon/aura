@@ -1,4 +1,4 @@
-# Windows CSM ProMotion 120 Hz Display — Failure Modes (FM-01..FM-16)
+# Windows CSM ProMotion 120 Hz Display — Failure Modes (FM-01..FM-25)
 
 This document enumerates the failure modes of the Aura EL2 standalone Glass7 CSM ProMotion 120 Hz display subsystem (`hv_csm_display`, `hv_csm_pmp`, `hv_csm_dcp_v14`, `hv_csm_dcp_v27`, and the `HV_CSM_CTL_OP_DISPLAY_*` HVC ABI) prior to implementation. Every failure mode listed below is guarded in production code and verified end-to-end by `tests/e2e/windows_csm_display_host.c`.
 
@@ -135,3 +135,60 @@ This document enumerates the failure modes of the Aura EL2 standalone Glass7 CSM
   - Non-zero `A463` status fails closed immediately (`-EIO`, `V27_DIAG_STAGE_A463_MODESET`), leaves `active == false`, skips `A473`/`A478`, and latches `-EIO`.
   - Missing or non-120 Hz `TimingElements` fails closed (`-ENODEV` / `-EOPNOTSUPP`, `V27_DIAG_STAGE_TIMING_MODE`), never advertises `120 Hz`, and valid ~120 Hz modes (exact `120 << 16`, NTSC `119.88 Hz`, or single-timing `120 << 16`) store derived `refresh_hz` for both initial and cached `DISPLAY_INIT` calls.
   - `dart_l1_at()` and `dart_get_l2()` record heap L1/L2 tables allocated for unlocked `dart->keep` streams in `legacy_l2_pages[]`, and `dart_shutdown_checked()` / `dart_collect_tables()` walk all three levels (`L0 -> L1 -> L2`) cleanly without leaking or double-freeing tables.
+
+---
+
+## Direct Zero-Copy Scanout, Hardware Scaling, Hardware Cursor & Async State Machine Failure Modes (FM-19..FM-25)
+
+### FM-19: 4-State Async Swap Pipeline, Zero-Spin `COMMIT`/`PRESENT`, Coalesced 1-Deep Auto-Kick, Lockless `VSYNC_INFO`, & Off-`bhl` Fast Path
+- **Hazard**: Blocking inside `OP_DISPLAY_COMMIT` or `OP_DISPLAY_PRESENT` (250 µs harvest spin or synchronous `A456`/`A458` RPC waits), acquiring the global `bhl` spinlock on hot-path frames (stalling all AP vCPUs), dropping a coalesced `COMMIT` without re-submitting on the next vblank, or letting an AP vCPU mutate display hardware state.
+- **Required behavior**:
+  - 4-state non-blocking async state machine (`SWAP_IDLE -> SWAP_A456_SENT -> SWAP_A458_SENT -> SWAP_INFLIGHT -> SWAP_IDLE`) on both V27.2 (`A456`/`A458`/`D594`) and V14.7 (`A406`/`A407`/`D589`) with **0 `udelay` calls** on all non-`SYNC_WAIT` `COMMIT`, `PRESENT`, and `hv_csm_display_poll()` invocations.
+  - `COMMIT` while `SWAP_IDLE` transmits `A456`/`A406`, enters `SWAP_A456_SENT`, and returns `0` immediately; `COMMIT` while `state != SWAP_IDLE` (and `!SYNC_WAIT`) validates and latches the latest primary/cursor plane config, cleans dirty/cursor CPU cache lines if flagged, sets `pending_commit = true`, increments `coalesced_count`, and returns `1` immediately.
+  - `hv_csm_display_poll()` (hooked into Aura's BSP host tick without `bhl`, with rapid BSP poll pacing during `SWAP_A456_SENT`/`SWAP_A458_SENT`) drives `A456_ACK -> A458`, `A458_ACK -> SWAP_INFLIGHT`, and `D594`/`D589 -> SWAP_IDLE`; on completion it increments `vblank_seq`, records `last_d594_24mhz` (24 MHz counter), and immediately auto-kicks `A456`/`A406` if `pending_commit == true`.
+  - Non-`SYNC_WAIT` `COMMIT`/`PRESENT` execute through `hv_csm_display_unlocked_call()` under a dedicated lightweight `display_lock` (BSP-only, **zero `bhl` acquisition**); `INIT`, `MAP_ARENA`, and `SYNC_WAIT` defer to `bhl` (`hv_csm_display_hvc()`), with `SYNC_WAIT` polling tightened to `2 µs`.
+  - `OP_DISPLAY_VSYNC_INFO` (op 17) performs a strictly lockless atomic read callable from any vCPU (BSP or AP) returning `x1 = vblank_seq`, `x2 = last_d594_24mhz`, and `x3 = state_flags` (`bits[3:0]` display state `0=OFF, 1=INIT, 2=ACTIVE, 3=FAILED`, `BIT(4) = swap_inflight`, `BIT(5) = pending_commit`).
+  - Mutating ops (`INIT`, `PRESENT`, `MAP_ARENA`, `COMMIT`) from an AP vCPU or non-`HVC #0` (SMC / non-zero immediate) return `-EPERM` without touching hardware or poisoning BSP.
+
+### FM-20: V27.2 80 Hz ProMotion Downshift Timestamp Clamp (`192000` ticks @ 24 MHz) & 20 ms Grace Spin Regression Guard
+- **Hazard**:
+  1. Allowing `timestamp[0] - timestamp[1] > 192000` ticks (8.0 ms @ 24 MHz) on V27.2 causes ProMotion firmware to downshift the panel from 120 Hz to 80 Hz or lower on frame-pacing gaps.
+  2. Entering the 20 ms watchdog grace spin whenever any intermediate callback (`D589`, `D208`, `D590`, or EP `0x20` report) arrives during a normal `< 500 ms` flip freezes the BSP for up to 20 ms per frame.
+- **Required behavior**:
+  - `hv_csm_dcp_v27_clamp_prev_time(now_24, prev_24)` clamps `prev_24 == 0` or `prev_24 > now_24` to `now_24`, and clamps `now_24 - prev_24 > 192000ULL` to `now_24 - 192000ULL` (8.0 ms @ 24 MHz), while V14.7 continues to encode constant `timestamp[0,1,6] = 120`.
+  - The 20 ms grace spin in `hv_csm_dcp_v27.c` is strictly gated on `now - swap_submit_us >= DCP_V27_SWAP_WATCHDOG_US` (500 ms): normal flips (`< 500 ms`) with intermediate callbacks execute **0 `udelay` calls** and `0 µs` spin, while genuine `>= 500 ms` idle gaps (FM-17g) still complete cleanly within the bounded 20 ms grace window.
+
+### FM-21: Direct `'BGRA'`/`'l10r'` Scanout, Hardware Scaling (`0.5x..4.0x`), Colorspace, Dirty Cache Cleaning, & Primary Crash Guards
+- **Hazard**: Submitting an unvalidated guest `commit_desc` (misaligned/out-of-RAM `desc_pa`, bad version/flags/reserved fields, unmapped `pri_arena_id`, non-64B-aligned stride or IOVA, `stride < surf_w * 4`, surface overflowing arena size, `dst < 32x32`, `src`/`dst` out of bounds, scaling outside `0.5x..4.0x`, or invalid `dirty_y0..y1`) can trigger an immediate DCP firmware panic or DART fault.
+- **Required behavior**:
+  - Validate `desc_pa` (64 B aligned, within standalone guest RAM and disjoint from Aura/reserve), copy the 128-byte descriptor atomically, and enforce every hardware crash guard BEFORE touching DCP state: `(stride & 63) == 0 && stride >= surf_w * 4`, `(surf_iova & 63) == 0`, `offset + (u64)stride * surf_h <= arena.size`, `dst.w >= 32 && dst.h >= 32`, `dst` inside panel, `src` inside surface, and overflow-safe scaling `src.w <= dst.w * 2 && dst.w <= src.w * 4 && src.h <= dst.h * 2 && dst.h <= src.h * 4`.
+  - Any violation returns `-EINVAL` with zero DCP RPCs and **without** latching `HV_CSM_DISP_STATE_FAILED` so subsequent valid commits succeed.
+  - Valid commits encode exact surface records (V27.2: `pix_size=4`, `surface_id=0`, `has_compr_info=0`, `xfer_func=13`, `colorspace = pri_colorspace ? pri_colorspace : 12`; V14.7: `pix_size=1`, `surface_id = slot + 1`, `timestamp = 120`) and on `CPU_DIRTY_CLEAN` invoke `dc_cvac_range` + `dsb sy` on `[arena.phys + pri_offset + y0 * pitch, arena.phys + pri_offset + y1 * pitch)`.
+
+### FM-22: Layer-1/3 Hardware Cursor Bounds, `>= 32x32` Guard, Alpha Mode, Visibility Transitions, & `RESTORE_GOP`
+- **Hazard**: Submitting a cursor plane `< 32x32`, extending past any edge of `primary_dst`, shrinking `primary_dst` so an already-visible cursor falls outside `primary_dst`, using an invalid alpha mode or unmapped cursor arena, omitting `BIT(cursor_slot)` when hiding a previously visible cursor (leaving a ghost cursor frozen on screen), or failing to cleanly restore iBoot GOP scanout on fallback/shutdown.
+- **Required behavior**:
+  - Reject invalid cursor descriptors with `-EINVAL` (zero DCP RPCs, no fatal latch); accept only visible cursors `>= 32x32` strictly contained within `primary_dst` with valid `0.5x..4.0x` scaling, 64 B aligned pitch/IOVA, and `alpha_mode` in `{STRAIGHT (0), PREMULT (1)}` mapped to `is_premultiplied = (alpha_mode == PREMULT ? 1 : 0)`.
+  - Clean `cur_surf_h * cur_pitch` bytes at `cur_arena.phys + cur_offset` on `CURSOR_CLEAN`.
+  - Always set `BIT(primary_slot)` in `swap_enabled`; set `BIT(cursor_slot)` whenever cursor is visible (`surf_null[cursor_slot] = 0`) OR transitioning visible -> hidden (`surf_null[cursor_slot] = 1`), clearing `BIT(cursor_slot)` once hidden.
+  - `HV_CSM_DISP_COMMIT_RESTORE_GOP` atomically restores `primary_slot` to the saved iBoot `/vram` full-panel configuration and hides `cursor_slot` in one swap.
+
+### FM-23: Multi-M-Series Slot Table (M1–M3 `0/1` vs M4–M6 `2/3`), `XRGB_IS_ALPHA_QUIRK`, Universal Notch Geometry, & `GET_CAPS`/`QUERY` ABI
+- **Hazard**: Using layer slots `0/1` on M4–M6 hardware (which requires `primary_slot = 2, cursor_slot = 3`), omitting `XRGB_IS_ALPHA_QUIRK` on `T6041` / `T8142` (H17G), miscomputing notch rows on notched vs non-notched panels, or mispacking `GET_CAPS` / `QUERY` registers.
+- **Required behavior**:
+  - Multi-M-series slot table maps M1–M3 (`T8103`, `T600x`, `T8112`, `T602x`, `T8122`, `T603x`) to `(primary=0, cursor=1)` and M4–M6 (`T8132`, `T604x`, `T8140`, `T8142`, `T605x`, `T8152`) to `(primary=2, cursor=3)`, setting `HV_CSM_DISP_CAP_XRGB_IS_ALPHA` on `T6041` and `T8142` (H17G).
+  - Universal notch calculation computes `below_16_10 = (panel_w / 16) * 10` and returns `panel_h - below_16_10` iff in `[32, 96]` and even, else `0`.
+  - `OP_DISPLAY_GET_CAPS` (op 16, requiring `x2 == 0`) packs `x2 = (panel_w << 48) | (panel_h << 32) | (notch_rows << 16) | refresh_hz` and `x3 = primary_slot | (cursor_slot << 4) | (0x80 << 8) | (0x0400 << 16) | (disp_caps << 32)`; `OP_QUERY` advertises `HV_CSM_CTL_CAP_DISPLAY_{ZEROCOPY,CURSOR,ASYNC}` (`BIT(8..10)`) alongside `BIT(7)`.
+
+### FM-24: `OP_DISPLAY_MAP_ARENA` 16 KiB Alignment, Guest RAM/Aura/Carveout Bounds, L1 Slot 8 Placement, Idempotency, & `LEGACY_L2_MAX_PAGES`
+- **Hazard**: Mapping unaligned, zero-sized, oversized (`> 128 MiB`), overflowing, non-RAM, or Aura/carveout-overlapping physical memory into `dart-disp0` SID 0; colliding with iBoot's `/vram` IOVA; running out of `legacy_l2_pages[]` when mapping 3 static display arenas (128 MiB LFB + 128 MiB G72D + 128 KiB cursor = 9 L2 tables) alongside `dart-dcp` and `dart-piodma`; or unmapping/remapping a live arena while DCP is scanning it out.
+- **Required behavior**:
+  - Under `#ifdef AURA_WINDOWS`, `src/dart.c` bumps `LEGACY_L2_MAX_PAGES` from `32` to `64` (zero byte delta for non-Windows builds).
+  - `OP_DISPLAY_MAP_ARENA` (op 14) validates `arena_id < 4`, `flags == 0`, 16 KiB alignment of `phys_pa` and `size_bytes`, `0 < size_bytes <= 128 MiB`, no address overflow, and strict guest RAM membership disjoint from Aura image, heap, and `/chosen/carveout-memory-map` (returning `-EINVAL` without DART mutation or fatal latch).
+  - Maps once into unused `dart-disp0` SID 0 L1/L2 slots (starting at L1 slot 8 = `vm_base + 0x10000000` on T8110, or free slot above `/vram` on T8020) with one-time TLBI; identical repeat calls are idempotent (`0`, same `mapped_iova`, zero extra TLBI); conflicting remap of an active `arena_id` returns `-EBUSY` preserving permanent retention.
+
+### FM-25: DCP V14.7 Layer-1 Cursor Fail-Closed Probe (Without Fatal Primary Latch)
+- **Hazard**: On DCP v14.7 firmware images that reject a Layer-1 cursor surface in `A407` with a non-zero reply status, treating the first visible cursor rejection as a fatal swap error would permanently wedge primary scanout in `FAILED`.
+- **Required behavior**:
+  - When `A407` returns a non-zero status on the first unprobed visible cursor swap on V14.7, clear `cursor_supported` (clearing `HV_CSM_DISP_CAP_CURSOR` in `GET_CAPS` and `HV_CSM_CTL_CAP_DISPLAY_CURSOR` in `OP_QUERY`), hide the cursor, reset swap state to `SWAP_IDLE`, and return `-EOPNOTSUPP` **without** latching `HV_CSM_DISP_STATE_FAILED`.
+  - Subsequent primary-only `COMMIT`/`PRESENT` calls continue operating normally at 120 Hz, while subsequent visible cursor commits immediately return `-EOPNOTSUPP` with zero DCP RPCs.
