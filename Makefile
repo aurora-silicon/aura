@@ -355,6 +355,7 @@ OBJECTS := \
 	rtkit.o \
 	sart.o \
 	secboot.o \
+	sha256_ce.o \
 	stage1_config.o \
 	stage1_proxy.o \
 	ctxr_exec.o \
@@ -478,6 +479,10 @@ build/sptm_virt_%.o: CFLAGS += -Oz
 build/kboot.o: CFLAGS += -Oz
 build/kboot_%.o: CFLAGS += -Oz
 build/kboot_%.o: BASE_CFLAGS += -Oz
+# Hot decompression and memory copy paths: keep -O2 even when ESP_STAGE2 sets -Oz.
+HOT_O2_OBJS := build/tinf/tinflate.o build/tinf/crc32.o build/minilzlib/lzmadec.o \
+	build/minilzlib/rangedec.o build/string.o
+$(HOT_O2_OBJS): CFLAGS += -O2
 
 ifeq ($(PACK_LOGS),1)
 ifneq ($(ESP_STAGE2),1)
@@ -488,6 +493,7 @@ build/sptm_virt_%.i: CFLAGS += -Oz
 build/kboot.i: CFLAGS += -Oz
 build/kboot_%.i: CFLAGS += -Oz
 build/kboot_%.i: BASE_CFLAGS += -Oz
+$(HOT_O2_OBJS:.o=.i): CFLAGS += -O2
 # Use one dictionary for the selected C sources. The decoder and its caller
 # in utils.c must be compiled after the dictionary has been generated.
 pack_objects := $(filter-out build/utils.o,$(sort \

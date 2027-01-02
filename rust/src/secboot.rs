@@ -6,7 +6,8 @@
 //! payload checks it before it parses anything else, with a public key built into that stage.
 
 use ed25519_compact::{PublicKey, Signature};
-use sha2::{Digest, Sha256};
+
+use crate::sha256;
 
 /// Domain separation for every aura signature.
 pub const DOMAIN: &[u8; 16] = b"AURA-SIG-V1\0\0\0\0\0";
@@ -57,7 +58,7 @@ pub fn parse_header(body: &[u8]) -> Option<Header> {
 
 /// The first 8 bytes of SHA-256 over the raw public key.
 pub fn key_id(pubkey: &[u8; 32]) -> [u8; 8] {
-    let d = Sha256::digest(pubkey);
+    let d = sha256::digest(pubkey);
     let mut id = [0u8; 8];
     id.copy_from_slice(&d[..8]);
     id
@@ -100,7 +101,7 @@ pub fn verify(
     if h.covered_len != covered.len() as u64 {
         return (Verdict::BadFormat, Some(h));
     }
-    digest.copy_from_slice(&Sha256::digest(covered));
+    *digest = sha256::digest(covered);
     if h.flags & FORM_MASK != form {
         return (Verdict::BadFormat, Some(h));
     }
@@ -179,8 +180,7 @@ mod tests {
         body.extend_from_slice(&flags.to_le_bytes());
         body.extend_from_slice(&(covered.len() as u64).to_le_bytes());
         body.extend_from_slice(&key_id(&kp.pk));
-        let mut d = [0u8; 32];
-        d.copy_from_slice(&Sha256::digest(covered));
+        let d = sha256::digest(covered);
         let sig = kp.sk.sign(message(&body, &d), None);
         body.extend_from_slice(sig.as_ref());
         body

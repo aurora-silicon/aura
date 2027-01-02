@@ -3,6 +3,11 @@
 
 #include "sptm_virt_esp_plan.h"
 
+#if defined(__aarch64__) && !__STDC_HOSTED__
+extern int aura_sha256_hw_ready(void);
+extern void aura_sha256_blocks_ce(u32 state[8], const u8 *data, size_t blocks);
+#endif
+
 static const u32 sha256_k[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -57,8 +62,19 @@ AURA_XTEXT void sha256(const void *data, u64 len, u8 out[32])
                 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     const u8 *p = data;
     u64 n = len;
-    for (; n >= 64; n -= 64, p += 64)
-        sha256_block(h, p);
+#if defined(__aarch64__) && !__STDC_HOSTED__
+    bool use_hw = aura_sha256_hw_ready() != 0;
+    if (use_hw) {
+        u64 blocks = n / 64;
+        if (blocks) {
+            aura_sha256_blocks_ce(h, p, blocks);
+            p += blocks * 64;
+            n -= blocks * 64;
+        }
+    } else
+#endif
+        for (; n >= 64; n -= 64, p += 64)
+            sha256_block(h, p);
     u8 tail[128] = {0};
     for (u64 i = 0; i < n; i++)
         tail[i] = p[i];
@@ -67,9 +83,16 @@ AURA_XTEXT void sha256(const void *data, u64 len, u8 out[32])
     u64 bits = len * 8;
     for (int i = 0; i < 8; i++)
         tail[tl - 1 - i] = bits >> (8 * i);
-    sha256_block(h, tail);
-    if (tl == 128)
-        sha256_block(h, tail + 64);
+#if defined(__aarch64__) && !__STDC_HOSTED__
+    if (use_hw) {
+        aura_sha256_blocks_ce(h, tail, tl / 64);
+    } else
+#endif
+    {
+        sha256_block(h, tail);
+        if (tl == 128)
+            sha256_block(h, tail + 64);
+    }
     for (int i = 0; i < 8; i++) {
         out[4 * i] = h[i] >> 24;
         out[4 * i + 1] = h[i] >> 16;
