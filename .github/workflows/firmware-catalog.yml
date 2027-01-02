@@ -1,0 +1,54 @@
+name: firmware-catalog
+
+# Daily clean-room check comparing Apple's public XML catalog metadata (MESU IPSW
+# feed + Software Update catalog) against src/firmware.c and
+# tools/fwabi/firmware-facts.json. Emits warnings when Apple publishes a macOS
+# release whose firmware row is not yet tracked. Never downloads IPSW archives or
+# inspects Apple binaries, and never gates pull requests on external CDN uptime.
+
+on:
+  schedule:
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: Fail the job if unrecognized releases are present
+        required: false
+        type: boolean
+        default: false
+      min_major:
+        description: Minimum macOS major version to check
+        required: false
+        type: string
+        default: "14"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-catalog
+  cancel-in-progress: true
+
+jobs:
+  catalog-check:
+    name: Compare Apple public catalog with firmware table
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/aura' &&
+          'namespace-profile-linux-amd64-build' || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Check Apple public catalog against src/firmware.c
+        run: |
+          args=(--github-annotations --min-major "${{ inputs.min_major || '14' }}")
+          if [ "${{ inputs.strict }}" = "true" ]; then
+            args+=(--strict)
+          fi
+          python3 tools/fwabi/check_apple_catalog.py "${args[@]}"
