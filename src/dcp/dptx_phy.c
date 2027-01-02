@@ -46,14 +46,7 @@ static void dptx_t8152_set_bits(dptx_phy_t *phy, u32 offset, u32 shift, u32 mask
     write32(phy->regs[0] + offset, (reg & ~mask) | (value << shift));
 }
 
-struct dptx_t8152_tunable {
-    const char *name;
-    u32 offset;
-};
-
-/* The T8152 DPTX tunable groups in the ADT and where each group starts in the
- * core register block (regs[0]). */
-static const struct dptx_t8152_tunable dptx_t8152_tunables[] = {
+const struct dptx_t8152_tunable dptx_t8152_tunables[DPTX_T8152_TUNABLES] = {
     {"asdc-txd-cfg-0-tunables", 0x5500},   {"asdc-txd-cfg-1-tunables", 0x7d00},
     {"asdc-txd-cfg-2-tunables", 0xa500},   {"asdc-txd-cfg-3-tunables", 0xcd00},
     {"asdc-txspl-cfg-0-tunables", 0x5180}, {"asdc-txspl-cfg-1-tunables", 0x7980},

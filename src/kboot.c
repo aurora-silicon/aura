@@ -44,6 +44,8 @@
 #include "sart.h"
 #include "secboot.h"
 #include "sep.h"
+
+#include "dcp/dptx_phy.h"
 #ifdef ESP_STAGE2
 #include "sep_csr.h"
 #include "sep_xarm.h"
@@ -14529,9 +14531,10 @@ static const struct adt_tunable_info t8142_radio_tunables[] = {
     {"pcie-rc-gen4-shadow-tunables", "apple,tunable-radio-rc-gen4", 0, 0x1000, true},
 };
 
-static int t8142_sleep_apcie_node(void)
+/* The node a sleep controller's "apple,apcie" names; negative without either */
+static int sleep_apcie_node(const char *sleep_compatible)
 {
-    int sleep_node = fdt_node_offset_by_compatible(dt, -1, "apple,t8142-sleep");
+    int sleep_node = fdt_node_offset_by_compatible(dt, -1, sleep_compatible);
     if (sleep_node < 0)
         return -1;
     const fdt32_t *ph = fdt_getprop(dt, sleep_node, "apple,apcie", NULL);
@@ -14540,7 +14543,7 @@ static int t8142_sleep_apcie_node(void)
 
 static int dt_set_t8142_sleep_apcie(void)
 {
-    int node = t8142_sleep_apcie_node();
+    int node = sleep_apcie_node("apple,t8142-sleep");
     if (node < 0)
         return 0;
     /* Idempotent: a loader before this one may have published them. */
@@ -14567,11 +14570,11 @@ static int dt_set_t8142_sleep_apcie(void)
 
     /* Each append may move the node: look it up again every time. */
     for (size_t i = 0; i < ARRAY_SIZE(t8142_apcie_tunables); i++)
-        if ((node = t8142_sleep_apcie_node()) < 0 ||
+        if ((node = sleep_apcie_node("apple,t8142-sleep")) < 0 ||
             dt_append_acio_tunable(anode, node, &t8142_apcie_tunables[i]) < 0)
             goto undo;
     for (size_t i = 0; i < ARRAY_SIZE(t8142_radio_tunables); i++)
-        if ((node = t8142_sleep_apcie_node()) < 0 ||
+        if ((node = sleep_apcie_node("apple,t8142-sleep")) < 0 ||
             dt_append_acio_tunable(bnode, node, &t8142_radio_tunables[i]) < 0)
             goto undo;
 
@@ -14580,13 +14583,50 @@ static int dt_set_t8142_sleep_apcie(void)
 
 undo:
     printf("FDT: T8142 sleep: could not publish the APCIe tables; ANS's sleep stays refused\n");
-    if ((node = t8142_sleep_apcie_node()) >= 0) {
+    if ((node = sleep_apcie_node("apple,t8142-sleep")) >= 0) {
         for (size_t i = 0; i < ARRAY_SIZE(t8142_apcie_tunables); i++)
             fdt_delprop(dt, node, t8142_apcie_tunables[i].fdt_name);
         for (size_t i = 0; i < ARRAY_SIZE(t8142_radio_tunables); i++)
             fdt_delprop(dt, node, t8142_radio_tunables[i].fdt_name);
     }
     return 0;
+}
+
+/*
+ * T8152 (M6 Mac mini and MacBook Pro) suspend-to-RAM: iBoot leaves the shared APCIe PHY gated at
+ * a wake, as at a cold boot, and the kernel's sleep controller (apple,t8152-sleep) starts it
+ * again. The ADT's apcie-phy-tunables belong before that start: t8152_pcie_prep() applies them
+ * at boot. Publish them on the controller's "apple,apcie" node, bounded by its phy-block window,
+ * so that this start does not rely on the PHY having kept its registers through the sleep.
+ * Refusal-safe: with the table absent or malformed nothing is published.
+ */
+static const struct adt_tunable_info t8152_apcie_tunable = {
+    "apcie-phy-tunables", "apple,tunable-phy", 0, 0x40000, true,
+};
+
+static void dt_set_t8152_sleep_apcie(void)
+{
+    int node = sleep_apcie_node("apple,t8152-sleep");
+    if (node < 0)
+        return;
+    /* Idempotent: a loader before this one may have published them. */
+    if (fdt_getprop(dt, node, t8152_apcie_tunable.fdt_name, NULL))
+        return;
+
+    int anode = adt_path_offset(adt, "/arm-io/apcie");
+    if (anode < 0 || !adt_is_compatible(adt, anode, "apcie,t8152"))
+        return;
+
+    if (!t6040_apcie_st_tunable_ok(anode, &t8152_apcie_tunable)) {
+        printf("FDT: T8152 sleep: %s absent or malformed; not published\n",
+               t8152_apcie_tunable.adt_name);
+        return;
+    }
+    if (dt_append_acio_tunable(anode, node, &t8152_apcie_tunable) < 0) {
+        printf("FDT: T8152 sleep: could not publish the APCIe PHY's table\n");
+        return;
+    }
+    printf("FDT: T8152 sleep: published the APCIe PHY's table\n");
 }
 
 /*
@@ -15916,6 +15956,53 @@ static void dt_set_isp_adt_t8152(void)
         printf("FDT: T8152 ISP: CIL configuration copied from the ADT\n");
 }
 
+/*
+ * T8152: the calibration of the HDMI port's PHY, which the kernel applies when it starts the PHY
+ * from cold, as aura does itself (dptx_t8152_apply_tunables()): every row of the ADT's groups, in
+ * their order, at its offset in the PHY's core registers. It has a value trimmed for the single
+ * PHY, so it takes the place of any table in the tree. Without the PHY in the ADT, or with a row
+ * that is not a 32-bit register inside it, the node keeps what the tree gave it.
+ */
+#define T8152_DPTX_PHY_COMPAT "apple,t8152-dptx-phy"
+
+static int dt_set_dptx_phy_t8152_one(unsigned int unused)
+{
+    int phy = fdt_node_offset_by_compatible(dt, -1, T8152_DPTX_PHY_COMPAT);
+    int trace[8];
+    u64 base, size;
+
+    UNUSED(unused);
+    int anode = adt_path_offset_trace(adt, "/arm-io/dptx-phy", trace);
+    if (phy < 0 || anode < 0 || !adt_is_compatible(adt, anode, "dptx-phy,t8152") ||
+        adt_get_reg(adt, trace, "reg", 0, &base, &size) < 0)
+        return -1;
+    int ret = fdt_delprop(dt, phy, "apple,tunable-phy");
+    if (ret && ret != -FDT_ERR_NOTFOUND)
+        return -1;
+    for (size_t i = 0; i < DPTX_T8152_TUNABLES; i++) {
+        const struct dptx_t8152_tunable *group = &dptx_t8152_tunables[i];
+        struct adt_tunable_info info = {
+            .adt_name = group->name,
+            .fdt_name = "apple,tunable-phy",
+            .reg_offset = group->offset,
+            .reg_size = size > group->offset ? size - group->offset : 0,
+        };
+        if (dt_append_acio_tunable(anode, phy, &info) < 0)
+            return -1;
+    }
+    return fdt_getprop(dt, phy, "apple,tunable-phy", NULL) ? 0 : -1;
+}
+
+static void dt_set_dptx_phy_t8152(void)
+{
+    if (fdt_node_offset_by_compatible(dt, -1, T8152_DPTX_PHY_COMPAT) < 0)
+        return;
+    if (dt_display_transaction(dt_set_dptx_phy_t8152_one, 0))
+        printf("FDT: T8152 HDMI PHY calibration not copied from the ADT; left as it was\n");
+    else
+        printf("FDT: T8152 HDMI PHY calibration copied from the ADT\n");
+}
+
 #ifdef ESP_STAGE2
 static u64 dt_retained_heap_end;
 
@@ -15995,6 +16082,7 @@ static int dt_prepare_t8152(void)
      */
     dt_set_pmp_t8152();
     dt_set_isp_adt_t8152();
+    dt_set_dptx_phy_t8152();
     dt_set_gpu_perf_states_t8152(dt);
     if (dt_set_clpc_low_power())
         return -1;
@@ -16015,6 +16103,8 @@ static int dt_prepare_t8152(void)
         printf("FDT: T8152 USB4 router tunables not set\n");
     if (dt_set_pcie_tunables())
         printf("FDT: T8152 PCIe-C tunables not set\n");
+    /* The internal ports' PHY, for the kernel to start it again after a deep sleep. */
+    dt_set_t8152_sleep_apcie();
     /*
      * Only the USB4 routers' and PCIe-C DARTs: the other T8152 DARTs are locked or
      * firmware-owned, and their device tree describes them without a table.
