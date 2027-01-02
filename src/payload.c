@@ -88,6 +88,7 @@ static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the E
 static bool payload_scanned = false;
 #ifndef STAGE1
 static bool payload_end_reached = false;
+static bool payload_target_ready = false;
 #endif
 #ifndef ESP_STAGE2
 static bool stage1_config_applied = false;
@@ -96,6 +97,9 @@ static char stage1_esp_chosen[96];
 
 static void *load_one_payload(void *start, size_t size);
 static void payload_scan_stopped(void);
+#ifndef STAGE1
+static void *payload_start(void);
+#endif
 
 bool stage1_chained;
 #ifdef DEBUGUSB_PROXY
@@ -224,7 +228,7 @@ static void *load_fdt(void *p, size_t size)
     }
 
     /* Ranking walks the whole tree; only a tree for this Mac can be chosen, so check that first. */
-    if (fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
+    if (expect_compatible[0] && fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
 #ifdef ESP_STAGE2
         enum fw_version os_fw = firmware_os_components();
         int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
@@ -786,6 +790,68 @@ static void payload_scan_stopped(void)
         config_lost = true;
 }
 
+#ifndef STAGE1
+static bool payload_init_target(void)
+{
+    if (payload_target_ready)
+        return true;
+
+    const char *target = adt_getprop(adt, 0, "target-type", NULL);
+    if (!target)
+        return false;
+
+    strcpy(expect_compatible, "apple,");
+    char *p = expect_compatible + strlen(expect_compatible);
+    while (*target && p != expect_compatible + sizeof(expect_compatible) - 1) {
+        *p++ = tolower(*target++);
+    }
+    *p = 0;
+    printf("Devicetree compatible value: %s\n", expect_compatible);
+    payload_target_ready = true;
+    return true;
+}
+
+int payload_scan(void)
+{
+    if (payload_scanned)
+        return 0;
+
+    payload_init_target();
+
+    u8 *p = payload_start();
+    cpufreq_payload_boost(true);
+    /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
+    if (secboot_check_payloads(p, &p)) {
+        cpufreq_payload_boost(false);
+        next_stage.entry = NULL;
+        return -1;
+    }
+    payload_end_reached = false;
+    u8 *stopped_at = NULL;
+    while (p && (p = secboot_payload_next(p))) {
+        /*
+         * Config prefixes are disjoint from every binary payload magic. If a config step
+         * skipped unreadable bytes (with config_lost set), scan the bounded span [p, next)
+         * so a swallowed prior-stage enforcing marker still latches.
+         */
+        bool was_config = config_line((char *)p, 0);
+        u8 *next = load_one_payload(p, 0);
+        if (!next) {
+            stopped_at = p;
+            break;
+        }
+        if (was_config && config_lost && next > p && (size_t)(next - p) <= TAIL_SCAN_MAX)
+            scan_secboot_markers(p, (size_t)(next - p));
+        p = next;
+    }
+    if (stopped_at && !payload_end_reached)
+        payload_scan_tail_for_secboot(stopped_at);
+    cpufreq_payload_boost(false);
+    payload_scanned = true;
+    return 0;
+}
+#endif
+
 void do_enable_tso(void)
 {
 #ifndef STAGE1
@@ -882,64 +948,25 @@ bool payload_chosen_fits(size_t extra)
 int payload_run(void)
 {
 #ifndef STAGE1
-    const char *target = adt_getprop(adt, 0, "target-type", NULL);
-    if (target) {
-        strcpy(expect_compatible, "apple,");
-        char *p = expect_compatible + strlen(expect_compatible);
-        while (*target && p != expect_compatible + sizeof(expect_compatible) - 1) {
-            *p++ = tolower(*target++);
-        }
-        *p = 0;
-        printf("Devicetree compatible value: %s\n", expect_compatible);
-    } else {
-        printf("Cannot find target type! %p %p\n", target, adt);
+    if (!payload_init_target()) {
+        printf("Cannot find target type! %p\n", adt);
         return -1;
     }
-#endif
-
+    if (payload_scan())
+        return -1;
+#else
     if (!payload_scanned) {
         u8 *p = payload_start();
-#ifndef STAGE1
-        cpufreq_payload_boost(true);
-#endif
         /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
         if (secboot_check_payloads(p, &p)) {
-#ifndef STAGE1
-            cpufreq_payload_boost(false);
-#endif
             next_stage.entry = NULL;
             return -1;
         }
-#ifdef STAGE1
         while (p && (p = secboot_payload_next(p)))
             p = load_one_payload(p, 0);
-#else
-        payload_end_reached = false;
-        u8 *stopped_at = NULL;
-        while (p && (p = secboot_payload_next(p))) {
-            /*
-             * Config prefixes are disjoint from every binary payload magic. If a config step
-             * skipped unreadable bytes (with config_lost set), scan the bounded span [p, next)
-             * so a swallowed prior-stage enforcing marker still latches.
-             */
-            bool was_config = config_line((char *)p, 0);
-            u8 *next = load_one_payload(p, 0);
-            if (!next) {
-                stopped_at = p;
-                break;
-            }
-            if (was_config && config_lost && next > p && (size_t)(next - p) <= TAIL_SCAN_MAX)
-                scan_secboot_markers(p, (size_t)(next - p));
-            p = next;
-        }
-        if (stopped_at && !payload_end_reached)
-            payload_scan_tail_for_secboot(stopped_at);
-#endif
-#ifndef STAGE1
-        cpufreq_payload_boost(false);
-#endif
         payload_scanned = true;
     }
+#endif
 
 #ifndef ESP_STAGE2
     if (!stage1_config_applied) {

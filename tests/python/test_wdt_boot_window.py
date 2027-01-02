@@ -223,6 +223,7 @@ static bool aura_debug_enabled(void) { return debug; }
 static bool aura_proxy_enabled(void) { return proxy; }
 static bool secboot_host_proxy_allowed(void) { return true; }
 static bool secboot_unrequested_proxy_allowed(void) { return true; }
+static int payload_scan(void) { return 0; }
 static bool kboot_hibernate_resume_boot(void) { return false; }
 static bool supports_gxf(void) { return false; }
 static bool smp_has_pending_calls(void) { return false; }

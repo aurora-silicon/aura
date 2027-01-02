@@ -71,6 +71,7 @@ static const char *stage1_config_target(void) { return NULL; }
 static bool secboot_enforcing(void) { return false; }
 static bool secboot_host_proxy_allowed(void) { return allowed; }
 static bool secboot_unrequested_proxy_allowed(void) { return unrequested_allowed; }
+static int payload_scan(void) { return 0; }
 static int payload_run(void) { payloads++; return payload_ok ? 0 : -1; }
 static int uartproxy_run(void *start) { assert(shown); proxies++; longjmp(out, 1); }
 static _Noreturn void flush_and_reboot(void) { assert(shown); reboots++; longjmp(out, 1); }
@@ -261,6 +262,7 @@ static enum stage1_proxy_result uartproxy_wait_stage1(unsigned ms)
 static void uartproxy_run_presynced(void) {}
 static int uartproxy_run(void *start) { proxies++; longjmp(out, 1); }
 static void flush_and_reboot(void) { reboots++; longjmp(out, 1); }
+static int payload_scan(void) { return 0; }
 static int payload_run(void) { payloads++; return -1; }
 '''
 
