@@ -30,7 +30,8 @@ The `tso=` payload setting controls the Mach-O handoff's TSO setup.
 ## CTXR execute window
 
 There is no option for this. On a machine whose secondaries are confined, aura
-runs the OS inside the armed window and emits `/chosen/aurora,ctxr-exec-window`.
+runs the OS inside the armed window and publishes the same base and size in
+`/chosen/aurora,ctxr-exec-window` and `/chosen/linux,exec-window`.
 With no usable window it does not start the OS. Elsewhere nothing changes.
 [The boot object notes](macho-boot-object.md#running-the-os) say what it needs.
 

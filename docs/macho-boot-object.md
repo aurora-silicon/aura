@@ -155,8 +155,9 @@ itself, so the device tree says nothing about them.
 A kernel whose executable pages all sit inside `CTXR_D` can run at EL2, so on a
 confined machine that is where it runs, on every CPU, with nothing of aura's left
 under it. This takes a padded boot object and a kernel built with
-`CONFIG_ARM64_CTXR_EXECMEM`. aurora-installer pads the object when it enrolls
-it. `tools/macho_boot_object.py --execute-window RAW OUT` does the same padding
+`CONFIG_ARM64_CTXR_EXECMEM` or `CONFIG_ARM64_EXEC_WINDOW`. aurora-installer pads
+the object when it enrolls it.
+`tools/macho_boot_object.py --execute-window RAW OUT` does the same padding
 (a raw image is wrapped first; an existing boot object is padded as it is) and
 writes the padding as a hole, so the file is sparse. Enroll it with
 `kmutil configure-boot --compress`.
@@ -169,14 +170,16 @@ memory the kernel owns. The kernel builds its executable pool from the memory in
 the window that nothing has reserved. RAM in the window that it doesn't use is lost
 to the rest of the system.
 
-Aura moves the kernel from the heap to the start of the window and publishes the
-window as `/chosen/aurora,ctxr-exec-window`. It uses spin-table, so the kernel
-releases each secondary into its own text. It then enters the kernel directly, as
-on M1 to M3.
+Aura moves the kernel from the heap to the start of the window. It publishes the
+physical base and size as two big-endian 64-bit values under two names. U-Boot
+and kernels with `CONFIG_ARM64_CTXR_EXECMEM` read `/chosen/aurora,ctxr-exec-window`.
+Kernels with `CONFIG_ARM64_EXEC_WINDOW` read `/chosen/linux,exec-window`. Aura uses
+spin-table, so the kernel releases each secondary into its own text. It then
+enters the kernel directly, as on M1 to M3.
 
-Aura can't tell whether a kernel was built with `CONFIG_ARM64_CTXR_EXECMEM`, and
-moves one without it all the same. Its secondaries then fault on the first code
-they run outside the window. On T8140, T6041, T8152 and the J713, which keep this
+Aura can't tell whether a kernel supports the window, so it also moves kernels
+without that support. Their secondaries then fault on the first code they run
+outside the window. On T8140, T6041, T8152 and the J713, which keep this
 stage's heap reserved for firmware buffers, the copy the kernel leaves in the heap
 stays reserved too. That is the size of the image: about 1 MiB for U-Boot, and about
 40 MiB for a kernel booted directly with `boot=`.

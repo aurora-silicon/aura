@@ -661,11 +661,12 @@ static int dt_set_stdout_path(int chosen)
 }
 
 /*
- * Publish the physical window the OS runs in at EL2. With CONFIG_ARM64_CTXR_EXECMEM
- * the kernel confines all of its executable code (static text, modules, BPF,
- * kprobes, ftrace) to it. U-Boot relocates its image there, which holds its EFI
- * runtime code, and loads the kernel there. A kernel that finds EFI runtime code
- * outside the window turns runtime services off.
+ * Publish the same physical base and size under both names. U-Boot and kernels
+ * with CONFIG_ARM64_CTXR_EXECMEM read aurora,ctxr-exec-window. Kernels with
+ * CONFIG_ARM64_EXEC_WINDOW read linux,exec-window. U-Boot relocates its image
+ * there, including EFI runtime code, and loads the kernel there. The kernel
+ * confines all executable code to the window and turns off runtime services
+ * if it finds EFI runtime code outside it.
  */
 static int dt_set_ctxr_exec_window(int node)
 {
@@ -677,6 +678,8 @@ static int dt_set_ctxr_exec_window(int node)
     fdt64_t win[2] = {cpu_to_fdt64(base), cpu_to_fdt64(size)};
     if (fdt_setprop(dt, node, "aurora,ctxr-exec-window", win, sizeof(win)))
         bail("FDT: couldn't set aurora,ctxr-exec-window\n");
+    if (fdt_setprop(dt, node, "linux,exec-window", win, sizeof(win)))
+        bail("FDT: couldn't set linux,exec-window\n");
 
     printf("FDT: CTXR exec window base 0x%lx size 0x%lx\n", base, size);
     return 0;
