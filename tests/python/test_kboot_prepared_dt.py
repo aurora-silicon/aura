@@ -124,16 +124,17 @@ static int mcc_enable_cache(void) { hardware_calls++; return 0; }
 static void tunables_apply_static(void) { hardware_calls++; }
 static void clk_init(void) { hardware_calls++; }
 static void usb_init(void) { hardware_calls++; }
-static int pcie_init(void) { hardware_calls++; return 0; }
-static bool pcie_radio_board_fdt(void *p) { return false; }
-static int pcie_prepare_fdt(void *p) { hardware_calls++; return 0; }
-static int pcie_handoff_fdt(void *p) { return 0; }
+static int radio, pwren, controller_error, handoffs, disabled;
+static int pcie_init(void) { hardware_calls++; return controller_error; }
+static bool pcie_radio_board_fdt(void *p) { return radio; }
+static int pcie_prepare_fdt(void *p) { hardware_calls++; return pwren; }
+static int pcie_handoff_fdt(void *p) { handoffs++; return 0; }
 static int pcie_t6050_handoff_fdt(void *p) { abort(); }
 static int pcie_apcie_tables_fdt(void *p, int capacity) { return 0; }
 static void pcie_set_os_restores_apcie(bool restores) {}
 static void pcie_set_os_restores_hosts(void *p) {}
 static int fdt_node_check_compatible(void *p, int node, const char *compatible) { return 1; }
-static int dt_disable_j713_pcie(void) { return 0; }
+static int dt_disable_j713_pcie(void) { disabled++; return 0; }
 static int dt_disable_t8140_pcie(void) { return 0; }
 static int fdt_pack(void *p) { return 0; }
 static u32 fdt_totalsize(void *p) { return 0x8000; }
@@ -344,6 +345,24 @@ int main(void)
     boot_refused();
     pending_calls = false;
     chainloads();
+    return 0;
+}
+'''))
+
+
+def test_radio_handoff_needs_a_ready_controller(tmp_path):
+    compile_and_run(tmp_path, "kboot-radio", prepared_dt_harness(r'''
+int main(void)
+{
+    radio = 1;
+    for (pwren = 0; pwren <= 1; pwren++) {
+        for (controller_error = -1; controller_error <= 0; controller_error++) {
+            disabled = handoffs = 0;
+            assert(!kboot_prepare_dt((void *)1));
+            assert(!kboot_boot((void *)0xface));
+            assert(disabled == !!controller_error && handoffs == !controller_error);
+        }
+    }
     return 0;
 }
 '''))

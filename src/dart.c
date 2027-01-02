@@ -758,6 +758,13 @@ dart_dev_t *dart_init_adt(const char *path, int instance, int device, bool keep_
     return dart;
 }
 
+/* T8132 uses the T8110 register layout even without the fallback compatible. */
+bool dart_fdt_is_t8110(const void *dt, int node)
+{
+    return !fdt_node_check_compatible(dt, node, "apple,t8110-dart") ||
+           !fdt_node_check_compatible(dt, node, "apple,t8132-dart");
+}
+
 int dart_set_bypass_fdt(void *dt, u32 phandle, u8 device)
 {
     int node = fdt_node_offset_by_phandle(dt, phandle);
@@ -773,7 +780,7 @@ int dart_set_bypass_fdt(void *dt, u32 phandle, u8 device)
         return -1;
     }
 
-    if (fdt_node_check_compatible(dt, node, "apple,t8110-dart") || device >= dart_t8110.sid_count) {
+    if (!dart_fdt_is_t8110(dt, node) || device >= dart_t8110.sid_count) {
         printf("dart: FDT DART %s cannot bypass stream %u\n", name, device);
         return -1;
     }
@@ -935,7 +942,7 @@ dart_dev_t *dart_init_fdt(void *dt, u32 phandle, int device, bool keep_pts)
     } else if (fdt_node_check_compatible(dt, node, "apple,t6000-dart") == 0) {
         type = DART_T6000;
         type_s = "t6000";
-    } else if (fdt_node_check_compatible(dt, node, "apple,t8110-dart") == 0) {
+    } else if (dart_fdt_is_t8110(dt, node)) {
         type = DART_T8110;
         type_s = "t8110";
     } else {
@@ -959,7 +966,7 @@ dart_dev_t *dart_init_fdt(void *dt, u32 phandle, int device, bool keep_pts)
 dart_dev_t *dart_init_fdt_locked(void *dt, u32 phandle, int device)
 {
     int node = fdt_node_offset_by_phandle(dt, phandle);
-    if (node < 0 || fdt_node_check_compatible(dt, node, "apple,t8110-dart"))
+    if (node < 0 || !dart_fdt_is_t8110(dt, node))
         return NULL;
 
     u64 base = dt_get_address(dt, node);
@@ -984,7 +991,7 @@ static bool dart_table_in_dram(u64 page, u64 base, u64 size)
 int dart_fdt_t8110_window(void *dt, u32 phandle, u64 *base, u64 *size)
 {
     int node = fdt_node_offset_by_phandle(dt, phandle), len;
-    if (node < 0 || fdt_node_check_compatible(dt, node, "apple,t8110-dart"))
+    if (node < 0 || !dart_fdt_is_t8110(dt, node))
         return -1;
     int parent = fdt_parent_offset(dt, node);
     const fdt32_t *reg = fdt_getprop(dt, node, "reg", &len);

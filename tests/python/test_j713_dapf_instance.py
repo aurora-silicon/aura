@@ -111,6 +111,7 @@ static u32 read32(u64 addr){assert(addr==0x1000);return consumer_active?0xf0:0;}
 static u64 read64(u64 addr){(void)addr;assert(chip_id!=T8132);return 0;}
 static void write32(u64 addr,u32 value){(void)addr;(void)value;filter_writes++;assert(chip_id!=T8132);}
 static void write64(u64 addr,u64 value){(void)addr;(void)value;filter_writes++;assert(chip_id!=T8132);}
+static bool dapf_mtp_requested(void *dt) { (void)dt; return false; }
 static int fdt_path_offset(const void *dt,const char *p){(void)dt;(void)p;return 1;}
 static const void *fdt_getprop(const void *dt,int id,const char *key,void *len)
 {(void)dt;(void)id;(void)key;(void)len;return handoff?&fake_gate:NULL;}

@@ -5269,7 +5269,7 @@ static int dt_match_device_dart(int fdt_node, int adt_node, struct dt_dart_match
     if (!iommus || len < 4)
         return -1;
     int dart = fdt_node_offset_by_phandle(dt, fdt32_ld(iommus));
-    if (dart < 0 || fdt_node_check_compatible(dt, dart, "apple,t8110-dart"))
+    if (dart < 0 || !dart_fdt_is_t8110(dt, dart))
         return -1;
     const fdt32_t *reg = fdt_getprop(dt, dart, "reg", &len);
     if (!reg || len < 16)
@@ -5362,6 +5362,8 @@ static int dt_set_mtp_dma_window(void)
     if (status && strcmp(status, "okay") && strcmp(status, "ok"))
         return 0;
 
+    /* This property is binding-specific. On a standalone apple,t8132-dart,
+     * Linux treats apple,dma-range as a managed radio handoff, even on MTP. */
     int dart = dt_get_iommu_node(mtp, 0);
     if (dart < 0 || fdt_node_check_compatible(dt, dart, "apple,t8110-dart") ||
         fdt_getprop(dt, dart, "apple,dma-range", NULL))
@@ -16822,8 +16824,10 @@ int kboot_boot(void *kernel)
         ret = 0;
     } else {
         ret = pcie_init();
-        if (chip_id == T8132 && ((ret && described) || pcie_handoff_fdt(dt) < 0)) {
-            if (!radio || dt_disable_j713_pcie())
+        /* A cold radio has no rail for us to prepare, but its DART still
+         * needs a working controller before the SID16 handoff. */
+        if (radio && (ret || pcie_handoff_fdt(dt) < 0)) {
+            if (dt_disable_j713_pcie())
                 return -1;
         }
     }

@@ -6,8 +6,9 @@ import re
 import subprocess
 
 from test_j713_dapf_instance import block
+from test_siliconforest_handoff import run_c
 
-PREFIX = r'''
+BANK_MODEL = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -36,6 +37,8 @@ struct node {
  int nregs;
 };
 static struct node nodes[3];
+static bool gated;
+static int power = 1;
 static int find(const char *p) {
  for(int i=0;i<3;i++) {
   char path[40];snprintf(path,sizeof(path),"/arm-io/dart-%s",nodes[i].name);
@@ -51,8 +54,7 @@ static int adt_path_offset_trace(const void *tree,const char *p,int *trace) {
 }
 static const void *adt_getprop(const void *tree,int id,const char *key,u32 *len) {
  (void)tree;assert(id>=1&&id<=6);struct node *n=&nodes[(id-1)%3];
- /* Every consumer is always-on (no clock gates), like the J713 AOP. */
- if(!strcmp(key,"clock-gates"))return NULL;
+ if(!strcmp(key,"clock-gates") && gated) { *len = sizeof(power); return &power; }
  if(!strcmp(key,"instance")) {if(len)*len=n->instance_len;return n->instance;}
  if(!strcmp(key,"dapf-instance-0")) {if(len)*len=n->config_len;return n->config;}
  return NULL;
@@ -66,7 +68,7 @@ static bool adt_is_compatible(const void *tree,int id,const char *compat)
 {(void)tree;(void)id;return !strcmp(compat,"dart,t8110");}
 static int pmgr_adt_power_enable(const char *p){(void)p;return 0;}
 static int pmgr_adt_power_disable(const char *p){(void)p;return 0;}
-static int pmgr_adt_is_powered(const char *p){(void)p;return 1;}
+static int pmgr_adt_is_powered(const char *p){(void)p;return power;}
 /*
  * The AOP DART's DAPF bank. Like the hardware, r0 keeps only its low byte and
  * an end its upper bits; stuck_slice's r20 ignores writes.
@@ -92,6 +94,9 @@ static void write64(u64 addr,u64 value) {
  if(off%0x40==0x10)value&=~3UL;
  memcpy(bank+off,&value,8);
 }
+'''
+PREFIX = BANK_MODEL + r'''
+static bool dapf_mtp_requested(void *dt) { (void)dt; return false; }
 static int fdt_path_offset(const void *dt,const char *p){(void)dt;(void)p;return 1;}
 static const void *fdt_getprop(const void *dt,int id,const char *key,void *len)
 {(void)dt;(void)id;(void)key;(void)len;return &bank;}
@@ -202,16 +207,7 @@ def test_j713_aop_dapf(tmp_path):
     production = source[source.index("struct dapf_t8020_config {"):]
     window = block((repo / "src/dapf.h").read_text(), "struct dapf_window {") + ";\n"
     fixture = json.loads((repo / "tests/data/j713-dapf-instance.json").read_text())
-    declarations, entries = [], []
-    for i, node in enumerate(fixture["nodes"]):
-        for label, key in [("inst", "instance_hex"), ("cfg", "filter_hex")]:
-            raw = bytes.fromhex(node[key])
-            declarations.append(f'static const u8 {label}{i}[] = {{{",".join(map(str, raw))}}};')
-        bases = ",".join(r["base"] for r in node["reg"])
-        sizes = ",".join(r["size"] for r in node["reg"])
-        entries.append(f'{{"{node["name"]}",inst{i},cfg{i},sizeof(inst{i}),sizeof(cfg{i}),'
-                       f'{{{bases}}},{{{sizes}}},{len(node["reg"])}}}')
-    inputs = "\n".join(declarations) + '\nstatic const struct node original[3]={' + ",".join(entries) + '};\n'
+    inputs = fixture_nodes(fixture)
     harness = PREFIX + window + production + inputs + TESTS
     aop = next(n for n in fixture["nodes"] if n["name"] == "aop")
     expected = expected_windows(bytes.fromhex(aop["filter_hex"]))
@@ -247,3 +243,125 @@ def test_j713_aop_dapf(tmp_path):
         bad = harness.replace(old, new, 1)
         assert bad != harness, title
         assert not run(bad), title
+
+
+def fixture_nodes(fixture):
+    declarations, entries = [], []
+    for i, node in enumerate(fixture["nodes"]):
+        for label, key in [("inst", "instance_hex"), ("cfg", "filter_hex")]:
+            raw = bytes.fromhex(node[key])
+            declarations.append(f'static const u8 {label}{i}[] = {{{",".join(map(str, raw))}}};')
+        bases = ",".join(r["base"] for r in node["reg"])
+        sizes = ",".join(r["size"] for r in node["reg"])
+        entries.append(f'{{"{node["name"]}",inst{i},cfg{i},sizeof(inst{i}),sizeof(cfg{i}),'
+                       f'{{{bases}}},{{{sizes}}},{len(node["reg"])}}}')
+    inputs = "\n".join(declarations) + '\nstatic const struct node original[3]={' + ",".join(entries) + '};\n'
+    return inputs
+
+
+def test_j713_mtp_dapf(tmp_path):
+    """Exercise the real FDT lookup, typed bank selection, writes and readback together."""
+    repo = Path(__file__).resolve().parents[2]
+    fixture = json.loads((repo / "tests/data/j713-dapf-instance.json").read_text())
+    source = (repo / "src/dapf.c").read_text()
+    production = "\n".join(line for line in source.splitlines() if not line.startswith("#include"))
+    window = block((repo / "src/dapf.h").read_text(), "struct dapf_window {") + ";\n"
+    dart = block((repo / "src/dart.c").read_text(), "bool dart_fdt_is_t8110(")
+    run_c(tmp_path, "mtp-dapf", BANK_MODEL + r'''
+#include "libfdt.h"
+static bool running, missing;
+static int inits, frees;
+typedef int asc_dev_t;
+static asc_dev_t *asc_init(const char *p)
+{ assert(!strcmp(p, "/arm-io/mtp")); inits++; return missing ? NULL : &inits; }
+static void asc_free(asc_dev_t *asc) { assert(asc); frees++; }
+static bool asc_cpu_running(asc_dev_t *asc) { assert(asc); return running; }
+u64 dt_get_address(void *dt, int node)
+{
+    int len;
+    const fdt64_t *reg = fdt_getprop(dt, node, "reg", &len);
+    return reg && len == 16 ? fdt64_ld(reg) : 0;
+}
+''' + dart + window + production + fixture_nodes(fixture) + r'''
+static unsigned char dt[4096];
+static void setup(const char *compatible, const char *provider)
+{
+    memcpy(nodes, original, sizeof(nodes));
+    bank_base = nodes[1].base[1];
+    memset(bank, 0, sizeof(bank));
+    filter_writes = inits = frees = 0;
+    writable = true;
+    missing = running = false;
+    assert(!fdt_create_empty_tree(dt, sizeof(dt)));
+    int bus = fdt_add_subnode(dt, 0, "soc");
+    int dart = fdt_add_subnode(dt, bus, "dart");
+    assert(!fdt_setprop_string(dt, dart, "compatible", provider));
+    assert(!fdt_setprop_u32(dt, dart, "phandle", 2));
+    assert(!fdt_setprop_u32(dt, dart, "#iommu-cells", 1));
+    fdt64_t reg[] = {cpu_to_fdt64(nodes[1].base[0]), cpu_to_fdt64(nodes[1].size[0])};
+    assert(!fdt_setprop(dt, dart, "reg", reg, sizeof(reg)));
+    const struct dapf_t8110_config *cfg = (const void *)nodes[1].config;
+    fdt64_t ranges[18];
+    assert(nodes[1].config_len == 9 * sizeof(*cfg));
+    for (int i = 0; i < 9; i++) {
+        ranges[2*i] = cpu_to_fdt64(cfg[i].start);
+        ranges[2*i+1] = cpu_to_fdt64(cfg[i].end);
+    }
+    assert(!fdt_setprop(dt, dart, "apple,dapf-ranges", ranges, sizeof(ranges)));
+    int mtp = fdt_add_subnode(dt, bus, "mtp");
+    assert(!fdt_setprop_string(dt, mtp, "compatible", compatible));
+    fdt32_t iommus[] = {cpu_to_fdt32(2), 0};
+    assert(!fdt_setprop(dt, mtp, "iommus", iommus, sizeof(iommus)));
+}
+static void preserved(void)
+{
+    assert(!dapf_init_fdt(dt) && !filter_writes && !inits);
+}
+int main(void)
+{
+    for (int generic = 0; generic < 2; generic++) {
+        setup(generic ? "apple,mtp" : "apple,t8132-mtp",
+              generic ? "apple,t8110-dart" : "apple,t8132-dart");
+        assert(dapf_init_fdt(dt) == 1 && inits == 1 && frees == 1);
+        assert(filter_writes == 9 * 5);
+    }
+    setup("apple,t8132-mtp", "apple,t8132-dart");
+    gated = true;
+    for (power = -1; power <= 0; power++)
+        preserved();
+    assert(dapf_init_fdt(dt) == 1 && filter_writes == 9 * 5);
+    gated = false;
+    setup("apple,t8132-mtp", "apple,t8132-dart");
+    int chosen = fdt_add_subnode(dt, 0, "chosen");
+    assert(!fdt_setprop_string(dt, chosen, "linux-enablement-mac,dapf-handoff", "/arm-io/aop"));
+    preserved();
+    assert(!fdt_delprop(dt, chosen, "linux-enablement-mac,dapf-handoff"));
+    running = true;
+    assert(!dapf_init_fdt(dt) && !filter_writes && inits == 1 && frees == 1);
+    missing = true;
+    assert(!dapf_init_fdt(dt) && !filter_writes && inits == 2 && frees == 1);
+    const char *paths[] = {"/soc/mtp", "/soc/dart", "/soc"};
+    for (int i = 0; i < 3; i++) {
+        setup("apple,t8132-mtp", "apple,t8132-dart");
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, paths[i]), "status", "disabled"));
+        preserved();
+    }
+    setup("apple,other", "apple,t8132-dart"); preserved();
+    setup("apple,mtp", "apple,t6000-dart"); preserved();
+    setup("apple,mtp", "apple,t8132-dart");
+    int dart = fdt_path_offset(dt, "/soc/dart");
+    assert(!fdt_delprop(dt, dart, "apple,dapf-ranges")); preserved();
+    assert(!fdt_setprop_u32(dt, dart, "apple,dapf-ranges", 0)); preserved();
+    setup("apple,mtp", "apple,t8132-dart");
+    nodes[1].base[0] += 0x4000; preserved();
+    setup("apple,mtp", "apple,t8132-dart");
+    int mtp = fdt_path_offset(dt, "/soc/mtp");
+    fdt32_t bad[] = {cpu_to_fdt32(2), cpu_to_fdt32(1)};
+    assert(!fdt_setprop(dt, mtp, "iommus", bad, sizeof(bad))); preserved();
+    assert(!fdt_delprop(dt, mtp, "iommus")); preserved();
+    setup("apple,mtp", "apple,t8132-dart");
+    stuck_slice = 0;
+    assert(dapf_init_fdt(dt) < 0 && filter_writes == 2 * 9 * 5);
+    return 0;
+}
+''')

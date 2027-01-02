@@ -272,6 +272,101 @@ static void test_ordinary_port(void *dt)
  assert(pcie_prepare_fdt(dt) == 1 && writes == 1);
  assert(pcie_handoff_fdt(dt) < 0);
 }
+/* Both bindings describe the same functions and managed streams. Only pwren is ours to drive. */
+static void setup_radio(void *dt, bool cold)
+{
+ setup(dt, true, 0);
+ writes = bypasses = 0;
+ expected_sid = 16;
+ int host = fdt_path_offset(dt, "/pcie");
+ fdt32_t map[] = {cpu_to_fdt32(0x100), cpu_to_fdt32(2), cpu_to_fdt32(1), cpu_to_fdt32(2)};
+ fdt32_t ids[] = {cpu_to_fdt32(1), cpu_to_fdt32(2)};
+ assert(!fdt_setprop(dt, host, "iommu-map", map, sizeof(map)));
+ assert(!fdt_setprop_u32(dt, host, "iommu-map-mask", 0xffff));
+ assert(!fdt_setprop(dt, host, "apple,managed-sids", ids, sizeof(ids)));
+ int dart = fdt_path_offset(dt, "/dart");
+ assert(!fdt_setprop(dt, dart, "apple,managed-sids", ids, sizeof(ids)));
+ if (!cold)
+  assert(!fdt_appendprop_string(dt, dart, "compatible", "apple,t8110-dart"));
+ int port = fdt_path_offset(dt, "/pcie/port");
+ int bt = fdt_add_subnode(dt, port, "bluetooth");
+ assert(!fdt_setprop_string(dt, bt, "compatible", "pci14e4,5f72"));
+ fdt32_t reg[] = {cpu_to_fdt32(0x10100), 0, 0, 0, 0};
+ assert(!fdt_setprop(dt, bt, "reg", reg, sizeof(reg)));
+ if (!cold)
+  return;
+ assert(!fdt_delprop(dt, port, "pwren-gpios"));
+ assert(!fdt_setprop_u32(dt, port, "vpcie3v3-supply", 5));
+ int supply = fdt_add_subnode(dt, 0, "regulator");
+ assert(!fdt_setprop_u32(dt, supply, "phandle", 5));
+ assert(!fdt_setprop_string(dt, supply, "compatible", "regulator-fixed"));
+ assert(!fdt_setprop_empty(dt, supply, "enable-active-high"));
+ fdt32_t gpio[] = {cpu_to_fdt32(3), cpu_to_fdt32(0x13), 0};
+ assert(!fdt_setprop(dt, supply, "gpio", gpio, sizeof(gpio)));
+ assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/gpio"), "#gpio-cells", 2));
+}
+static void check_cold_skip(void *dt)
+{
+ assert(!pcie_prepare_fdt(dt) && !writes);
+ assert(pcie_handoff_fdt(dt) <= 0 && !bypasses);
+}
+static void test_cold_radio(void *dt)
+{
+ setup_radio(dt, false);
+ check_admission(dt, true);
+ assert(last_key == 0x67503133 && last_value == 0x00800001U);
+ setup_radio(dt, true);
+ assert(pcie_radio_board_fdt(dt));
+ assert(!pcie_prepare_fdt(dt) && !writes);
+ assert(pcie_handoff_fdt(dt) == 1 && bypasses == 1 && !writes);
+ assert(fdt_getprop(dt, fdt_path_offset(dt, "/pcie/port"), "vpcie3v3-supply", NULL));
+ const char *paths[] = {"/pcie", "/dart", "/regulator", "/gpio", "/pcie/port",
+                        "/pcie/port/wifi", "/pcie/port/bluetooth"};
+ for (unsigned i = 0; i < ARRAY_SIZE(paths); i++) {
+  setup_radio(dt, true);
+  assert(!fdt_setprop_string(dt, fdt_path_offset(dt, paths[i]), "status", "disabled"));
+  check_cold_skip(dt);
+ }
+ const char *missing[][2] = {
+  {"/pcie", "apple,managed-sids"}, {"/dart", "apple,managed-sids"},
+  {"/pcie/port", "vpcie3v3-supply"}, {"/regulator", "gpio"},
+  {"/regulator", "enable-active-high"},
+ };
+ for (unsigned i = 0; i < ARRAY_SIZE(missing); i++) {
+  setup_radio(dt, true);
+  assert(!fdt_delprop(dt, fdt_path_offset(dt, missing[i][0]), missing[i][1]));
+  check_cold_skip(dt);
+ }
+ for (int i = 0; i < 3; i++) {
+  setup_radio(dt, true);
+  fdt32_t gpio[] = {cpu_to_fdt32(3), cpu_to_fdt32(0x13), 0};
+  gpio[i] = cpu_to_fdt32(1);
+  assert(!fdt_setprop(dt, fdt_path_offset(dt, "/regulator"), "gpio", gpio, sizeof(gpio)));
+  check_cold_skip(dt);
+ }
+ for (int i = 1; i <= 3; i++) {
+  setup_radio(dt, true);
+  assert(!fdt_setprop_string(dt, fdt_path_offset(dt, paths[i]), "compatible", "other"));
+  check_cold_skip(dt);
+ }
+ setup_radio(dt, true);
+ assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/gpio"), "#gpio-cells", 1));
+ check_cold_skip(dt);
+ setup_radio(dt, true);
+ assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/pcie"), "iommu-map-mask", 0xff00));
+ check_cold_skip(dt);
+ setup_radio(dt, true);
+ assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/pcie/port"), "vpcie3v3-supply", 99));
+ check_cold_skip(dt);
+ setup_radio(dt, true);
+ assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "/dart"), "apple,managed-sids", 2));
+ check_cold_skip(dt);
+ /* Bluetooth is first in this tree. A missing Wi-Fi mapping must still refuse bypass. */
+ setup_radio(dt, true);
+ fdt32_t map[] = {cpu_to_fdt32(0x101), cpu_to_fdt32(2), cpu_to_fdt32(2), cpu_to_fdt32(1)};
+ assert(!fdt_setprop(dt, fdt_path_offset(dt, "/pcie"), "iommu-map", map, sizeof(map)));
+ check_cold_skip(dt);
+}
 static void test_smc_failure_admission(void *dt)
 {
  /* smc_cmd returns a positive firmware status, not a negative errno. */
@@ -331,6 +426,7 @@ int main(void)
 {
  char blob[8192];
  test_topology(blob);
+ test_cold_radio(blob);
  static const char *const boards[] = {"apple,j713", "apple,j715", "apple,j604", "apple,other"};
  for (unsigned b = 0; b < sizeof(boards) / sizeof(*boards); b++) {
  radio_board = boards[b];

@@ -218,6 +218,18 @@ int main(void)
         assert(mock_last_read_addr == mock_dart_mmio + DART_T8110_PARAMS3);
     }
 
+    /* On the standalone T8132 binding apple,dma-range identifies a radio DART.
+     * Leave MTP to the kernel's MTP path even with a valid ADT window. */
+    chip_id = T8132;
+    setup(NULL, "apple,t8132-dart", true, false);
+    int mtp = fdt_path_offset(dt, "/soc/mtp");
+    assert(!fdt_appendprop_string(dt, mtp, "compatible", "apple,t8132-mtp"));
+    int dart = fdt_path_offset(dt, "/soc/iommu");
+    fdt64_t ranges[] = {cpu_to_fdt64(0x38828c000ULL), cpu_to_fdt64(0x38828c06fULL)};
+    assert(!fdt_setprop(dt, dart, "apple,dapf-ranges", ranges, sizeof(ranges)));
+    assert(!dt_set_mtp_dma_window());
+    assert(!get_dma_range(&base, &size) && !mock_read32_calls);
+
     /* Non-t8110 DART provider is skipped before MMIO access. */
     chip_id = T6030;
     setup("okay", "apple,t6000-dart", true, false);
