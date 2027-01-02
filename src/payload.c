@@ -224,7 +224,7 @@ static void *load_fdt(void *p, size_t size)
     if (fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
 #ifdef ESP_STAGE2
         enum fw_version os_fw = firmware_os_components();
-        int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
+        int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, firmware_os_at_least(V27_0));
 #else
         int rank = payload_profile_rank(p, firmware_os_components() == V26_6_2);
 #endif

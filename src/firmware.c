@@ -330,6 +330,21 @@ bool firmware_sfw_in_range(enum fw_version lower_bound, enum fw_version upper_bo
     return firmware_iboot_in_range(min, max, this);
 }
 
+/* Whether the OS firmware is `version` or later. One missing from the table goes by its iBoot. */
+bool firmware_os_at_least(enum fw_version version)
+{
+    u32 min[IBOOT_VER_COMP];
+    u32 max[IBOOT_VER_COMP] = {UINT32_MAX};
+    u32 this[IBOOT_VER_COMP];
+
+    if (os_firmware.version != V_UNKNOWN)
+        return os_firmware.version >= version;
+
+    firmware_parse_version(fw_versions[version].iboot, min);
+    firmware_parse_version(os_firmware.iboot, this);
+    return firmware_iboot_in_range(min, max, this);
+}
+
 // clang-format off
 /*
  * GPU (gfx-asc) firmware identification.

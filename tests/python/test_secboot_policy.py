@@ -803,6 +803,7 @@ int display_shutdown(int mode);
 #pragma once
 enum fw_version { V26_6_2 = 1, V27_0 = 2 };
 enum fw_version firmware_os_components(void);
+bool firmware_os_at_least(enum fw_version version);
 """,
     "heapblock.h": r"""
 #pragma once
@@ -954,6 +955,7 @@ bool display_set_afk_live(const char *v) { (void)v; return true; }
 int display_shutdown(int m) { (void)m; return 0; }
 enum fw_version { V26_6_2 = 1, V27_0 = 2 };
 enum fw_version firmware_os_components(void) { return V26_6_2; }
+bool firmware_os_at_least(enum fw_version version) { return firmware_os_components() >= version; }
 void kboot_set_initrd(void *start, size_t size) { (void)start; (void)size; }
 void kboot_request_hibernate_layout(bool on) { (void)on; }
 void kboot_request_hibernate_resume_boot(bool on) { (void)on; }
