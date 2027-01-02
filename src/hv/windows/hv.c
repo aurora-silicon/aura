@@ -4033,6 +4033,15 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
             printf("HV: standalone failed to insert /chosen/aura,windows-usb-j514s-v1\n");
         }
     }
+    if (t6030_pcie_handed_off) {
+        u32 one = 1;
+        if (!hv_windows_adt_set_or_insert(guest_adt, &guest_adt_size, adt_cap, "/chosen",
+                                          "aura,windows-wireless-v2", &one, sizeof(one))) {
+            printf("HV: standalone failed to insert /chosen/aura,windows-wireless-v2\n");
+            hv_pcie_t6030_teardown();
+            t6030_pcie_handed_off = false;
+        }
+    }
     {
         u32 one = 1;
         if (chip_id == T8132 &&

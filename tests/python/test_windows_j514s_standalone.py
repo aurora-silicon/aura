@@ -460,11 +460,13 @@ def test_t6030_standalone_caps_and_wiring():
     i_mu_slot = boot_fn.index("u64 mu_slot = ALIGN_UP((u64)mu_size, mu_slot_align);")
     i_mtp_ovl = boot_fn.index("mtp_stage < cursor")
     i_usb_prop = boot_fn.index('"aura,windows-usb-j514s-v1"')
+    i_wl_prop = boot_fn.index('"aura,windows-wireless-v2"')
     i_disp_prop = boot_fn.index("HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY")
     i_top_dram = boot_fn.index("hv_standalone_map_high_ram(orig_mem_top)")
     i_usb_rel = boot_fn.index("usb_release_non_proxy_for_guest(IODEV_MAX);")
     assert i_mtp_clear < i_mtp_flag < i_pcie_pwr < i_cfg < i_init < i_armio < i_pcie_ho
-    assert i_pcie_ho < i_mu_slot < i_mtp_ovl < i_usb_prop < i_top_dram < i_usb_rel
+    assert i_pcie_ho < i_mu_slot < i_mtp_ovl < i_usb_prop < i_wl_prop < i_top_dram < i_usb_rel
+    assert "if (t6030_pcie_handed_off)" in boot_fn
     assert '"aura,windows-mtp-disabled"' in boot_fn
     assert '"aura,mtp-afe-reset-hvc-v1"' in boot_fn
     assert "memset((u8 *)mu_base + mu_size, 0, mu_slot - mu_size);" in boot_fn
