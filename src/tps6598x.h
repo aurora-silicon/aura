@@ -20,6 +20,9 @@ int tps6598x_wait_app(tps6598x_dev_t *dev, unsigned timeout_ms);
 int tps6598x_powerup(tps6598x_dev_t *dev);
 void tps6598x_keep_awake(tps6598x_dev_t *dev);
 int tps6598x_ensure_ufp(tps6598x_dev_t *dev);
+int tps6598x_ensure_dfp(tps6598x_dev_t *dev);
+int tps6598x_exit_dbma(tps6598x_dev_t *dev);
+int tps6598x_clear_irqs(tps6598x_dev_t *dev);
 /* The system power state: 0 is S0. iBoot hands a port controller over in its boot power state (7),
  * which is also where a cold reset leaves it. */
 int tps6598x_power_state(tps6598x_dev_t *dev, u8 *state);

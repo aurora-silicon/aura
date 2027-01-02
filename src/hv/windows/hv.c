@@ -1579,11 +1579,65 @@ static int hv_t8103_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unus
     return HPM_ACTION_CONTINUE;
 }
 
+static int hv_standalone_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void *unused)
+{
+    (void)unused;
+    size_t len = strlen(hpm_path);
+    bool is_hpm0 = len >= 4 && !strcmp(hpm_path + len - 4, "hpm0");
+
+    if (is_hpm0) {
+        /*
+         * Port 0 is the exclusive DFU/KIS/proxy port whose Ace3 controller retains
+         * DBMa, KIS USB2 routing (DVEn 0x01824606), and SWUF/UFP role swaps across
+         * warm reboots and Stage 1. Normalize it before handing ownership to Mu/Windows
+         * so untethered standalone boots match Ports 1 and 2.
+         */
+        u8 mode[4] = {0};
+        bool mode_ok = (tps6598x_read_mode(tps, mode) == 0);
+        if (mode_ok && !memcmp(mode, "DBMa", 4)) {
+            printf("HV: %s HPM %s: exiting stale DBMa mode\n", hv_soc_caps_get()->name, hpm_path);
+            (void)tps6598x_exit_dbma(tps);
+            mode_ok = (tps6598x_read_mode(tps, mode) == 0);
+        }
+        if (mode_ok && memcmp(mode, "APP ", 4)) {
+            printf("HV: %s HPM %s: mode='%.4s' != 'APP '; cold-resetting\n",
+                   hv_soc_caps_get()->name, hpm_path, mode);
+            if (tps6598x_cold_reset(tps) == 0)
+                (void)tps6598x_wait_app(tps, 2000);
+        }
+    }
+
+    if (tps6598x_powerup(tps) < 0)
+        printf("HV: %s HPM %s: SSPS 0 (powerup) failed\n", hv_soc_caps_get()->name, hpm_path);
+    else
+        printf("HV: %s HPM %s: awake in S0 active state (VBUS sourcing enabled)\n",
+               hv_soc_caps_get()->name, hpm_path);
+
+    if (is_hpm0) {
+        if (tps6598x_route_ap_usb2(tps) < 0)
+            printf("HV: %s HPM %s: AP USB2 route failed (continuing)\n", hv_soc_caps_get()->name,
+                   hpm_path);
+        (void)tps6598x_ensure_dfp(tps);
+        (void)tps6598x_clear_irqs(tps);
+    }
+
+    return HPM_ACTION_CONTINUE;
+}
+
+static void hv_standalone_wake_hpms(void)
+{
+    const struct hv_soc_caps *caps = hv_soc_caps_get();
+
+    if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_standalone_hpm_wake_one, NULL) !=
+        HPM_FOREACH_MATCH)
+        printf("HV: %s: no USB-C port controller to wake\n", caps->name);
+}
+
 /*
  * A standalone boot has no host to prepare the board, and the ESP path never runs usb_init().
- * Power the built-in keyboard/trackpad SPI controller and wake every USB-C port controller from
- * iBoot's sleep into S0, so the ports source VBUS for the guest. A part that is missing or does
- * not answer is logged and skipped.
+ * Power the built-in keyboard/trackpad SPI controller before hv_windows_configure(); USB-C HPMs
+ * are woken at the point of no return right after usb_release_non_proxy_for_guest() resets and
+ * parks the ATC/USB2 PHYs. A part that is missing or does not answer is logged and skipped.
  */
 static void hv_standalone_prepare_board(void)
 {
@@ -1593,8 +1647,6 @@ static void hv_standalone_prepare_board(void)
         return;
     if (adt_path_offset(adt, "/arm-io/spi3") >= 0 && pmgr_adt_power_enable("/arm-io/spi3") < 0)
         printf("HV: %s: /arm-io/spi3 not powered; no built-in keyboard or trackpad\n", caps->name);
-    if (tps6598x_foreach_hpm(hv_t8103_hpm_match, hv_t8103_hpm_wake_one, NULL) != HPM_FOREACH_MATCH)
-        printf("HV: %s: no USB-C port controller to wake\n", caps->name);
 }
 
 static bool t8103_board_prepared = false;
@@ -4221,6 +4273,8 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
         usb_release_non_proxy_for_guest(IODEV_MAX);
     if (caps->restore_hpm_irqs)
         usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
+    if (caps->standalone_board_prep)
+        hv_standalone_wake_hpms();
 
     wdt_disarm_boot();
     if (!hv_windows_trial_start())
