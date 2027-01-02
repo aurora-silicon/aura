@@ -76,8 +76,9 @@ static int fdt_setprop_string(void *fdt, int node, const char *name, const char 
     return fdt_setprop(fdt, node, name, value, strlen(value) + 1);
 }
 
-#define MAX_CHOSEN_PARAMS 16
-#define MAX_UBOOT_CONFIGS 4
+#define MAX_CHOSEN_PARAMS         16
+#define MAX_CHOSEN_MEASURE_PARAMS 10
+#define MAX_UBOOT_CONFIGS         4
 
 #define MAX_ATC_DEVS 8
 #define MAX_CIO_DEVS 8
@@ -97,6 +98,8 @@ static bool dt_retained_live_ans; /* the tree says ANS stays running for Linux t
 static void *initrd_start = NULL;
 static size_t initrd_size = 0;
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
+/* Reserved slots for earlier-stage chosen.aurora,measure-N lines so owner lines cannot drop them */
+static char *chosen_measure_params[MAX_CHOSEN_MEASURE_PARAMS][2];
 /* Entries dt_set_m3_defaults() added; any other kboot_set_chosen() of the entry clears its flag */
 static bool chosen_is_default[MAX_CHOSEN_PARAMS];
 /*
@@ -1729,6 +1732,17 @@ static int dt_set_chosen(void)
 
         const char *name = chosen_params[i][0];
         const char *value = chosen_params[i][1];
+        if (fdt_setprop(dt, node, name, value, strlen(value) + 1) < 0)
+            bail("FDT: couldn't set chosen.%s property\n", name);
+        printf("FDT: set chosen.%s\n", name);
+    }
+
+    for (int i = 0; i < MAX_CHOSEN_MEASURE_PARAMS; i++) {
+        if (!chosen_measure_params[i][0])
+            break;
+
+        const char *name = chosen_measure_params[i][0];
+        const char *value = chosen_measure_params[i][1];
         if (fdt_setprop(dt, node, name, value, strlen(value) + 1) < 0)
             bail("FDT: couldn't set chosen.%s property\n", name);
         printf("FDT: set chosen.%s\n", name);
@@ -15336,6 +15350,34 @@ int kboot_set_chosen(const char *name, const char *value)
         strcpy(copy, value);
     }
 
+    if (!strncmp(name, "aurora,measure-", 15)) {
+        for (i = 0; i < MAX_CHOSEN_MEASURE_PARAMS; i++) {
+            if (!chosen_measure_params[i][0]) {
+                chosen_measure_params[i][0] = calloc(strlen(name) + 1, 1);
+                if (!chosen_measure_params[i][0]) {
+                    free(copy);
+                    chosen_lost = true;
+                    return -1;
+                }
+                strcpy(chosen_measure_params[i][0], name);
+                break;
+            }
+
+            if (!strcmp(name, chosen_measure_params[i][0]))
+                break;
+        }
+
+        if (i >= MAX_CHOSEN_MEASURE_PARAMS) {
+            free(copy);
+            chosen_lost = true;
+            return -1;
+        }
+
+        free(chosen_measure_params[i][1]);
+        chosen_measure_params[i][1] = copy;
+        return i;
+    }
+
     for (i = 0; i < MAX_CHOSEN_PARAMS; i++) {
         if (!chosen_params[i][0]) {
             chosen_params[i][0] = calloc(strlen(name) + 1, 1);
@@ -15387,6 +15429,21 @@ void kboot_delete_chosen(const char *name)
 {
     if (!name)
         return;
+
+    if (!strncmp(name, "aurora,measure-", 15)) {
+        for (int i = 0; i < MAX_CHOSEN_MEASURE_PARAMS && chosen_measure_params[i][0]; i++) {
+            if (strcmp(name, chosen_measure_params[i][0]))
+                continue;
+            free(chosen_measure_params[i][0]);
+            free(chosen_measure_params[i][1]);
+            memmove(&chosen_measure_params[i], &chosen_measure_params[i + 1],
+                    (MAX_CHOSEN_MEASURE_PARAMS - i - 1) * sizeof(chosen_measure_params[0]));
+            memset(&chosen_measure_params[MAX_CHOSEN_MEASURE_PARAMS - 1], 0,
+                   sizeof(chosen_measure_params[0]));
+            return;
+        }
+        return;
+    }
 
     for (int i = 0; i < MAX_CHOSEN_PARAMS && chosen_params[i][0]; i++) {
         if (strcmp(name, chosen_params[i][0]))
@@ -16424,7 +16481,8 @@ int kboot_prepare_dt(void *fdt)
     dt_set_wdt_reconfig();
     if (dt_check_trial_esp())
         return -1;
-    secboot_export_fdt(dt);
+    if (secboot_export_fdt(dt))
+        return -1;
     if (chip_id == T8152)
         return dt_prepare_t8152();
     kboot_audio_amp_config(dt, adt);

@@ -11,6 +11,11 @@ int payload_run(void);
 int payload_boot_storage(const char *spec);
 #ifndef STAGE1
 /*
+ * Scan the payload stream once to verify signatures, load inline payloads and read prior-stage
+ * security markers. Idempotent after a successful scan; safe to call before payload_run().
+ */
+int payload_scan(void);
+/*
  * Whether kboot has room for every chosen line of the config, bootargs and extra more. A line
  * given twice under an old and a new name counts twice.
  */

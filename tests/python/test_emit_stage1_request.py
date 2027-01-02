@@ -21,6 +21,7 @@ def _make_packaged_dist(tmp_path, monkeypatch, version="1.0.0b21", *, variant="s
     for name in (
         "LICENSE", "docs/releases/0.1.0.md", "docs/boot-options.md",
         "docs/j700-install.md", "docs/stage2-dtbs.md", "tools/compose_stage2.py",
+        "tools/secboot_sign.py",
         "data/execute-window.json", "tools/execute_window.py", "docs/macho-boot-object.md",
         "LICENSES/MIT.txt", "3rdparty_licenses/LICENSE.MIT.fatfs",
         "build/aura.bin", "build/aura.macho", "build/aura-boot.macho",

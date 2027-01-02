@@ -86,6 +86,10 @@ static char *chainload_spec = NULL;
 static char *macos_spec = NULL; /* macos=: boot macOS under SPTM-virt from the ESP */
 #endif
 static bool payload_scanned = false;
+#ifndef STAGE1
+static bool payload_end_reached = false;
+static bool payload_target_ready = false;
+#endif
 #ifndef ESP_STAGE2
 static bool stage1_config_applied = false;
 static char stage1_esp_chosen[96];
@@ -93,6 +97,9 @@ static char stage1_esp_chosen[96];
 
 static void *load_one_payload(void *start, size_t size);
 static void payload_scan_stopped(void);
+#ifndef STAGE1
+static void *payload_start(void);
+#endif
 
 bool stage1_chained;
 #ifdef DEBUGUSB_PROXY
@@ -221,7 +228,7 @@ static void *load_fdt(void *p, size_t size)
     }
 
     /* Ranking walks the whole tree; only a tree for this Mac can be chosen, so check that first. */
-    if (fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
+    if (expect_compatible[0] && fdt_node_check_compatible(p, 0, expect_compatible) == 0) {
 #ifdef ESP_STAGE2
         enum fw_version os_fw = firmware_os_components();
         int rank = payload_profile_rank_fw(p, os_fw == V26_6_2, os_fw >= V27_0);
@@ -294,6 +301,7 @@ static void *load_kernel(void *p, size_t size)
     if (size) {
         return ((u8 *)p) + kernel->image_size;
     } else {
+        payload_end_reached = true;
         return NULL;
     }
 }
@@ -325,6 +333,11 @@ static char *chosen[MAX_CHOSEN_VARS + 2];
 #endif
 
 #ifndef STAGE1
+#define MAX_MEASURE_VARS 10
+#define TAIL_SCAN_MAX    (64 * 1024)
+static const char measure_prefix[] = "chosen.aurora,measure-";
+static size_t measure_chosen_cnt = 0;
+static char *measure_chosen[MAX_MEASURE_VARS];
 static bool enable_tso = false;
 #endif
 
@@ -407,6 +420,74 @@ static bool config_unreadable(u8 *p, size_t size)
     return false;
 }
 
+/*
+ * Scan [buf, buf + len) for chosen.aurora,measure- lines swallowed by a malformed earlier line
+ * or left past a stopped payload scan. Each match is passed line-bounded to secboot_note_chosen()
+ * so an earlier stage's enforce policy can only tighten this stage and cannot be lost silently.
+ */
+static bool scan_secboot_markers(const u8 *buf, size_t len)
+{
+    const size_t plen = sizeof(measure_prefix) - 1;
+    bool found = false;
+
+    if (len < plen)
+        return false;
+    for (size_t i = 0; i <= len - plen; i++) {
+        if (memcmp(buf + i, measure_prefix, plen))
+            continue;
+        found = true;
+        char line[256];
+        size_t n = 0;
+        while (n < sizeof(line) - 1 && i + n < len && buf[i + n] && buf[i + n] != '\n') {
+            line[n] = (char)buf[i + n];
+            n++;
+        }
+        line[n] = '\0';
+        secboot_note_chosen(line);
+    }
+    return found;
+}
+
+/*
+ * Bounded byte-by-byte tail scan when load_one_payload() stops on non-sentinel bytes. Stops at
+ * the 4th consecutive zero byte (chainload_image() pads at least 4 zero bytes in its zeroed
+ * allocation), prelink_info_magic, img4_magic, or TAIL_SCAN_MAX, never reading past the sentinel.
+ */
+static void payload_scan_tail_for_secboot(const u8 *start)
+{
+    size_t len = 0;
+    size_t zeros = 0;
+
+    while (len < TAIL_SCAN_MAX) {
+        u8 b = start[len++];
+        if (b == 0) {
+            if (++zeros == sizeof(empty)) {
+                len -= sizeof(empty);
+                break;
+            }
+        } else {
+            zeros = 0;
+        }
+        if (len >= sizeof(prelink_info_magic) &&
+            !memcmp(start + len - sizeof(prelink_info_magic), prelink_info_magic,
+                    sizeof(prelink_info_magic))) {
+            len -= sizeof(prelink_info_magic);
+            break;
+        }
+        if (len >= 0x05 + sizeof(img4_magic) && start[len - (0x05 + sizeof(img4_magic))] == 0x30 &&
+            start[len - (0x05 + sizeof(img4_magic)) + 1] == 0x83 &&
+            !memcmp(start + len - sizeof(img4_magic), img4_magic, sizeof(img4_magic))) {
+            len -= 0x05 + sizeof(img4_magic);
+            break;
+        }
+    }
+
+    if (len) {
+        config_lost = true;
+        scan_secboot_markers(start, len);
+    }
+}
+
 static bool check_var(u8 **p, size_t size)
 {
     size_t name_lim = MAX_VAR_NAME + 1;
@@ -434,11 +515,32 @@ static bool check_var(u8 **p, size_t size)
 #endif
 
     *end = 0;
+#ifndef STAGE1
+    if (end > (char *)*p + 1 && scan_secboot_markers(*p + 1, (size_t)(end - (char *)*p) - 1))
+        config_lost = true;
+#endif
     printf("Found variable %.*s\n", (int)(val - (char *)*p - 1), (char *)*p);
 
     if (IS_VAR("chosen.")) {
         secboot_note_chosen((char *)*p);
-        if (chosen_cnt >= MAX_CHOSEN_VARS) {
+#ifndef STAGE1
+        if (IS_VAR(measure_prefix)) {
+            size_t name_eq = (size_t)(val - (char *)*p);
+            size_t slot = 0;
+            while (slot < measure_chosen_cnt && strncmp(measure_chosen[slot], (char *)*p, name_eq))
+                slot++;
+            if (slot < measure_chosen_cnt) {
+                measure_chosen[slot] = (char *)*p;
+            } else if (measure_chosen_cnt >= MAX_MEASURE_VARS) {
+                printf("Too many measurement chosen vars, ignoring %.*s\n",
+                       (int)(val - (char *)*p - 1), (char *)*p);
+                config_lost = true;
+            } else {
+                measure_chosen[measure_chosen_cnt++] = (char *)*p;
+            }
+        } else
+#endif
+            if (chosen_cnt >= MAX_CHOSEN_VARS) {
             printf("Too many chosen vars, ignoring %.*s\n", (int)(val - (char *)*p - 1),
                    (char *)*p);
             config_lost = true;
@@ -565,6 +667,9 @@ static void *load_one_payload(void *start, size_t size)
             printf("Found an image trailer, reading the loader lines after it\n");
             return p + sig_size + 16;
 #else
+#ifndef STAGE1
+            payload_end_reached = true;
+#endif
             return NULL;
 #endif
         }
@@ -590,6 +695,9 @@ static void *load_one_payload(void *start, size_t size)
                !memcmp(p, prelink_info_magic, sizeof prelink_info_magic)) {
         /* Before check_var(): an end whose bytes also read as a line is still the end */
         printf("No more payloads at %p\n", p);
+#ifndef STAGE1
+        payload_end_reached = true;
+#endif
         return NULL;
 #ifdef STAGE1
     } else if (check_var(&p)) {
@@ -681,6 +789,68 @@ static void payload_scan_stopped(void)
 #endif
         config_lost = true;
 }
+
+#ifndef STAGE1
+static bool payload_init_target(void)
+{
+    if (payload_target_ready)
+        return true;
+
+    const char *target = adt_getprop(adt, 0, "target-type", NULL);
+    if (!target)
+        return false;
+
+    strcpy(expect_compatible, "apple,");
+    char *p = expect_compatible + strlen(expect_compatible);
+    while (*target && p != expect_compatible + sizeof(expect_compatible) - 1) {
+        *p++ = tolower(*target++);
+    }
+    *p = 0;
+    printf("Devicetree compatible value: %s\n", expect_compatible);
+    payload_target_ready = true;
+    return true;
+}
+
+int payload_scan(void)
+{
+    if (payload_scanned)
+        return 0;
+
+    payload_init_target();
+
+    u8 *p = payload_start();
+    cpufreq_payload_boost(true);
+    /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
+    if (secboot_check_payloads(p, &p)) {
+        cpufreq_payload_boost(false);
+        next_stage.entry = NULL;
+        return -1;
+    }
+    payload_end_reached = false;
+    u8 *stopped_at = NULL;
+    while (p && (p = secboot_payload_next(p))) {
+        /*
+         * Config prefixes are disjoint from every binary payload magic. If a config step
+         * skipped unreadable bytes (with config_lost set), scan the bounded span [p, next)
+         * so a swallowed prior-stage enforcing marker still latches.
+         */
+        bool was_config = config_line((char *)p, 0);
+        u8 *next = load_one_payload(p, 0);
+        if (!next) {
+            stopped_at = p;
+            break;
+        }
+        if (was_config && config_lost && next > p && (size_t)(next - p) <= TAIL_SCAN_MAX)
+            scan_secboot_markers(p, (size_t)(next - p));
+        p = next;
+    }
+    if (stopped_at && !payload_end_reached)
+        payload_scan_tail_for_secboot(stopped_at);
+    cpufreq_payload_boost(false);
+    payload_scanned = true;
+    return 0;
+}
+#endif
 
 void do_enable_tso(void)
 {
@@ -778,41 +948,25 @@ bool payload_chosen_fits(size_t extra)
 int payload_run(void)
 {
 #ifndef STAGE1
-    const char *target = adt_getprop(adt, 0, "target-type", NULL);
-    if (target) {
-        strcpy(expect_compatible, "apple,");
-        char *p = expect_compatible + strlen(expect_compatible);
-        while (*target && p != expect_compatible + sizeof(expect_compatible) - 1) {
-            *p++ = tolower(*target++);
-        }
-        *p = 0;
-        printf("Devicetree compatible value: %s\n", expect_compatible);
-    } else {
-        printf("Cannot find target type! %p %p\n", target, adt);
+    if (!payload_init_target()) {
+        printf("Cannot find target type! %p\n", adt);
         return -1;
     }
-#endif
-
+    if (payload_scan())
+        return -1;
+#else
     if (!payload_scanned) {
         u8 *p = payload_start();
-#ifndef STAGE1
-        cpufreq_payload_boost(true);
-#endif
         /* Before anything in the payloads is parsed: an enforcing stage runs only signed ones. */
         if (secboot_check_payloads(p, &p)) {
-#ifndef STAGE1
-            cpufreq_payload_boost(false);
-#endif
             next_stage.entry = NULL;
             return -1;
         }
         while (p && (p = secboot_payload_next(p)))
             p = load_one_payload(p, 0);
-#ifndef STAGE1
-        cpufreq_payload_boost(false);
-#endif
         payload_scanned = true;
     }
+#endif
 
 #ifndef ESP_STAGE2
     if (!stage1_config_applied) {
@@ -867,7 +1021,17 @@ int payload_run(void)
             chosen[chosen_cnt++] = CONFIG_LOST_VAR;
             config_lost_passed = true;
         }
+#ifdef STAGE1
         int ret = chainload_load(chainload_spec, chosen, &chosen_cnt, ARRAY_SIZE(chosen));
+#else
+        char *fwd[ARRAY_SIZE(chosen) + MAX_MEASURE_VARS];
+        size_t fwd_cnt = 0;
+        for (size_t k = 0; k < chosen_cnt; k++)
+            fwd[fwd_cnt++] = chosen[k];
+        for (size_t k = 0; k < measure_chosen_cnt; k++)
+            fwd[fwd_cnt++] = measure_chosen[k];
+        int ret = chainload_load(chainload_spec, fwd, &fwd_cnt, ARRAY_SIZE(fwd));
+#endif
         if (ret) {
             next_stage.entry = NULL;
             nvme_shutdown();
@@ -971,6 +1135,18 @@ int payload_run(void)
             var[val - chosen[i]] = 0; // Terminate var name
             if (kboot_set_chosen(var + 7, val + 1) < 0)
                 printf("Failed to kboot set %s\n", var + 7);
+        }
+        for (size_t i = 0; i < measure_chosen_cnt; i++) {
+            char *val = memchr(measure_chosen[i], '=', MAX_VAR_NAME + 1);
+            char var[MAX_VAR_NAME + 1];
+
+            assert(val);
+            memcpy(var, measure_chosen[i], val - measure_chosen[i]);
+            var[val - measure_chosen[i]] = 0; // Terminate var name
+            if (kboot_set_chosen(var + 7, val + 1) < 0) {
+                printf("Failed to kboot set %s\n", var + 7);
+                config_lost = true;
+            }
         }
         if (direct_boot_active && direct_boot_cmdline) {
             /* payload_chosen_fits() saw room for it. Never start Linux without it. */

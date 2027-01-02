@@ -5,10 +5,26 @@
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
 import struct
+import sys
+
+
+def _load_secboot_sign():
+    mod = sys.modules.get("secboot_sign")
+    if mod is not None:
+        return mod
+    path = Path(__file__).resolve().with_name("secboot_sign.py")
+    spec = importlib.util.spec_from_file_location("secboot_sign", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_SECBOOT_SIGN = _load_secboot_sign()
 
 
 def digest(data):
@@ -49,11 +65,7 @@ def compose(aura, dtbs, payload, kernel_commit, variables=b"", kind="uboot", ini
         raise ValueError("at least one freshly built DTB is required")
     if variables:
         # Stage 1 appends its handoff variables and the final terminator in RAM.
-        if not variables.endswith(b"\n") or b"\0" in variables:
-            raise ValueError("variables must be newline terminated without NULs")
-        for line in variables.decode("ascii").splitlines():
-            if "=" not in line or not line.split("=", 1)[0]:
-                raise ValueError("expected key=value variable lines")
+        _SECBOOT_SIGN.validate_stage2_variables(variables)
     parts = [image]
     entries = [dict(kind="aura", name=aura.name, offset=0, size=len(image), sha256=digest(image))]
     seen = set()

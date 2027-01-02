@@ -258,6 +258,11 @@ void run_actions(void)
     enum stage1_payload_action payload_action;
 
     /* An enforcing build never gives a USB host the proxy: it would run unsigned code. */
+#ifndef STAGE1
+    /* Read any prior-stage enforcement marker before offering a requested proxy window. */
+    if (secboot_host_proxy_allowed() && (stage1_config_window_ms() || aura_proxy_enabled()))
+        payload_scan();
+#endif
     u32 window_ms = secboot_host_proxy_allowed() ? stage1_config_window_ms() : 0;
     /* aura-proxy: wait for a host, then boot as normal if none came. */
     if (aura_proxy_enabled() && secboot_host_proxy_allowed() &&
@@ -290,35 +295,42 @@ void run_actions(void)
 
     if (chip_id != T8140 && !cur_boot_args.video.display && lp_sip0 == 127 &&
         secboot_host_proxy_allowed()) {
-        if (!usb_up) {
-            printf("Bringing up USB for early debug...\n");
-            usb_init();
-            usb_iodev_init();
-            usb_up = true;
-        }
-
-        printf("Waiting for proxy connection... ");
-        for (int i = 0; i < EARLY_PROXY_TIMEOUT * 100; i++) {
-            for (int j = 0; j < USB_IODEV_COUNT; j++) {
-                iodev_id_t iodev = IODEV_USB0 + j;
-
-                if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
-                    continue;
-
-                usb_iodev_vuart_setup(iodev);
-                iodev_handle_events(iodev);
-                if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
-                    printf(" Connected!\n");
-                    uartproxy_run(NULL);
-                    return;
-                }
+#ifndef STAGE1
+        payload_scan();
+        if (secboot_host_proxy_allowed()) {
+#endif
+            if (!usb_up) {
+                printf("Bringing up USB for early debug...\n");
+                usb_init();
+                usb_iodev_init();
+                usb_up = true;
             }
 
-            mdelay(10);
-            if (i % 100 == 99)
-                printf(".");
+            printf("Waiting for proxy connection... ");
+            for (int i = 0; i < EARLY_PROXY_TIMEOUT * 100; i++) {
+                for (int j = 0; j < USB_IODEV_COUNT; j++) {
+                    iodev_id_t iodev = IODEV_USB0 + j;
+
+                    if (!(iodev_get_usage(iodev) & USAGE_UARTPROXY))
+                        continue;
+
+                    usb_iodev_vuart_setup(iodev);
+                    iodev_handle_events(iodev);
+                    if (iodev_can_write(iodev) || iodev_can_write(IODEV_USB_VUART)) {
+                        printf(" Connected!\n");
+                        uartproxy_run(NULL);
+                        return;
+                    }
+                }
+
+                mdelay(10);
+                if (i % 100 == 99)
+                    printf(".");
+            }
+            printf(" Timed out\n");
+#ifndef STAGE1
         }
-        printf(" Timed out\n");
+#endif
     }
 #endif
 #endif
@@ -341,6 +353,12 @@ void run_actions(void)
     if (payload_action == STAGE1_PAYLOAD_HALT)
         panic("Stage 1: no safe proxy carrier after CDC failure\n");
 
+#ifndef STAGE1
+    /* If payload_run() returned before scanning (e.g. missing target-type), read prior-stage
+     * enforcement markers before allowing an unrequested proxy fallback. */
+    if (secboot_unrequested_proxy_allowed())
+        payload_scan();
+#endif
     if (!secboot_unrequested_proxy_allowed())
         reboot_without_next_stage();
 
@@ -437,6 +455,10 @@ static void t8152_run_proxy(void)
      * An appended payload (or boot= from storage) boots directly, unless aura-proxy asks for the
      * proxy first and this stage may give one: never in the secure flavour or while enforcing.
      */
+#ifndef STAGE1
+    if (aura_proxy_enabled() && secboot_host_proxy_allowed())
+        payload_scan();
+#endif
     const bool proxy_request = aura_proxy_enabled() && secboot_host_proxy_allowed();
     if (!proxy_request) {
         printf("Checking for payloads...\n");
@@ -455,6 +477,10 @@ static void t8152_run_proxy(void)
         const char *target = stage1_config_target();
         if (target)
             stage1_explain_failure(strchr(target, ';') + 1);
+#ifndef STAGE1
+        if (secboot_unrequested_proxy_allowed())
+            payload_scan();
+#endif
         if (!secboot_unrequested_proxy_allowed())
             reboot_without_next_stage();
     }
@@ -570,6 +596,10 @@ next_stage:
         /* Shown on the panel, like the other proxy stops */
         fb_set_active(true);
         printf("NVMe handoff failed; returning to proxy\n");
+#ifndef STAGE1
+        if (secboot_unrequested_proxy_allowed())
+            payload_scan();
+#endif
         if (!secboot_unrequested_proxy_allowed())
             flush_and_reboot();
         /* The T8152 handoff has put the port controllers back in their boot power state, where
@@ -597,6 +627,10 @@ next_stage:
         if (display_shutdown(DCP_SLEEP_IF_EXTERNAL) < 0) {
             fb_set_active(true);
             printf("Display handoff failed; returning to proxy\n");
+#ifndef STAGE1
+            if (secboot_unrequested_proxy_allowed())
+                payload_scan();
+#endif
             if (!secboot_unrequested_proxy_allowed())
                 flush_and_reboot();
             proxy_fallback("Display handoff failed");

@@ -30,7 +30,9 @@ def harness():
 #include <string.h>
 #include "libfdt.h"
 #define MAX_CHOSEN_PARAMS 16
+#define MAX_CHOSEN_MEASURE_PARAMS 10
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
+static char *chosen_measure_params[MAX_CHOSEN_MEASURE_PARAMS][2];
 static bool chosen_is_default[MAX_CHOSEN_PARAMS];
 static bool chosen_lost;
 static unsigned char blob[16384];
@@ -71,6 +73,10 @@ static void reset(const char *compat, int compat_len)
         free(chosen_params[i][0]); free(chosen_params[i][1]);
         chosen_params[i][0] = chosen_params[i][1] = NULL;
         chosen_is_default[i] = false;
+    }
+    for (int i = 0; i < MAX_CHOSEN_MEASURE_PARAMS; i++) {
+        free(chosen_measure_params[i][0]); free(chosen_measure_params[i][1]);
+        chosen_measure_params[i][0] = chosen_measure_params[i][1] = NULL;
     }
     tree(compat, compat_len);
 }

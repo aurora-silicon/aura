@@ -231,7 +231,9 @@ def test_chosen_deletion_preserves_other_properties(tmp_path):
 #include <string.h>
 #include <stdbool.h>
 #define MAX_CHOSEN_PARAMS 4
+#define MAX_CHOSEN_MEASURE_PARAMS 10
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
+static char *chosen_measure_params[MAX_CHOSEN_MEASURE_PARAMS][2];
 static bool chosen_is_default[MAX_CHOSEN_PARAMS];
 static bool chosen_lost;
 void kboot_delete_chosen(const char *name);

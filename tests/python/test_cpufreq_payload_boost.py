@@ -479,6 +479,7 @@ static void run_actions(void)
 static bool smp_has_pending_calls(void) { return false; }
 static bool nvme_shutdown(void) { return true; }
 static bool secboot_unrequested_proxy_allowed(void) { return true; }
+static int payload_scan(void) { return 0; }
 static void flush_and_reboot(void) {}
 static void t8152_debugport_check(void) {}
 static bool proxy_fallback(const char *why) { (void)why; return false; }

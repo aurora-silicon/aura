@@ -492,6 +492,7 @@ void secboot_note_chosen(const char *line)
     static const char prefix[] = "chosen.aurora,measure-";
     if (strncmp(line, prefix, sizeof(prefix) - 1))
         return;
+#ifdef STAGE1
     const char *f = strchr(line, '=');
     f = f ? strchr(f, ';') : NULL;
     if (f && !strncmp(f + 1, "enforce;", 8)) {
@@ -499,6 +500,24 @@ void secboot_note_chosen(const char *line)
             printf("secboot: an earlier stage enforced; so does this one\n");
         chain_enforces = true;
     }
+#else
+    size_t len = 0;
+    while (line[len] && line[len] != '\n')
+        len++;
+    const char *eq = memchr(line, '=', len);
+    if (!eq)
+        return;
+    const char *f = memchr(eq + 1, ';', (size_t)(line + len - (eq + 1)));
+    if (!f)
+        return;
+    const char *pol = f + 1;
+    size_t rem = (size_t)(line + len - pol);
+    if (rem >= 7 && !memcmp(pol, "enforce", 7) && (rem == 7 || pol[7] == ';')) {
+        if (!chain_enforces)
+            printf("secboot: an earlier stage enforced; so does this one\n");
+        chain_enforces = true;
+    }
+#endif
 }
 
 #ifndef SECBOOT_SECURE_FLAVOUR
@@ -651,6 +670,7 @@ static int add_entry(void *dt, int node, int idx, const char *stage, const char 
     int e = fdt_add_subnode(dt, node, nm);
     if (e < 0)
         return e;
+#ifdef STAGE1
     fdt_setprop_u32(dt, e, "reg", idx);
     fdt_setprop_string(dt, e, "stage", stage);
     fdt_setprop_string(dt, e, "policy", policy);
@@ -662,6 +682,25 @@ static int add_entry(void *dt, int node, int idx, const char *stage, const char 
         fdt_setprop_u32(dt, e, "security-version", m->security_version);
     }
     return 0;
+#else
+    int err = fdt_setprop_u32(dt, e, "reg", idx);
+    if (!err)
+        err = fdt_setprop_string(dt, e, "stage", stage);
+    if (!err)
+        err = fdt_setprop_string(dt, e, "policy", policy);
+    if (!err)
+        err = fdt_setprop_string(dt, e, "component", m->component);
+    if (!err)
+        err = fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
+    if (!err)
+        err = fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256));
+    if (!err && m->signed_record) {
+        err = fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id));
+        if (!err)
+            err = fdt_setprop_u32(dt, e, "security-version", m->security_version);
+    }
+    return err;
+#endif
 }
 
 static bool unhex(const char *s, size_t len, u8 *out)
@@ -701,7 +740,8 @@ static bool parse_security_version(const char *s, u32 *version)
 #endif
 
 /* chosen/aurora,measure-N = stage;policy;component;verdict;key-id;security-version;sha256 */
-static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_verified)
+static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_verified,
+                           bool *exported_enforce, int *fdt_err)
 {
 #ifdef ESP_STAGE2
     char nm[32];
@@ -722,8 +762,12 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
             continue;
         }
 #else
-        if (!s || len <= 0 || len > 200)
+        if (!s)
             break;
+        if (len <= 0 || len > 200 || memchr(s, 0, len) != s + len - 1) {
+            *prev_verified = false;
+            continue;
+        }
 #endif
         char buf[200], *f[7];
         memcpy(buf, s, len);
@@ -760,15 +804,19 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
         snprintf(label, sizeof(label), "prev-stage-%d", n);
         sep_csr_record(AURORA_MBL_EVENT_STAGE2, m.verdict, label, s, len - 1);
 #else
-        if (k != 7 || strlen(f[6]) != 64)
+        if (k != 7 || strlen(f[6]) != 64) {
+            *prev_verified = false;
             continue;
+        }
         struct measurement m = {0};
         strncpy(m.component, f[2], sizeof(m.component) - 1);
         m.verdict = !strcmp(f[3], "verified")   ? SECBOOT_VERIFIED
                     : !strcmp(f[3], "test-key") ? SECBOOT_TEST_KEY
                                                 : SECBOOT_UNSIGNED;
-        if (!unhex(f[6], 32, m.sha256))
+        if (!unhex(f[6], 32, m.sha256)) {
+            *prev_verified = false;
             continue;
+        }
         if (strlen(f[4]) == 16 && unhex(f[4], 8, m.key_id) && strcmp(f[3], "unsigned"))
             m.signed_record = true;
         m.security_version = atol(f[5]);
@@ -776,28 +824,40 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
         /* Only an enforcing stage's "verified" means the next one could not have run otherwise. */
         if (m.verdict != SECBOOT_VERIFIED || strcmp(f[1], "enforce"))
             *prev_verified = false;
+        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0) {
+            *fdt_err = -1;
 #ifdef ESP_STAGE2
-        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0)
             sep_csr_record_failed();
-#else
-        add_entry(dt, node, (*idx)++, f[0], f[1], &m);
 #endif
+        } else if (!strcmp(f[1], "enforce")) {
+            *exported_enforce = true;
+        }
         fdt_delprop(dt, chosen, nm);
         found++;
         chosen = fdt_path_offset(dt, "/chosen");
-        node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
+        node = chosen >= 0 ? fdt_subnode_offset(dt, chosen, "aurora,boot-security") : -1;
+        if (chosen < 0 || node < 0) {
+            *fdt_err = -1;
+            break;
+        }
     }
     return found;
 }
 
-void secboot_export_fdt(void *dt)
+int secboot_export_fdt(void *dt)
 {
     int chosen = fdt_path_offset(dt, "/chosen");
     if (chosen < 0) {
 #ifdef ESP_STAGE2
         sep_csr_record_failed();
 #endif
-        return;
+#ifndef STAGE1
+        if (refuses_unverified()) {
+            printf("secboot: /chosen missing; cannot export enforcement record\n");
+            return -1;
+        }
+#endif
+        return 0;
     }
     int node = fdt_add_subnode(dt, chosen, "aurora,boot-security");
     if (node < 0) {
@@ -805,30 +865,53 @@ void secboot_export_fdt(void *dt)
         sep_csr_record_failed();
 #endif
         printf("secboot: couldn't add /chosen/aurora,boot-security (%d)\n", node);
-        return;
+#ifndef STAGE1
+        if (refuses_unverified())
+            return -1;
+#endif
+        return 0;
     }
-    fdt_setprop_string(dt, node, "compatible", "aurora,boot-security-v1");
-    fdt_setprop_u32(dt, node, "#address-cells", 1);
-    fdt_setprop_u32(dt, node, "#size-cells", 0);
+    int fdt_err = 0;
+    if (fdt_setprop_string(dt, node, "compatible", "aurora,boot-security-v1") < 0)
+        fdt_err = -1;
+    if (fdt_setprop_u32(dt, node, "#address-cells", 1) < 0)
+        fdt_err = -1;
+    if (fdt_setprop_u32(dt, node, "#size-cells", 0) < 0)
+        fdt_err = -1;
     copy_adt(dt, node);
 
     int idx = 0;
     bool prev_verified = true;
+    bool exported_enforce = false;
     chosen = fdt_path_offset(dt, "/chosen");
-    node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
-    if (!import_previous(dt, chosen, node, &idx, &prev_verified))
+    node = chosen >= 0 ? fdt_subnode_offset(dt, chosen, "aurora,boot-security") : -1;
+    if (chosen < 0 || node < 0) {
+        fdt_err = -1;
+        prev_verified = false;
+    } else if (!import_previous(dt, chosen, node, &idx, &prev_verified, &exported_enforce,
+                                &fdt_err)) {
         prev_verified = false; /* the stage before this one measured nothing */
+    }
     chosen = fdt_path_offset(dt, "/chosen");
-    node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
-    for (size_t i = 0; i < log_cnt; i++) {
-        if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0) {
+    node = chosen >= 0 ? fdt_subnode_offset(dt, chosen, "aurora,boot-security") : -1;
+    if (chosen < 0 || node < 0) {
+        fdt_err = -1;
+    } else {
+        for (size_t i = 0; i < log_cnt; i++) {
+            if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0) {
+                fdt_err = -1;
 #ifdef ESP_STAGE2
-            sep_csr_record_failed();
+                sep_csr_record_failed();
 #endif
-            break;
+                break;
+            }
+            chosen = fdt_path_offset(dt, "/chosen");
+            node = chosen >= 0 ? fdt_subnode_offset(dt, chosen, "aurora,boot-security") : -1;
+            if (chosen < 0 || node < 0) {
+                fdt_err = -1;
+                break;
+            }
         }
-        chosen = fdt_path_offset(dt, "/chosen");
-        node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
     }
 
     /*
@@ -838,24 +921,52 @@ void secboot_export_fdt(void *dt)
      */
     bool mine = all_verified && any_verified && secboot_enforcing();
     const char *state = mine && prev_verified ? "verified" : mine ? "partial" : "unverified";
-    fdt_setprop_string(dt, node, "state", state);
-    fdt_setprop_string(dt, node, "policy", policy_name());
-    fdt_setprop_string(dt, node, "stage", stage_name);
+    if (node < 0 || fdt_setprop_string(dt, node, "state", state) < 0 ||
+        fdt_setprop_string(dt, node, "policy", policy_name()) < 0 ||
+        fdt_setprop_string(dt, node, "stage", stage_name) < 0)
+        fdt_err = -1;
 
     /* The Stage 1 flavour: from the Stage 1 that chained this stage, or this stage's own. */
     int flen = 0;
-    const char *fl = fdt_getprop(dt, chosen, "aurora,stage1-flavour", &flen);
+    const char *fl = chosen >= 0 ? fdt_getprop(dt, chosen, "aurora,stage1-flavour", &flen) : NULL;
     char fbuf[8] = {0};
     if (fl && ((flen == 4 && !memcmp(fl, "dev", 4)) || (flen == 7 && !memcmp(fl, "secure", 7)))) {
         memcpy(fbuf, fl, flen);
         fdt_delprop(dt, chosen, "aurora,stage1-flavour");
         chosen = fdt_path_offset(dt, "/chosen");
-        node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
-        fdt_setprop_string(dt, node, "stage1-flavour", fbuf);
+        node = chosen >= 0 ? fdt_subnode_offset(dt, chosen, "aurora,boot-security") : -1;
+        if (node < 0 || fdt_setprop_string(dt, node, "stage1-flavour", fbuf) < 0)
+            fdt_err = -1;
     } else if (!strcmp(stage_name, "stage1") || !strcmp(stage_name, "aura")) {
-        fdt_setprop_string(dt, node, "stage1-flavour", flavour_name);
+        if (node < 0 || fdt_setprop_string(dt, node, "stage1-flavour", flavour_name) < 0)
+            fdt_err = -1;
     }
-    fdt_setprop_string(dt, node, "flavour", flavour_name);
+    if (node < 0 || fdt_setprop_string(dt, node, "flavour", flavour_name) < 0)
+        fdt_err = -1;
+
+#ifndef STAGE1
+    /*
+     * Runtime enforcement inside Stage 2 (refuses_unverified()) is already active from
+     * secboot_note_chosen(), but later stages (U-Boot apple_boot_enforced()) see enforcement
+     * only through /chosen/aurora,boot-security. Refuse hand-off if enforcement was not exported.
+     */
+    if (chain_enforces && !exported_enforce) {
+#ifdef ESP_STAGE2
+        sep_csr_record_failed();
+#endif
+        printf("secboot: earlier stage enforced, but no enforcing measurement record was "
+               "exported; refusing hand-off\n");
+        return -1;
+    }
+    if (fdt_err && refuses_unverified()) {
+#ifdef ESP_STAGE2
+        sep_csr_record_failed();
+#endif
+        printf("secboot: failed to write enforcing boot-security record to FDT; refusing "
+               "hand-off\n");
+        return -1;
+    }
+#endif
     printf("secboot: hand-off record: %d measurements, state %s, policy %s, flavour %s\n", idx,
            state, policy_name(), flavour_name);
 #ifdef ESP_STAGE2
@@ -887,4 +998,5 @@ void secboot_export_fdt(void *dt)
         }
     }
 #endif
+    return 0;
 }

@@ -73,5 +73,7 @@ def test_other_boots_are_unchanged(tmp_path):
 def test_kboot_prepare_dt_stops_on_it_before_the_record():
     body = function_body((ROOT / 'src/kboot.c').read_text(), 'int kboot_prepare_dt(void *fdt)')
     check = body.index('if (dt_check_trial_esp())')
-    assert body.index('dt_set_chosen()') < check < body.index('secboot_export_fdt(dt);')
+    export = body.index('if (secboot_export_fdt(dt))')
+    assert body.index('dt_set_chosen()') < check < export
     assert body[check:].split('\n')[1].strip() == 'return -1;'
+    assert body[export:].split('\n')[1].strip() == 'return -1;'

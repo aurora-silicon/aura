@@ -589,12 +589,14 @@ def test_the_payload_scan_goes_on_after_an_image_trailer(tmp_path, esp_stage2):
                      payload.index("} else if ((hdr = payload_record(p, initramfs_magic")]
     test = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+static bool payload_end_reached;
 static void payload_scan_stopped(void) {}
 CONSTS
 RECORD
