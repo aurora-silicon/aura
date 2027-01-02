@@ -215,8 +215,10 @@ struct sim_hw {
     bool inject_d408_bad_tag;
     bool inject_unhandled_cb;
     bool inject_a406_bad_status;
+    bool inject_a406_bad_status_once;
     bool inject_a406_zero_id;
     bool inject_a407_bad_status;
+    bool inject_a407_bad_status_once;
     bool inject_cursor_a407_err;
     bool custom_commit_mode;
     bool delay_a406_ack;
@@ -371,6 +373,7 @@ static void sim_reset(u32 chip_id, u32 depth)
     sim_csm_prepared = true;
 
     G.chip_id = chip_id;
+    hv_csm_display_set_chip_id_for_test(chip_id);
     G.now_us = 1000000ULL; /* Start at 1 s */
 
     const struct hv_csm_pmp_soc *psoc = hv_csm_pmp_soc_lookup(chip_id);
@@ -1289,9 +1292,11 @@ static int sim_dcp_rtkit_send(void *ctx, u8 ep, u64 msg)
     if (tag == DCP_V14_TAG('A', 406)) {
         G.a406_calls++;
         CHECK(in_sz == 16U && out_sz == 8U);
+        bool bad_st = G.inject_a406_bad_status || G.inject_a406_bad_status_once;
+        G.inject_a406_bad_status_once = false;
         u32 id = G.inject_a406_zero_id ? 0U : G.next_swap_id++;
         wr32(pkt + 12U + in_sz + 0U, id);
-        wr32(pkt + 12U + in_sz + 4U, G.inject_a406_bad_status ? 5U : 0U);
+        wr32(pkt + 12U + in_sz + 4U, bad_st ? 5U : 0U);
         if (G.delay_a406_ack) {
             G.held_a406_ack_valid = true;
             G.held_a406_ack_msg = reply_msg;
@@ -1312,7 +1317,9 @@ static int sim_dcp_rtkit_send(void *ctx, u8 ep, u64 msg)
             sim_dcp_verify_a407_wire(pkt + 12U, swap_id);
 
         bool cursor_vis = (pkt[12U + DCP_V14_SWAP_SURF_NULL(1U)] == 0U);
-        bool err = G.inject_a407_bad_status || (G.inject_cursor_a407_err && cursor_vis);
+        bool bad_once = G.inject_a407_bad_status_once;
+        G.inject_a407_bad_status_once = false;
+        bool err = G.inject_a407_bad_status || bad_once || (G.inject_cursor_a407_err && cursor_vis);
         memset(pkt + 12U + in_sz, 0, 12U);
         if (err)
             wr32(pkt + 12U + in_sz + 5U, 0xdeadU);
@@ -2018,8 +2025,10 @@ struct sim_v27 {
     bool inject_a473_timeout;
     bool inject_a478_timeout;
     bool inject_a456_bad_status;
+    bool inject_a456_bad_status_once;
     bool inject_a456_zero_id;
     bool inject_a458_bad_status;
+    bool inject_a458_bad_status_once;
     bool inject_a458_bad_bool;
     bool inject_a458_out0_one;
     u32 inject_dart_disp0_err;
@@ -3551,9 +3560,11 @@ static int v27_sim_rtkit_send(void *ctx, u8 ep, u64 msg)
     if (tag == DCP_V27_TAG('A', 456)) {
         V.a456_calls++;
         CHECK(in_sz == 16U && out_sz == 8U);
+        bool bad_st = V.inject_a456_bad_status || V.inject_a456_bad_status_once;
+        V.inject_a456_bad_status_once = false;
         u32 id = V.inject_a456_zero_id ? 0U : V.next_swap_id++;
         wr32(out_p + 0U, id);
-        wr32(out_p + 4U, V.inject_a456_bad_status ? 7U : 0U);
+        wr32(out_p + 4U, bad_st ? 7U : 0U);
         if (V.delay_a456_ack) {
             V.held_a456_ack_valid = true;
             V.held_a456_ack_msg = ack_word;
@@ -3573,12 +3584,14 @@ static int v27_sim_rtkit_send(void *ctx, u8 ep, u64 msg)
         if (!V.custom_commit_mode)
             v27_sim_verify_a458_wire(in_p, swap_id);
 
+        bool bad_st = V.inject_a458_bad_status || V.inject_a458_bad_status_once;
+        V.inject_a458_bad_status_once = false;
         memset(out_p, 0, 12U);
         if (V.inject_a458_out0_one)
             out_p[0] = 1U;
         if (V.inject_a458_bad_bool)
             out_p[0] = 2U;
-        if (V.inject_a458_bad_status)
+        if (bad_st)
             wr32(out_p + 5U, 0xbadU);
         if (V.delay_a458_ack) {
             V.held_a458_ack_valid = true;
@@ -3587,7 +3600,7 @@ static int v27_sim_rtkit_send(void *ctx, u8 ep, u64 msg)
             v27_sim_push_rx(DCP_V27_EP_IOMFB, ack_word);
         }
 
-        if (!V.inject_a458_bad_status && !V.inject_a458_bad_bool) {
+        if (!bad_st && !V.inject_a458_bad_bool) {
             if (V.inject_idle_d589_then_d594 || V.inject_idle_d589_stall) {
                 V.pending_d589_for_swap = true;
                 V.pending_d589_swap_id = swap_id;
@@ -5266,7 +5279,7 @@ static void run_fm22_backend(bool is_v27)
     cbase.cur_src = (struct hv_csm_disp_rect){0, 0, 64, 64};
     cbase.cur_dst = (struct hv_csm_disp_rect){200, 200, 64, 64};
 
-    for (u32 tc = 0U; tc < 12U; tc++) {
+    for (u32 tc = 0U; tc < 15U; tc++) {
         d = cbase;
         switch (tc) {
             case 0:
@@ -5305,11 +5318,38 @@ static void run_fm22_backend(bool is_v27)
             case 11:
                 d.cur_dst = (struct hv_csm_disp_rect){200, 200, 320, 64}; /* > 4x scale */
                 break;
+            case 12:
+                /* Cursor offset overflow: cur_bytes (16 KiB) <= ca->size (128 KiB),
+                 * cur_offset (116 KiB) < ca->size, yet cur_offset + cur_bytes = 132 KiB > 128 KiB!
+                 */
+                d.cur_offset = 0x1d000U;
+                break;
+            case 13:
+                /* cur_offset == ca->size (128 KiB) with non-zero cursor */
+                d.cur_offset = 0x20000U;
+                break;
+            case 14:
+                /* cur_offset not 64B aligned */
+                d.cur_offset = 0x420U;
+                break;
         }
         u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
         CHECK(hv_csm_display_unlocked_call(true, rc) && (s64)rc[1] == -EINVAL);
     }
     CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_before);
+
+    /* Exact tail boundary: cur_offset (0x1c000) + cur_bytes (0x4000) == 0x20000 (128 KiB) OK! */
+    d = cbase;
+    d.cur_offset = 0x1c000U;
+    d.flags |= HV_CSM_DISP_COMMIT_SYNC_WAIT;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == 0);
+        if (is_v27)
+            CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(1U)) == cur_iova + 0x1c000ULL);
+        else
+            CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(1U)) == cur_iova + 0x1c000ULL);
+    }
 
     /* Show STRAIGHT cursor + CURSOR_CLEAN. */
     d = cbase;
@@ -5695,6 +5735,293 @@ static void test_fm25_v14_cursor_fail_closed_probe(void)
            "verified\n");
 }
 
+static void run_fm26_gop_restore_backend(bool is_v27)
+{
+    _Alignas(64) struct hv_csm_display_commit_desc d, d_restore;
+    memset(&d_restore, 0, sizeof(d_restore));
+    d_restore.version = HV_CSM_DISP_COMMIT_VERSION;
+    d_restore.flags = HV_CSM_DISP_COMMIT_RESTORE_GOP | HV_CSM_DISP_COMMIT_SYNC_WAIT;
+
+    /* Helper lambda-style setup: init + map primary/cursor + show guest arena & cursor. */
+    struct hv_csm_disp_rect src = {0, 0, 1920, 1080};
+    struct hv_csm_disp_rect dst = {0, 0, 3456, 2234};
+
+    /* 26a: Recoverable bad A458/A407 status while guest arena active -> ONE best-effort GOP
+     * restore fires automatically, restores GOP IOVA + hides cursor, and latches FAILED! */
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+    }
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL,
+                                     0x900000000ULL, 32ULL * 1024ULL * 1024ULL}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL,
+                                     0x920000000ULL, 128ULL * 1024ULL}));
+
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, src, dst,
+                      HV_CSM_DISP_COMMIT_CURSOR_UPDATE | HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    d.cur_arena_id = 1U;
+    d.cur_surf_w = 64U;
+    d.cur_surf_h = 64U;
+    d.cur_pitch = 64U * 4U;
+    d.cur_visible = 1U;
+    d.cur_alpha_mode = HV_CSM_DISP_ALPHA_PREMULT;
+    d.cur_src = (struct hv_csm_disp_rect){0, 0, 64, 64};
+    d.cur_dst = (struct hv_csm_disp_rect){200, 200, 64, 64};
+    CHECK(hv_csm_display_hvc(
+        (u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0}));
+
+    /* Inject one-shot bad A458/A407 status on the next guest commit. */
+    if (is_v27)
+        V.inject_a458_bad_status_once = true;
+    else
+        G.inject_a407_bad_status_once = true;
+    u32 submits_before = is_v27 ? V.a458_calls : G.a407_calls;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == -EIO);
+    }
+    /* Exactly 2 submits occurred: the failed guest submit + 1 automatic GOP restore submit! */
+    CHECK((is_v27 ? V.a458_calls : G.a407_calls) == submits_before + 2U);
+    if (is_v27) {
+        CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == V.probe.fb_iova);
+        CHECK(V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(1U)] == 1U);
+    } else {
+        CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == G.probe.fb_iova);
+        CHECK(G.last_swap_wire[DCP_V14_SWAP_SURF_NULL(1U)] == 1U);
+    }
+    /* Permanent FAILED latch holds for ordinary commits/presents (0 extra RPCs). */
+    u32 rpcs_latched = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+    CHECK(hv_csm_display_present(0ULL) == -EIO);
+    {
+        u64 rc2[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc2) && (s64)rc2[1] == -EIO);
+        CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_latched);
+        /* Explicit COMMIT_RESTORE_GOP after non-link-dead fault returns 0 cleanly! */
+        u64 rr[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d_restore, 0};
+        CHECK(hv_csm_display_hvc(rr) && (s64)rr[1] == 0);
+    }
+
+    /* 26b: Recoverable bad A456/A406 status also triggers single best-effort GOP restore! */
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+    }
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL,
+                                     0x900000000ULL, 32ULL * 1024ULL * 1024ULL}));
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, src, dst, HV_CSM_DISP_COMMIT_SYNC_WAIT);
+    CHECK(hv_csm_display_hvc(
+        (u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0}));
+    if (is_v27)
+        V.inject_a456_bad_status_once = true;
+    else
+        G.inject_a406_bad_status_once = true;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == -EIO);
+    }
+    if (is_v27)
+        CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == V.probe.fb_iova);
+    else
+        CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == G.probe.fb_iova);
+
+    /* 26c: Permanent A458/A407 failure during best-effort restore -> ZERO recursion, latches
+     * link_dead + original -EIO, and subsequent explicit RESTORE_GOP does 0 RPCs! */
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+    }
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL,
+                                     0x900000000ULL, 32ULL * 1024ULL * 1024ULL}));
+    CHECK(hv_csm_display_hvc(
+        (u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0}));
+    if (is_v27)
+        V.inject_a458_bad_status = true;
+    else
+        G.inject_a407_bad_status = true;
+    submits_before = is_v27 ? V.a458_calls : G.a407_calls;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_hvc(rc) && (s64)rc[1] == -EIO);
+    }
+    /* At most 1 restore attempt (2 total submits: failed guest + failed restore), no recursion! */
+    CHECK((is_v27 ? V.a458_calls : G.a407_calls) == submits_before + 2U);
+    rpcs_latched = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+    {
+        u64 rr[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d_restore, 0};
+        CHECK(hv_csm_display_hvc(rr) && (s64)rr[1] == -EIO);
+        hv_csm_display_restore_gop();
+        CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_latched);
+    }
+
+    /* 26d: Link-dead 500 ms timeout while guest arena active -> ZERO restore RPCs, no hang! */
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+    }
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL,
+                                     0x900000000ULL, 32ULL * 1024ULL * 1024ULL}));
+    d.flags = HV_CSM_DISP_COMMIT_PRIMARY_UPDATE; /* async */
+    if (is_v27)
+        V.drop_d594 = true;
+    else
+        G.drop_d589 = true;
+    CHECK(hv_csm_display_unlocked_call(
+        true, (u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0}));
+    if (is_v27)
+        V.now_us += 600000ULL;
+    else
+        G.now_us += 600000ULL;
+    u32 rpcs_before_wd = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+    {
+        u64 rc[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, rc) && (s64)rc[1] == -ETIMEDOUT);
+    }
+    CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_before_wd);
+    /* Guest exit restore & explicit RESTORE_GOP on dead link do 0 RPCs and never hang. */
+    hv_csm_display_restore_gop();
+    {
+        u64 rr[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d_restore, 0};
+        CHECK(hv_csm_display_hvc(rr) && (s64)rr[1] == -ETIMEDOUT);
+    }
+    CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_before_wd);
+
+    /* 26e: hv_csm_display_restore_gop() on guest exit (with inflight guest swap + cursor!)
+     * waits bounded for inflight swap, restores GOP full-panel & hides cursor, then is idempotent!
+     */
+    if (is_v27) {
+        v27_sim_reset(T6031, 30U, true);
+        V.custom_commit_mode = true;
+        V.delay_d594 = true;
+    } else {
+        sim_reset(T6031, 30U);
+        hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        G.custom_commit_mode = true;
+        G.delay_d589 = true;
+    }
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL,
+                                     0x900000000ULL, 32ULL * 1024ULL * 1024ULL}));
+    CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 1ULL,
+                                     0x920000000ULL, 128ULL * 1024ULL}));
+    d = make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U,
+                      HV_CSM_DISP_CS_P3_D65, src, dst, HV_CSM_DISP_COMMIT_CURSOR_UPDATE);
+    d.cur_arena_id = 1U;
+    d.cur_surf_w = 64U;
+    d.cur_surf_h = 64U;
+    d.cur_pitch = 64U * 4U;
+    d.cur_visible = 1U;
+    d.cur_alpha_mode = HV_CSM_DISP_ALPHA_PREMULT;
+    d.cur_src = (struct hv_csm_disp_rect){0, 0, 64, 64};
+    d.cur_dst = (struct hv_csm_disp_rect){200, 200, 64, 64};
+    CHECK(hv_csm_display_unlocked_call(
+        true, (u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0}));
+    /* Guest exits abruptly while guest swap is still inflight! */
+    hv_csm_display_restore_gop();
+    if (is_v27) {
+        CHECK(rd64(V.last_swap_wire + DCP_V27_SWAP_IOVA(0U)) == V.probe.fb_iova);
+        CHECK(rd32(V.last_swap_wire + DCP_V27_SWAP_DST(0U) + 8U) == 3456U &&
+              rd32(V.last_swap_wire + DCP_V27_SWAP_DST(0U) + 12U) == 2234U);
+        CHECK(V.last_swap_wire[DCP_V27_SWAP_SURF_NULL(1U)] == 1U);
+    } else {
+        CHECK(rd64(G.last_swap_wire + DCP_V14_SWAP_IOVA(0U)) == G.probe.fb_iova);
+        CHECK(rd32(G.last_swap_wire + DCP_V14_SWAP_DST(0U) + 8U) == 3456U &&
+              rd32(G.last_swap_wire + DCP_V14_SWAP_DST(0U) + 12U) == 2234U);
+        CHECK(G.last_swap_wire[DCP_V14_SWAP_SURF_NULL(1U)] == 1U);
+    }
+    /* Second hv_csm_display_restore_gop() is an idempotent no-op (0 extra RPCs). */
+    u32 rpcs_after_exit = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+    hv_csm_display_restore_gop();
+    CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == rpcs_after_exit);
+}
+
+static void test_fm26_gop_restore_and_zerocopy_qualification(void)
+{
+    run_fm26_gop_restore_backend(true);
+    run_fm26_gop_restore_backend(false);
+
+    /* 26f: Hardware-verified SoC qualification gate for ZEROCOPY & CURSOR. */
+    CHECK(hv_csm_display_soc_zerocopy_qualified(T6031));
+    static const u32 unverified_socs[] = {
+        T8103, T6000, T6001, T6002, T8112, T6020, T6021, T6022, T8122,
+        T6030, T6034, T8132, T6040, T6041, T8140, T8142, T6050, T8152,
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(unverified_socs); i++)
+        CHECK(!hv_csm_display_soc_zerocopy_qualified(unverified_socs[i]));
+
+    /* Live check on unverified T6030 (both V27.2 and V14.7):
+     * - CAP_PROMOTION_120 (hv_csm_display_available() + INIT + PRESENT) still succeeds!
+     * - OP_QUERY omits ZEROCOPY & CURSOR!
+     * - GET_CAPS omits CURSOR!
+     * - OP_MAP_ARENA & arena-backed OP_COMMIT fail closed with -EOPNOTSUPP (0 TLBIs/RPCs,
+     *   display stays ACTIVE)! */
+    for (int m = 0; m < 2; m++) {
+        bool is_v27 = (m == 0);
+        if (is_v27) {
+            v27_sim_reset(T6030, 30U, true);
+        } else {
+            sim_reset(T6030, 30U);
+            hv_csm_dcp_v14_set_io_for_test(&sim_dcp_io);
+        }
+
+        CHECK(hv_csm_display_available());
+        CHECK(!hv_csm_display_zerocopy_qualified());
+        u64 qcaps = hv_csm_display_query_caps();
+        CHECK((qcaps & HV_CSM_CTL_CAP_DISPLAY_ZEROCOPY) == 0ULL);
+        CHECK((qcaps & HV_CSM_CTL_CAP_DISPLAY_CURSOR) == 0ULL);
+        CHECK((qcaps & HV_CSM_CTL_CAP_DISPLAY_ASYNC) != 0ULL);
+
+        u64 r_caps[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_GET_CAPS, 0ULL, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_caps) && (s64)r_caps[1] == 0);
+        CHECK(((u32)(r_caps[3] >> 32) & HV_CSM_DISP_CAP_CURSOR) == 0U);
+
+        /* GOP-backed 120 Hz ProMotion INIT + PRESENT continue working cleanly on T6030! */
+        CHECK(hv_csm_display_hvc((u64[]){HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0}));
+        CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
+
+        /* MAP_ARENA fails closed (-EOPNOTSUPP, 0 TLBIs, ACTIVE preserved). */
+        u64 r_map[5] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_MAP_ARENA, 0ULL, 0x900000000ULL,
+                        SZ_16K};
+        CHECK(hv_csm_display_hvc(r_map) && (s64)r_map[1] == -EOPNOTSUPP && r_map[2] == 0ULL);
+        CHECK((is_v27 ? V.disp_tlbi_count : G.disp_tlbi_count) == 0U);
+
+        /* Arena-backed COMMIT fails closed (-EOPNOTSUPP, 0 RPCs, ACTIVE preserved). */
+        u32 sends_before = is_v27 ? V.total_sends : G.total_rpcs_after_fail_check;
+        _Alignas(64) struct hv_csm_display_commit_desc d =
+            make_pri_desc(0U, HV_CSM_DISP_FMT_BGRA8888, 0ULL, 1920U, 1080U, 1920U * 4U,
+                          HV_CSM_DISP_CS_P3_D65, (struct hv_csm_disp_rect){0, 0, 1920, 1080},
+                          (struct hv_csm_disp_rect){0, 0, 3456, 2234}, 0U);
+        u64 r_c[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_COMMIT, (u64)(uintptr_t)&d, 0};
+        CHECK(hv_csm_display_unlocked_call(true, r_c) && (s64)r_c[1] == -EOPNOTSUPP);
+        CHECK((is_v27 ? V.total_sends : G.total_rpcs_after_fail_check) == sends_before);
+        CHECK(hv_csm_display_is_active());
+    }
+
+    printf("[PASS] FM-26: Recoverable-fault single GOP restore, link-dead fail-closed, guest-exit "
+           "restore & T6031 ZEROCOPY qualification gate verified\n");
+}
+
 int main(void)
 {
     test_happy_path_j516c_120_swaps();
@@ -5724,7 +6051,7 @@ int main(void)
     test_fm17_v27_ep20_system_and_idle_grace();
     test_fm18_v27_a463_status_and_refresh_validation();
 
-    /* Direct zero-copy scanout, scaling, cursor & async state machine suites (FM-19..FM-25). */
+    /* Direct zero-copy scanout, scaling, cursor & async state machine suites (FM-19..FM-26). */
     test_fm19_async_4state_coalesce_vsync_and_off_bhl();
     test_fm20_v27_192k_clamp_and_20ms_grace_regression();
     test_fm21_direct_bgra_scaling_clean_and_primary_crash_guards();
@@ -5732,6 +6059,7 @@ int main(void)
     test_fm23_multi_m_slots_xrgb_notch_and_get_caps();
     test_fm24_map_arena_align_bounds_slot8_and_idempotency();
     test_fm25_v14_cursor_fail_closed_probe();
+    test_fm26_gop_restore_and_zerocopy_qualification();
 
     /* Clean up simulator memory before exit so ASan LeakSanitizer sees 0 leaks. */
     v27_sim_free_buffers();
@@ -5739,6 +6067,6 @@ int main(void)
     hv_csm_dcp_v14_reset_for_test();
     hv_csm_dcp_v27_reset_for_test();
     printf("ALL WINDOWS CSM DISPLAY HOST E2E TESTS PASSED (V14.7 + V27.2 Happy Paths, 2x120 "
-           "Swaps + FM-01..FM-25 + Audit Regressions)\n");
+           "Swaps + FM-01..FM-26 + Audit Regressions)\n");
     return 0;
 }

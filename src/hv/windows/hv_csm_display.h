@@ -255,6 +255,7 @@ struct hv_csm_display_ops {
     int (*get_caps)(struct hv_csm_display_caps *out);
     void (*vsync_info)(struct hv_csm_display_vsync_info *out);
     u32 (*poll_hz)(void);
+    int (*restore_gop)(void);
 };
 
 /* Pack ((u64)hz << 32) | ((u64)w << 16) | h for HV_CSM_CTL_OP_DISPLAY_INIT x2. */
@@ -290,6 +291,10 @@ static inline void hv_csm_display_pack_caps(const struct hv_csm_display_caps *ca
 void hv_csm_display_soc_slots(u32 soc_id, u8 *primary_slot_out, u8 *cursor_slot_out,
                               bool *xrgb_is_alpha_out);
 
+/* Hardware-qualification gate for zero-copy guest arena scanout & HW cursor (T6031). */
+bool hv_csm_display_soc_zerocopy_qualified(u32 soc_id);
+bool hv_csm_display_zerocopy_qualified(void);
+
 /* Shared strict hardware crash guard validator for OP_DISPLAY_COMMIT (zero DCP mutation). */
 int hv_csm_display_validate_commit(const struct hv_csm_display_commit_desc *desc, u32 panel_w,
                                    u32 panel_h,
@@ -317,6 +322,8 @@ int hv_csm_display_get_caps(u64 arg_x2, u64 *x2_out, u64 *x3_out);
 void hv_csm_display_vsync_info(u64 *x1_out, u64 *x2_out, u64 *x3_out);
 void hv_csm_display_poll(void);
 void hv_csm_display_stats(u64 *x1_out, u64 *x2_out, u64 *x3_out);
+/* Best-effort synchronous firmware GOP framebuffer restore (for guest exit/abort/shutdown). */
+void hv_csm_display_restore_gop(void);
 
 /* Locked (bhl) HVC entry point for INIT (11), MAP_ARENA (14), and SYNC_WAIT PRESENT/COMMIT. */
 bool hv_csm_display_hvc(u64 *regs);
@@ -327,6 +334,8 @@ bool hv_csm_display_unlocked_call(bool is_hvc_imm0, u64 *regs);
 #ifdef HV_CSM_DISPLAY_HOST_TEST
 void hv_csm_display_reset_for_test(void);
 void hv_csm_display_set_ram_validator_for_test(bool (*fn)(u64 pa, u64 size));
+void hv_csm_display_set_chip_id_for_test(u32 id);
+void hv_csm_display_set_zerocopy_override_for_test(int override);
 #endif
 
 #endif

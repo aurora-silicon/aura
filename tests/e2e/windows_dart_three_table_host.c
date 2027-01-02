@@ -89,7 +89,15 @@ static u64 ticks_to_usecs(u64 t)
 {
     return t;
 }
-#define ADT_GETPROP(a, n, p, d) ((void)(a), (void)(n), (void)(p), (void)(d), -1)
+static inline int adt_getprop_stub(const void *a, int n, const char *p, void *d)
+{
+    (void)a;
+    (void)n;
+    (void)p;
+    (void)d;
+    return -1;
+}
+#define ADT_GETPROP(a, n, p, d) adt_getprop_stub((a), (n), (p), (d))
 
 /* ---- Host MMIO, slab allocator, and FDT reservation model ---- */
 #define MMIO_WORDS 2048U
@@ -263,7 +271,7 @@ static const char *fdt_get_name(const void *f, int n, int *l)
     (void)f;
     (void)n;
     (void)l;
-    return NULL;
+    return "";
 }
 static const void *fdt_getprop(const void *f, int n, const char *p, int *l)
 {

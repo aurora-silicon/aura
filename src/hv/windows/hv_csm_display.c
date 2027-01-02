@@ -6,9 +6,21 @@
  * GET_CAPS,VSYNC_INFO} through a per-generation backend vtable while enforcing
  * standalone Mu + CSM prepared + BSP caller gating on mutating ops, off-bhl
  * lightweight display_lock serialization for async fast-path ops, lockless
- * VSYNC_INFO reads, idempotent initialization, and a permanent fail-closed
- * latch that leaves the active GOP framebuffer intact on any hardware/protocol
- * error (while never latching fatal failure on invalid guest descriptors).
+ * VSYNC_INFO reads, hardware-verified zero-copy SoC qualification, idempotent
+ * initialization, and a permanent fail-closed latch (never latching fatal
+ * failure on invalid guest descriptors).
+ *
+ * Failure & exit scanout semantics:
+ *  - In GOP-only mode (OP_DISPLAY_PRESENT), a latched failure leaves the
+ *    firmware GOP framebuffer intact on screen.
+ *  - When a zero-copy guest arena or hardware cursor is active, standalone
+ *    guest exit/abort/shutdown (hv_csm_display_restore_gop()) and recoverable
+ *    DCP swap faults whose link remains intact trigger a single bounded
+ *    best-effort synchronous restore back to the firmware GOP framebuffer.
+ *  - If the DCP transport/link itself dies (e.g., watchdog timeout or framing
+ *    fault) while a guest arena is active, DCP cannot accept a restore swap;
+ *    EL2 latches failure immediately without hanging, and the last scanned
+ *    guest arena remains on screen until reboot.
  */
 
 #include "hv_csm_display.h"
@@ -116,21 +128,34 @@ static const struct hv_csm_display_ops *const display_backends[] = {
 
 #ifndef HV_CSM_DISPLAY_HOST_TEST
 static DECLARE_SPINLOCK(display_lock);
+static bool display_lock_held;
 static inline void display_lock_acquire(void)
 {
     spin_lock(&display_lock);
+    __atomic_store_n(&display_lock_held, true, __ATOMIC_RELEASE);
 }
 static inline void display_lock_release(void)
 {
+    __atomic_store_n(&display_lock_held, false, __ATOMIC_RELEASE);
     spin_unlock(&display_lock);
+}
+static inline bool display_lock_is_held(void)
+{
+    return __atomic_load_n(&display_lock_held, __ATOMIC_ACQUIRE);
 }
 #else
 static bool (*test_ram_validator)(u64 pa, u64 size);
+static u32 test_chip_id = T6031;
+static int test_zerocopy_override = -1;
 static inline void display_lock_acquire(void)
 {
 }
 static inline void display_lock_release(void)
 {
+}
+static inline bool display_lock_is_held(void)
+{
+    return false;
 }
 #endif
 
@@ -188,6 +213,25 @@ void hv_csm_display_soc_slots(u32 soc_id, u8 *primary_slot_out, u8 *cursor_slot_
         *cursor_slot_out = cursor;
     if (xrgb_is_alpha_out)
         *xrgb_is_alpha_out = xrgb_alpha;
+}
+
+bool hv_csm_display_soc_zerocopy_qualified(u32 soc_id)
+{
+    /* Only hardware-verified SoCs advertise direct zero-copy guest arena scanout & HW cursor
+     * (where an unrecoverable transport fault can leave the panel on a guest arena). GOP-backed
+     * 120 Hz ProMotion (CAP_PROMOTION_120) continues to work on all probed SoCs. */
+    return soc_id == T6031;
+}
+
+bool hv_csm_display_zerocopy_qualified(void)
+{
+#ifndef HV_CSM_DISPLAY_HOST_TEST
+    return hv_csm_display_soc_zerocopy_qualified(chip_id);
+#else
+    if (test_zerocopy_override >= 0)
+        return test_zerocopy_override != 0;
+    return hv_csm_display_soc_zerocopy_qualified(test_chip_id);
+#endif
 }
 
 static bool rect_in_bounds(const struct hv_csm_disp_rect *r, u32 bound_w, u32 bound_h, u32 min_dim)
@@ -493,9 +537,12 @@ u64 hv_csm_display_query_caps(void)
     struct hv_csm_display_caps caps = {0};
     if (ops->get_caps(&caps) < 0)
         return 0ULL;
-    u64 bits = HV_CSM_CTL_CAP_DISPLAY_ZEROCOPY | HV_CSM_CTL_CAP_DISPLAY_ASYNC;
-    if (caps.disp_caps & HV_CSM_DISP_CAP_CURSOR)
-        bits |= HV_CSM_CTL_CAP_DISPLAY_CURSOR;
+    u64 bits = HV_CSM_CTL_CAP_DISPLAY_ASYNC;
+    if (hv_csm_display_zerocopy_qualified()) {
+        bits |= HV_CSM_CTL_CAP_DISPLAY_ZEROCOPY;
+        if (caps.disp_caps & HV_CSM_DISP_CAP_CURSOR)
+            bits |= HV_CSM_CTL_CAP_DISPLAY_CURSOR;
+    }
     return bits;
 }
 
@@ -682,6 +729,14 @@ int hv_csm_display_map_arena_diag(u32 arena_id, u32 flags, u64 phys_pa, u64 size
         return -ENODEV;
     }
 
+    if (!hv_csm_display_zerocopy_qualified()) {
+        if (diag_out)
+            *diag_out = hv_csm_display_pack_diag(HV_CSM_DISP_DIAG_BACKEND_CTL, 10U, (u16)arena_id,
+                                                 EOPNOTSUPP);
+        display_lock_release();
+        return -EOPNOTSUPP;
+    }
+
     if (arena_id >= HV_CSM_DISP_MAX_ARENAS || flags != 0U || !size_bytes ||
         size_bytes > HV_CSM_DISP_MAX_ARENA_SIZE || (size_bytes & (SZ_16K - 1ULL)) != 0ULL ||
         !phys_pa || (phys_pa & (SZ_16K - 1ULL)) != 0ULL || phys_pa > UINT64_MAX - size_bytes ||
@@ -750,6 +805,39 @@ int hv_csm_display_commit_diag(const struct hv_csm_display_commit_desc *desc, u6
     enum hv_csm_display_state cur = __atomic_load_n(&display_state, __ATOMIC_ACQUIRE);
 
     if (cur == HV_CSM_DISP_STATE_FAILED) {
+        if ((desc->flags & HV_CSM_DISP_COMMIT_RESTORE_GOP) != 0U && ops && ops->restore_gop) {
+            if (desc->version != HV_CSM_DISP_COMMIT_VERSION ||
+                (desc->flags & ~HV_CSM_DISP_COMMIT_KNOWN_FLAGS) != 0U || desc->pri_rsvd != 0U ||
+                desc->reserved != 0U ||
+                (desc->flags &
+                 (HV_CSM_DISP_COMMIT_PRIMARY_UPDATE | HV_CSM_DISP_COMMIT_CURSOR_UPDATE |
+                  HV_CSM_DISP_COMMIT_CPU_DIRTY_CLEAN | HV_CSM_DISP_COMMIT_CURSOR_CLEAN |
+                  HV_CSM_DISP_COMMIT_POLL_ONLY)) != 0U) {
+                if (diag_out)
+                    *diag_out =
+                        hv_csm_display_pack_diag(HV_CSM_DISP_DIAG_BACKEND_CTL, 14U, 0U, EINVAL);
+                display_lock_release();
+                return -EINVAL;
+            }
+            int rret = ops->restore_gop();
+            if (ops->vsync_info) {
+                struct hv_csm_display_vsync_info vi = {0};
+                ops->vsync_info(&vi);
+                if (vblank_seq_out)
+                    *vblank_seq_out = vi.vblank_seq;
+                if (last_ts_out)
+                    *last_ts_out = vi.last_d594_24mhz;
+            }
+            if (rret == 0) {
+                display_lock_release();
+                return 0;
+            }
+            if (diag_out)
+                *diag_out = latched_diag;
+            int err = latched_errno ? latched_errno : rret;
+            display_lock_release();
+            return err;
+        }
         if (ops && ops->vsync_info) {
             struct hv_csm_display_vsync_info vi = {0};
             ops->vsync_info(&vi);
@@ -769,6 +857,24 @@ int hv_csm_display_commit_diag(const struct hv_csm_display_commit_desc *desc, u6
                 hv_csm_display_pack_diag(HV_CSM_DISP_DIAG_BACKEND_CTL, 15U, (u16)cur, ENODEV);
         display_lock_release();
         return -ENODEV;
+    }
+
+    if (!hv_csm_display_zerocopy_qualified() &&
+        (desc->flags & (HV_CSM_DISP_COMMIT_PRIMARY_UPDATE | HV_CSM_DISP_COMMIT_CURSOR_UPDATE)) !=
+            0U) {
+        if (ops->vsync_info) {
+            struct hv_csm_display_vsync_info vi = {0};
+            ops->vsync_info(&vi);
+            if (vblank_seq_out)
+                *vblank_seq_out = vi.vblank_seq;
+            if (last_ts_out)
+                *last_ts_out = vi.last_d594_24mhz;
+        }
+        if (diag_out)
+            *diag_out = hv_csm_display_pack_diag(HV_CSM_DISP_DIAG_BACKEND_CTL, 15U,
+                                                 (u16)(desc->flags & 0xffffU), EOPNOTSUPP);
+        display_lock_release();
+        return -EOPNOTSUPP;
     }
 
     u64 vseq = 0ULL, lts = 0ULL, op_diag = 0ULL;
@@ -830,6 +936,8 @@ int hv_csm_display_get_caps(u64 arg_x2, u64 *x2_out, u64 *x3_out)
     int ret = ops->get_caps(&caps);
     if (ret < 0)
         return ret;
+    if (!hv_csm_display_zerocopy_qualified())
+        caps.disp_caps &= ~HV_CSM_DISP_CAP_CURSOR;
 
     hv_csm_display_pack_caps(&caps, x2_out, x3_out);
     return 0;
@@ -904,6 +1012,28 @@ void hv_csm_display_poll(void)
             u64 d = ops->last_diag ? ops->last_diag() : 0ULL;
             display_latch_failure(-ETIMEDOUT, d);
         }
+    }
+    display_lock_release();
+}
+
+void hv_csm_display_restore_gop(void)
+{
+    if (!hv_standalone_mu_active() || boot_cpu_idx < 0 || smp_id() != boot_cpu_idx)
+        return;
+    const struct hv_csm_display_ops *ops = __atomic_load_n(&active_ops, __ATOMIC_ACQUIRE);
+    enum hv_csm_display_state cur = __atomic_load_n(&display_state, __ATOMIC_ACQUIRE);
+    if ((cur != HV_CSM_DISP_STATE_ACTIVE && cur != HV_CSM_DISP_STATE_FAILED) || !ops ||
+        !ops->restore_gop)
+        return;
+    /* Avoid recursive deadlock if EL2 panicked while already holding display_lock. */
+    if (display_lock_is_held())
+        return;
+
+    display_lock_acquire();
+    (void)ops->restore_gop();
+    if (cur == HV_CSM_DISP_STATE_ACTIVE && backend_is_failed(ops)) {
+        u64 d = ops->last_diag ? ops->last_diag() : 0ULL;
+        display_latch_failure(-EIO, d);
     }
     display_lock_release();
 }
@@ -1121,6 +1251,16 @@ void hv_csm_display_set_ram_validator_for_test(bool (*fn)(u64 pa, u64 size))
     test_ram_validator = fn;
 }
 
+void hv_csm_display_set_chip_id_for_test(u32 id)
+{
+    test_chip_id = id;
+}
+
+void hv_csm_display_set_zerocopy_override_for_test(int override)
+{
+    test_zerocopy_override = override;
+}
+
 void hv_csm_display_reset_for_test(void)
 {
     active_ops = NULL;
@@ -1129,5 +1269,7 @@ void hv_csm_display_reset_for_test(void)
     latched_errno = 0;
     latched_diag = 0;
     test_ram_validator = NULL;
+    test_chip_id = T6031;
+    test_zerocopy_override = -1;
 }
 #endif

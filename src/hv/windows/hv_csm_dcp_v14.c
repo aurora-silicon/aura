@@ -221,6 +221,10 @@ static struct {
     struct hv_csm_display_plane_cfg cur_cursor;
     bool hw_cursor_visible;
     bool submitted_cursor_visible;
+    bool guest_arena_active;
+    bool submitted_guest_arena;
+    bool link_dead;
+    bool restoring_gop;
 
     /* 4-state non-blocking async swap pipeline & telemetry. */
     enum hv_csm_dcp_swap_state swap_state;
@@ -471,20 +475,40 @@ void hv_csm_dcp_v14_encode_swap(u8 swap[DCP_V14_SWAP_SIZE], u32 swap_id,
     hv_csm_dcp_v14_encode_swap_ex(swap, swap_id, 0U, 1U, &pri, surface, NULL, NULL, false);
 }
 
-static void dcp_fail(int err)
+static int dcp_v14_restore_gop_sync(void);
+
+static void dcp_fail_ex(int err, bool recoverable)
 {
     if (err >= 0)
         err = -EIO;
+    bool can_restore = recoverable && !dcp_st.restoring_gop && !dcp_st.link_dead && dcp_st.active &&
+                       (dcp_st.guest_arena_active || dcp_st.hw_cursor_visible);
     if (!dcp_st.failed) {
         dcp_st.failed = true;
         dcp_st.latched_err = err;
     }
+    if (!recoverable)
+        dcp_st.link_dead = true;
+    dcp_st.active = false;
     dcp_st.ev_head = 0U;
     dcp_st.ev_count = 0U;
     dcp_st.swap_inflight = false;
     dcp_st.swap_state = HV_CSM_DCP_SWAP_IDLE;
     dcp_st.pending_commit = false;
     dcp_publish_vsync_state();
+
+    if (can_restore)
+        (void)dcp_v14_restore_gop_sync();
+}
+
+static void dcp_fail(int err)
+{
+    dcp_fail_ex(err, false);
+}
+
+static void dcp_fail_recoverable(int err)
+{
+    dcp_fail_ex(err, true);
 }
 
 static int dcp_stream_layout(u8 stream, bool remote, u32 *local_off, u32 *remote_off)
@@ -1511,6 +1535,10 @@ static int dcp_v14_init(struct hv_csm_display_mode *mode_out)
     dcp_st.pending_commit = false;
     dcp_st.hw_cursor_visible = false;
     dcp_st.submitted_cursor_visible = false;
+    dcp_st.guest_arena_active = false;
+    dcp_st.submitted_guest_arena = false;
+    dcp_st.link_dead = false;
+    dcp_st.restoring_gop = false;
     dcp_st.gop_primary = (struct hv_csm_display_plane_cfg){
         .visible = true,
         .is_premultiplied = true,
@@ -1555,7 +1583,7 @@ static int dcp_check_watchdog(void)
 static int dcp_v14_async_send_a406(void)
 {
     if (dcp_st.calls[0].active) {
-        dcp_fail(-EBUSY);
+        dcp_fail_recoverable(-EBUSY);
         return dcp_st.latched_err;
     }
 
@@ -1603,7 +1631,7 @@ static int dcp_v14_async_send_a406(void)
 static __attribute__((noinline)) int dcp_v14_async_send_a407(u32 swap_id)
 {
     if (dcp_st.calls[0].active) {
-        dcp_fail(-EBUSY);
+        dcp_fail_recoverable(-EBUSY);
         return dcp_st.latched_err;
     }
 
@@ -1613,7 +1641,7 @@ static __attribute__((noinline)) int dcp_v14_async_send_a407(u32 swap_id)
     if (!hv_csm_dcp_v14_encode_surface_ex(dcp_st.surface_record, pri->pitch, pri->surf_w,
                                           pri->surf_h, dcp_fmt_to_fourcc(pri->format),
                                           pri->colorspace, pri->is_premultiplied)) {
-        dcp_fail(-EINVAL);
+        dcp_fail_recoverable(-EINVAL);
         return dcp_st.latched_err;
     }
 
@@ -1622,7 +1650,7 @@ static __attribute__((noinline)) int dcp_v14_async_send_a407(u32 swap_id)
         if (!hv_csm_dcp_v14_encode_surface_ex(dcp_st.cur_surface_record, cur->pitch, cur->surf_w,
                                               cur->surf_h, DCP_V14_FORMAT_BGRA, cur->colorspace,
                                               cur->is_premultiplied)) {
-            dcp_fail(-EINVAL);
+            dcp_fail_recoverable(-EINVAL);
             return dcp_st.latched_err;
         }
     }
@@ -1661,6 +1689,7 @@ static __attribute__((noinline)) int dcp_v14_async_send_a407(u32 swap_id)
     dcp_st.inflight_swap_id = swap_id;
     dcp_st.early_d589_id = 0U;
     dcp_st.submitted_cursor_visible = cur->visible;
+    dcp_st.submitted_guest_arena = (pri->iova != dcp_st.gop_primary.iova || cur->visible);
 
     u64 tx_msg = DCP_V14_LINK_MSG_RPC | FIELD_PREP(DCP_V14_MSG_OFFSET, 0U) |
                  FIELD_PREP(DCP_V14_MSG_SIZE, total);
@@ -1710,7 +1739,7 @@ static int dcp_v14_step_async(void)
                 u32 swap_id = dcp_get_le32(out + 0U);
                 u32 start_status = dcp_get_le32(out + 4U);
                 if (start_status != 0U || swap_id == 0U) {
-                    dcp_fail(start_status ? -EIO : -EPROTO);
+                    dcp_fail_recoverable(start_status ? -EIO : -EPROTO);
                     return dcp_st.latched_err;
                 }
                 ret = dcp_v14_async_send_a407(swap_id);
@@ -1740,13 +1769,14 @@ static int dcp_v14_step_async(void)
                     dcp_publish_vsync_state();
                     return -EOPNOTSUPP;
                 }
-                dcp_fail(-EIO);
+                dcp_fail_recoverable(-EIO);
                 return -EIO;
             }
 
             if (dcp_st.submitted_cursor_visible)
                 dcp_st.cursor_probed_ok = true;
             dcp_st.hw_cursor_visible = dcp_st.submitted_cursor_visible;
+            dcp_st.guest_arena_active = dcp_st.submitted_guest_arena;
 
             if (dcp_st.early_d589_id == dcp_st.pending_swap_id) {
                 dcp_complete_inflight_swap(dcp_st.pending_swap_id);
@@ -2074,6 +2104,77 @@ static void dcp_v14_stats(struct hv_csm_display_stats *out)
         out->state = HV_CSM_DISP_STATE_UNPROBED;
 }
 
+static int dcp_v14_restore_gop_sync(void)
+{
+    if (dcp_st.restoring_gop)
+        return -EBUSY;
+    if (!dcp_st.rpc || dcp_st.link_dead)
+        return dcp_st.latched_err ? dcp_st.latched_err : -ENODEV;
+    if (!dcp_st.active && !dcp_st.failed)
+        return -ENODEV;
+    if (!dcp_st.guest_arena_active && !dcp_st.hw_cursor_visible &&
+        dcp_st.swap_state == HV_CSM_DCP_SWAP_IDLE &&
+        dcp_st.cur_primary.iova == dcp_st.gop_primary.iova && !dcp_st.cur_cursor.visible)
+        return 0;
+
+    dcp_st.restoring_gop = true;
+    bool saved_failed = dcp_st.failed;
+    int saved_err = dcp_st.latched_err;
+    u64 saved_diag = dcp_st.latched_diag;
+    bool saved_active = dcp_st.active;
+
+    dcp_st.failed = false;
+    dcp_st.active = true;
+    dcp_st.pending_commit = false;
+
+    int ret = 0;
+    if (dcp_st.swap_state != HV_CSM_DCP_SWAP_IDLE)
+        ret = dcp_wait_sync_idle();
+
+    if (ret == 0 &&
+        (dcp_st.guest_arena_active || dcp_st.hw_cursor_visible ||
+         dcp_st.cur_primary.iova != dcp_st.gop_primary.iova || dcp_st.cur_cursor.visible)) {
+        dcp_st.cur_primary = dcp_st.gop_primary;
+        memset(&dcp_st.cur_cursor, 0, sizeof(dcp_st.cur_cursor));
+        dcp_st.cur_cursor.visible = false;
+        dcp_st.calls[0].active = false;
+        dcp_st.ev_head = 0U;
+        dcp_st.ev_count = 0U;
+        ret = dcp_v14_async_send_a406();
+        if (ret == 0)
+            ret = dcp_wait_sync_idle();
+    }
+
+    if (ret == 0) {
+        dcp_st.guest_arena_active = false;
+        dcp_st.hw_cursor_visible = false;
+    } else {
+        dcp_st.link_dead = true;
+    }
+
+    if (saved_failed) {
+        dcp_st.failed = true;
+        dcp_st.latched_err = saved_err;
+        dcp_st.latched_diag = saved_diag;
+        dcp_st.active = false;
+    } else if (ret < 0) {
+        dcp_st.failed = true;
+        dcp_st.latched_err = ret;
+        dcp_st.active = false;
+    } else {
+        dcp_st.active = saved_active;
+    }
+
+    dcp_st.restoring_gop = false;
+    dcp_publish_vsync_state();
+    return ret;
+}
+
+static int dcp_v14_restore_gop(void)
+{
+    return dcp_v14_restore_gop_sync();
+}
+
 static u64 dcp_v14_last_diag(void)
 {
     return dcp_st.latched_diag;
@@ -2092,6 +2193,7 @@ const struct hv_csm_display_ops hv_csm_dcp_v14_ops = {
     .get_caps = dcp_v14_get_caps,
     .vsync_info = dcp_v14_vsync_info,
     .poll_hz = dcp_v14_poll_hz,
+    .restore_gop = dcp_v14_restore_gop,
 };
 
 #ifndef HV_CSM_DISPLAY_HOST_TEST

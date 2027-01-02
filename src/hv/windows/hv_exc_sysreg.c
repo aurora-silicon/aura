@@ -1099,7 +1099,10 @@ bool hv_handle_aura_call(struct exc_info *ctx) {
             ctx->regs[1] <= HV_CSM_CTL_OP_DISPLAY_VSYNC_INFO) {
             bool is_hvc_imm0 =
                 FIELD_GET(ESR_EC, ctx->esr) == ESR_EC_HVC && FIELD_GET(ESR_ISS, ctx->esr) == 0;
-            return hv_csm_display_unlocked_call(is_hvc_imm0, ctx->regs);
+            bool handled = hv_csm_display_unlocked_call(is_hvc_imm0, ctx->regs);
+            if (handled && smp_id() == boot_cpu_idx && hv_csm_display_poll_hz() > 0U)
+                hv_arm_display_poll();
+            return handled;
         }
         if (ctx->regs[1] == HV_CSM_CTL_OP_ENUM_CPUS) {
             u64 mpidr = 0, meta = 0;

@@ -3537,7 +3537,7 @@ void hv_exc_fiq(struct exc_info *ctx)
     if (tick && smp_id() == boot_cpu_idx && hv_csm_display_is_active()) {
         /* Progress async DCP swap state machine (A456->A458->INFLIGHT->D594) off bhl. */
         hv_csm_display_poll();
-        disp_fast_tick = hv_display_tick_fast_only();
+        disp_fast_tick = (smp_id() == interruptible_cpu) && hv_display_tick_fast_only();
     }
 
     if ((smp_id() != interruptible_cpu || (pure_fast_ipi && !tick) || disp_fast_tick) &&
@@ -3742,6 +3742,7 @@ void hv_exc_serr(struct exc_info *ctx)
                 return;
             }
         }
+        hv_csm_display_restore_gop();
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
         fb_set_active(true);
         printf("\nHV: FATAL standalone T8132 SError storm (#%u, same=%u, esr_ok=%d) on cpu%d\n",
@@ -3770,6 +3771,7 @@ void hv_exc_serr(struct exc_info *ctx)
             return;
         }
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
+        hv_csm_display_restore_gop();
         fb_set_active(true);
         printf("\nHV: FATAL standalone T8103 SError #%u on cpu%d\n",
                standalone_serr_count, smp_id());

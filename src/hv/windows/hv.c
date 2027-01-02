@@ -115,6 +115,9 @@ static bool hv_standby_tick_lowered;
 
 /* A WFI wake uses CNTHP too, but must not reset or impersonate its periodic deadline. */
 static struct hv_tick_deadline hv_periodic_deadlines[MAX_CPUS];
+/* Preserves the original full housekeeping tick deadline on non-CNTHP hosts while
+ * fast display polling temporarily shortens CNTP_TVAL_EL0. */
+static struct hv_tick_deadline hv_disp_deadline;
 
 int hv_pinned_cpu;
 int hv_want_cpu;
@@ -305,6 +308,7 @@ void hv_safe_reset(const char *why)
 {
     hv_windows_exit_fault(HV_EXIT_RESET, (u64)__builtin_return_address(0), 0, 0, 0);
     if (hv_standalone_mu_active()) {
+        hv_csm_display_restore_gop();
         hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
         fb_set_active(true);
         printf("\nHV: SAFE RESET on cpu%d: %s\n", smp_id(), why);
@@ -2204,6 +2208,7 @@ static void __attribute__((noreturn)) hv_windows_standalone_end(int status)
      * Always restore hardware sleep state before NVMe/SMC/PMU shutdown or reboot runs. */
     if (hv_sleep_is_prepared())
         hv_sleep_ctl(HV_SLEEP_CTL_RESUME);
+    hv_csm_display_restore_gop();
 #ifdef ESP_STAGE2
     hv_logstrip_clean_exit();
 #endif
@@ -4271,6 +4276,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     hv_windows_exit_record(&(struct hv_exit_record){.kind = HV_EXIT_START, .cpu = smp_id()});
     hv_exit_step(PMU_WIN_RUNNING);
     int ret = hv_start(mu_base, regs);
+    hv_csm_display_restore_gop();
     if (ret == 1 || ret == 2)
         hv_windows_standalone_end(ret);
     hv_fb_shadow_ctl(HV_FB_SHADOW_CTL_PAUSE);
@@ -5360,7 +5366,18 @@ void hv_arm_wfi_wake(void)
          * took short WFIs (< 1 ms), dropping guest vblank/scanout delivery to ~0.5 FPS. */
         u64 ctl = mrs(CNTP_CTL_EL0);
         s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
-        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)wake) {
+        bool armed = (ctl & CNTx_CTL_ENABLE) && !(ctl & CNTx_CTL_IMASK);
+        if (smp_id() == boot_cpu_idx && (hv_csm_display_poll_hz() > 0U || hv_disp_deadline.valid)) {
+            u64 now = hv_host_counter();
+            if (!hv_disp_deadline.valid && armed && rem > 0) {
+                hv_disp_deadline.next = now + (u64)rem;
+                hv_disp_deadline.interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
+                hv_disp_deadline.valid = true;
+            }
+            if (hv_disp_deadline.valid)
+                wake = hv_tick_deadline_delay(&hv_disp_deadline, now, wake);
+        }
+        if (!armed || rem > (s64)wake) {
             hv_host_timer_write_tval(wake);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
@@ -5485,8 +5502,6 @@ u64 hv_standby_ctl(u64 op)
     return 0;
 }
 
-static u64 hv_disp_next_full_tick;
-
 void hv_arm_display_poll(void)
 {
     if (smp_id() != boot_cpu_idx)
@@ -5507,20 +5522,45 @@ void hv_arm_display_poll(void)
         hv_tick_deadline_init(state, now, interval);
         u64 ctl = hv_host_timer_read_ctl();
         s64 rem = (s64)(s32)mrs(SYS_CNTHP_TVAL_EL2);
+        bool armed = (ctl & CNTx_CTL_ENABLE) && !(ctl & CNTx_CTL_IMASK);
+        if (armed && rem <= 0)
+            return;
         u64 delay = hv_tick_deadline_delay(state, now, want);
-        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)delay) {
+        if (!armed || (u64)rem > delay) {
             hv_host_timer_write_tval(delay);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     } else {
         u64 now = hv_host_counter();
         u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
-        if (!hv_disp_next_full_tick || now >= hv_disp_next_full_tick)
-            hv_disp_next_full_tick = now + primary_interval;
         u64 ctl = mrs(CNTP_CTL_EL0);
         s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
-        if (!(ctl & CNTx_CTL_ENABLE) || (ctl & CNTx_CTL_IMASK) || rem > (s64)want) {
-            hv_host_timer_write_tval(want);
+        bool armed = (ctl & CNTx_CTL_ENABLE) && !(ctl & CNTx_CTL_IMASK);
+
+        /* Never push an already-due timer forward. */
+        if (armed && rem <= 0)
+            return;
+
+        /* Capture the pending full housekeeping deadline before shortening CNTP. */
+        if (!hv_disp_deadline.valid) {
+            hv_disp_deadline.next = armed ? (now + (u64)rem) : (now + primary_interval);
+            hv_disp_deadline.interval = primary_interval;
+            hv_disp_deadline.valid = true;
+        }
+
+        /* Never push an already-due housekeeping tick forward. */
+        if (hv_tick_deadline_due(&hv_disp_deadline, now)) {
+            if (!armed || rem > 1) {
+                hv_host_timer_write_tval(1);
+                hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
+            }
+            return;
+        }
+
+        u64 delay = hv_tick_deadline_delay(&hv_disp_deadline, now, want);
+        /* Only shorten CNTP when the display poll deadline is strictly earlier. */
+        if (!armed || (u64)rem > delay) {
+            hv_host_timer_write_tval(delay);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     }
@@ -5532,8 +5572,7 @@ bool hv_display_tick_fast_only(void)
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         return state->valid && !hv_tick_deadline_due(state, hv_host_counter());
     }
-    u64 next_full = hv_disp_next_full_tick;
-    return next_full != 0 && hv_host_counter() < next_full;
+    return hv_disp_deadline.valid && !hv_tick_deadline_due(&hv_disp_deadline, hv_host_counter());
 }
 
 void hv_arm_tick(bool secondary)
@@ -5565,20 +5604,16 @@ void hv_arm_tick(bool secondary)
         hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, delay_cap));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
-        if (smp_id() == boot_cpu_idx) {
+        if (smp_id() == boot_cpu_idx && (disp_hz || hv_disp_deadline.valid)) {
+            u64 now = hv_host_counter();
+            hv_tick_deadline_init(&hv_disp_deadline, now, interval);
+            u64 limit = interval;
             if (disp_hz) {
-                u64 now = hv_host_counter();
-                if (!hv_disp_next_full_tick || now >= hv_disp_next_full_tick)
-                    hv_disp_next_full_tick = now + interval;
                 u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
-                u64 rem = hv_disp_next_full_tick - now;
-                if (disp_interval && disp_interval < interval)
-                    interval = disp_interval;
-                if (rem < interval)
-                    interval = rem;
-            } else {
-                hv_disp_next_full_tick = 0;
+                if (disp_interval && disp_interval < limit)
+                    limit = disp_interval;
             }
+            interval = hv_tick_deadline_delay(&hv_disp_deadline, now, limit);
         }
         hv_host_timer_write_tval(interval);
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
@@ -5706,4 +5741,6 @@ void hv_tick(struct exc_info *ctx)
     hv_tick_stage(HV_EXIT_STAGE_DONE);
     if (hv_host_timer_uses_cnthp())
         hv_tick_deadline_complete(state, hv_host_counter());
+    else if (smp_id() == boot_cpu_idx)
+        hv_disp_deadline.valid = false;
 }
