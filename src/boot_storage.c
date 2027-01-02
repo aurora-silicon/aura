@@ -548,7 +548,7 @@ void boot_storage_log_checkpoint(const char *tag)
         return;
     esp_log_in_progress = true;
     printf("boot-log: %s\n", tag ? tag : "checkpoint");
-    const size_t cap = 8192;
+    const size_t cap = con_buf_size;
     char *buf = malloc(cap);
     if (buf) {
         size_t len = iodev_console_snapshot(buf, cap);

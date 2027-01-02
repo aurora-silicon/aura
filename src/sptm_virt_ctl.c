@@ -45,6 +45,7 @@
 #include "xnuboot.h"
 
 extern char con_buf[];
+extern const size_t con_buf_size;
 extern size_t con_wp;
 extern const char *const aura_version;
 #endif
@@ -55,8 +56,6 @@ extern const char *const aura_version;
 #define CTL_WIN 0xb000000000UL /* aura VA of the one-page window onto a caller's page */
 #define PG      0x4000UL
 #define BLK     (1UL << 25) /* stage-2 L2 block at 16 KiB granule */
-
-#define CON_BYTES 8192 /* iodev.c CONSOLE_BUFFER_SIZE */
 
 /* ---- the catalogue ---- */
 
@@ -543,10 +542,10 @@ AURA_XTEXT static int ctl_mark(struct auractl_req *r)
 
 AURA_XTEXT static int ctl_console(struct auractl_req *r)
 {
-    u64 wp = con_wp, n = min(min(wp, (u64)CON_BYTES), min(r->buf_len, (u64)AURACTL_MAX_BUF));
+    u64 wp = con_wp, n = min(min(wp, (u64)con_buf_size), min(r->buf_len, (u64)AURACTL_MAX_BUF));
     u64 from = wp - n, done = 0;
     while (done < n) {
-        u64 at = (from + done) % CON_BYTES, run = min(n - done, CON_BYTES - at);
+        u64 at = (from + done) % con_buf_size, run = min(n - done, con_buf_size - at);
         int err = ctl_copy(r->buf + done, con_buf + at, run, true);
         if (err)
             return err;

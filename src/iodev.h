@@ -61,6 +61,8 @@ void iodev_lock(iodev_id_t id);
 void iodev_unlock(iodev_id_t id);
 
 void iodev_console_write(const void *buf, size_t length);
+/* The size of the console ring, the most iodev_console_snapshot() returns */
+extern const size_t con_buf_size;
 size_t iodev_console_snapshot(char *dst, size_t max_len);
 #ifdef SPTM_VIRT
 void iodev_console_enter_nolock(void);

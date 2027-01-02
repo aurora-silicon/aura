@@ -2047,7 +2047,8 @@ static int dt_set_serial_number(void)
     const char *serial_number = adt_getprop(adt, adt_root, "serial-number", &sn_len);
     if (fdt_setprop_string(dt, fdt_root, "serial-number", serial_number))
         bail("FDT: unable to set device serial number!\n");
-    printf("FDT: reporting device serial number: %s\n", serial_number);
+    /* Not the number itself: Linux shows this log, and people post it. */
+    printf("FDT: device serial number set\n");
 
     return 0;
 }
@@ -15435,7 +15436,7 @@ int kboot_set_uboot(const char *name, const char *value)
     return i;
 }
 
-#define LOGBUF_SIZE SZ_16K
+#define LOGBUF_SIZE SZ_64K
 
 struct {
     void *buffer;
@@ -15519,9 +15520,11 @@ static int dt_setup_mtd_phram(void)
     logbuf.buffer = (void *)top_of_memory_alloc(LOGBUF_SIZE);
     if (!logbuf.buffer)
         bail("FDT: failed to allocate aura log buffer\n");
+    /* Linux gets all of it: no leftovers from before a warm restart behind the log. */
+    memset(logbuf.buffer, 0, LOGBUF_SIZE);
 
     snprintf(node_name, sizeof(node_name), "flash@%lx", (u64)logbuf.buffer);
-    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, SZ_16K);
+    node = dt_get_or_add_reserved_mem(node_name, "phram", false, (u64)logbuf.buffer, LOGBUF_SIZE);
 
     if (node > 0) {
         int ret = fdt_setprop_string(dt, node, "label", "aura_stage2.log");

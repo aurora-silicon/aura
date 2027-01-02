@@ -255,11 +255,12 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
 {
     /* Byte 0 bit 6 marks standard modes a converter adds on its own (the
      * J873g PS190 lists 3840x2160 for a 2560x1440 EIZO); "max" skips them. */
-    for (int i = 0; i < cnt; i++)
+    for (int i = 0; i < cnt; i++) {
+        u32 centihz = ((u64)modes[i].fps * 100 + 0x8000) >> 16;
         printf("display: mode %4dx%-4d %3d.%02d Hz%s%s\n", modes[i].width, modes[i].height,
-               modes[i].fps >> 16, ((modes[i].fps & 0xffff) * 100 + 0x7fff) >> 16,
-               modes[i].valid ? "" : " (not valid)",
+               centihz / 100, centihz % 100, modes[i].valid ? "" : " (not valid)",
                (modes[i].pad[0] & 0x40) ? " (added by the converter)" : "");
+    }
 
     *best = modes[0];
 
@@ -291,8 +292,9 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
         COMPARE(modes[i].fps, best->fps);
     }
 
+    u32 centihz = ((u64)best->fps * 100 + 0x8000) >> 16;
     printf("display: timing mode: valid=%d %dx%d %d.%02d Hz\n", best->valid, best->width,
-           best->height, best->fps >> 16, ((best->fps & 0xffff) * 100 + 0x7fff) >> 16);
+           best->height, centihz / 100, centihz % 100);
 }
 
 static void display_choose_color_mode(dcp_color_mode_t *modes, int cnt, dcp_color_mode_t *best)
@@ -688,8 +690,9 @@ int display_parse_mode(const char *config, dcp_timing_mode_t *mode, struct displ
         option = strchr(option + 1, ',');
     }
 
+    u32 centihz = ((u64)mode->fps * 100 + 0x8000) >> 16;
     printf("display: want mode: valid=%d %dx%d %d.%02d Hz\n", mode->valid, mode->width,
-           mode->height, mode->fps >> 16, ((mode->fps & 0xffff) * 100 + 0x7fff) >> 16);
+           mode->height, centihz / 100, centihz % 100);
 
     return mode->valid;
 }
