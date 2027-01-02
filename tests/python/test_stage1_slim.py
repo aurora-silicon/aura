@@ -38,6 +38,7 @@ def test_makefile_stage1_object_partition():
     stage2_only = {
         "build/kboot.o",
         "build/kboot_atc.o",
+        "build/kboot_pmp.o",
         "build/kboot_gpu.o",
         "build/kboot_display_handoff.o",
         "build/hv/hv.o",
