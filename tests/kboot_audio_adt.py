@@ -83,7 +83,7 @@ def adt(buses, extra=None):
               "ranges": struct.pack("<QQQ", 0, GPIO_MMIO, 0x100000000)}
     return Node("device-tree", {"compatible": cstr("J000AP\0Apple"), "#address-cells": u32(2),
                                 "#size-cells": u32(2)},
-                [Node("arm-io", arm_io, [gpio_controller()] + (extra or []) + buses)])
+                [Node("arm-io", arm_io, (extra or []) + [gpio_controller()] + buses)])
 
 
 def dts(amps, stale=None, chosen="", compat='"ti,sn012776", "ti,tas2764"'):
@@ -141,6 +141,8 @@ THREE = [(0, 0x40), (1, 0x41), (0, 0x42)]
 SPEAKER_ID_SCENARIOS = {
     # name: (straps, valid-speaker-ids, find-speaker-id, other ADT nodes, stale chosen)
     "speaker-id-3": ([strap(0x34), strap(0x35)], (0, 3), 1, None, ""),
+    # A path lookup of gpio0 also matches gpio0@1, but only gpio0 owns the strap phandle.
+    "speaker-id-unit-address": ([strap(0x34), strap(0x35)], (0, 3), 1, [Node("gpio0@1")], ""),
     "speaker-id-0": ([strap(0x34), strap(0x35)], (0, 3), 1, None, ""),
     "speaker-id-not-valid": ([strap(0x34), strap(0x35)], (0, 3), 1, None, ""),
     "speaker-id-no-input-stage": ([strap(0x34), strap(0x35)], (0, 3), 1, None, ""),

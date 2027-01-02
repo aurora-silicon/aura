@@ -130,7 +130,7 @@ pin() { # pin <pin> <register> <pad level>: one KBOOT_AUDIO_GPIO entry
 }
 gpio_env() { # gpio_env <scenario>: the pins that scenario models
     case $1 in
-    speaker-id-3|speaker-id-not-gpio|speaker-id-bad-phandle|speaker-id-pin-out-of-range|\
+    speaker-id-3|speaker-id-unit-address|speaker-id-not-gpio|speaker-id-bad-phandle|speaker-id-pin-out-of-range|\
     speaker-id-no-valid-ids|speaker-id-find-off|speaker-id-find-2|speaker-id-upper-control-bytes|\
     speaker-id-no-strap-resolves)
         echo "$(pin 0x34 $IN 1),$(pin 0x35 $IN 1)" ;;
@@ -158,7 +158,7 @@ left() { # left <pin> <register>: a modelled pin as the code must leave it
 }
 expect_id() { # expect_id <scenario>: the speaker-id line, then every modelled pin as left
     case $1 in
-    speaker-id-3|speaker-id-inverted|speaker-id-upper-control-bytes|hpd-*) echo "speaker-id 3" ;;
+    speaker-id-3|speaker-id-unit-address|speaker-id-inverted|speaker-id-upper-control-bytes|hpd-*) echo "speaker-id 3" ;;
     speaker-id-0) echo "speaker-id 0" ;;
     # Read as plain GPIO inputs, like macOS, and left that way
     speaker-id-no-input-stage|speaker-id-output-pin|speaker-id-peripheral-pin) echo "speaker-id 3" ;;
