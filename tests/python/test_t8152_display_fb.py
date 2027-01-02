@@ -689,6 +689,21 @@ static void size_without_rate(void)
     picks(tv, 12, "3840x2160", 3840, 2160, 30);
 }
 
+static void missing_size_with_rate(void)
+{
+    /* Only the converter lists 60 Hz. A request for a missing size must
+     * not select that mode just because its rate matches. */
+    dcp_timing_mode_t list[] = {
+        {.valid = 1, .width = 1920, .height = 1080, .fps = 60 << 16, .pad = {0x40}},
+        {.valid = 1, .width = 1920, .height = 1080, .fps = 50 << 16},
+        {.valid = 1, .width = 1920, .height = 1080, .fps = 24 << 16},
+    };
+    picks(list, 3, "3840x2160@60", 1920, 1080, 50);
+    picks(list, 3, "3840x2160@25", 1920, 1080, 24);
+    /* An explicit request for the listed size and rate still wins. */
+    picks(list, 3, "1920x1080@60", 1920, 1080, 60);
+}
+
 static void t8152_hpd_pin_decides(void)
 {
     /* An unreadable pin keeps the asserted report and the status wait. */
@@ -813,6 +828,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"t8152-hdmi-alone-falls-back", t8152_hdmi_alone_falls_back},
     {"t8152-hdmi-alone-no-dcp", t8152_hdmi_alone_no_dcp},
     {"size-without-rate", size_without_rate},
+    {"missing-size-with-rate", missing_size_with_rate},
 #ifdef ESP_STAGE2
     {"t8152-hdmi-converter-is-serviced", t8152_hdmi_converter_is_serviced},
     {"no-converter-is-left-alone", no_converter_is_left_alone},
@@ -846,7 +862,7 @@ CASES_LIST = ("t8152-growth-remaps", "t8152-no-room-on-disp", "t8152-no-room-on-
               "t8152-hpd-pin-decides",
               "t8152-hpd-low-skips-status-wait", "usbc-sink-wait",
               "t8152-hdmi-alone-takes-the-largest-mode", "t8152-hdmi-alone-falls-back",
-              "t8152-hdmi-alone-no-dcp", "size-without-rate")
+              "t8152-hdmi-alone-no-dcp", "size-without-rate", "missing-size-with-rate")
 # Only Stage 2 keeps the firmware serviced during the status wait.
 STAGE2_CASES = CASES_LIST + ("t8152-hdmi-converter-is-serviced", "no-converter-is-left-alone")
 
