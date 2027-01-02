@@ -1095,6 +1095,7 @@ struct hv_soc_caps {{
     bool release_non_proxy_usb;
     bool restore_hpm_irqs;
     bool restore_proxy_hpm_irqs;
+    bool standalone_board_prep;
     bool standalone_cpufreq_init;
     bool standalone_cpufreq_marker;
     bool standalone_launcher_map;
@@ -1304,6 +1305,7 @@ static void usb_release_non_proxy_for_guest(int keep)
     assert(keep == IODEV_MAX);
     usb_release_calls++;
 }}
+static void hv_standalone_wake_hpms(void) {{}}
 static void usb_hpm_restore_irqs(bool force) {{ (void)force; hpm_restore_calls++; }}
 static void wdt_disarm_boot(void) {{}}
 static bool hv_windows_trial_start(void) {{ return false; }}
