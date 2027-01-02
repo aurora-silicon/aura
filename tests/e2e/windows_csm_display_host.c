@@ -39,6 +39,7 @@
 #include "../../src/hv/windows/hv_csm_dcp_v27.c"
 #include "../../src/hv/windows/hv_csm_display.c"
 #include "../../src/hv/windows/hv_csm_pmp.c"
+#include "../../src/hv/windows/tick_deadline.h"
 
 /* =========================================================================
  * Mock EL2 caller / CPU gate state (shared with hv_csm_display.c)
@@ -6022,6 +6023,135 @@ static void test_fm26_gop_restore_and_zerocopy_qualification(void)
            "restore & T6031 ZEROCOPY qualification gate verified\n");
 }
 
+static void test_fm27_display_poll_timer_deadlines(void)
+{
+    /* Exact 24 MHz T6031 (J516c) counter math: 10 ms primary, 1 s secondary, 250 us (4 kHz) poll.
+     */
+    const uint64_t pri_int = 240000ULL;   /* 10 ms @ 24 MHz */
+    const uint64_t sec_int = 24000000ULL; /* 1 s @ 24 MHz */
+    const uint64_t poll_250us = 6000ULL;  /* 250 us @ 24 MHz */
+    const uint64_t poll_1ms = 24000ULL;   /* 1 ms @ 24 MHz */
+
+    /* 1. Exact T6031 J516c bare-metal scenario: boot_cpu_idx=0, interruptible_cpu=3
+     * (is_tick_owner == false on CPU 0). Even after 100 consecutive ticks across > 10 ms
+     * without hv_tick() ever running on CPU 0, CNTP NEVER arms tval=1 (no livelock!). */
+    {
+        struct hv_tick_deadline dl = {0};
+        uint64_t now = 1000000ULL;
+        uint64_t new_tval = 0;
+
+        /* OP_DISPLAY_COMMIT arms 250 us poll on CPU 0 while secondary timer has 500 ms left. */
+        CHECK(hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, 12000000LL, false,
+                                    &new_tval));
+        CHECK(new_tval == poll_250us && !dl.valid);
+        CHECK(!hv_disp_cntp_fast_only(&dl, now, false));
+
+        /* Simulate 100 FIQs over 25 ms on CPU 0 (hv_tick() NEVER runs on CPU 0!). */
+        for (int i = 0; i < 100; i++) {
+            now += new_tval;
+            CHECK(!hv_disp_cntp_fast_only(&dl, now, false));
+            uint64_t disp_int = (i < 50) ? poll_250us : 0ULL;
+            new_tval = hv_disp_cntp_arm_tick(&dl, now, sec_int, disp_int, false);
+            CHECK(!dl.valid);
+            CHECK(new_tval == (disp_int ? poll_250us : sec_int));
+            CHECK(new_tval > 1ULL); /* NEVER 1-tick livelock! */
+        }
+    }
+
+    /* 2. Dynamic tick-owner handoff (CPU 0 -> CPU 3 while CPU 0 already had dl.valid == true!):
+     * CPU 0 started as tick owner, shortened CNTP for display poll (capturing dl.next), and THEN
+     * AP 3 took over hv_tick() before dl.next elapsed. Once CPU 0 is no longer tick owner,
+     * arm_tick / arm_poll / wfi_wake MUST clear dl.valid and NEVER livelock at tval=1! */
+    {
+        struct hv_tick_deadline dl = {0};
+        uint64_t now = 5000000ULL;
+        uint64_t new_tval = 0;
+
+        /* Phase A: CPU 0 IS tick owner -> captures remaining 8 ms housekeeping deadline. */
+        CHECK(
+            hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, 192000LL, true, &new_tval));
+        CHECK(dl.valid && dl.next == now + 192000ULL && new_tval == poll_250us);
+        CHECK(hv_disp_cntp_fast_only(&dl, now + poll_250us, true));
+
+        /* Phase B: AP 3 comes online, so now is_tick_owner == false on CPU 0, and time passes
+         * PAST dl.next (+10 ms)! */
+        now += 240000ULL;
+        CHECK(hv_tick_deadline_due(&dl, now));
+        CHECK(!hv_disp_cntp_fast_only(&dl, now, false));
+        uint64_t armed = hv_disp_cntp_arm_tick(&dl, now, sec_int, poll_1ms, false);
+        CHECK(!dl.valid && armed == poll_1ms);
+
+        /* Also test handoff happening on arm_poll and wfi_wake! */
+        dl.valid = true;
+        dl.next = now - 100ULL;
+        dl.interval = pri_int;
+        CHECK(
+            hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, 100000LL, false, &new_tval));
+        CHECK(!dl.valid && new_tval == poll_250us);
+
+        dl.valid = true;
+        dl.next = now - 100ULL;
+        uint64_t w =
+            hv_disp_cntp_wfi_wake(&dl, now, pri_int, poll_1ms, poll_250us, true, 100000LL, false);
+        CHECK(!dl.valid && w == poll_1ms);
+    }
+
+    /* 3. CPU 0 IS tick owner (single-core or preferred_tick_cpu=0):
+     * - Already-due timer (rem <= 0) is NEVER pushed forward!
+     * - Sooner housekeeping tick (rem < want) is NEVER pushed forward!
+     * - Fast display poll ticks skip hv_tick() until original dl.next elapses, then
+     *   hv_disp_cntp_fast_only() returns false so hv_tick() runs right on time! */
+    {
+        struct hv_tick_deadline dl = {0};
+        uint64_t now = 2000000ULL;
+        uint64_t new_tval = 999ULL;
+
+        /* Already-due timer (rem == 0 or rem < 0): returns false, untouched. */
+        CHECK(!hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, 0LL, true, &new_tval));
+        CHECK(!hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, -50LL, true, &new_tval));
+        CHECK(!dl.valid);
+
+        /* Housekeeping due in 100 us (< 250 us want): NOT shortened, keeps 100 us deadline. */
+        CHECK(!hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, 2400LL, true, &new_tval));
+        CHECK(dl.valid && dl.next == now + 2400ULL);
+
+        /* Housekeeping due in 2 ms (> 250 us want): shortened to 250 us, deadline preserved. */
+        dl.valid = false;
+        CHECK(hv_disp_cntp_arm_poll(&dl, now, pri_int, poll_250us, true, 48000LL, true, &new_tval));
+        CHECK(dl.valid && dl.next == now + 48000ULL && new_tval == poll_250us);
+
+        /* Swap finishes at +250 us -> arm_tick arms EXACT remaining 1.75 ms to original deadline!
+         */
+        now += poll_250us;
+        CHECK(hv_disp_cntp_fast_only(&dl, now, true));
+        uint64_t rem_to_hk = hv_disp_cntp_arm_tick(&dl, now, pri_int, 0ULL, true);
+        CHECK(rem_to_hk == 48000ULL - poll_250us);
+
+        /* At original deadline (+1.75 ms): fast_only returns false -> hv_tick() runs & clears dl!
+         */
+        now += rem_to_hk;
+        CHECK(!hv_disp_cntp_fast_only(&dl, now, true));
+        dl.valid = false; /* hv_tick() completion */
+        CHECK(hv_disp_cntp_arm_tick(&dl, now, pri_int, 0ULL, true) == pri_int);
+        CHECK(!dl.valid);
+    }
+
+    /* 4. CNTHP secondary CPU (boot_cpu_idx=0, primary=3): calling hv_tick_deadline_complete()
+     * before hv_tick_deadline_delay() advances stale deadline so CNTHP never pins at tval=1! */
+    {
+        struct hv_tick_deadline st = {0};
+        uint64_t now = 10000000ULL;
+        hv_tick_deadline_init(&st, now, sec_int);
+        now += sec_int + 5000ULL; /* Past deadline on secondary CPU 0 */
+        hv_tick_deadline_complete(&st, now);
+        uint64_t delay = hv_tick_deadline_delay(&st, now, poll_250us);
+        CHECK(delay == poll_250us);
+    }
+
+    printf("[PASS] FM-27: Non-CNTHP & CNTHP display-poll timer deadlines (T6031 CPU0!=CPU3 "
+           "non-livelock, handoff & housekeeping preservation) verified\n");
+}
+
 int main(void)
 {
     test_happy_path_j516c_120_swaps();
@@ -6051,7 +6181,7 @@ int main(void)
     test_fm17_v27_ep20_system_and_idle_grace();
     test_fm18_v27_a463_status_and_refresh_validation();
 
-    /* Direct zero-copy scanout, scaling, cursor & async state machine suites (FM-19..FM-26). */
+    /* Direct zero-copy scanout, scaling, cursor & async state machine suites (FM-19..FM-27). */
     test_fm19_async_4state_coalesce_vsync_and_off_bhl();
     test_fm20_v27_192k_clamp_and_20ms_grace_regression();
     test_fm21_direct_bgra_scaling_clean_and_primary_crash_guards();
@@ -6060,6 +6190,7 @@ int main(void)
     test_fm24_map_arena_align_bounds_slot8_and_idempotency();
     test_fm25_v14_cursor_fail_closed_probe();
     test_fm26_gop_restore_and_zerocopy_qualification();
+    test_fm27_display_poll_timer_deadlines();
 
     /* Clean up simulator memory before exit so ASan LeakSanitizer sees 0 leaks. */
     v27_sim_free_buffers();
@@ -6067,6 +6198,6 @@ int main(void)
     hv_csm_dcp_v14_reset_for_test();
     hv_csm_dcp_v27_reset_for_test();
     printf("ALL WINDOWS CSM DISPLAY HOST E2E TESTS PASSED (V14.7 + V27.2 Happy Paths, 2x120 "
-           "Swaps + FM-01..FM-26 + Audit Regressions)\n");
+           "Swaps + FM-01..FM-27 + Audit Regressions)\n");
     return 0;
 }

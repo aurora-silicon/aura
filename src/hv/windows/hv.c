@@ -4647,6 +4647,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      * cannot fire the 5 kHz tick in EL2h and get permanently masked by
      * exc_fiq() ("PHYS timer IRQ, masking") before ERET.
      */
+    hv_disp_deadline.valid = false;
     hv_arm_tick(false);
     sysop("isb");
     hv_sync_cntvoff();
@@ -5323,6 +5324,11 @@ void hv_set_elr(u64 val)
         return msr(ELR_EL2, val);
 }
 
+static inline int hv_primary_tick_cpu(void)
+{
+    return hv_pinned_cpu == -1 ? hv_tick_owner() : hv_pinned_cpu;
+}
+
 /*
  * Bound a guest-WFI wait held at EL2; see HV_WFI_WAKE_RATE.
  *
@@ -5334,7 +5340,8 @@ void hv_set_elr(u64 val)
 void hv_arm_wfi_wake(void)
 {
     u64 wake = __atomic_load_n(&hv_wfi_wake_interval, __ATOMIC_RELAXED);
-    int primary = hv_pinned_cpu == -1 ? hv_tick_owner() : hv_pinned_cpu;
+    int primary = hv_primary_tick_cpu();
+    u64 disp_interval = 0;
     /* Not where the idle cores themselves are what a deeper sleep waits for (hv_s2r.h). */
     if (hv_sleep_is_prepared() && !hv_s2r_standby_wanted() && smp_id() != primary) {
         u64 slow = mrs(CNTFRQ_EL0) / HV_STANDBY_SECONDARY_WFI_WAKE_RATE;
@@ -5344,7 +5351,7 @@ void hv_arm_wfi_wake(void)
     if (smp_id() == boot_cpu_idx) {
         u32 disp_hz = hv_csm_display_poll_hz();
         if (disp_hz) {
-            u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
+            disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
             if (disp_interval && disp_interval < wake)
                 wake = disp_interval;
         }
@@ -5356,6 +5363,8 @@ void hv_arm_wfi_wake(void)
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
+        if (smp_id() != primary)
+            hv_tick_deadline_complete(state, now);
         hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, wake));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
@@ -5367,15 +5376,10 @@ void hv_arm_wfi_wake(void)
         u64 ctl = mrs(CNTP_CTL_EL0);
         s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
         bool armed = (ctl & CNTx_CTL_ENABLE) && !(ctl & CNTx_CTL_IMASK);
-        if (smp_id() == boot_cpu_idx && (hv_csm_display_poll_hz() > 0U || hv_disp_deadline.valid)) {
-            u64 now = hv_host_counter();
-            if (!hv_disp_deadline.valid && armed && rem > 0) {
-                hv_disp_deadline.next = now + (u64)rem;
-                hv_disp_deadline.interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
-                hv_disp_deadline.valid = true;
-            }
-            if (hv_disp_deadline.valid)
-                wake = hv_tick_deadline_delay(&hv_disp_deadline, now, wake);
+        if (smp_id() == boot_cpu_idx) {
+            wake = hv_disp_cntp_wfi_wake(&hv_disp_deadline, hv_host_counter(),
+                                         __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE), wake,
+                                         disp_interval, armed, rem, smp_id() == primary);
         }
         if (!armed || rem > (s64)wake) {
             hv_host_timer_write_tval(wake);
@@ -5513,10 +5517,12 @@ void hv_arm_display_poll(void)
     if (!want)
         want = 1;
 
+    int primary = hv_primary_tick_cpu();
+    bool is_tick_owner = (smp_id() == primary);
+
     if (hv_host_timer_uses_cnthp()) {
-        int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
-        u64 interval = (smp_id() == primary) ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
-                                             : hv_secondary_tick_interval;
+        u64 interval = is_tick_owner ? __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE)
+                                     : hv_secondary_tick_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         hv_tick_deadline_init(state, now, interval);
@@ -5525,42 +5531,23 @@ void hv_arm_display_poll(void)
         bool armed = (ctl & CNTx_CTL_ENABLE) && !(ctl & CNTx_CTL_IMASK);
         if (armed && rem <= 0)
             return;
+        /* When boot_cpu_idx does not run hv_tick(), never let a stale deadline pin tval=1. */
+        if (!is_tick_owner)
+            hv_tick_deadline_complete(state, now);
         u64 delay = hv_tick_deadline_delay(state, now, want);
         if (!armed || (u64)rem > delay) {
             hv_host_timer_write_tval(delay);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     } else {
-        u64 now = hv_host_counter();
-        u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
         u64 ctl = mrs(CNTP_CTL_EL0);
         s64 rem = (s64)(s32)mrs(CNTP_TVAL_EL0);
         bool armed = (ctl & CNTx_CTL_ENABLE) && !(ctl & CNTx_CTL_IMASK);
-
-        /* Never push an already-due timer forward. */
-        if (armed && rem <= 0)
-            return;
-
-        /* Capture the pending full housekeeping deadline before shortening CNTP. */
-        if (!hv_disp_deadline.valid) {
-            hv_disp_deadline.next = armed ? (now + (u64)rem) : (now + primary_interval);
-            hv_disp_deadline.interval = primary_interval;
-            hv_disp_deadline.valid = true;
-        }
-
-        /* Never push an already-due housekeeping tick forward. */
-        if (hv_tick_deadline_due(&hv_disp_deadline, now)) {
-            if (!armed || rem > 1) {
-                hv_host_timer_write_tval(1);
-                hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
-            }
-            return;
-        }
-
-        u64 delay = hv_tick_deadline_delay(&hv_disp_deadline, now, want);
-        /* Only shorten CNTP when the display poll deadline is strictly earlier. */
-        if (!armed || (u64)rem > delay) {
-            hv_host_timer_write_tval(delay);
+        u64 new_tval = 0;
+        if (hv_disp_cntp_arm_poll(&hv_disp_deadline, hv_host_counter(),
+                                  __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE), want, armed,
+                                  rem, is_tick_owner, &new_tval)) {
+            hv_host_timer_write_tval(new_tval);
             hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
         }
     }
@@ -5568,11 +5555,14 @@ void hv_arm_display_poll(void)
 
 bool hv_display_tick_fast_only(void)
 {
+    bool is_tick_owner = (smp_id() == hv_primary_tick_cpu());
+    if (!is_tick_owner)
+        return false;
     if (hv_host_timer_uses_cnthp()) {
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
         return state->valid && !hv_tick_deadline_due(state, hv_host_counter());
     }
-    return hv_disp_deadline.valid && !hv_tick_deadline_due(&hv_disp_deadline, hv_host_counter());
+    return hv_disp_cntp_fast_only(&hv_disp_deadline, hv_host_counter(), is_tick_owner);
 }
 
 void hv_arm_tick(bool secondary)
@@ -5580,10 +5570,11 @@ void hv_arm_tick(bool secondary)
     u64 primary_interval = __atomic_load_n(&hv_tick_interval, __ATOMIC_ACQUIRE);
     u64 interval = secondary ? hv_secondary_tick_interval : primary_interval;
     u32 disp_hz = (smp_id() == boot_cpu_idx) ? hv_csm_display_poll_hz() : 0U;
+    u64 disp_interval = disp_hz ? (mrs(CNTFRQ_EL0) / disp_hz) : 0;
+    int primary = hv_primary_tick_cpu();
 
     if (hv_host_timer_uses_cnthp()) {
-        int primary = hv_pinned_cpu == -1 ? boot_cpu_idx : hv_pinned_cpu;
-        bool is_secondary = smp_id() != primary;
+        bool is_secondary = secondary || (smp_id() != primary);
         interval = is_secondary ? hv_secondary_tick_interval : primary_interval;
         u64 now = hv_host_counter();
         struct hv_tick_deadline *state = &hv_periodic_deadlines[smp_id()];
@@ -5596,24 +5587,15 @@ void hv_arm_tick(bool secondary)
             if (fb_interval && fb_interval < delay_cap)
                 delay_cap = fb_interval;
         }
-        if (disp_hz) {
-            u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
-            if (disp_interval && disp_interval < delay_cap)
-                delay_cap = disp_interval;
-        }
+        if (disp_interval && disp_interval < delay_cap)
+            delay_cap = disp_interval;
         hv_host_timer_write_tval(hv_tick_deadline_delay(state, now, delay_cap));
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
     } else {
-        if (smp_id() == boot_cpu_idx && (disp_hz || hv_disp_deadline.valid)) {
-            u64 now = hv_host_counter();
-            hv_tick_deadline_init(&hv_disp_deadline, now, interval);
-            u64 limit = interval;
-            if (disp_hz) {
-                u64 disp_interval = mrs(CNTFRQ_EL0) / disp_hz;
-                if (disp_interval && disp_interval < limit)
-                    limit = disp_interval;
-            }
-            interval = hv_tick_deadline_delay(&hv_disp_deadline, now, limit);
+        if (smp_id() == boot_cpu_idx) {
+            bool is_tick_owner = !secondary && (smp_id() == primary);
+            interval = hv_disp_cntp_arm_tick(&hv_disp_deadline, hv_host_counter(), interval,
+                                             disp_interval, is_tick_owner);
         }
         hv_host_timer_write_tval(interval);
         hv_host_timer_write_ctl(CNTx_CTL_ENABLE);
