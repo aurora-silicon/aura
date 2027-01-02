@@ -179,6 +179,7 @@ static u64 FOOTPRINT = 0x410000UL;
 
 static struct boot_args cur_boot_args;
 static int ro_status, adt_node = 1, setprop_ret;
+static bool synthetic_adt;
 static u64 ram, home, ro_start, ro_end, live_heap, heap_next, sepfw[2];
 static u64 force_alloc, alloc_fail, allocs, frees, last_alloc;
 static u8 adt_buf[128];
@@ -276,6 +277,8 @@ static int adt_path_offset(const void *dt, const char *path)
 /* This ADT has no preoslog and no BootArgs entry: their handling must leave the layout alone. */
 static const void *adt_getprop(const void *dt, int node, const char *name, u32 *len)
 {
+    if (node == 0 && !strcmp(name, "aurora,synthetic"))
+        return synthetic_adt ? "synthetic" : NULL;
     if (node >= NUB0 && node < NUB0 + ndevs) {
         assert(dt == adt && !strcmp(name, "segment-ranges"));
         if (!nub_len[node - NUB0])
@@ -304,6 +307,11 @@ static int adt_setprop(void *dt, int node, const char *name, void *val, size_t l
     if (!setprop_ret)
         memcpy(sepfw, val, len);
     return setprop_ret;
+}
+#define ADT_SYNTHETIC_PROP "aurora,synthetic"
+static inline bool adt_is_synthetic(const void *dt)
+{
+    return adt_getprop(dt, 0, ADT_SYNTHETIC_PROP, NULL) != NULL;
 }
 static void *model_memalign(size_t align, size_t size)
 {
@@ -392,6 +400,7 @@ static void setup(int chip, u64 heap_used)
     arm_io = ARM_IO;
     memset(nub_len, 0, sizeof(nub_len));
     memset(adt_buf, 0, sizeof(adt_buf));
+    synthetic_adt = false;
     message[0] = 0;
     sepfw_src = ram + SEPFW_OFF;
     sepfw[0] = sepfw_src;
@@ -1134,6 +1143,17 @@ int main(void)
     m3_live_logs_are_never_written(T6030);
     m3_live_logs_are_never_written(T6031);
     composed_m3_image_is_placed();
+    setup(T6030, 0x1000000);
+    synthetic_adt = true;
+    {
+        u8 *img = make_image(0x400000, CHAINLOAD_HDR_MAGIC, CHAINLOAD_HDR_VERSION,
+                             CHAINLOAD_HDR_F_RUN_BASE, FOOTPRINT);
+        assert(chainload_image(img, 0x400000, vars, NVARS) == -1);
+        assert(next_stage.entry == NULL);
+        assert(strstr(message, "refusing synthetic ADT"));
+        free(img);
+    }
+    synthetic_adt = false;
     puts("chainload run base matrix PASS");
     return 0;
 }
