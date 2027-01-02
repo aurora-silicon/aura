@@ -486,6 +486,7 @@ static int ls_lock;
 static void spin_lock(int *l) {{ (void)l; }}
 static void spin_unlock(int *l) {{ (void)l; }}
 static u64 ls_seconds(void) {{ return 420; }}
+static u32 ls_window_seconds(void) {{ return HV_LOGSTRIP_SECONDS; }}
 
 struct ls_ring {{
     char line[HV_LOGSTRIP_GUEST_LINES][HV_LOGSTRIP_COLS + 1];

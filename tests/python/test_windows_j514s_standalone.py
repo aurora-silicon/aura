@@ -468,7 +468,7 @@ def test_t6030_standalone_caps_and_wiring():
     assert '"aura,windows-mtp-disabled"' in boot_fn
     assert '"aura,mtp-afe-reset-hvc-v1"' in boot_fn
     assert "memset((u8 *)mu_base + mu_size, 0, mu_slot - mu_size);" in boot_fn
-    assert "if (!caps->standalone_hide_logstrip)" in boot_fn
+    assert "if (!hv_logstrip_normal_hidden(caps->standalone_hide_logstrip))" in boot_fn
     assert "hv_pcie_t6030_teardown();" in boot_fn
     assert i_disp_prop < i_top_dram
     high_fn = extract_c_fn(hv_c, "static bool hv_standalone_map_high_ram(u64 orig_mem_top)")
@@ -491,7 +491,8 @@ def test_t6030_standalone_caps_and_wiring():
 
     # Clean exit respects standalone_hide_logstrip while fatal paths still force the strip.
     exit_fn = extract_c_fn(hv_c, "void hv_windows_system_exit(bool reset)")
-    assert "if (!(hv_standalone_mu_active() && hv_soc_caps_get()->standalone_hide_logstrip))" in exit_fn
+    assert "hv_standalone_mu_active() &&" in exit_fn
+    assert "hv_logstrip_normal_hidden(hv_soc_caps_get()->standalone_hide_logstrip)" in exit_fn
     fb_c = no_comments((WIN / "hv_fb_shadow.c").read_text())
     fatal_fn = extract_c_fn(fb_c, "void hv_fb_logstrip_fatal(u32 seconds)")
     i_clean_hide = fatal_fn.index("hv_logstrip_exit_was_clean() && hv_standalone_mu_active()")

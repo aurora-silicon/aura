@@ -15,6 +15,7 @@
 #include "malloc.h"
 
 #include "hv/windows/hv.h"
+#include "hv/windows/hv_logstrip.h"
 #include "hv/windows/hv_platform.h"
 #include "hv/windows/hv_s2r.h"
 #include "hv/windows/hv_s2r_extoff.h"
@@ -404,6 +405,7 @@ static const char *const config_names[] = {
 #if defined(AURA_WINDOWS) && defined(ESP_STAGE2)
     "winmu=",     "winsleep=",         "winhib=",
     "wintrial=",  "wins2rtest=",       "winextoff=",
+    "winlogstrip=",
 #endif
 #ifdef SPTM_VIRT_ESP
     "macos=",
@@ -529,6 +531,10 @@ static bool check_var(u8 **p, size_t size)
         /* winextoff=<port 0><port 1>: 1 stops the port's idle display firmware before Windows
          * (hv_s2r_extoff.h); off without it. */
         hv_s2r_extoff_set(val);
+    } else if (IS_VAR("winlogstrip=")) {
+        /* winlogstrip=0|off hides normal/clean-exit log strip (fatal paths still forced);
+         * 1|on forces it on even when hidden by default (hv_logstrip.h). */
+        hv_logstrip_set_mode(hv_logstrip_parse_mode(val));
 #endif
 #endif
 #ifdef SPTM_VIRT_ESP
