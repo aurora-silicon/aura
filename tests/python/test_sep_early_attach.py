@@ -66,6 +66,10 @@ void aura_sha256(const void *data, size_t len, u8 out[32])
 
 static const char *scenario;
 static bool is(const char *name) { return !strcmp(scenario, name); }
+static bool trusted_enforcing;
+/* This isolated generated translation unit stubs the trusted boot policy;
+ * target Stage 2 links the real secboot implementation. */
+bool secboot_refuses_unverified(void) { return trusted_enforcing; }
 
 /* The ADT as iBoot leaves it: 16-byte UUIDs, [address, size] manifests. */
 #define ESP "11111111-2222-3333-4444-555555555555"
@@ -272,7 +276,9 @@ static int run_scenario(const char *name, const char *out_path)
     static u8 payload[32768] ALIGNED(8), tree[65536] ALIGNED(8);
     static const char *const at_once[] = {"at-once", "identity-file-at-once"};
 
-    scenario = name;
+    static const char enforce_prefix[] = "enforcing-";
+    trusted_enforcing = !strncmp(name, enforce_prefix, sizeof(enforce_prefix) - 1);
+    scenario = trusted_enforcing ? name + sizeof(enforce_prefix) - 1 : name;
     ram_base = (u64)(uintptr_t)ram;
     mem_size_actual = sizeof(ram);
     memset(ram + 0x100, 0x30, 2847); /* the sizes on a J873g */
@@ -547,6 +553,18 @@ def test_what_cannot_start_early_is_done_at_once(stage2, scenario):
 def test_a_sep_left_to_linux_is_not_touched_early(stage2, scenario):
     log, _ = stage2(scenario)
     assert UNTOUCHED in log and "finish 0, 0 sealed, locked 0, 0 DART\n" in log
+
+
+@pytest.mark.parametrize("scenario", ["no-handoff-support", "no-manifest", "no-xart",
+                                      "bad-identity-file"])
+def test_enforcing_policy_refuses_unavailable_handoff(stage2, scenario):
+    log, _ = stage2("enforcing-" + scenario)
+    assert UNTOUCHED in log and "finish -1, 0 sealed, locked 0, 0 DART\n" in log
+
+
+def test_enforcing_policy_accepts_available_handoff(stage2):
+    log, _ = stage2("enforcing-at-once")
+    assert SEALED in log
 
 
 def test_a_cold_sep_is_not_started_early(stage2):
