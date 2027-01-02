@@ -399,6 +399,68 @@ static const struct hv_aic_alias hv_aic_aliases_t6050[] = {
     {974, 1470}, /* dart-apciec2: TBT PCIe2 DART fault */
     {978, 1656}, /* acio2: USB4/TBT NHI RX ring 1 */
     {979, 1644}, /* acio2: USB4/TBT NHI TX ring 1 */
+    /* Unified GPU + internal DCP ASCWrap v6 mailbox recv-not-empty IRQs */
+    {968, 2800}, /* gfx-asc: primary GPU ASCWrap v6 mailbox recv-not-empty */
+    {969, 2804}, /* gfx1-asc: secondary GPU ASCWrap v6 mailbox recv-not-empty */
+    {975, 1046}, /* dcp: internal DCP ASCWrap v6 mailbox recv-not-empty */
+    /* DART fault IRQs + Port 0 USB4 / ACIO / TBT PCIe (verified free [1001..1011] in live J714s ADT) */
+    {1001, 1423}, /* dart-usb0: USB0 DART fault */
+    {1002, 1455}, /* dart-usb1: USB1 DART fault */
+    {1003, 1487}, /* dart-usb2: USB2 DART fault */
+    {1004, 2343}, /* dart-auss0: AUSS0 DART fault */
+    {840, 840},   /* acio-cpu0: ACIO0 RTKit mailbox recv-not-empty (< 1020 identity) */
+    {839, 839},   /* acio-cpu0: ACIO0 RTKit mailbox recv-empty (< 1020 identity) */
+    {1005, 1591}, /* acio0: USB4/TBT NHI RX ring 0 */
+    {1006, 1579}, /* acio0: USB4/TBT NHI TX ring 0 */
+    {1007, 1606}, /* dart-acio0: ACIO0 DART fault */
+    {1008, 1405}, /* apciec0: TBT PCIe0 port 0 link/controller */
+    {1009, 1406}, /* dart-apciec0: TBT PCIe0 DART fault */
+    {1010, 1592}, /* acio0: USB4/TBT NHI RX ring 1 */
+    {1011, 1580}, /* acio0: USB4/TBT NHI TX ring 1 */
+    /* External DisplayPort audio (admac-dispext0..3; verified free [1015..1018] in live J714s ADT) */
+    {1015, 1092}, /* admac-dispext0 */
+    {1016, 1164}, /* admac-dispext1 */
+    {1017, 1236}, /* admac-dispext2 */
+    {1018, 1308}, /* admac-dispext3 */
+    /*
+     * apcie0 GICv2m PCIe MSI vectors (N1 Wi-Fi/BT + GL9755 SDXC + apciec0..2 under FEAT_NV2 GICv3).
+     * Live J714s 27.2 ADT walk confirms [205..255] has zero AIC3 hardware lines
+     * (stockholm-spmi 224..230 belong to aop-spmi0, not aic); 208..239 is 16-aligned,
+     * strictly < 256 (PORT_MSIMAP), disjoint from SDXC _PRT 148..151 and TBT1 _PRT 162..165,
+     * and maps 1:1 to all 32 apcie0 port 0 MSI vectors (AIC3 1824..1855).
+     */
+    {208, 1824}, /* apcie0 MSI vector 0 */
+    {209, 1825}, /* apcie0 MSI vector 1 */
+    {210, 1826}, /* apcie0 MSI vector 2 */
+    {211, 1827}, /* apcie0 MSI vector 3 */
+    {212, 1828}, /* apcie0 MSI vector 4 */
+    {213, 1829}, /* apcie0 MSI vector 5 */
+    {214, 1830}, /* apcie0 MSI vector 6 */
+    {215, 1831}, /* apcie0 MSI vector 7 */
+    {216, 1832}, /* apcie0 MSI vector 8 */
+    {217, 1833}, /* apcie0 MSI vector 9 */
+    {218, 1834}, /* apcie0 MSI vector 10 */
+    {219, 1835}, /* apcie0 MSI vector 11 */
+    {220, 1836}, /* apcie0 MSI vector 12 */
+    {221, 1837}, /* apcie0 MSI vector 13 */
+    {222, 1838}, /* apcie0 MSI vector 14 */
+    {223, 1839}, /* apcie0 MSI vector 15 */
+    {224, 1840}, /* apcie0 MSI vector 16 */
+    {225, 1841}, /* apcie0 MSI vector 17 */
+    {226, 1842}, /* apcie0 MSI vector 18 */
+    {227, 1843}, /* apcie0 MSI vector 19 */
+    {228, 1844}, /* apcie0 MSI vector 20 */
+    {229, 1845}, /* apcie0 MSI vector 21 */
+    {230, 1846}, /* apcie0 MSI vector 22 */
+    {231, 1847}, /* apcie0 MSI vector 23 */
+    {232, 1848}, /* apcie0 MSI vector 24 */
+    {233, 1849}, /* apcie0 MSI vector 25 */
+    {234, 1850}, /* apcie0 MSI vector 26 */
+    {235, 1851}, /* apcie0 MSI vector 27 */
+    {236, 1852}, /* apcie0 MSI vector 28 */
+    {237, 1853}, /* apcie0 MSI vector 29 */
+    {238, 1854}, /* apcie0 MSI vector 30 */
+    {239, 1855}, /* apcie0 MSI vector 31 */
 };
 
 /*

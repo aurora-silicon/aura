@@ -16,6 +16,7 @@
 #include "smc.h"
 #include "tunables.h"
 #endif
+#include "t6050_n1.h"
 
 #define ECAM 0x1cb0000000ULL
 #define DART 0x488000000ULL
@@ -175,6 +176,8 @@ bool hv_windows_n1_census_hvc(u64 regs[4])
     if (n1_gen3_prepared || n1_is_gen3_apcie())
         return n1_gen3_census_hvc(regs);
 #endif
+    if (chip_id == T6050)
+        return hv_t6050_n1_census_hvc(regs);
     if (regs[0] != HV_WINDOWS_N1_READ_CALL)
         return false;
 
@@ -552,6 +555,8 @@ int hv_windows_n1_prepare(void *descriptor, size_t size)
     if (n1_is_gen3_apcie())
         return n1_gen3_prepare(descriptor, size);
 #endif
+    if (chip_id == T6050)
+        return hv_t6050_n1_prepare(descriptor, size);
     return n1_prepare(descriptor, size, false);
 }
 
@@ -561,6 +566,8 @@ int hv_windows_n1_acquire(void *descriptor, size_t size)
     if (n1_is_gen3_apcie())
         return n1_gen3_prepare(descriptor, size);
 #endif
+    if (chip_id == T6050)
+        return hv_t6050_n1_prepare(descriptor, size);
     return n1_prepare(descriptor, size, true);
 }
 
@@ -677,6 +684,8 @@ bool hv_windows_n1_relink_hvc(u64 regs[4])
     if (n1_gen3_prepared || n1_is_gen3_apcie())
         return n1_gen3_relink_hvc(regs);
 #endif
+    if (chip_id == T6050)
+        return hv_t6050_n1_relink_hvc(regs);
     if (regs[0] != HV_WINDOWS_N1_RELINK_CALL)
         return false;
     int status = HV_WINDOWS_N1_RELINK_UNAVAILABLE;

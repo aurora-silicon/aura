@@ -424,6 +424,9 @@ bool hv_fb_init(struct boot_args *gba)
     gba->video.base = (u64)hv_fb_shadow;
     gba->video.height = height;
     gba->video.depth = (gba->video.depth & ~0xffUL) | 32;
+    /* Guest PrePi reads guest boot_args with MMU/caches off before enabling Stage-1. */
+    dc_civac_range(gba, sizeof(*gba));
+    sysop("dsb sy");
     printf("HV: BGRA shadow %p -> X2R10G10B10 scanout %p (%ux%u), read %s\n", hv_fb_shadow,
            hv_fb_scanout, hv_fb_stride_px, hv_fb_height,
            hv_fb_source_cached ? "write-back alias" : "non-cacheable");
@@ -594,7 +597,7 @@ static char hv_fb_banner_lines[3][160];
 
 static void hv_fb_stamp_banner_scanout(void);
 
-#define HV_FB_LOGSTRIP_ROWS  16
+#define HV_FB_LOGSTRIP_ROWS  23
 #define HV_FB_LOGSTRIP_PITCH 34
 static u32 hv_fb_logstrip_top(void);
 static void hv_fb_stamp_logstrip_scanout(void);
@@ -718,7 +721,7 @@ void hv_fb_convert_slice(u32 lines)
     }
     if (hv_fb_banner_active && start < 128)
         hv_fb_stamp_banner_scanout();
-    if (end > hv_fb_logstrip_top())
+    if (logstrip_vis && end > logstrip_top)
         hv_fb_stamp_logstrip_scanout();
 
 #ifndef RELEASE

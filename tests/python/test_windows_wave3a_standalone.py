@@ -880,12 +880,13 @@ def test_wave3a_caps_and_standalone_lifecycle_contracts():
 
     rows = caps_rows((WIN / "hv_platform.c").read_text())
     expected_caps = {
-        "standalone_launcher_map": ["T8142", "T6030"],
+        "standalone_launcher_map": ["T8142", "T6030", "T6050"],
         "standalone_no_tso": ["T8142"],
-        "standalone_guest_compat": ["T8142"],
-        "standalone_mtp": ["T8142", "T6030"],
-        "standalone_n1": ["T8142"],
-        "standalone_unified_display": ["T8142", "T6030"],
+        "standalone_guest_compat": ["T8142", "T6050"],
+        "standalone_mtp": ["T8142", "T6030", "T6050"],
+        "standalone_n1": ["T8142", "T6050"],
+        "standalone_unified_display": ["T8142", "T6030", "T6050"],
+        "standalone_nested_el2": ["T6050"],
     }
     for name, want in expected_caps.items():
         enabled = [field(r, "chip_id") for r in rows if field(r, name) == "true"]
@@ -1329,6 +1330,8 @@ static void iodev_console_flush(void) {{}}
 static void flush_and_reboot(void) {{ reboot_calls++; }}
 static bool hv_windows_mtp_stop(void) {{ mtp_stop_calls++; return true; }}
 static void hv_windows_quarantine(void) {{ quarantine_calls++; }}
+static void hv_t6050_standalone_map_sgx_regions(const void *g, u64 b, u64 t)
+{{ (void)g; (void)b; (void)t; }}
 static void hv_t8132_power_wireless_rail(void) {{}}
 static bool hv_t8132_trim_standalone_layout(u64 orig_mem_top, u64 *g, u64 *t)
 {{ (void)orig_mem_top; (void)g; (void)t; return true; }}

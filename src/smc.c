@@ -518,10 +518,9 @@ int smc_adt_function_reset_keep_awake(const char *path, u32 settle_ms)
     if (ret)
         return ret;
 
-    smc_dev_t *smc = smc_init_timed(2000000);
+    smc_dev_t *smc = smc_init_adopt_timed(2000000);
     if (!smc)
         return -1;
-    smc_set_timeout(smc, 2000000);
     for (u32 level = 0; level < 2 && !ret; level++) {
         ret = smc_adt_function_write(smc, &fn, level);
         mdelay(settle_ms);

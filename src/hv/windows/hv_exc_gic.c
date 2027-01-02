@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hv_exc_internal.h"
+#include "hv_sdxc_t6050.h"
 
 /*
  * Unified software GICv3 CPU interface carrier, backed by hv_gic_cpuif.{h,c}
@@ -229,8 +230,10 @@ static bool hv_t8152_gic_deactivate_spi_global(u32 intid)
         gicv3_cpuif_clear_pending(&t8152_cpuif[i], intid);
     }
     if (was_active) {
-        if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
+        if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid)) {
             aic_set_mask(hv_aic_alias_to_physical(intid), false);
+            hv_t6050_pcie_msi_set_mask(intid, false);
+        }
     }
     return was_active;
 }
@@ -1228,8 +1231,10 @@ static bool hv_soft_gic_access_common(u64 cpu, u32 crn, u32 crm, u32 op2, u32 ke
                 gicv3_cpuif_deactivate(&t8152_cpuif[i], intid);
                 gicv3_cpuif_clear_pending(&t8152_cpuif[i], intid);
             }
-            if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid))
+            if (hv_aic_alias_is_owned(intid) && hv_vgic3_spi_enabled(intid)) {
                 aic_set_mask(hv_aic_alias_to_physical(intid), false);
+                hv_t6050_pcie_msi_set_mask(intid, false);
+            }
         } else if (!trapall) {
             if (intid == HV_VGIC_TIMER_P_INTID && !hv_timer_firing(mrs(CNTP_CTL_EL02)))
                 gicv3_cpuif_clear_pending(c, intid);

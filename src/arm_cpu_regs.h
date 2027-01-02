@@ -100,6 +100,13 @@
 #define ESR_ISS_DABORT_WnR   BIT(6)
 #define ESR_ISS_DABORT_DFSC  GENMASK(5, 0)
 
+#define ESR_ISS_SERROR_IDS        BIT(24)
+#define ESR_ISS_SERROR_AET        GENMASK(12, 10)
+#define ESR_ISS_SERROR_AET_UC     0u
+#define ESR_ISS_SERROR_EA         BIT(9)
+#define ESR_ISS_SERROR_DFSC       GENMASK(5, 0)
+#define ESR_ISS_SERROR_DFSC_ASYNC 0x11u
+
 #define SAS_8B  0
 #define SAS_16B 1
 #define SAS_32B 2

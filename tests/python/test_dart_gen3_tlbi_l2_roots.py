@@ -55,6 +55,7 @@ static uintptr_t last_aperture;
 static u64 last_lo, last_hi;
 static u64 pool[10][SZ_16K / 8] __attribute__((aligned(SZ_16K)));
 static void *freed[10];
+static u32 read32(u64 addr) { (void)addr; return 0; }
 static void write32(u64 addr, u32 value) { (void)addr; (void)value; writes++; }
 static int poll32(u64 addr, u32 mask, u32 value, unsigned us)
 {

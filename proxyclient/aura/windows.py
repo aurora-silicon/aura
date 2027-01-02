@@ -494,6 +494,9 @@ N1_RESOURCES = ((0x1cb0000000, 0x200000), (0x488000000, 0x20000),
                 (0x488028000, 0x4000), (0x48f010000, 0x1000),
                 (0x39a000300, 4), (0xb80000000, 0x600000))
 N1_RESOURCE_SIZES = tuple(size for _, size in N1_RESOURCES)
+N1_RESOURCES_J714S = ((0x1cb0000000, 0x200000), (0x410000000, 0x20000),
+                      (0x410028000, 0x4000), (0x417010000, 0x1000),
+                      (0x29c000140, 4), (0xb80000000, 0x600000))
 # Retained J813 PMGR ADT frequencies, independently decoded from hardware.
 # ADT records are {kHz, mV}; index 0 is command state 2 (state 1 is a 300 MHz floor).
 # Preserve the P17/P18 ordering: this firmware ladder is not monotonic.
@@ -814,7 +817,7 @@ def plan_profile(filename):
     require(serial in ("disabled", "capture", "cdc"), "unsupported serial capture policy")
     n1 = profile.get("n1", "disabled")
     require(n1 in ("disabled", "auto", "j813-v1", "j813-acquire-v1",
-                   "j815-v1", "j815-acquire-v1", "j804-v1", "t8152-v1"),
+                   "j815-v1", "j815-acquire-v1", "j804-v1", "t8152-v1", "j714s-v1"),
             "unsupported N1 handoff profile")
     if n1 in ("j813-v1", "j813-acquire-v1"):
         require(chip == 0x8142 and model == "Mac17,3",
@@ -827,6 +830,9 @@ def plan_profile(filename):
                 "J804 N1 handoff requires chip 0x8152 and model Mac18,1")
     elif n1 == "t8152-v1":
         require(chip == 0x8152, "T8152 N1 handoff requires chip 0x8152")
+    elif n1 == "j714s-v1":
+        require(chip == 0x6050 and model == "Mac17,9",
+                "J714s N1 handoff requires chip 0x6050 and model Mac17,9")
     mtp = profile.get("mtp", "disabled")
     if mtp == "rtkit-handoff":
         mtp = next((k for k, v in MTP_PROFILES.items()
@@ -1395,6 +1401,10 @@ def validate_n1_descriptor(descriptor):
                     for (base, size), want in zip(resources, N1_RESOURCE_SIZES)),
                 "N1 descriptor resource mismatch")
         profile = "j804-v1" if header[5] == 0x22 else "t8152-v1"
+    elif header == (0x4831574e, 1, N1_BYTES, 7, 0x6050, 0x08, 0x32354776,
+                    0x100, 0x101, 0x102, 0):
+        require(resources == N1_RESOURCES_J714S, "N1 descriptor resource mismatch")
+        profile = "j714s-v1"
     else:
         require(False, "N1 descriptor ABI or target identity mismatch")
     return {"profile": profile, "sha256": hashlib.sha256(descriptor).hexdigest(),
@@ -1406,7 +1416,7 @@ def prepare_n1_handoff(hv):
     if hv.windows_n1 == "disabled":
         return None
     require(hv.windows_n1 in ("j813-v1", "j813-acquire-v1", "j815-v1", "j815-acquire-v1",
-                              "j804-v1", "t8152-v1") and
+                              "j804-v1", "t8152-v1", "j714s-v1") and
             hv.windows_initialized,
             "N1 handoff requires successful Windows HV initialization")
     require(not hv.windows_n1_attempted, "N1 handoff cannot be retried; load a fresh Aura resident")

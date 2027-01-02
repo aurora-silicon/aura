@@ -70,6 +70,7 @@ static void *backing;
 static bool cleaned; /* the zeroes are in RAM, for a device that does not see the caches */
 static bool dart_has_failed(dart_dev_t *d) { return !d || d->failed; }
 static bool dart_locked_pt_writable(dart_dev_t *d) { return false; }
+static u32 read32(u64 addr) { (void)addr; return 0; }
 static void write32(u64 address, u32 value) { writes++; }
 static int poll32(u64 address, u32 mask, u32 value, unsigned timeout)
 {

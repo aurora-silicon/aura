@@ -365,8 +365,14 @@ u32 read32(u64 addr)
         }
         return mock_protect;
     }
+    if (off == 0x04ULL)
+        return 0; /* PARAMS2 (no CTC_FLUSH on v1) */
+    if (off == 0x08ULL)
+        return 0x201U; /* PARAMS3 (T8110 v2.1) */
     if (off == 0x80ULL)
         return 0; /* TLB flush complete */
+    if (off == 0x600ULL)
+        return 0; /* CTC_FLUSH complete */
     if (off >= 0x1000ULL && off < 0x1040ULL)
         return mock_tcr[(off - 0x1000ULL) / 4ULL];
     if (off >= 0x1400ULL && off < 0x1440ULL)
@@ -566,6 +572,18 @@ def test_hv_audio_j813_runtime_safety_and_live_adt_e2e(tmp_path):
     (stubs / "memory.h").write_text(SEP_STUBS["memory.h"])
     (stubs / "exception.h").write_text(SEP_STUBS["exception.h"])
     (stubs / "adt.h").write_text(SEP_STUBS["adt.h"])
+    (stubs / "adt_gpio.h").write_text(
+        "#pragma once\n#include \"types.h\"\n"
+        "#define ADT_GPIO_PIN_DATA     BIT(0)\n"
+        "#define ADT_GPIO_PIN_MODE     GENMASK(3, 1)\n"
+        "#define ADT_GPIO_PIN_MODE_IN  7\n"
+        "#define ADT_GPIO_PIN_PERIPH   GENMASK(6, 5)\n"
+        "#define ADT_GPIO_PIN_INPUT_EN BIT(9)\n"
+        "struct adt_gpio_pin { u64 reg; bool active_high; };\n"
+        "static inline int adt_gpio_function_pin(const void *adt, int node, const char *prop,\n"
+        "                                        struct adt_gpio_pin *pin)\n"
+        "{ (void)adt; (void)node; (void)prop; (void)pin; return 1; }\n"
+    )
     (stubs / "hv.h").write_text(SEP_STUBS["hv.h"])
     (stubs / "utils.h").write_text(SEP_STUBS["utils.h"])
     (stubs / "malloc.h").write_text(

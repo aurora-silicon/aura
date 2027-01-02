@@ -473,10 +473,11 @@ def test_hv_audio_t8152_j804_and_j873_e2e(tmp_path):
         "static inline void dc_civac_range(void *p, size_t n) { (void)p; (void)n; }\n"
         "static inline void mmu_add_mapping(u64 v, u64 p, size_t s, int a, int r) "
         "{ (void)v; (void)p; (void)s; (void)a; (void)r; }\n"
+        "static inline void mmu_flush_own_tlb(void) {}\n"
     )
     (stubs / "exception.h").write_text(
         "#pragma once\n"
-        "enum exc_guard_t { GUARD_OFF = 0, GUARD_MARK = 1, GUARD_SILENT = 2 };\n"
+        "enum exc_guard_t { GUARD_OFF = 0, GUARD_SKIP = 1, GUARD_MARK = 2, GUARD_SILENT = 4 };\n"
         "extern volatile enum exc_guard_t exc_guard;\nextern volatile int exc_count;\n"
     )
     (stubs / "adt.h").write_text(
@@ -493,6 +494,18 @@ def test_hv_audio_t8152_j804_and_j873_e2e(tmp_path):
         "int adt_next_sibling_offset(void *a, int node);\n"
         "#define ADT_FOREACH_CHILD(a, n) for (int _p = (n), _c = adt_first_child_offset(a, _p); "
         "_c >= 0 && ((n) = _c, 1); _c = adt_next_sibling_offset(a, _c))\n"
+    )
+    (stubs / "adt_gpio.h").write_text(
+        "#pragma once\n#include \"types.h\"\n"
+        "#define ADT_GPIO_PIN_DATA     BIT(0)\n"
+        "#define ADT_GPIO_PIN_MODE     GENMASK(3, 1)\n"
+        "#define ADT_GPIO_PIN_MODE_IN  7\n"
+        "#define ADT_GPIO_PIN_PERIPH   GENMASK(6, 5)\n"
+        "#define ADT_GPIO_PIN_INPUT_EN BIT(9)\n"
+        "struct adt_gpio_pin { u64 reg; bool active_high; };\n"
+        "static inline int adt_gpio_function_pin(const void *adt, int node, const char *prop,\n"
+        "                                        struct adt_gpio_pin *pin)\n"
+        "{ (void)adt; (void)node; (void)prop; (void)pin; return 1; }\n"
     )
     (stubs / "hv.h").write_text(
         "#pragma once\n#include \"types.h\"\n"

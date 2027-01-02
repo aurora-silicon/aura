@@ -24,6 +24,7 @@
 #include "heapblock.h"
 #include "hv_aic_alias.h"
 #include "hv_platform.h"
+#include "hv_sdxc_t6050.h"
 #include "hv_vgic.h"
 #include "smp.h"
 #include "soc.h"
@@ -253,6 +254,7 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                         read32(aic->base + aic->regs.tgt_cpu + phys * 4) == 0)
                         aic_set_affinity((int)phys, boot_cpu_idx);
                     aic_set_mask((int)phys, false);
+                    hv_t6050_pcie_msi_set_mask(irq_num, false);
                     hv_vgic_arm_device_delivery(irq_num);
                 }
             }
@@ -270,8 +272,10 @@ static bool handle_vgic_dist_access(struct exc_info *ctx, u64 addr, u64 *val, bo
                 u32 bit = (u32)__builtin_ctz(newly_disabled);
                 newly_disabled &= newly_disabled - 1;
                 u32 irq_num = 32 * reg_num + bit;
-                if (hv_aic_alias_is_owned(irq_num))
+                if (hv_aic_alias_is_owned(irq_num)) {
                     aic_set_mask((int)hv_aic_alias_to_physical(irq_num), true);
+                    hv_t6050_pcie_msi_set_mask(irq_num, true);
+                }
                 hv_gic_spi_disable(irq_num);
             }
         }
@@ -714,15 +718,25 @@ u64 hv_vgic3_get_igrpen1(void)
 #define V2M_SPI_BASE_T6030 144U
 /* T8132 maps apcie MSI vectors 0..15 (AIC 1506..1521) onto SPIs 160..175. */
 #define V2M_SPI_BASE_T8132  160U
+/* J714s/T6050 live ADT has zero AIC3 lines in [205..255]; 208..239 is 16-aligned and < 256. */
+#define V2M_SPI_BASE_T6050  208U
 #define V2M_SPI_COUNT_T6031 16U
+#define V2M_SPI_COUNT_T6050 32U
 
 static u32 v2m_spi_base(void)
 {
     if (chip_id == T8132)
         return V2M_SPI_BASE_T8132;
+    if (chip_id == T6050)
+        return V2M_SPI_BASE_T6050;
     if (chip_id == T6030 || chip_id == T6040 || chip_id == T6041)
         return V2M_SPI_BASE_T6030;
     return V2M_SPI_BASE_T6031;
+}
+
+static u32 v2m_spi_count(void)
+{
+    return (chip_id == T6050) ? V2M_SPI_COUNT_T6050 : V2M_SPI_COUNT_T6031;
 }
 
 extern void hv_gic_cpuif_set_pending(u32 intid);
@@ -733,12 +747,13 @@ static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, boo
     UNUSED(width);
     u64 off = addr - V2M_BASE_T6031;
     u32 spi_base = v2m_spi_base();
+    u32 spi_count = v2m_spi_count();
 
     if (write) {
         if (off == 0x040) {
             /* MSI_SETSPI_NS: software trigger for SPI in [SPIBase, SPIBase + SPICount). */
             u32 intid = (u32)(*val & 0x3ffU);
-            if (intid >= spi_base && intid < spi_base + V2M_SPI_COUNT_T6031 &&
+            if (intid >= spi_base && intid < spi_base + spi_count &&
                 hv_vgic3_spi_enabled(intid)) {
                 hv_gic_cpuif_set_pending(intid);
             }
@@ -748,7 +763,7 @@ static bool handle_vgic_v2m_access(struct exc_info *ctx, u64 addr, u64 *val, boo
 
     switch (off) {
         case 0x008: /* MSI_TYPER: [25:16]=BaseSPI, [9:0]=NumSPIs */
-            *val = ((u64)spi_base << 16) | (u64)V2M_SPI_COUNT_T6031;
+            *val = ((u64)spi_base << 16) | (u64)spi_count;
             break;
         case 0xFCC: /* MSI_IIDR: Implementer=0x43B (ARM Ltd) */
             *val = 0x0000043BULL;
@@ -858,13 +873,14 @@ void hv_vgicv3_init(void)
     hv_dbg_printf("HV vGIC DEBUG: mapping startup-carrier redistributors into guest space\n");
     hv_map_hook(redist_base, handle_vgic_redist_access, ((0x20000) * num_cpus));
 
-    if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T8132 ||
-        chip_id == T6040 || chip_id == T6041 || chip_id == T8152 ||
+    if (chip_id == T6030 || chip_id == T6031 || chip_id == T6034 || chip_id == T6050 ||
+        chip_id == T8132 || chip_id == T6040 || chip_id == T6041 || chip_id == T8152 ||
         (chip_id == T8103 && hv_windows_nested_el2_enabled())) {
 #ifndef RELEASE
         u32 spi_base = v2m_spi_base();
+        u32 spi_count = v2m_spi_count();
         hv_dbg_printf("HV vGIC DEBUG: mapping GICv2m MSI frame at 0x%lx (SPIs %u..%u)\n",
-                      V2M_BASE_T6031, spi_base, spi_base + V2M_SPI_COUNT_T6031 - 1);
+                      V2M_BASE_T6031, spi_base, spi_base + spi_count - 1);
 #endif
         hv_map_hook(V2M_BASE_T6031, handle_vgic_v2m_access, 0x1000);
     }

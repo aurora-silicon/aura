@@ -275,6 +275,7 @@ static u8 *hv_nv2_pages[MAX_CPUS];
 static int hv_nv2_ich_lrs = 8;
 static bool hv_nv2_capable;
 static bool hv_nv2_disarmed;
+static u64 hv_nv2_armed_mask;
 extern u64 hv_cpus_in_guest;
 
 static inline struct hv_nv2_cpu *hv_nv2_this(void)
@@ -326,6 +327,7 @@ void hv_nv2_init(void)
     /* Shadow Stage-2 pool (48 MiB) is allocated lazily on first L2 VM entry. */
     hv_nv2_capable = true;
     hv_nv2_disarmed = false;
+    __atomic_store_n(&hv_nv2_armed_mask, 0, __ATOMIC_RELEASE);
     printf("HV NV2: initialized mode=%s (LRs=%d, fgt=%d, ID_AA64MMFR2=0x%lx, ID_AA64MMFR4=0x%lx)\n",
            hv_nv2_has_hw_nv2() ? "hw-NV2" : "sw-vEL2", hv_nv2_ich_lrs, (int)hv_nv2_has_fgt(),
            mrs(SYS_ID_AA64MMFR2_EL1), mrs(SYS_ID_AA64MMFR4_EL1));
@@ -430,8 +432,13 @@ void hv_nv2_cpu_arm(void)
     for (int i = 0; i < hv_nv2_ich_lrs; i++)
         hv_nv2_ich_lr_write(i, 0);
     /* Clear stale iBoot timer state and CNTVOFF so L1 Virtual EL2 starts in
-     * architectural EL2 timebase (CNTVCT_EL0 == CNTPCT_EL0). */
-    msr(CNTVOFF_EL2, 0);
+     * architectural EL2 timebase (CNTVCT_EL0 == CNTPCT_EL0). Also reset
+     * stolen_time on BSP so secondary CPUs that enter non-NV2 EL1 (e.g.
+     * hypervisorlaunchtype off) never diverge from CPU 0's CNTVOFF_EL2=0. */
+    if (cpu == boot_cpu_idx)
+        hv_reset_stolen_time();
+    else
+        msr(CNTVOFF_EL2, 0);
     msr(NV2_CNTP_CTL02, 0);
     msr(NV2_CNTV_CTL02, 0);
     if (has_hw_nv2) {
@@ -456,6 +463,7 @@ void hv_nv2_cpu_arm(void)
     sysop("isb");
 
     c->armed = true;
+    __atomic_fetch_or(&hv_nv2_armed_mask, BIT(cpu), __ATOMIC_RELEASE);
     if (!has_hw_nv2)
         hv_sw_vel2_cpu_arm(cpu);
     hv_refresh_cntpct_fastpath_cpu();
@@ -518,6 +526,7 @@ bool hv_nv2_cpu_disarm(void)
     sysop("isb");
 
     c->armed = false;
+    __atomic_fetch_and(&hv_nv2_armed_mask, ~BIT(cpu), __ATOMIC_RELEASE);
     hv_nv2_disarmed = true;
     hv_windows_disable_nested_el2();
     hv_t8152_gic_reset_for_el1();
@@ -549,6 +558,11 @@ bool hv_nv2_cpu_armed(void)
 {
     u64 cpu = smp_id();
     return cpu < MAX_CPUS && hv_nv2_cpus[cpu].armed;
+}
+
+bool hv_nv2_any_armed(void)
+{
+    return __atomic_load_n(&hv_nv2_armed_mask, __ATOMIC_ACQUIRE) != 0;
 }
 
 bool hv_nv2_cpu_in_child(void)

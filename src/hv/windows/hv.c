@@ -23,6 +23,7 @@
 #include "hv_el2_acct.h"
 #include "hv_exit_record.h"
 #include "hv_hib_layout.h"
+#include "hv_sdxc_t6050.h"
 #include "hv_logstrip.h"
 #include "hv_pcie_t6030.h"
 #include "hv_platform.h"
@@ -37,6 +38,7 @@
 #include "hv_soc_sleep.h"
 #include "hv_sw_vel2.h"
 #include "hv_trial.h"
+#include "windows_n1.h"
 #include "malloc.h"
 #include "mcc.h"
 #include "memory.h"
@@ -1452,6 +1454,11 @@ int hv_start(void *entry, u64 regs[4])
 #ifdef AURA_CSM_SMC
     hv_csm_power_close();
 #endif
+    const char *why = ret == 1 ? "guest SYSTEM_OFF" :
+                      ret == 2 ? "guest SYSTEM_RESET" :
+                                 "guest session failed or refused";
+    hv_sdxc_t6050_teardown(why);
+    hv_tbt_t6050_teardown();
     return ret;
 }
 
@@ -3618,6 +3625,55 @@ static bool hv_standalone_map_high_ram(u64 orig_mem_top)
     return true;
 }
 
+static void hv_t6050_standalone_map_sgx_regions(const void *guest_adt, u64 guest_phys_base,
+                                                u64 mem_top)
+{
+    if (chip_id != T6050 || board_id != 0x08)
+        return;
+
+    int gchosen = adt_path_offset(guest_adt, "/chosen");
+    u32 uval = 0;
+    if (gchosen < 0 ||
+        ADT_GETPROP(guest_adt, gchosen, HV_WINDOWS_UNIFIED_DISPLAY_PROPERTY, &uval) !=
+            sizeof(uval) ||
+        uval != 1)
+        return;
+
+    u64 mapped_ram_top = mem_top;
+    if (ram_base && mem_size_actual && mem_size_actual <= UINT64_MAX - ram_base) {
+        u64 phys_top = ALIGN_DOWN(ram_base + mem_size_actual, SZ_16K);
+        if (phys_top > mapped_ram_top)
+            mapped_ram_top = phys_top;
+    }
+
+    static const char *const sgx_regions[] = {
+        "gfx-handoff", "gpu-region", "gfx-shared-region", "gfx-shared-l2-region",
+        "gfx-data",    "gfx1-data",
+    };
+    int sgx = adt_path_offset(adt, "/arm-io/sgx");
+    if (sgx < 0)
+        return;
+
+    for (size_t i = 0; i < ARRAY_SIZE(sgx_regions); i++) {
+        char pname[40];
+        u64 rbase = 0, rsize = 0;
+        snprintf(pname, sizeof(pname), "%s-base", sgx_regions[i]);
+        if (ADT_GETPROP(adt, sgx, pname, &rbase) != sizeof(rbase))
+            continue;
+        snprintf(pname, sizeof(pname), "%s-size", sgx_regions[i]);
+        if (ADT_GETPROP(adt, sgx, pname, &rsize) != sizeof(rsize) || !rsize)
+            continue;
+        if (((rbase | rsize) & (SZ_16K - 1)) || rbase + rsize < rbase ||
+            rbase + rsize > (1ULL << 42))
+            continue;
+        if (rbase < guest_phys_base || rbase + rsize > mapped_ram_top) {
+            if (hv_map_hw(rbase, rbase, rsize) < 0)
+                printf("HV: T6050 GPU: failed to map %s 0x%lx+0x%lx\n", sgx_regions[i], rbase,
+                       rsize);
+        }
+    }
+}
+
 int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
 {
     if (!mu_image || !mu_size) {
@@ -3722,6 +3778,14 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     } else if (hv_map_hw(0x4000, 0x4000, cur_boot_args.phys_base - 0x4000) < 0) {
         printf("HV: failed to map MMIO [0x4000, 0x%lx)\n", cur_boot_args.phys_base);
         goto fail;
+    }
+    if (chip_id == T6050) {
+        /* Map only the ISP WDT window (avoiding isp-exclave-s-proxy at
+         * 0x5c1800000..0x5c28b0000). */
+        if (hv_map_hw(0x5c3b50000ULL, 0x5c3b50000ULL, 0x8000ULL) < 0) {
+            printf("HV: T6050 standalone failed to map ISP WDT\n");
+            goto fail;
+        }
     }
     if (chip_id == T8103) {
         /* Apple T8103 apcie rejects Device-nGnRnE writes to PCIe BAR space with L2C
@@ -4102,6 +4166,7 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
     }
     if (caps->standalone_launcher_map && !hv_standalone_map_high_ram(orig_mem_top))
         goto fail;
+    hv_t6050_standalone_map_sgx_regions(guest_adt, guest_phys_base, mem_top);
     if (chip_id == T8132)
         hv_t8132_finish_standalone_setup(guest_adt, guest_adt_size, mem_top);
 
@@ -4475,6 +4540,15 @@ static int hv_start_session(void *entry, u64 regs[4])
     }
 #endif
 
+    if (chip_id == T6050 && board_id == 0x08) {
+        const struct boot_args *gba = (const struct boot_args *)regs[0];
+        if (gba && gba->mem_size > 0 &&
+            hv_sdxc_t6050_prepare(gba->phys_base, gba->mem_size) < 0)
+            printf("HV: T6050: SDXC setup failed (non-fatal)\n");
+        if (hv_tbt_t6050_prepare() < 0)
+            printf("HV: T6050: TBT1 apciec1 ECAM hook failed (non-fatal)\n");
+    }
+
     hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
 
     hv_t8152_quiesce_guest_vtimer(true);
@@ -4518,6 +4592,7 @@ static int hv_start_session(void *entry, u64 regs[4])
      */
     hv_arm_tick(false);
     sysop("isb");
+    hv_sync_cntvoff();
     hv_enter_guest(regs[0], regs[1], regs[2], regs[3], entry);
     __atomic_store_n(&hv_sysreg_fastpath_flags, 0, __ATOMIC_RELEASE);
     memset(hv_cntpct_fastpath_cpu, 0, sizeof(hv_cntpct_fastpath_cpu));
@@ -4626,6 +4701,7 @@ static void hv_init_secondary(struct hv_secondary_info_t *info, u64 arm_nv2)
         sysop("isb");
     }
     hv_refresh_cntpct_fastpath_cpu();
+    hv_sync_cntvoff();
 }
 
 /*
@@ -4690,6 +4766,7 @@ static void hv_enter_secondary(void *entry, u64 regs[4])
         sysop("isb");
     }
 
+    hv_sync_cntvoff();
     if (stack) {
         /*
          * The trampoline moves SP with DAIF fully masked and restores DAIF before
@@ -5401,6 +5478,8 @@ void hv_maybe_exit(void)
 
 static void hv_tick_host_io(struct exc_info *ctx)
 {
+    if (hv_standalone_mu_active())
+        return;
     usb_proxy_ctl_service(uartproxy_iodev);
     iodev_handle_events(uartproxy_iodev);
     if (iodev_can_read(uartproxy_iodev)) {

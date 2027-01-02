@@ -21,7 +21,7 @@
 static DECLARE_SPINLOCK(ls_lock);
 
 struct ls_ring {
-    char line[HV_LOGSTRIP_GUEST_LINES][HV_LOGSTRIP_COLS + 1];
+    char line[HV_LOGSTRIP_MAX_LINES][HV_LOGSTRIP_COLS + 1];
     u32 lines; /* capacity in use: HOST_LINES or GUEST_LINES */
     u32 head;  /* next slot */
     u32 count;
@@ -116,7 +116,11 @@ bool hv_logstrip_visible(void)
 {
     if (__atomic_load_n(&ls_forced, __ATOMIC_ACQUIRE))
         return true;
-    return __atomic_load_n(&ls_started, __ATOMIC_ACQUIRE) && ls_seconds() < HV_LOGSTRIP_SECONDS;
+    /* Keep normal boots clean and fast; show the strip automatically only if
+     * shadow FB stays active past 60 s (e.g. a silent firmware/boot hang). */
+    u64 secs = ls_seconds();
+    return __atomic_load_n(&ls_started, __ATOMIC_ACQUIRE) && secs >= 60 &&
+           secs < HV_LOGSTRIP_SECONDS;
 }
 
 static u32 ls_copy_ring(const struct ls_ring *r, char rows[][HV_LOGSTRIP_COLS + 1], u32 n,

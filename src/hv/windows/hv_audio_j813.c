@@ -27,6 +27,7 @@
 
 #include "hv_audio_j813.h"
 #include "adt.h"
+#include "adt_gpio.h"
 #include "cpu_regs.h"
 #include "exception.h"
 #include "hv.h"
@@ -36,14 +37,21 @@
 #include "string.h"
 #include "utils.h"
 
-#define J704_BOARD_ID 0x22
-#define J813_BOARD_ID 0x24
-#define J815_BOARD_ID 0x26
+#define J714S_BOARD_ID 0x08
+#define J704_BOARD_ID  0x22
+#define J813_BOARD_ID  0x24
+#define J815_BOARD_ID  0x26
 
-#define T8110_TLB_CMD          0x80UL
-#define T8110_TLB_CMD_BUSY     BIT(31)
-#define T8110_TLB_FLUSH_SID    (1U << 8)
+#define T8110_PARAMS2             0x04UL
+#define T8110_PARAMS2_CTC_FLUSH   BIT(4)
+#define T8110_PARAMS3             0x08UL
+#define T8110_PARAMS3_VER_MASK    0xfffU
+#define T8110_TLB_CMD             0x80UL
+#define T8110_TLB_CMD_BUSY        BIT(31)
+#define T8110_TLB_CMD_V2_FLUSH    BIT(15)
+#define T8110_TLB_FLUSH_SID       (1U << 8)
 #define T8110_PROTECT             0x200UL
+#define T8110_CTC_FLUSH           0x600UL
 #define T8110_ENABLE_STREAMS(sid) (0xc00UL + 4UL * ((sid) >> 5))
 #define T8110_TCR(sid)            (0x1000UL + 4UL * (sid))
 #define T8110_TTBR(sid)        (0x1400UL + 4UL * (sid))
@@ -125,6 +133,18 @@ static bool safe_read32(u64 pa, u32 *out)
     return true;
 }
 
+static bool safe_write32(u64 pa, u32 val)
+{
+    enum exc_guard_t saved = exc_guard;
+    int before = exc_count;
+    exc_guard = GUARD_SKIP | GUARD_SILENT;
+    write32(pa, val);
+    sysop("dsb sy");
+    sysop("isb");
+    exc_guard = saved;
+    return exc_count == before;
+}
+
 static inline u64 t8110_table_pte(u64 pa)
 {
     return FIELD_PREP(T8110_PTE_OFFSET, pa >> T8110_TTBR_SHIFT) | T8110_PTE_VALID;
@@ -202,7 +222,32 @@ static void audio_gen3_tlbi(u64 aperture, u64 route, u32 sid)
 
 static bool t8110_flush_sid(u64 dart_base, u32 sid)
 {
-    write32(dart_base + T8110_TLB_CMD, T8110_TLB_FLUSH_SID | sid);
+    u32 p2 = 0, p3 = 0;
+
+    if (safe_read32(dart_base + T8110_PARAMS2, &p2) && (p2 & T8110_PARAMS2_CTC_FLUSH)) {
+        if (!safe_write32(dart_base + T8110_CTC_FLUSH, 1U))
+            return false;
+        int ctc_ok = 0;
+        for (int i = 0; i < 10000; i++) {
+            u32 cv = 0;
+            if (!safe_read32(dart_base + T8110_CTC_FLUSH, &cv))
+                return false;
+            if (!(cv & 1U)) {
+                ctc_ok = 1;
+                break;
+            }
+            udelay(1);
+        }
+        if (!ctc_ok)
+            return false;
+    }
+
+    u32 cmd = T8110_TLB_FLUSH_SID | sid;
+    if (safe_read32(dart_base + T8110_PARAMS3, &p3) && (p3 & T8110_PARAMS3_VER_MASK) >= 0x202U)
+        cmd |= T8110_TLB_CMD_V2_FLUSH;
+
+    if (!safe_write32(dart_base + T8110_TLB_CMD, cmd))
+        return false;
     for (int i = 0; i < 10000; i++) {
         u32 v = 0;
         if (!safe_read32(dart_base + T8110_TLB_CMD, &v))
@@ -348,19 +393,23 @@ static bool extract_loc0_cal(int node, const char *prop_name, struct j804_aop_ca
 
 static u32 audio_t8142_amp_count(void)
 {
-    int i2c3 = adt_path_offset(adt, "/arm-io/i2c3");
-    if (i2c3 >= 0) {
-        u32 count = 0;
-        int child = i2c3;
-        ADT_FOREACH_CHILD(adt, child)
-        {
-            if (adt_is_compatible(adt, child, "audio-control,sn012776"))
-                count++;
+    static const char *const buses[2] = {"/arm-io/i2c1", "/arm-io/i2c3"};
+    u32 count = 0;
+
+    for (u32 b = 0; b < ARRAY_SIZE(buses); b++) {
+        int bus = adt_path_offset(adt, buses[b]);
+        if (bus >= 0) {
+            int child = bus;
+            ADT_FOREACH_CHILD(adt, child)
+            {
+                if (adt_is_compatible(adt, child, "audio-control,sn012776"))
+                    count++;
+            }
         }
-        if (count == 4U || count == 6U)
-            return count;
     }
-    return board_id == J813_BOARD_ID ? 4U : 6U;
+    if (count == 4U || count == 6U)
+        return count;
+    return (chip_id == T8142 && board_id == J813_BOARD_ID) ? 4U : 6U;
 }
 
 static void audio_j813_adt_metadata(struct j813_audio_handoff *h, u32 amp_count,
@@ -368,6 +417,8 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h, u32 amp_count,
 {
     struct j804_audio_handoff *b = &h->base;
     int spk = adt_path_offset(adt, "/arm-io/i2c3/audio-speaker");
+    if (spk < 0)
+        spk = adt_path_offset(adt, "/arm-io/i2c1/audio-speaker");
 
     if (spk >= 0) {
         u32 len = 0;
@@ -391,6 +442,45 @@ static void audio_j813_adt_metadata(struct j813_audio_handoff *h, u32 amp_count,
                 h->ext_amp_dcblk[0] = v[0];
                 h->ext_amp_dcblk[1] = v[1];
                 b->flags |= J813_AUDIO_FLAG_DCBLK_VALID;
+            }
+        }
+        u32 find_spid = 0;
+        if (write_j813_ext &&
+            ADT_GETPROP(adt, spk, "find-speaker-id", &find_spid) == sizeof(find_spid) &&
+            find_spid == 1U) {
+            static const char *const strap_props[2] = {"function-speaker-id0",
+                                                       "function-speaker-id1"};
+            u32 id = 0, resolved = 0;
+            for (u32 i = 0; i < 2U; i++) {
+                struct adt_gpio_pin pin;
+                u32 cfg = 0, val = 0;
+                if (adt_gpio_function_pin(adt, spk, strap_props[i], &pin) == 0 &&
+                    safe_read32(pin.reg, &cfg)) {
+                    u32 in = (cfg & ~(ADT_GPIO_PIN_MODE | ADT_GPIO_PIN_PERIPH)) |
+                             FIELD_PREP(ADT_GPIO_PIN_MODE, ADT_GPIO_PIN_MODE_IN) |
+                             ADT_GPIO_PIN_INPUT_EN;
+                    if (in != cfg && !safe_write32(pin.reg, in))
+                        continue;
+                    if (!safe_read32(pin.reg, &val))
+                        continue;
+                    u32 level = !!(val & ADT_GPIO_PIN_DATA) ^ !pin.active_high;
+                    id |= level << i;
+                    resolved++;
+                }
+            }
+            if (resolved > 0U) {
+                u32 vlen = 0;
+                const u8 *vids = adt_getprop(adt, spk, "valid-speaker-ids", &vlen);
+                bool listed = false;
+                if (vids) {
+                    for (u32 off = 0; off + 4U <= vlen; off += 4U) {
+                        if (le32_at(vids + off) == id)
+                            listed = true;
+                    }
+                }
+                b->speaker_id = listed ? id : 0xFFFFU;
+                printf("HV: T8142/T6050 Audio: sampled speaker_id=%u (listed=%u)\n", b->speaker_id,
+                       listed ? 1U : 0U);
             }
         }
     }
@@ -646,8 +736,11 @@ int hv_audio_j813_prepare(void)
         return 0;
     if (chip_id == T8152)
         return audio_t8152_prepare();
-    if (chip_id != T8142 ||
-        (board_id != J813_BOARD_ID && board_id != J815_BOARD_ID && board_id != J704_BOARD_ID))
+    bool supported =
+        (chip_id == T8142 &&
+         (board_id == J813_BOARD_ID || board_id == J815_BOARD_ID || board_id == J704_BOARD_ID)) ||
+        (chip_id == T6050 && board_id == J714S_BOARD_ID);
+    if (!supported)
         return 0;
 
     u64 dart_base = 0;
@@ -681,7 +774,9 @@ int hv_audio_j813_prepare(void)
     dc_civac_range(arena, HV_AUDIO_ARENA_SIZE);
     sysop("dsb sy");
     mmu_add_mapping((u64)arena, (u64)arena, HV_AUDIO_ARENA_SIZE, MAIR_IDX_NORMAL_NC, PERM_RW);
+    mmu_flush_own_tlb();
     memset(arena, 0, HV_AUDIO_ARENA_SIZE);
+    dc_civac_range(arena, HV_AUDIO_ARENA_SIZE);
     sysop("dsb sy");
 
     u32 mapped =

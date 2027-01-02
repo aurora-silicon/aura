@@ -541,7 +541,7 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .preferred_tick_cpu = -1,
     },
     {
-        /* T6050 (M5 Pro / Max: J714s, etc.); ADT-driven MTP discovery handles laptops. */
+        /* T6050 (M5 Pro, e.g. J714s); ADT-driven MTP discovery handles laptops. */
         .chip_id = T6050,
         .board_id = 0,
         .name = "T6050",
@@ -566,6 +566,13 @@ static const struct hv_soc_caps hv_soc_caps_table[] = {
         .log_tso_boot_sysregs = true,
         .release_non_proxy_usb = true,
         .restore_hpm_irqs = true,
+        .standalone_launcher_map = true,
+        .standalone_guest_compat = true,
+        .standalone_mtp = true,
+        .standalone_n1 = true,
+        .standalone_unified_display = true,
+        .standalone_nested_el2 = true,
+        .standalone_mu_slot_min_mb = 32,
         .map_el2_adt_alias = true,
         .preferred_tick_cpu = -1,
     },

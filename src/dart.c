@@ -74,19 +74,26 @@
 
 #define DART_T8110_TLB_CMD              0x80
 #define DART_T8110_TLB_CMD_BUSY         BIT(31)
+#define DART_T8110_TLB_CMD_V2_FLUSH     BIT(15)
 #define DART_T8110_TLB_CMD_OP           GENMASK(10, 8)
 #define DART_T8110_TLB_CMD_OP_FLUSH_ALL 0
 #define DART_T8110_TLB_CMD_OP_FLUSH_SID 1
 #define DART_T8110_TLB_CMD_STREAM       GENMASK(7, 0)
 
-#define DART_T8110_PARAMS2        0x4
-#define DART_T8110_PARAMS2_BYPASS BIT(0)
+#define DART_T8110_PARAMS2           0x4
+#define DART_T8110_PARAMS2_BYPASS    BIT(0)
+#define DART_T8110_PARAMS2_CTC_FLUSH BIT(4)
+
+#define DART_T8110_PARAMS3           0x8
+#define DART_T8110_PARAMS3_VER_MASK  0xfffU
 
 #define DART_T8110_PARAMS4          0xc
 #define DART_T8110_PARAMS4_NUM_SIDS GENMASK(8, 0)
 
 #define DART_T8110_PROTECT          0x200
 #define DART_T8110_PROTECT_TTBR_TCR BIT(0)
+
+#define DART_T8110_CTC_FLUSH        0x600
 
 #define DART_T8110_ENABLE_STREAMS  0xc00
 #define DART_T8110_DISABLE_STREAMS 0xc20
@@ -281,11 +288,23 @@ static void dart_t8110_tlb_invalidate(dart_dev_t *dart)
         return;
     /* ensure that the DART can see the updated pagetables before invalidating */
     dma_wmb();
-    write32(dart->regs + DART_T8110_TLB_CMD,
-            FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID) |
-                FIELD_PREP(DART_T8110_TLB_CMD_STREAM, dart->device));
+    if (read32(dart->regs + DART_T8110_PARAMS2) & DART_T8110_PARAMS2_CTC_FLUSH) {
+        write32(dart->regs + DART_T8110_CTC_FLUSH, 1U);
+        dma_wmb();
+        if (poll32(dart->regs + DART_T8110_CTC_FLUSH, 1U, 0, 100000)) {
+            printf("dart: DART_T8110_CTC_FLUSH did not clear.\n");
+            dart->failed = true;
+            return;
+        }
+    }
+    u32 ver = read32(dart->regs + DART_T8110_PARAMS3) & DART_T8110_PARAMS3_VER_MASK;
+    u32 cmd = FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_SID) |
+              FIELD_PREP(DART_T8110_TLB_CMD_STREAM, dart->device);
+    if (ver >= 0x202U)
+        cmd |= DART_T8110_TLB_CMD_V2_FLUSH;
+    write32(dart->regs + DART_T8110_TLB_CMD, cmd);
 
-    if (poll32(dart->regs + DART_T8110_TLB_CMD, DART_T8110_TLB_CMD_BUSY, 0, 100)) {
+    if (poll32(dart->regs + DART_T8110_TLB_CMD, DART_T8110_TLB_CMD_BUSY, 0, 100000)) {
         printf("dart: DART_T8110_TLB_CMD_BUSY did not clear.\n");
         dart->failed = true;
     }

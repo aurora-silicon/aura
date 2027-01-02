@@ -1397,6 +1397,7 @@ static void hv_arm_tick(bool b) {{ (void)b; }}
 static bool hv_timer_swirq_is_reserved(u32 irq) {{ return irq == 1872; }}
 static void hv_native_aic_trace_record(int e, u32 a, u64 b) {{ (void)e; (void)a; (void)b; }}
 static u32 hv_aic_alias_to_published(u32 irq) {{ return irq + 32; }}
+static bool hv_t6050_pcie_msi_to_guest_spi(u32 irq, u32 *out) {{ (void)irq; (void)out; return false; }}
 static bool hv_vgic3_spi_enabled(u32 g) {{ (void)g; return false; }}
 static u64 hv_vgic3_spi_route(u32 g) {{ (void)g; return 0; }}
 static u8 hv_vgic3_get_priority(u32 g) {{ (void)g; return 0; }}
