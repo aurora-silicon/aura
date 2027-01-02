@@ -325,6 +325,8 @@ pub(crate) mod tests {
         reads: Vec<(u64, u32)>,
         writes: Vec<u64>,
         fail: bool,
+        /// a block that cannot be read
+        bad: Option<u64>,
         uncertain: bool,
         destination: usize,
         /// the blocks from `offset` on, if set; otherwise block n holds the byte n
@@ -356,6 +358,7 @@ pub(crate) mod tests {
         reads: Vec::new(),
         writes: Vec::new(),
         fail: false,
+        bad: None,
         uncertain: false,
         destination: 0,
         image: Vec::new(),
@@ -368,6 +371,7 @@ pub(crate) mod tests {
             reads: Vec::new(),
             writes: Vec::new(),
             fail: false,
+            bad: None,
             uncertain: false,
             destination: 0,
             image: Vec::new(),
@@ -380,6 +384,11 @@ pub(crate) mod tests {
         reset(offset, image.len().div_ceil(SECTOR_SIZE) as u64);
         MOCK.lock().unwrap().image = image.to_vec();
         f()
+    }
+
+    /// Inside with_image(): no read of this block succeeds.
+    pub(crate) fn set_bad_block(lba: u64) {
+        MOCK.lock().unwrap().bad = Some(lba);
     }
 
     /// Inside with_image(): whether the block at `lba` has been read since the last call.
@@ -408,7 +417,10 @@ pub(crate) mod tests {
         assert!(count > 0 && count as u64 <= mock.sectors - relative);
         mock.reads.push((lba, count));
         mock.destination = buffer as usize;
-        if mock.fail {
+        let bad = mock
+            .bad
+            .is_some_and(|bad| (lba..lba + count as u64).contains(&bad));
+        if mock.fail || bad {
             return false;
         }
         for i in 0..count as usize {
