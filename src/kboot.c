@@ -2045,6 +2045,10 @@ static int dt_set_serial_number(void)
 
     u32 sn_len;
     const char *serial_number = adt_getprop(adt, adt_root, "serial-number", &sn_len);
+    if (!serial_number || !sn_len) {
+        printf("ADT: serial-number missing; skipping\n");
+        return 0;
+    }
     if (fdt_setprop_string(dt, fdt_root, "serial-number", serial_number))
         bail("FDT: unable to set device serial number!\n");
     printf("FDT: reporting device serial number: %s\n", serial_number);
@@ -3621,11 +3625,20 @@ static int dt_set_wifi(void)
     return 0;
 }
 
-static void dt_set_uboot_dm_preloc(int node)
+#define UBOOT_DM_PRELOC_MAX_DEPTH 16
+
+static void dt_set_uboot_dm_preloc_depth(int node, unsigned int depth)
 {
+    if (depth >= UBOOT_DM_PRELOC_MAX_DEPTH) {
+        printf("FDT: pre-reloc power-domain walk hit depth limit (%u)\n", depth);
+        return;
+    }
+
     // Tell U-Boot to bind this node early
-    fdt_setprop_empty(dt, node, "u-boot,dm-pre-reloc");
-    fdt_setprop_empty(dt, node, "bootph-all");
+    if (fdt_setprop_empty(dt, node, "u-boot,dm-pre-reloc"))
+        printf("FDT: failed to set u-boot,dm-pre-reloc\n");
+    if (fdt_setprop_empty(dt, node, "bootph-all"))
+        printf("FDT: failed to set bootph-all\n");
 
     // Make sure the power domains are bound early as well
     int pds_size;
@@ -3644,7 +3657,7 @@ static void dt_set_uboot_dm_preloc(int node)
         node = fdt_node_offset_by_phandle(dt, fdt32_ld(&phandles[i]));
         if (node < 0)
             continue;
-        dt_set_uboot_dm_preloc(node);
+        dt_set_uboot_dm_preloc_depth(node, depth + 1);
 
         // restore node offset after DT update
         node = fdt_node_offset_by_phandle(dt, fdt32_ld(&phandles[i]));
@@ -3655,10 +3668,15 @@ static void dt_set_uboot_dm_preloc(int node)
         node = fdt_parent_offset(dt, node);
         if (node < 0)
             continue;
-        dt_set_uboot_dm_preloc(node);
+        dt_set_uboot_dm_preloc_depth(node, depth + 1);
     }
 
     free(phandles);
+}
+
+static void dt_set_uboot_dm_preloc(int node)
+{
+    dt_set_uboot_dm_preloc_depth(node, 0);
 }
 
 static int dt_set_uboot(void)
