@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 from host_compiler import require_dtc
+from host_handoff_sha256 import handoff_sha256_source
 from test_siliconforest_handoff import run_c
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +66,7 @@ def test_t8152_isp_handoff_shared_fill_or_camera_off(tmp_path):
 #include <string.h>
 #include "libfdt.h"
 typedef unsigned long u64;
+typedef uint8_t u8;
 typedef uint32_t u32;
 #define PACKED __attribute__((packed))
 #define SZ_16K 0x4000
@@ -125,7 +127,7 @@ static int get_value(int node, const char *name, void *out, size_t cap)
     return len;
 }
 #define ADT_GETPROP(a, n, k, v) get_value(n, k, v, sizeof(*(v)))
-''' + kboot_fn("static int dt_display_transaction(") +
+''' + handoff_sha256_source(kboot) + kboot_fn("static int dt_display_transaction(") +
         kboot_fn("static bool dt_isp_has_placeholders(") +
         kboot_fn("static int dt_fill_isp_placeholders(") +
         "static const char *t8152_isp_why;\n" +
