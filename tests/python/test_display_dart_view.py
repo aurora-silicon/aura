@@ -930,7 +930,9 @@ static void display_skip(void)
 
 static void display_high_root(void)
 {
-    /* The failing J316c access was at offset 0x40 in a root above 1 TiB. */
+    /* The failing J316c access was at offset 0x40 in a root above 1 TiB.
+     * TTBR1..3 carry unmapped Aura heap addresses from the J316c report to prove
+     * they are neither rejected nor dereferenced. */
     u64 base = 0x10ffff04000UL, roots, l2;
     u64 *root = mmap((void *)base, SZ_16K, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -938,10 +940,43 @@ static void display_high_root(void)
     root[8] = FIELD_PREP(DART_T6000_PTE_OFFSET, (base + SZ_16K) >> 14) | DART_PTE_VALID;
     *reg(REGS + DART_T8020_ENABLED_STREAMS) = BIT(0);
     *reg(REGS + DART_T8020_TCR_OFF) = DART_T8020_TCR_TRANSLATE_ENABLE;
-    *reg(REGS + DART_T8020_TTBR_OFF + 12) = DART_T8020_TTBR_VALID | (base >> 12);
+    *reg(REGS + DART_T8020_TTBR_OFF) = DART_T8020_TTBR_VALID | (base >> 12);
+    *reg(REGS + DART_T8020_TTBR_OFF + 4) = DART_T8020_TTBR_VALID | (0x10007370000UL >> 12);
+    *reg(REGS + DART_T8020_TTBR_OFF + 8) = DART_T8020_TTBR_VALID | (0x10007378000UL >> 12);
+    *reg(REGS + DART_T8020_TTBR_OFF + 12) = DART_T8020_TTBR_VALID | (0x10007380000UL >> 12);
     assert(!dart_collect_t6000_tables(REGS, 0x4000, 0, base, base + 2 * SZ_16K, &roots, &l2));
     assert(roots == 1 && l2 == 2 && !nwrites);
     assert(!munmap(root, SZ_16K));
+}
+
+static void display_ttbr0_only(void)
+{
+    /* Unlocked dart-disp0 SID 0 after dart_init() has TTBR0 in pt-region and
+     * TTBR1..3 pointing outside pt-region (empty heap, non-empty heap, unmapped). */
+    display_setup();
+    u64 disp = nodes[DISP_NODE].reg;
+    at(HEAP + 1)[8] = table6(HEAP + 2);
+    *reg(disp + DART_T8020_TTBR_OFF + 4) = DART_T8020_TTBR_VALID | (PAGE(HEAP) >> 12);
+    *reg(disp + DART_T8020_TTBR_OFF + 8) = DART_T8020_TTBR_VALID | (PAGE(HEAP + 1) >> 12);
+    *reg(disp + DART_T8020_TTBR_OFF + 12) = DART_T8020_TTBR_VALID | (FAR_PAGE >> 12);
+    take_snapshot();
+    assert(hv_fb_map_display_tables(&gba));
+    assert(rw == (BIT(16) | BIT(24) | BIT(32)));
+    assert(ro == (GENMASK(21, 17) | GENMASK(28, 25) | GENMASK(34, 33)));
+    assert(!nwrites && memory_unchanged());
+
+    /* Invalid TTBR0 leaves the stream unmapped even when TTBR1..3 are valid. */
+    u64 roots, l2;
+    *reg(REGS + DART_T8020_TTBR_OFF) = 0;
+    *reg(REGS + DART_T8020_TTBR_OFF + 4) = DART_T8020_TTBR_VALID | (PAGE(16) >> 12);
+    *reg(REGS + DART_T8020_TTBR_OFF + 8) = DART_T8020_TTBR_VALID | (FAR_PAGE >> 12);
+    assert(!dart_collect_t6000_tables(REGS, 0x4000, 0, PAGE(16), PAGE(24), &roots, &l2));
+    assert(!roots && !l2 && !nwrites);
+
+    /* Misaligned TTBR0 (4 KiB aligned, not 16 KiB) is refused fail-closed. */
+    *reg(REGS + DART_T8020_TTBR_OFF) = DART_T8020_TTBR_VALID | ((PAGE(16) + 0x1000) >> 12);
+    assert(dart_collect_t6000_tables(REGS, 0x4000, 0, PAGE(16), PAGE(24), &roots, &l2) == -1);
+    assert(!nwrites);
 }
 
 static void display_reject(void)
@@ -1124,6 +1159,7 @@ static const struct { const char *name; void (*run)(void); } cases[] = {
     {"display-handoff", display_handoff},
     {"display-skip", display_skip},
     {"display-high-root", display_high_root},
+    {"display-ttbr0-only", display_ttbr0_only},
     {"display-reject", display_reject},
     {"t6000-locked-dcp", t6000_locked_dcp},
     {"t6000-locked-refusals", t6000_locked_refusals},
@@ -1191,7 +1227,7 @@ CASES = (
     "admit-locked-translating", "refuse-device-range", "refuse-disabled-stream",
     "refuse-untranslated-stream", "stock-unlocked-view", "other-chip-same-rule",
     "gen3-unchanged", "disp-path-same-rule", "display-handoff", "display-skip",
-    "display-high-root", "display-reject", "t6000-locked-dcp", "t6000-locked-refusals",
+    "display-high-root", "display-ttbr0-only", "display-reject", "t6000-locked-dcp", "t6000-locked-refusals",
     "t6000-device-range", "t8110-dapf-bypass-translates", "t8110-untranslated-refused",
     "generic-locked-immutable", "fdt-locked-immutable",
     "map-selected-root", "unmap-selected-root", "unmap-absent-allocates-nothing",
