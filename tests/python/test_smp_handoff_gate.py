@@ -94,6 +94,7 @@ static bool dapf_j614s_aop_ready(void) { return false; }
 static bool dapf_j614s_isp_ready(void) { return false; }
 static int dt_finish_j614s_aop(void *tree, bool ready) { return -1; }
 static int dt_finish_j614s_isp(bool ready) { return -1; }
+static int dt_prune_absent_blocks(void *tree) { return 0; }
 static int dt_t8140_recheck_display(void)
 { if (mode == 3) spin_table[1].target = 0x1234; return 0; }
 ''' + pending + prepare + boot + '\nstatic int main_stage_guard(void)\n{\n' + final_guard + r'''

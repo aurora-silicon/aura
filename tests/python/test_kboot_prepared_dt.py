@@ -153,6 +153,7 @@ static bool dapf_j614s_aop_ready(void) { return false; }
 static bool dapf_j614s_isp_ready(void) { return false; }
 static int dt_finish_j614s_aop(void *tree, bool ready) { return -1; }
 static int dt_finish_j614s_isp(bool ready) { return -1; }
+static int dt_prune_absent_blocks(void *tree) { return 0; }
 static int dt_t8140_recheck_display(void) { return 0; }
 /* kboot_prepare_dt(): its prologue, then a refusal part way, or its own success tail */
 static int prepare_rest(void)
