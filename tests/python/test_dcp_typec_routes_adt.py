@@ -440,3 +440,33 @@ def test_pending_transitive_dependency_skips_only_that_port(tmp_path):
     puts("TRANSITIVE_SKIPPED");
 ''' % {"e0": E0, "hpm": HPM}, setup, walk=True)
     assert "TRANSITIVE_SKIPPED" in out and "un-activated apple,atc-handoff" in out
+
+
+def test_route_requires_an_available_power_domain(tmp_path):
+    setup = dt_setup() + r'''
+    int pd = add("/soc", "power-domain@1");
+    assert(!fdt_setprop_u32(dt, pd, "phandle", 0x910));
+    assert(!fdt_setprop_u32(dt, pd, "#power-domain-cells", 0));
+    assert(!fdt_setprop_u32(dt, node("/soc/phy@2ab000000"), "power-domains", 0x910));
+'''
+    run(tmp_path, adt_nodes(), r'''
+    const char *blocked[] = {"reserved", "fail", "fail-clock"};
+    for (unsigned i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        setup();
+        int pd = node("/soc/power-domain@1");
+        assert(!fdt_setprop_string(dt, pd, "status", blocked[i]));
+        assert(kboot_dcp_typec_routes(dt, "%(e0)s", "/arm-io/dcpext0") == 2);
+        assert(t6050_route(dt, "%(e0)s", 0, false) == 0);
+        assert(fdt_subnode_offset(dt, node("%(hpm)susb-pd@a/connector/ports"), "port@2") < 0);
+        assert(cell("%(e0)s", "apple,typec-dptx-phys", 0, 2) == 2);
+        assert(cell("%(e0)s", "apple,typec-dptx-phys", 1, 2) == 3);
+        assert(!strcmp(fdt_getprop(dt, node("/soc/power-domain@1"), "status", NULL), blocked[i]));
+    }
+
+    /* The handoff can enable an explicitly disabled domain along with the route. */
+    setup();
+    assert(!fdt_setprop_string(dt, node("/soc/power-domain@1"), "status", "disabled"));
+    assert(kboot_dcp_typec_routes(dt, "%(e0)s", "/arm-io/dcpext0") == 3);
+    assert(t6050_route(dt, "%(e0)s", 0, false) == 0);
+    assert(!strcmp(fdt_getprop(dt, node("/soc/power-domain@1"), "status", NULL), "okay"));
+''' % {"e0": E0, "hpm": HPM}, setup, walk=True)
