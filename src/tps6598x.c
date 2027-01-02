@@ -447,9 +447,7 @@ int tps6598x_ensure_dfp(tps6598x_dev_t *dev)
 
     u8 out = 0;
     int ret = tps6598x_command(dev, "SWDF", NULL, 0, &out, 1);
-    if (ret == 0 && (out & 0x0f) == 0)
-        return 0;
-    return ret;
+    return (ret == 0 && (out & 0x0f) == 0) ? 0 : -1;
 }
 
 int tps6598x_exit_dbma(tps6598x_dev_t *dev)
@@ -511,12 +509,14 @@ static int tps6598x_dbma_route(tps6598x_dev_t *dev, const u8 vdm[4], const char 
     ret = tps6598x_command(dev, "DBMa", &en, 1, &out, 1);
     if (ret || (out & 0xf)) {
         printf("%s: DBMa cmd failed: ret=%d result=0x%hhx\n", who, ret, out & 0xf);
+        (void)tps6598x_command(dev, "LOCK", key_null, 4, NULL, 0);
         return -1;
     }
 
     ret = tps6598x_read_reg(dev, TPS_REG_MODE, (u8 *)&mode, 4);
     if (ret != 4 || mode != TPS_MODE_DBMA) {
         printf("%s: Failed to enter DBMa mode, mode=0x%08x\n", who, mode);
+        (void)tps6598x_command(dev, "LOCK", key_null, 4, NULL, 0);
         return -1;
     }
 

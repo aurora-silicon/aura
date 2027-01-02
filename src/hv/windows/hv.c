@@ -1583,7 +1583,7 @@ static int hv_standalone_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void 
 {
     (void)unused;
     size_t len = strlen(hpm_path);
-    bool is_hpm0 = len >= 4 && !strcmp(hpm_path + len - 4, "hpm0");
+    bool is_hpm0 = len >= 5 && !strcmp(hpm_path + len - 5, "/hpm0");
 
     if (is_hpm0) {
         /*
@@ -1602,8 +1602,11 @@ static int hv_standalone_hpm_wake_one(char *hpm_path, tps6598x_dev_t *tps, void 
         if (mode_ok && memcmp(mode, "APP ", 4)) {
             printf("HV: %s HPM %s: mode='%.4s' != 'APP '; cold-resetting\n",
                    hv_soc_caps_get()->name, hpm_path, mode);
-            if (tps6598x_cold_reset(tps) == 0)
-                (void)tps6598x_wait_app(tps, 2000);
+            if (tps6598x_cold_reset(tps) || tps6598x_wait_app(tps, 2000)) {
+                printf("HV: %s HPM %s: did not return to APP after cold reset\n",
+                       hv_soc_caps_get()->name, hpm_path);
+                return HPM_ACTION_CONTINUE;
+            }
         }
     }
 
@@ -4271,10 +4274,10 @@ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
      */
     if (caps->release_non_proxy_usb)
         usb_release_non_proxy_for_guest(IODEV_MAX);
-    if (caps->restore_hpm_irqs)
-        usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
     if (caps->standalone_board_prep)
         hv_standalone_wake_hpms();
+    if (caps->restore_hpm_irqs)
+        usb_hpm_restore_irqs(caps->restore_proxy_hpm_irqs);
 
     wdt_disarm_boot();
     if (!hv_windows_trial_start())
