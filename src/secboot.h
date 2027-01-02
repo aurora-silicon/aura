@@ -108,7 +108,10 @@ bool secboot_unrequested_proxy_allowed(void);
 
 /* "dev" or "secure" (SECBOOT_FLAVOUR). */
 
-/* Build /chosen/aurora,boot-security in the FDT handed to the next stage. */
-void secboot_export_fdt(void *dt);
+/*
+ * Build /chosen/aurora,boot-security in the FDT handed to the next stage. Returns 0 on success
+ * or -1 when enforcement is active and the enforcing hand-off record could not be exported.
+ */
+int secboot_export_fdt(void *dt);
 
 #endif

@@ -82,12 +82,17 @@ does not check its own payloads under that policy (the earlier stage's image
 trailer covered them) and records its own policy as built. A forged line can
 only make a stage stricter.
 
-The line shares a fixed list with the owner's `chosen.*` lines and the
-loader's own (`nvme.sart`, the trial, the Stage 1 log). A stage that enforces
-and finds no room for the line refuses the next stage, since handing over
-without it would drop the policy: keep the configuration a few `chosen.*`
-lines under the limit of 16 on an enforcing chain. A stage that does not
-enforce goes on without the line, as before.
+In Stage 1, the line shares a fixed list with the owner's `chosen.*` lines and
+the loader's own (`nvme.sart`, the trial, the Stage 1 log), and Stage 1's room
+check covers only its local array: a Stage 1 that enforces and finds no room for
+the line refuses the next stage, since handing over without it would drop the
+policy. Keep the configuration under the limit of 16 `chosen.*` lines on an
+enforcing chain. In Stage 2, `chosen.aurora,measure-N` lines are kept in
+separate reserved slots (10 entries, matching what `secboot_export_fdt()`
+imports) so owner `chosen.*` lines cannot crowd them out of the exported FDT
+record, and Stage 2 refuses hand-off if an earlier stage enforced but no
+enforcing measurement entry can be exported to `/chosen/aurora,boot-security`. A
+stage that does not enforce goes on without the line, as before.
 
 ## Signature forms
 

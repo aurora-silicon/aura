@@ -456,7 +456,9 @@ ESP_LINES = r'''
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define MAX_VAR_NAME 64
 #define MAX_CHOSEN_PARAMS 16
+#define MAX_CHOSEN_MEASURE_PARAMS 10
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
+static char *chosen_measure_params[MAX_CHOSEN_MEASURE_PARAMS][2];
 static bool chosen_is_default[MAX_CHOSEN_PARAMS], chosen_lost;
 static size_t chosen_cnt;
 static char *chosen[18];

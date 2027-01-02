@@ -154,7 +154,9 @@ static void *test_calloc(size_t n, size_t size)
 }
 #define calloc test_calloc
 #define MAX_CHOSEN_PARAMS 16
+#define MAX_CHOSEN_MEASURE_PARAMS 10
 static char *chosen_params[MAX_CHOSEN_PARAMS][2];
+static char *chosen_measure_params[MAX_CHOSEN_MEASURE_PARAMS][2];
 static bool chosen_is_default[MAX_CHOSEN_PARAMS];
 static bool chosen_lost;
 static unsigned char blob[1 << 16];
