@@ -170,6 +170,12 @@ def test_optional_external_enable_failure_keeps_later_controllers(tmp_path):
 static unsigned char blob[8192];
 static void *dt = blob, *adt;
 static unsigned chip_id = 0x8112;
+#define T6034 0x6034
+/* kboot_t6031.c's t6034_tree(), as built into aura. */
+static bool t6034_tree(const void *tree)
+{
+    return chip_id == T6034 && !fdt_node_check_compatible(tree, 0, "apple,t6034");
+}
 static int reservations, versions, inject;
 static int adt_path_offset(void *tree, const char *name)
 {
@@ -181,6 +187,7 @@ static int dt_reserve_asc_firmware(const char *path, const char *alt,
 { reservations++; return 0; }
 static int dt_set_dcp_firmware(const char *alias) { versions++; return 0; }
 static int dt_reserve_t6031_dcpext_one(unsigned int n) { assert(0); return -1; }
+static const char *dt_t6031_dcpext_switch(void) { return "aurora,t6031-dcpext"; }
 static bool dt_t6031_dcpext_armed(const char *alias) { (void)alias; assert(0); return false; }
 static int dt_reserve_t8122_dcpext_one(unsigned int n) { assert(0); return -1; }
 static bool dt_t8122_dcpext_armed(const char *alias) { (void)alias; assert(0); return false; }

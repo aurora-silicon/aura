@@ -35,6 +35,7 @@ typedef uint32_t u32;
 #define T8122 0x8122
 #define T6030 0x6030
 #define T6031 0x6031
+#define T6034 0x6034
 #define T8132 0x8132
 #define T6000 0x6000
 #define T6001 0x6001
@@ -48,6 +49,11 @@ typedef uint32_t u32;
 static int dt_device_dart_va_bits(int fdt_node, int adt_node, u32 *bits) { (void)fdt_node; (void)adt_node; (void)bits; return -1; }
 static void *dt, *adt;
 static u32 chip_id = T8122;
+/* kboot_t6031.c's t6034_tree(), as built into aura. */
+static bool t6034_tree(const void *tree)
+{
+    return chip_id == T6034 && !fdt_node_check_compatible(tree, 0, "apple,t6034");
+}
 static bool chosen_lost;
 static int dt_ext26_retain_cpu(const char *alias) { (void)alias; assert(0 && "native CPU lease on classic path"); return -1; }
 static void dt_ext26_step(const char *step) { (void)step; }
@@ -137,6 +143,7 @@ static int set_u32(void *tree, int node, const char *name, uint32_t value)
         function("adt_nub_first_segment", "static bool ") +
         function("dt_t8122_dcpext_shares_image", "static bool ") +
         function("dt_t8122_dcpext_armed", "static bool ") +
+        function("dt_t6031_dcpext_switch", "static const char *") +
         function("dt_t6031_dcpext_armed", "static bool ") +
         function("dt_reserve_dcpext_firmware") + r'''
 static void world(void)

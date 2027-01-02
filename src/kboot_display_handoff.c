@@ -482,7 +482,9 @@ static const struct dcp_soc dcp_soc_t6034 = {
  * that build describe dcp, dart-dcp, disp0 and dart-disp0 with the same bytes. So the kernel
  * drives it as it drives a T6031's: the T6034 device trees describe the block with the T6031
  * nodes, and the marker is the T6031's. Addresses still come from the ADT, as above. The switch
- * stays aurora,t6034-dcp. No external displays.
+ * stays aurora,t6034-dcp. The external processors are not handed off here (no .ext): they
+ * take the T6031 27.2 firmware-ready handoff (dt_reserve_dcpext_firmware()), armed by
+ * aurora,t6034-dcpext.
  */
 static const struct dcp_fw dcp_fws_t6034_27[] = {
     {.os_fw = V27_2, .os_fw_name = "27.2", .uuid = "0C885956-0484-36CA-97D6-0255FA2D4F9E"},

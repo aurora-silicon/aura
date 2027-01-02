@@ -34,7 +34,7 @@ def test_dispatch_keys_on_adt_shape_not_board():
     assert ("        if (adt_dcpext_only())\n"
             "            dt_reserve_dcpext_only();\n"
             "        else if (!fdt_node_check_compatible(dt, 0, \"apple,t8122\") ||\n"
-            "                 !fdt_node_check_compatible(dt, 0, \"apple,t6031\"))\n"
+            "                 !fdt_node_check_compatible(dt, 0, \"apple,t6031\") || t6034_tree(dt))\n"
             "            dt_reserve_dcpext_firmware(false);\n") in body
     # The T6032 branch no longer refuses the external processors.
     t6032 = body[body.index('"apple,t6032")'):]
@@ -69,6 +69,7 @@ typedef uint32_t u32;
 #define T8122 0x8122
 #define T6031 0x6031
 #define T6032 0x6032
+#define T6034 0x6034
 #define T6000 0x6000
 #define T6001 0x6001
 #define T6002 0x6002
@@ -84,6 +85,11 @@ static struct { enum fw_version version; char string[16]; } os_firmware = {V27_2
 static void *dt, *adt;
 static u32 chip_id = T6032;
 static bool chosen_lost;
+/* kboot_t6031.c's t6034_tree(), as built into aura. */
+static bool t6034_tree(const void *tree)
+{
+    return chip_id == T6034 && !fdt_node_check_compatible(tree, 0, "apple,t6034");
+}
 static int dt_ext26_retain_cpu(const char *alias) { assert(0); return -1; }
 static void dt_ext26_step(const char *step) { (void)step; }
 static void dt_ext26_result(int error) { assert(0); }
@@ -185,6 +191,7 @@ static int dt_set_dcp_firmware(const char *alias)
         function("adt_nub_first_segment", "static bool ") +
         function("dt_t8122_dcpext_shares_image", "static bool ") +
         function("dt_t8122_dcpext_armed", "static bool ") +
+        function("dt_t6031_dcpext_switch", "static const char *") +
         function("dt_t6031_dcpext_armed", "static bool ") +
         function("dt_reserve_dcpext_firmware") +
         function("adt_dcpext_only", "static bool ") + table("dcpext_only_images") +
@@ -199,7 +206,7 @@ static void dispatch(void)
     if (adt_dcpext_only())
         dt_reserve_dcpext_only();
     else if (!fdt_node_check_compatible(dt, 0, "apple,t8122") ||
-             !fdt_node_check_compatible(dt, 0, "apple,t6031"))
+             !fdt_node_check_compatible(dt, 0, "apple,t6031") || t6034_tree(dt))
         dt_reserve_dcpext_firmware(false);
 }
 
@@ -263,10 +270,11 @@ static void none_armed(void)
         assert(!ready(i) && !fw_uuid(i));
     still_disabled();
 }
-static void set_chosen(const char *value)
+static void set_chosen_named(const char *name, const char *value)
 {
-    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), "aurora,t6031-dcpext", value));
+    assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/chosen"), name, value));
 }
+static void set_chosen(const char *value) { set_chosen_named("aurora,t6031-dcpext", value); }
 
 int main(void)
 {
@@ -368,21 +376,25 @@ int main(void)
      * dt_reserve_dcpext_firmware(false) exactly as before: the same tree, byte for byte, as the
      * old call alone, for armed, opt-out, lost-line, not-handed-over and other-image cases.
      */
+    /* T6034 (J514M/J516M): the T6031 nodes and 27.2 image, the same handoff and result. */
+    for (int t = 0; t < 2; t++)
     for (int c = 0; c < 6; c++) {
         unsigned char expected[sizeof(blob)];
         for (int pass = 0; pass < 2; pass++) {
-            studio(); chip_id = T6031;
+            studio(); chip_id = t ? T6034 : T6031;
             has_dcp = has_disp0 = true; has_ext[2] = false;
-            assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t6031"));
+            assert(!fdt_setprop_string(dt, 0, "compatible", t ? "apple,t6034" : "apple,t6031"));
             int dcp = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "dcp");
             assert(dcp >= 0 && !fdt_setprop_u32(dt, dcp, "apple,t6031-handoff", 1));
             assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcp", "/soc/dcp"));
             dcp_segs[0] = segs[0][0]; dcp_segs[1] = segs[0][1]; dcp_uuid = IMAGE;
-            if (c == 1) set_chosen("0");
+            /* A T6034 reads its own namespace, as its other config lines do. */
+            const char *sw = t ? "aurora,t6034-dcpext" : "aurora,t6031-dcpext";
+            if (c == 1) set_chosen_named(sw, "0");
             if (c == 2) chosen_lost = true;
             if (c == 3) assert(!fdt_delprop(dt, fdt_path_offset(dt, "/soc/dcp"), "apple,t6031-handoff"));
             if (c == 4) dcp_uuid = "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD";
-            if (c == 5) set_chosen("1");
+            if (c == 5) set_chosen_named(sw, "1");
             assert(!adt_dcpext_only());
             if (pass == 0) {
                 assert(!dt_reserve_dcpext_firmware(false));
@@ -396,7 +408,48 @@ int main(void)
         assert(!fw_uuid(0) && !fw_uuid(1));
         assert(ready(0) == (c == 0 || c == 5));
     }
-    puts("PASS dcpext-only arming; T6031 laptop path unchanged");
+
+    /*
+     * T6034: the T6031 line answers nothing there. =0 leaves it armed by default, and =1 does not
+     * arm it past a lost config line.
+     */
+    for (int c = 0; c < 2; c++) {
+        studio(); chip_id = T6034;
+        has_dcp = has_disp0 = true; has_ext[2] = false;
+        assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t6034"));
+        int dcp = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "dcp");
+        assert(dcp >= 0 && !fdt_setprop_u32(dt, dcp, "apple,t6031-handoff", 1));
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcp", "/soc/dcp"));
+        dcp_segs[0] = segs[0][0]; dcp_segs[1] = segs[0][1]; dcp_uuid = IMAGE;
+        set_chosen(c ? "1" : "0");
+        if (c) chosen_lost = true;
+        dispatch();
+        assert(ready(0) == !c);
+    }
+
+    /* T6034: a dcpext the dcpext6 protocol already took is not reserved or marked again. */
+    studio(); chip_id = T6034;
+    has_dcp = has_disp0 = true; has_ext[2] = false;
+    assert(!fdt_setprop_string(dt, 0, "compatible", "apple,t6034"));
+    {
+        int dcp = fdt_add_subnode(dt, fdt_path_offset(dt, "/soc"), "dcp");
+        assert(dcp >= 0 && !fdt_setprop_u32(dt, dcp, "apple,t6031-handoff", 1));
+        assert(!fdt_setprop_string(dt, fdt_path_offset(dt, "/aliases"), "dcp", "/soc/dcp"));
+    }
+    dcp_segs[0] = segs[0][0]; dcp_segs[1] = segs[0][1]; dcp_uuid = IMAGE;
+    assert(!fdt_setprop_u32(dt, fdt_path_offset(dt, "dcpext0"),
+                            "apple,t6030-dcpext-memory-ready", 1));
+    assert(!adt_dcpext_only());
+    reservations = 0;
+    dispatch();
+    /* dcpext0 is left to the dcpext6 handoff; dcpext1 beside it is still armed. */
+    assert(!ready(0) && ready(1));
+    /* Only dcpext1's text and data: dcpext0 was not reserved again. */
+    assert(reservations == 2);
+    assert(!fdt_getprop(dt, fdt_path_offset(dt, "dcpext0"), "memory-region", NULL));
+    assert(fdt_getprop(dt, fdt_path_offset(dt, "dcpext1"), "memory-region", NULL));
+    puts("PASS dcpext-only arming; T6031 laptop path unchanged, T6034 armed as T6031, "
+         "dcpext6-taken T6034 dcpext skipped");
     return 0;
 }
 ''')
