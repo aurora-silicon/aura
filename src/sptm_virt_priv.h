@@ -16,6 +16,7 @@ struct exc_info;
 extern volatile bool sptm_virt_xnu_live;
 extern volatile u64 sptm_virt_bss_canary;
 extern u64 sptm_virt_flags;
+extern u64 sptm_virt_parked_mask;
 extern u32 sptm_virt_cpu_entries[MAX_CPUS];
 int sptm_virt_layout(struct sptm_virt_layout *out);
 u64 sptm_virt_image_va_offset(void);

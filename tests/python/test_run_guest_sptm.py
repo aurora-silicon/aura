@@ -264,6 +264,23 @@ def test_gpu_stop_reboot_configure(env_val, expected_write, monkeypatch):
         assert all(addr != 0x3000 for addr, _ in writes)
 
 
+def test_gpu_trace_size_and_explicit_pmp_disable(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO / "proxyclient"))
+    tool = load_runner()
+    for k in list(os.environ):
+        if k.startswith("AURA_"):
+            monkeypatch.delenv(k)
+    assert {"AURA_GPU_RING_MIB", "AURA_GPU_PMP"} <= tool.KNOWN_ENV
+    monkeypatch.setenv("AURA_GPU_RING_MIB", "16")
+    monkeypatch.setenv("AURA_GPU_PMP", "0")
+    proxy = MagicMock()
+    sym = {"sptm_virt_diag_pa": 0x1000, "sptm_virt_config": 0x2000,
+           "sptm_virt_gpu_ring_mib": 0x3000, "sptm_virt_gpu_pmp": 0x4000}
+    tool.configure(proxy, sym, SimpleNamespace(diag_pa=0), b"")
+    proxy.write32.assert_any_call(0x3000, 16)
+    proxy.write32.assert_any_call(0x4000, 0)
+
+
 def test_tail_console_does_not_overread_before_disconnect(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(REPO / "proxyclient"))
     path = REPO / "proxyclient/tools/run_guest_sptm.py"

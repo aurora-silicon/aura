@@ -292,7 +292,8 @@ sym = lambda n: base + (syms[n] - syms["_base"])
 ring = p.read64(sym("sptm_virt_gpu_ring"))
 nrec = p.read64(sym("sptm_virt_gpu_nrec"))
 head = p.read64(sym("sptm_virt_gpu_head"))
-print(f"base=0x{base:x} ring=0x{ring:x} nrec={nrec} head={head}")
+keep = p.read64(sym("sptm_virt_gpu_keep")) if "sptm_virt_gpu_keep" in syms else 0
+print(f"base=0x{base:x} ring=0x{ring:x} nrec={nrec} head={head} keep={keep}")
 if ring and nrec and head:
     count = min(head, nrec)
     nbytes = count * 32
