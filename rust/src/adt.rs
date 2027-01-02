@@ -455,11 +455,6 @@ impl ADTNode {
         // The guard covers the backing bytes for the lifetime of this borrow.
         unsafe { &*self.node }.named_prop(name)
     }
-
-    // As with named_prop, the node's read lease protects the borrowed bytes.
-    pub fn compatible(&self, index: usize) -> Option<&str> {
-        unsafe { &*self.node }.compatible(index)
-    }
 }
 
 pub fn get_reg_container(

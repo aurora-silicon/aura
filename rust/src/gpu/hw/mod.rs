@@ -4,6 +4,7 @@
 //!
 //! This module contains the definitions used to store per-GPU and per-SoC configuration data.
 
+use crate::adt::ADTNode;
 use crate::float::F32;
 use alloc::vec::Vec;
 
@@ -117,7 +118,7 @@ pub(crate) struct HwConfigB {
     pub(crate) unk_b30: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone)]
 pub(crate) struct HwConfigShared2Curves {
     pub(crate) t1_coef: u32,
     pub(crate) t2: &'static [i16],
@@ -126,7 +127,7 @@ pub(crate) struct HwConfigShared2Curves {
 }
 
 /// Static hardware configuration for a given SoC model.
-#[derive(Debug)]
+#[derive(Debug, Copy, Clone)]
 pub(crate) struct HwConfig {
     /// Chip ID in hex format (e.g. 0x8103 for t8103).
     pub(crate) chip_id: u32,
@@ -269,6 +270,59 @@ pub(crate) struct HwConfig {
     pub(crate) csafr_min_sram_microvolt: u32,
 
     pub(crate) num_clusters: u32,
+}
+
+impl HwConfig {
+    /// This machine's configuration: the SoC's, with the power controller settings that Apple
+    /// tunes per machine taken from its ADT (/arm-io/sgx). A setting the ADT does not give as a
+    /// 32-bit word keeps the SoC's value.
+    pub(crate) fn for_machine(&self, sgx: &ADTNode) -> HwConfig {
+        let word = |name, soc: u32| {
+            sgx.named_prop(name)
+                .and_then(|prop| prop.u32())
+                .unwrap_or(soc)
+        };
+        let float = |name, soc: F32| {
+            sgx.named_prop(name)
+                .and_then(|prop| prop.u32())
+                .map_or(soc, F32::from_bits)
+        };
+
+        HwConfig {
+            idle_off_standby_timer_default: word(
+                "gpu-idleoff-standby-timer",
+                self.idle_off_standby_timer_default,
+            ),
+            avg_power_ki_only: float("gpu-avg-power-ki-only", self.avg_power_ki_only),
+            avg_power_kp: float("gpu-avg-power-kp", self.avg_power_kp),
+            avg_power_target_filter_tc: word(
+                "gpu-avg-power-target-filter-tc",
+                self.avg_power_target_filter_tc,
+            ),
+            perf_boost_ce_step: word("gpu-perf-boost-ce-step", self.perf_boost_ce_step),
+            perf_boost_min_util: word("gpu-perf-boost-min-util", self.perf_boost_min_util),
+            perf_tgt_utilization: word("gpu-perf-tgt-utilization", self.perf_tgt_utilization),
+            ppm_ki: float("gpu-ppm-ki", self.ppm_ki),
+            ppm_kp: float("gpu-ppm-kp", self.ppm_kp),
+            ..*self
+        }
+    }
+}
+
+/// The GPU's base performance state: the ADT's, or 1 when it names none, and at least 3 when the
+/// ADT marks disp0 "external". The floor matters on the M1 Mac mini, whose ADT names no state, and
+/// the M2 Pro one, whose ADT says 1. The M2 Ultra machines have no disp0, and their ADT says 5.
+pub(crate) fn perf_base_pstate(sgx: &ADTNode, disp0: Option<&ADTNode>) -> u32 {
+    let base = sgx
+        .named_prop("gpu-perf-base-pstate")
+        .and_then(|prop| prop.u32())
+        .unwrap_or(1);
+
+    if disp0.is_some_and(|disp0| disp0.named_prop("external").is_ok()) {
+        base.max(3)
+    } else {
+        base
+    }
 }
 
 /// Dynamic (fetched from hardware/DT) configuration.
