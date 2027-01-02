@@ -16,10 +16,13 @@
  * any other port just looks dead. Warn about it on the boot console.
  *
  * SPMI port controllers (J873g) report a new partner only some time after
- * they enter S0, so the ports are put in S0 early and read at least
- * DEBUGPORT_SETTLE_US later.
+ * they enter S0, so put them in S0 early. Poll the debug port for a host within the
+ * original two-second window. Sample the other ports last so an empty
+ * debug port gives a misplaced cable the full time to appear.
  */
 #define DEBUGPORT_SETTLE_US 2000000
+/* Limit status traffic to 100 polls/s while the controller negotiates. */
+#define DEBUGPORT_POLL_US   10000
 #define DEBUGPORT_MAX_HOSTS 4
 #define DEBUGPORT_PATH_LEN  64
 
@@ -30,10 +33,11 @@ struct debugport_scan {
     char hosts[DEBUGPORT_MAX_HOSTS][DEBUGPORT_PATH_LEN];
     int host_count;
     bool debug_host;
+    bool debug_sampled;
 };
 
 static u64 powerup_ticks;
-static bool powered_up, spmi_ports;
+static bool spmi_ports;
 
 static bool debugport_is_mac_mini(void)
 {
@@ -91,23 +95,53 @@ static int debugport_powerup_one(char *hpm_path, tps6598x_dev_t *tps, void *data
     return HPM_ACTION_CONTINUE;
 }
 
+static u64 debugport_remaining_us(void)
+{
+    u64 elapsed = ticks_to_usecs(get_ticks() - powerup_ticks);
+    return elapsed < DEBUGPORT_SETTLE_US ? DEBUGPORT_SETTLE_US - elapsed : 0;
+}
+
+static bool debugport_only(char *hpm_path, void *data)
+{
+    struct debugport_scan *scan = data;
+    return !strcmp(hpm_path, scan->debug_path);
+}
+
+static bool debugport_pending(char *hpm_path, void *data)
+{
+    struct debugport_scan *scan = data;
+    return !scan->debug_sampled || !debugport_only(hpm_path, data);
+}
+
 static int debugport_read_one(char *hpm_path, tps6598x_dev_t *tps, void *data)
 {
     struct debugport_scan *scan = data;
+    bool debug = debugport_only(hpm_path, data);
     u32 status, data_status;
 
-    if (tps6598x_read_status(tps, &status, &data_status) < 0) {
-        printf("debug port: cannot read the %s port controller\n", debugport_location(hpm_path));
-        return HPM_ACTION_CONTINUE;
+    for (;;) {
+        if (tps6598x_read_status(tps, &status, &data_status) < 0) {
+            printf("debug port: cannot read the %s port controller\n",
+                   debugport_location(hpm_path));
+            return HPM_ACTION_CONTINUE;
+        }
+        if ((status & TPS6598X_STATUS_PLUG_PRESENT) && (data_status & TPS6598X_DATA_CONNECTION) &&
+            (data_status & TPS6598X_DATA_ROLE_UFP)) {
+            if (debug)
+                scan->debug_host = true;
+            else if (scan->host_count < DEBUGPORT_MAX_HOSTS)
+                debugport_copy(scan->hosts[scan->host_count++], hpm_path);
+            break;
+        }
+        if (!debug || !spmi_ports)
+            break;
+        u64 remaining = debugport_remaining_us();
+        if (!remaining)
+            break;
+        udelay(min(remaining, DEBUGPORT_POLL_US));
     }
-    if (!(status & TPS6598X_STATUS_PLUG_PRESENT) || !(data_status & TPS6598X_DATA_CONNECTION) ||
-        !(data_status & TPS6598X_DATA_ROLE_UFP))
-        return HPM_ACTION_CONTINUE;
-
-    if (!strcmp(hpm_path, scan->debug_path))
-        scan->debug_host = true;
-    else if (scan->host_count < DEBUGPORT_MAX_HOSTS)
-        debugport_copy(scan->hosts[scan->host_count++], hpm_path);
+    if (debug)
+        scan->debug_sampled = true;
     return HPM_ACTION_CONTINUE;
 }
 
@@ -115,9 +149,9 @@ void debugport_powerup(void)
 {
     if (!debugport_is_mac_mini())
         return;
+    spmi_ports = false;
     tps6598x_foreach_hpm(debugport_every_port, debugport_powerup_one, NULL);
     powerup_ticks = get_ticks();
-    powered_up = true;
 }
 
 void debugport_check(void)
@@ -135,12 +169,18 @@ void debugport_check(void)
         return;
     }
 
-    if (spmi_ports && powered_up) {
-        u64 elapsed = ticks_to_usecs(get_ticks() - powerup_ticks);
-        if (elapsed < DEBUGPORT_SETTLE_US)
-            udelay(DEBUGPORT_SETTLE_US - elapsed);
+    if (spmi_ports && debugport_remaining_us()) {
+        /* Keep the controller open across polls. Reopening it cycles SPMI power. */
+        if (strstr(scan.debug_path, "spmi"))
+            tps6598x_foreach_hpm(debugport_only, debugport_read_one, &scan);
+        if (!scan.debug_host) {
+            /* An init or read failure must not shorten the wrong-port check. */
+            u64 remaining = debugport_remaining_us();
+            if (remaining)
+                udelay(remaining);
+        }
     }
-    tps6598x_foreach_hpm(debugport_every_port, debugport_read_one, &scan);
+    tps6598x_foreach_hpm(debugport_pending, debugport_read_one, &scan);
 
     const char *debug_loc = debugport_location(scan.debug_path);
     if (scan.debug_host)
