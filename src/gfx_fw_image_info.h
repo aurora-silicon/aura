@@ -27,20 +27,6 @@ static inline int gfx_fw_hex_digit(char ch)
     return -1;
 }
 
-static inline bool gfx_fw_parse_uuid_hex(const char *text, int len, u8 uuid[16])
-{
-    if (!text || !uuid || len != 33 || text[32] != '\0')
-        return false;
-    for (int i = 0; i < 16; i++) {
-        int hi = gfx_fw_hex_digit(text[2 * i]);
-        int lo = gfx_fw_hex_digit(text[2 * i + 1]);
-        if (hi < 0 || lo < 0)
-            return false;
-        uuid[i] = (hi << 4) | lo;
-    }
-    return true;
-}
-
 /* The fields after the branch; the caller has checked the branch for the header's place. */
 static inline bool gfx_fw_parse_image_fields(const u32 hdr[GFX_FW_HDR_SIZE / 4], u32 segment_size,
                                              struct gfx_fw_image_info *out)
