@@ -125,3 +125,13 @@ This document enumerates the failure modes of the Aura EL2 standalone Glass7 CSM
 - **Expected behavior**:
   - Start `EP 0x20` before `EP 0x2d`/`EP 0x37`, validate all RBEP/ring bounds with explicit cache maintenance (`dma_inval`/`dma_clean`), open `"system"` & `"powerlog-service"` with `AFKV2_OPEN`, reply `0xe00002c7` to any `AFKV2_COMMAND`, consume reports cleanly, and fail closed with `V27_DIAG_STAGE_EP20_SYSTEM` on any transport/framing violation.
   - When `v27_present()` drains progress while a swap is in flight, grant a bounded 20 ms grace window for `D594` before tripping `v27_check_watchdog()`, while still latching `-ETIMEDOUT` if `D594` never arrives.
+
+### FM-18: DCP V27.2 `A463` Non-Zero Status, Confirmed 120 Hz `TimingElements`, & 3-Table DART Teardown
+- **Trigger**:
+  1. `A463` (`set_digital_out_mode`) returns a non-zero 32-bit status code.
+  2. `TimingElements` is absent (`!sel.valid`) or its selected timing has a `PreciseSyncRate` outside ~120 Hz (`< 119 Hz` or `> 121 Hz`, e.g., single-timing or multi-timing 60 Hz panel).
+  3. Unlocked `dart->keep` T8110 three-table display stream allocates new L1/L2 tables, or an unlocked cold T8110 stream upgraded via `dart_t8110_enable_four_level()` is collected (`dart_collect_tables`) or torn down (`dart_shutdown_checked`).
+- **Expected behavior**:
+  - Non-zero `A463` status fails closed immediately (`-EIO`, `V27_DIAG_STAGE_A463_MODESET`), leaves `active == false`, skips `A473`/`A478`, and latches `-EIO`.
+  - Missing or non-120 Hz `TimingElements` fails closed (`-ENODEV` / `-EOPNOTSUPP`, `V27_DIAG_STAGE_TIMING_MODE`), never advertises `120 Hz`, and valid ~120 Hz modes (exact `120 << 16`, NTSC `119.88 Hz`, or single-timing `120 << 16`) store derived `refresh_hz` for both initial and cached `DISPLAY_INIT` calls.
+  - `dart_l1_at()` and `dart_get_l2()` record heap L1/L2 tables allocated for unlocked `dart->keep` streams in `legacy_l2_pages[]`, and `dart_shutdown_checked()` / `dart_collect_tables()` walk all three levels (`L0 -> L1 -> L2`) cleanly without leaking or double-freeing tables.

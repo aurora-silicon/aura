@@ -184,6 +184,7 @@ static struct {
     bool a473_called;
     u32 a473_status;
     bool a478_called;
+    u32 refresh_hz;
 
     const struct hv_csm_dcp_v27_soc *soc;
     const struct hv_csm_dcp_v27_io *io;
@@ -348,6 +349,7 @@ enum v27_diag_stage {
     V27_DIAG_STAGE_PRESENT_A458 = 21,
     V27_DIAG_STAGE_PRESENT_D597 = 22,
     V27_DIAG_STAGE_EP20_SYSTEM = 23,
+    V27_DIAG_STAGE_TIMING_MODE = 24,
 };
 
 static inline void v27_record_diag(u16 stage, u16 sub, u32 detail)
@@ -2979,7 +2981,7 @@ static int v27_init(struct hv_csm_display_mode *mode_out)
         if (mode_out) {
             mode_out->width = v27_st.probe_info.fb_width;
             mode_out->height = v27_st.probe_info.fb_height;
-            mode_out->refresh_hz = 120U;
+            mode_out->refresh_hz = v27_st.refresh_hz;
         }
         return 0;
     }
@@ -3133,13 +3135,25 @@ static int v27_init(struct hv_csm_display_mode *mode_out)
         return v27_st.latched_err;
     }
 
-    /* 9. V27.2 modeset for multi-timing ProMotion panels (Linux iomfb_modeset_v27):
-     * Single-timing panels (nr_timings == 1, e.g. J815) keep boot mode; multi-timing panels
-     * (nr_timings > 1, e.g. J516c ProMotion) run A500(15, {0,0,0}, 3) + A463(color, timing).
+    /* 9. Validate TimingElements confirms a ~120 Hz ProMotion mode, then run modeset for
+     * multi-timing panels (Linux iomfb_modeset_v27: A500(15, {0,0,0}, 3) + A463(color, timing)).
+     * Fail closed if TimingElements is missing, non-120 Hz, or A463 returns a non-zero status.
      */
     struct v27_selected_mode sel;
     v27_select_timing_mode(v27_st.probe_info.fb_width, v27_st.probe_info.fb_height, &sel);
-    if (sel.valid && sel.nr_timings > 1U) {
+    if (!sel.valid) {
+        v27_record_diag(V27_DIAG_STAGE_TIMING_MODE, 1U, sel.nr_timings & 0xffffffU);
+        v27_fail(-ENODEV);
+        return v27_st.latched_err;
+    }
+    u32 refresh_hz = (u32)(((u64)sel.precise_sync_rate + 0x8000ULL) >> 16);
+    if (refresh_hz < 119U || refresh_hz > 121U) {
+        v27_record_diag(V27_DIAG_STAGE_TIMING_MODE, 2U,
+                        ((sel.nr_timings & 0xffU) << 16) | (refresh_hz & 0xffffU));
+        v27_fail(-EOPNOTSUPP);
+        return v27_st.latched_err;
+    }
+    if (sel.nr_timings > 1U) {
         if (sel.is_vrr) {
             u8 a500_in[DCP_V27_A500_IN_SIZE] = {0};
             u8 a500_out[4] = {0};
@@ -3168,6 +3182,13 @@ static int v27_init(struct hv_csm_display_mode *mode_out)
             return v27_st.latched_err;
         v27_st.a463_called = true;
         v27_st.a463_status = v27_get_le32(a463_out);
+        if (v27_st.a463_status != 0U) {
+            v27_record_diag(V27_DIAG_STAGE_A463_MODESET,
+                            (u16)((v27_st.a463_status >> 16) & 0xffffU),
+                            v27_st.a463_status & 0xffffffU);
+            v27_fail(-EIO);
+            return v27_st.latched_err;
+        }
 
         ret = v27_drain_all_callbacks();
         if (ret < 0) {
@@ -3186,13 +3207,14 @@ static int v27_init(struct hv_csm_display_mode *mode_out)
         return v27_st.latched_err;
     }
 
+    v27_st.refresh_hz = refresh_hz;
     v27_st.active = true;
     v27_st.surfaces_cleared = false;
     v27_st.prev_submit_24mhz = 0ULL;
     if (mode_out) {
         mode_out->width = v27_st.probe_info.fb_width;
         mode_out->height = v27_st.probe_info.fb_height;
-        mode_out->refresh_hz = 120U;
+        mode_out->refresh_hz = v27_st.refresh_hz;
     }
     return 0;
 }

@@ -2215,9 +2215,28 @@ static void v27_sim_build_timing_elements(u32 mode)
     b.len = 4U;
 
     if (mode == 1U) {
-        /* Single fixed 60 Hz timing (like J815: keep boot mode, skip A500/A463). */
+        /* Single fixed 60 Hz timing (non-ProMotion: must fail closed -EOPNOTSUPP). */
         sim_osser_tag(&b, 2U, 1U);
         sim_osser_timing(&b, 5, 1000, false, true, V.probe.fb_width, V.probe.fb_height, 60LL << 16,
+                         11, false);
+    } else if (mode == 3U) {
+        /* Single native 120 Hz timing (keeps boot mode, skips A500/A463, confirms 120 Hz). */
+        sim_osser_tag(&b, 2U, 1U);
+        sim_osser_timing(&b, 3, 5000, false, true, V.probe.fb_width, V.probe.fb_height, 120LL << 16,
+                         14, false);
+    } else if (mode == 4U) {
+        /* Multi-timing NTSC ProMotion (119.88 Hz = 120000/1001 in 16.16 = 0x77e14b -> 120 Hz). */
+        sim_osser_tag(&b, 2U, 2U);
+        sim_osser_timing(&b, 7, 2000, false, false, V.probe.fb_width, V.probe.fb_height, 60LL << 16,
+                         11, false);
+        sim_osser_timing(&b, 2, 5000, false, true, V.probe.fb_width, V.probe.fb_height,
+                         0x0077e14bLL, 14, true);
+    } else if (mode == 5U) {
+        /* Multi-timing non-ProMotion panel (48 Hz + 60 Hz only -> must fail closed). */
+        sim_osser_tag(&b, 2U, 2U);
+        sim_osser_timing(&b, 4, 1000, false, false, V.probe.fb_width, V.probe.fb_height, 48LL << 16,
+                         11, false);
+        sim_osser_timing(&b, 5, 2000, false, true, V.probe.fb_width, V.probe.fb_height, 60LL << 16,
                          11, false);
     } else {
         /* Multi-timing J516c ProMotion catalog: 60 Hz + 120 Hz + virtual timing. */
@@ -2276,7 +2295,7 @@ static void v27_sim_drive_a451_storm(void)
     memset(buf_big, 0, sizeof(buf_big));
 
     if (V.inject_unhandled_cb && V.a451_stage == 0U) {
-        V.a451_stage = 99U;
+        V.a451_stage = 32U;
         v27_sim_emit_cb(DCP_V27_CTX_CB, DCP_V27_TAG('D', 999), NULL, 0U, 4U);
         return;
     }
@@ -4050,16 +4069,16 @@ static void test_live_j516c_fixes_and_diag_regression(void)
     CHECK(((r_a534_to[3] >> 40) & 0xffffULL) == V27_DIAG_STAGE_DCPEP_CALL);
     CHECK(((r_a534_to[3] >> 24) & 0xffffULL) == (((u32)DCP_V27_CTX_OOBCMD << 12) | 534U));
 
-    /* 9. Single-timing panel (J815, nr_timings == 1) calls A534(1) and keeps boot mode (no
-     * A500/A463); multi-timing with exact D126 length + nested D586 inside A463 calls
-     * A534+A500+A463!
+    /* 9. Single-timing native 120 Hz panel keeps boot mode (no A500/A463) and confirms 120 Hz;
+     * multi-timing with exact D126 length + nested D586 inside A463 calls A534+A500+A463!
      */
     v27_sim_reset(T6031, 30U, true);
-    V.timing_mode = 1U;
+    V.timing_mode = 3U;
     V.timing_exact_len = true;
     u64 r_single[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
     CHECK(hv_csm_display_hvc(r_single));
-    CHECK((s64)r_single[1] == 0 && V.a534_calls == 1U && V.a500_calls == 0U && V.a463_calls == 0U);
+    CHECK((s64)r_single[1] == 0 && r_single[2] == ((120ULL << 32) | (3456ULL << 16) | 2234ULL));
+    CHECK(V.a534_calls == 1U && V.a500_calls == 0U && V.a463_calls == 0U);
 
     v27_sim_reset(T6031, 30U, true);
     V.timing_mode = 2U;
@@ -4160,11 +4179,10 @@ static void test_live_j516c_fixes_and_diag_regression(void)
     CHECK(hv_csm_display_present(HV_CSM_DISP_PRESENT_SYNC_WAIT) == 0);
     CHECK(G.pmp_step == 11U); /* Post-ready UPDATE_IOREG confirmed during PRESENT! */
 
-    /* 15. Rich PRESENT_WATCHDOG regs[3] diagnostics: a463_status=0x8000000b (-> 0x8b),
+    /* 15. Rich PRESENT_WATCHDOG regs[3] diagnostics: cb_count in [23:16],
      * dart_disp0_err + dart_dcp_err fault bits, a458_out0=1, EP 0x20 opened|started|color_init
      * (0xf0), a463|a534 (0x03)! */
     v27_sim_reset(T6031, 30U, true);
-    V.inject_a463_status = 0x8000000bU;
     V.inject_a458_out0_one = true;
     V.inject_dart_disp0_err = 0x80000004U;
     V.inject_dart_dcp_err = 0x80000001U;
@@ -4177,7 +4195,8 @@ static void test_live_j516c_fixes_and_diag_regression(void)
     CHECK((s64)r_wd[1] == -ETIMEDOUT);
     CHECK((r_wd[3] >> 56) == HV_CSM_DISP_DIAG_BACKEND_V27);
     CHECK(((r_wd[3] >> 40) & 0xffffULL) == V27_DIAG_STAGE_PRESENT_WATCHDOG);
-    CHECK((r_wd[3] & 0xffffffULL) == 0x8b1df3ULL);
+    CHECK((r_wd[3] & 0x00ffffULL) == 0x1df3ULL);
+    CHECK(((r_wd[3] >> 16) & 0x80ULL) == 0ULL && ((r_wd[3] >> 16) & 0x7fULL) > 0ULL);
 
     printf("[PASS] Live J516c fixes (A534 OOB, A500/A463, A473/A478, D586 status, PMP poll, "
            "400-cycle reuse, watchdog DART diag) verified\n");
@@ -4312,6 +4331,93 @@ static void test_fm17_v27_ep20_system_and_idle_grace(void)
            "D589->D594 grace verified\n");
 }
 
+static void test_fm18_v27_a463_status_and_refresh_validation(void)
+{
+    /* FM-18a: Non-zero A463 reply status MUST fail closed (-EIO, V27_DIAG_STAGE_A463_MODESET),
+     * skip A473/A478, leave state FAILED, and latch -EIO with zero subsequent RPCs. */
+    v27_sim_reset(T6031, 30U, true);
+    V.inject_a463_status = 0x8000000bU;
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r));
+        CHECK(r[0] == HV_CSM_CTL_ACK && (s64)r[1] == -EIO && r[2] == 0ULL);
+        CHECK((r[3] >> 56) == HV_CSM_DISP_DIAG_BACKEND_V27);
+        CHECK(((r[3] >> 40) & 0xffffULL) == V27_DIAG_STAGE_A463_MODESET);
+        CHECK(((r[3] >> 24) & 0xffffULL) == 0x8000U);
+        CHECK((r[3] & 0xffffffULL) == 0x00000bU);
+        CHECK(V.a463_calls == 1U && V.a473_calls == 0U && V.a478_calls == 0U);
+
+        u32 sends_after_fail = V.total_sends;
+        u64 x1 = 0, x2 = 0, x3 = 0;
+        hv_csm_display_stats(&x1, &x2, &x3);
+        CHECK((x2 >> 56) == HV_CSM_DISP_STATE_FAILED);
+
+        u64 r2[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r2));
+        CHECK((s64)r2[1] == -EIO && r2[3] == r[3]);
+        CHECK(hv_csm_display_present(0ULL) == -EIO);
+        CHECK(V.total_sends == sends_after_fail);
+    }
+
+    /* FM-18b1: Missing TimingElements (!sel.valid) fails closed (-ENODEV, TIMING_MODE sub=1). */
+    v27_sim_reset(T6031, 30U, true);
+    V.timing_mode = 0U;
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r));
+        CHECK((s64)r[1] == -ENODEV && r[2] == 0ULL);
+        CHECK(((r[3] >> 40) & 0xffffULL) == V27_DIAG_STAGE_TIMING_MODE);
+        CHECK(((r[3] >> 24) & 0xffffULL) == 1U);
+        CHECK(V.a500_calls == 0U && V.a463_calls == 0U && V.a473_calls == 0U);
+    }
+
+    /* FM-18b2: Single-timing 60 Hz panel fails closed (-EOPNOTSUPP, TIMING_MODE sub=2). */
+    v27_sim_reset(T6031, 30U, true);
+    V.timing_mode = 1U;
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r));
+        CHECK((s64)r[1] == -EOPNOTSUPP && r[2] == 0ULL);
+        CHECK(((r[3] >> 40) & 0xffffULL) == V27_DIAG_STAGE_TIMING_MODE);
+        CHECK(((r[3] >> 24) & 0xffffULL) == 2U);
+        CHECK((r[3] & 0xffffffULL) == 0x01003cU); /* nr_timings=1, refresh_hz=60 */
+        CHECK(V.a500_calls == 0U && V.a463_calls == 0U);
+    }
+
+    /* FM-18b3: Multi-timing 48/60 Hz panel fails closed (-EOPNOTSUPP, TIMING_MODE sub=2). */
+    v27_sim_reset(T6031, 30U, true);
+    V.timing_mode = 5U;
+    {
+        u64 r[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r));
+        CHECK((s64)r[1] == -EOPNOTSUPP && r[2] == 0ULL);
+        CHECK(((r[3] >> 40) & 0xffffULL) == V27_DIAG_STAGE_TIMING_MODE);
+        CHECK(((r[3] >> 24) & 0xffffULL) == 2U);
+        CHECK((r[3] & 0xffffffULL) == 0x02003cU); /* nr_timings=2, refresh_hz=60 */
+        CHECK(V.a500_calls == 0U && V.a463_calls == 0U);
+    }
+
+    /* FM-18b4: NTSC 119.88 Hz (0x0077e14b) ProMotion rounds to 120 Hz and returns identical
+     * derived refresh_hz on BOTH initial and cached already-active DISPLAY_INIT calls! */
+    v27_sim_reset(T6031, 30U, true);
+    V.timing_mode = 4U;
+    {
+        u64 r1[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r1));
+        CHECK((s64)r1[1] == 0 && r1[2] == ((120ULL << 32) | (3456ULL << 16) | 2234ULL));
+        CHECK(V.a500_calls == 1U && V.a463_calls == 1U);
+
+        u32 sends_before = V.total_sends;
+        u64 r2[4] = {HV_CSM_CTL_MAGIC, HV_CSM_CTL_OP_DISPLAY_INIT, 0, 0};
+        CHECK(hv_csm_display_hvc(r2));
+        CHECK((s64)r2[1] == 0 && r2[2] == r1[2] && r2[3] == 0ULL);
+        CHECK(V.total_sends == sends_before);
+    }
+
+    printf("[PASS] FM-18: V27.2 A463 non-zero fail-closed & TimingElements 120 Hz confirmation "
+           "verified\n");
+}
+
 int main(void)
 {
     test_happy_path_j516c_120_swaps();
@@ -4339,6 +4445,7 @@ int main(void)
     test_audit_fixes_regression();
     test_live_j516c_fixes_and_diag_regression();
     test_fm17_v27_ep20_system_and_idle_grace();
+    test_fm18_v27_a463_status_and_refresh_validation();
 
     /* Clean up simulator memory before exit so ASan LeakSanitizer sees 0 leaks. */
     v27_sim_free_buffers();
@@ -4346,6 +4453,6 @@ int main(void)
     hv_csm_dcp_v14_reset_for_test();
     hv_csm_dcp_v27_reset_for_test();
     printf("ALL WINDOWS CSM DISPLAY HOST E2E TESTS PASSED (V14.7 + V27.2 Happy Paths, 2x120 "
-           "Swaps + FM-01..FM-16 + Audit Regressions)\n");
+           "Swaps + FM-01..FM-18 + Audit Regressions)\n");
     return 0;
 }
