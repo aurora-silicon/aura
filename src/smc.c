@@ -91,6 +91,8 @@ static void smc_send(smc_dev_t *smc, u64 message)
     rtkit_send(smc->rtkit, &msg);
 }
 
+#define SMC_CMD_TIMEOUT_US (5 * USEC_PER_SEC)
+
 static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
 {
     u8 id = smc->msgid++ & 0xF;
@@ -100,9 +102,17 @@ static int smc_cmd(smc_dev_t *smc, u64 message, u64 *reply)
     message |= FIELD_PREP(SMC_MSG_ID, id);
 
     smc_send(smc, message);
+    u64 timeout = timeout_calculate(SMC_CMD_TIMEOUT_US);
     while (smc->outstanding[id]) {
-        if (smc_work(smc) < 0)
+        if (smc_work(smc) < 0) {
+            smc->outstanding[id] = false;
             return -1;
+        }
+        if (timeout_expired(timeout)) {
+            printf("SMC: smc_cmd[0x%x] timed out\n", id);
+            smc->outstanding[id] = false;
+            return -1;
+        }
     }
 
     u64 result = smc->ret[id];
@@ -163,14 +173,14 @@ smc_dev_t *smc_init(void)
 
     smc_send(smc, initialize);
 
-    /* An adopted session is confirmed only by the SMC endpoint answering. */
-    u64 timeout = timeout_calculate(2 * USEC_PER_SEC);
+    /* Wait for the SMC endpoint to answer; adopted sessions fail faster. */
+    u64 timeout = timeout_calculate(adopted ? 2 * USEC_PER_SEC : SMC_CMD_TIMEOUT_US);
     while (!smc->shmem) {
         int ret = smc_work(smc);
         if (ret < 0)
             goto out_rtkit;
-        if (adopted && timeout_expired(timeout)) {
-            printf("SMC: adopted session did not answer, giving up\n");
+        if (timeout_expired(timeout)) {
+            printf("SMC: %s session did not answer, giving up\n", adopted ? "adopted" : "booted");
             goto out_rtkit;
         }
     }

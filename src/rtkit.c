@@ -1086,9 +1086,11 @@ bool rtkit_get_live_state(rtkit_dev_t *rtk, struct rtkit_live_state *st)
     return true;
 }
 
+#define RTKIT_BOOT_TIMEOUT_US (5 * USEC_PER_SEC)
+
 bool rtkit_boot(rtkit_dev_t *rtk)
 {
-    return rtkit_boot_internal(rtk, 0, false, 0, false);
+    return rtkit_boot_internal(rtk, RTKIT_BOOT_TIMEOUT_US, false, 0, false);
 }
 
 /*

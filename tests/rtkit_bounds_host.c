@@ -28,6 +28,7 @@ static int sart_add_calls;
 static int sart_remove_calls;
 static int sart_live_entries;
 static void *sart_fail_remove_ptr;
+static bool expire_timeouts;
 
 static void reset_mocks(void)
 {
@@ -38,6 +39,7 @@ static void reset_mocks(void)
     sart_remove_calls = 0;
     sart_live_entries = 0;
     sart_fail_remove_ptr = NULL;
+    expire_timeouts = false;
 }
 
 static void push_asc_rx(u32 ep, u64 msg0)
@@ -69,8 +71,7 @@ u64 timeout_calculate(u32 usec)
 
 bool timeout_expired(u64 timeout)
 {
-    (void)timeout;
-    return false;
+    return expire_timeouts && timeout != 0;
 }
 
 int adt_path_offset(const void *a, const char *path)
@@ -459,6 +460,34 @@ static void test_rtkit_free_null_and_partial_unmap(void)
     assert(sart_live_entries == 0);
 }
 
+static void test_rtkit_boot_times_out_on_silent_power(void)
+{
+    struct asc_dev asc = {0};
+
+    reset_mocks();
+    expire_timeouts = true;
+
+    rtkit_dev_t *rtk = rtkit_init("test", &asc, NULL, NULL, NULL, false);
+    assert(rtk);
+
+    u64 hello = FIELD_PREP(MGMT_TYPE, MGMT_MSG_HELLO) |
+                FIELD_PREP(MGMT_MSG_HELLO_MINVER, 11) |
+                FIELD_PREP(MGMT_MSG_HELLO_MAXVER, 12);
+    u64 epmap = FIELD_PREP(MGMT_TYPE, MGMT_MSG_EPMAP) |
+                FIELD_PREP(MGMT_MSG_EPMAP_BASE, 0) |
+                FIELD_PREP(MGMT_MSG_EPMAP_BITMAP, 1) | MGMT_MSG_EPMAP_DONE;
+    push_asc_rx(RTKIT_EP_MGMT, hello);
+    push_asc_rx(RTKIT_EP_MGMT, epmap);
+
+    /* IOP never reports power-on: rtkit_boot() must time out instead of hanging forever. */
+    if (rtkit_boot(rtk)) {
+        fprintf(stderr, "FAIL: rtkit_boot succeeded without IOP power report\n");
+        exit(1);
+    }
+
+    rtkit_free(rtk);
+}
+
 int main(void)
 {
     test_hello_inverted_version_range();
@@ -466,6 +495,7 @@ int main(void)
     test_buffer_request_duplicate_zero_and_send_fail();
     test_rtkit_map_zero_and_overflow();
     test_rtkit_free_null_and_partial_unmap();
+    test_rtkit_boot_times_out_on_silent_power();
     printf("rtkit_bounds_host: all checks passed\n");
     return 0;
 }
