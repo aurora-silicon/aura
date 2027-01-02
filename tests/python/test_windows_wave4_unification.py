@@ -74,10 +74,13 @@ def test_t8112_mtp_base_lockstep_and_8gib_preflight(tmp_path):
     assert windows.MTP_RESERVED_BASE_T8112 == 0x900000000
     assert windows.mtp_reserved_base_for_chip(0x8112) == 0x900000000
     assert windows.mtp_reserved_base("rtkit-handoff", 0x8112) == 0x900000000
+    # T8132 uses the same slot above the J713 iBoot carveouts in both modes.
+    for profile in ("j713-v1", "j715-v1", "j604-v1", "rtkit-handoff"):
+        assert windows.mtp_reserved_base(profile, 0x8132) == 0x10110000000
     # Other SoCs stay unchanged.
     for chip in (0x8142, 0x8152, 0x6020, 0x6021):
         assert windows.mtp_reserved_base_for_chip(chip) == 0x10020000000
-    for chip in (0x8122, 0x6030, 0x6031, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x6051):
+    for chip in (0x8122, 0x6030, 0x6031, 0x6034, 0x6040, 0x6041, 0x8140, 0x6050, 0x6051):
         assert windows.mtp_reserved_base_for_chip(chip) == 0x10100000000
 
     # C resident matches proxyclient.

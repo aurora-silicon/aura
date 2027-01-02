@@ -64,10 +64,13 @@ SECBOOT_HANDOFF_VERSION = 1
 SECBOOT_HANDOFF_SIZE = 368
 MTP_RESERVED_BASE = 0x10020000000
 MTP_RESERVED_BASE_J516C = 0x10100000000
+MTP_RESERVED_BASE_T8132 = 0x10110000000
 MTP_RESERVED_BASE_T8112 = 0x900000000
 MTP_RESERVED_SIZE = 0x200000
 MTP_RESERVED_SIZE_J804 = 0x800000
 def mtp_reserved_base_for_chip(chip_id):
+    if chip_id == 0x8132:
+        return MTP_RESERVED_BASE_T8132
     if chip_id == 0x8112:
         return MTP_RESERVED_BASE_T8112
     if chip_id in (0x8142, 0x8152, 0x6020, 0x6021):
@@ -1622,6 +1625,18 @@ class HardwareSession:
         self.hv.set_logfile(self.iface.tty_log)
         prepare_j516c_pcie_handoff(self.hv)
         prepare_j316s_pcie_handoff(self.hv)
+        chosen = self.hv.adt["/chosen"]
+        if chosen.chip_id == 0x8132:
+            # T8132 proxies follow NV2 for MSI and place NWH2 at physical RAM top.
+            # Never inherit a readiness bit from an earlier guest.
+            key = "aura,windows-pcie-v1"
+            chosen._properties.pop(key, None)
+            chosen._types.pop(key, None)
+            if self.hv.windows_pcie_handoff is not None:
+                from construct import Int32ul
+                chosen._properties[key] = 2  # NWH2_READY
+                chosen._types[key] = (Int32ul, False)
+                self.hv._windows_adt_blob()
         prepare_j316s_usb_handoff(self.hv)
         if plan.usb == J416S_XHC1:
             prepare_j416s_usb_handoff(self.hv)
